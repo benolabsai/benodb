@@ -34,8 +34,12 @@ on:
   push:
     branches: [main]
     paths:
+      - 'crates/benodb-iceberg/**'
       - 'src/core/iceberg/**'
       - 'src/core/metadata.rs'
+      - 'src/core/segment.rs'
+      - 'src/core/table/catalog.rs'
+      - 'src/core/table/detached.rs'
       - 'tests/test_cross_engine_compat.py'
       - 'tests/iceberg_rust_oracle/**'
       - '.github/workflows/iceberg-interop.yml'
