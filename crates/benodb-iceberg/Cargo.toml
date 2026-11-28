@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT AND Apache-2.0"
 authors = ["Richard Albright and BenoDB Contributors"]
 description = "Apache Iceberg format layer for BenoDB: table metadata, Avro manifests, schemas, transforms, values, delete files, and Puffin deletion vectors"
+repository = "https://github.com/benolabsai/benodb"
 
 [features]
 # Turns the production-path no-panic restriction lints into hard errors

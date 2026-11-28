@@ -113,6 +113,7 @@ PYPI_DISTS = [
 CRATES = [
     "benodb-gpu-ann",   # INDEPENDENT version
     "benodb",
+    "benodb-iceberg",
     "benodb-search",
 ]
 

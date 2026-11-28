@@ -588,6 +588,7 @@ jobs:
             export CARGO_VERSION=$(echo "$VERSION" | sed -E 's/\.post[0-9]+$//' | sed -E 's/([0-9]+\.[0-9]+\.[0-9]+)([a-zA-Z])/\1-\2/')
             echo "Bumping versions to $VERSION (Cargo: $CARGO_VERSION)"
             perl -i -pe '$done or s/^version = ".*"/version = "$ENV{CARGO_VERSION}"/ and $done = 1' Cargo.toml
+            perl -i -pe 's/^(benodb-iceberg = \{ version = )"[^"]*"/${1}"$ENV{CARGO_VERSION}"/' Cargo.toml
             perl -i -pe 's/^(benodb = \{ version = )"[^"]*"/${1}"$ENV{CARGO_VERSION}"/' contrib/benodb-search/Cargo.toml
           fi
       - name: Publish to crates.io
@@ -611,6 +612,7 @@ jobs:
             sleep 10
           }
           publish_crate benodb-gpu-ann
+          publish_crate benodb-iceberg
           publish_crate benodb
           publish_crate benodb-search
         env:
