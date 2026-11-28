@@ -134,8 +134,12 @@ pub(crate) fn relativize_against(root_uri: &str, file_path: &str) -> String {
     {
         return file_path.to_string();
     }
-    let root = benodb_iceberg::strip_file_scheme(root_uri).trim_end_matches('/');
-    let p = benodb_iceberg::strip_file_scheme(file_path);
+    // Normalize provider aliases (`s3a://`, `s3n://`) before comparing so a
+    // Hadoop-written absolute path relativizes against an `s3://` store root.
+    let root_norm = benodb_iceberg::normalize_scheme(root_uri);
+    let path_norm = benodb_iceberg::normalize_scheme(file_path);
+    let root = benodb_iceberg::strip_file_scheme(&root_norm).trim_end_matches('/');
+    let p = benodb_iceberg::strip_file_scheme(&path_norm);
     if !root.is_empty() {
         if let Some(rest) = p.strip_prefix(root) {
             if rest.is_empty() || rest.starts_with('/') {
@@ -143,8 +147,8 @@ pub(crate) fn relativize_against(root_uri: &str, file_path: &str) -> String {
             }
         }
     }
-    if file_path.contains("://") || file_path.starts_with("file:/") {
-        if let Ok(url) = url::Url::parse(file_path) {
+    if path_norm.contains("://") || path_norm.starts_with("file:/") {
+        if let Ok(url) = url::Url::parse(&path_norm) {
             return url.path().trim_start_matches('/').to_string();
         }
     }

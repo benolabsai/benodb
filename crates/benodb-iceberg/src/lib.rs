@@ -105,6 +105,23 @@ pub fn normalize_file_uri(uri: &str) -> String {
     }
 }
 
+/// Normalize storage-provider scheme aliases to their canonical form.
+///
+/// Hadoop's `S3AFileSystem` writes `s3a://` URIs and older Hadoop releases
+/// `s3n://`; Apache Iceberg's `S3FileIO` and the `object_store` crate use
+/// `s3://`. Single-slash `file:/` URIs are normalized to `file:///` as well.
+/// Every other scheme is returned unchanged.
+pub fn normalize_scheme(uri: &str) -> String {
+    let normalized = normalize_file_uri(uri);
+    if let Some(rest) = normalized.strip_prefix("s3a://") {
+        return format!("s3://{rest}");
+    }
+    if let Some(rest) = normalized.strip_prefix("s3n://") {
+        return format!("s3://{rest}");
+    }
+    normalized
+}
+
 /// Strip a `file://` or single-slash `file:` prefix, returning `&str` untouched
 /// for bare paths or non-`file` URIs.
 pub fn strip_file_scheme(uri: &str) -> &str {
@@ -127,12 +144,19 @@ pub fn strip_file_scheme(uri: &str) -> &str {
 /// internally, so deletes need this conversion at write time; otherwise readers
 /// cannot match a delete to its file and silently return the deleted row.
 pub fn qualify_data_file_path(root_uri: &str, path: &str) -> String {
-    if path.contains("://") || path.starts_with("file:/") || path.starts_with('/') {
-        normalize_file_uri(path)
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else if path.contains("://") || path.starts_with("file:/") {
+        normalize_scheme(path)
     } else {
+        let base = if root_uri.starts_with('/') {
+            format!("file://{root_uri}")
+        } else {
+            normalize_scheme(root_uri)
+        };
         format!(
             "{}/{}",
-            normalize_file_uri(root_uri).trim_end_matches('/'),
+            base.trim_end_matches('/'),
             path.trim_start_matches('/')
         )
     }
@@ -157,6 +181,17 @@ mod tests {
         );
         assert_eq!(
             qualify_data_file_path("file:/tmp/warehouse/db/events", "data/00000.parquet"),
+            "file:///tmp/warehouse/db/events/data/00000.parquet"
+        );
+        assert_eq!(
+            qualify_data_file_path(
+                "/tmp/warehouse/db/events",
+                "/tmp/warehouse/db/events/data/00000.parquet"
+            ),
+            "file:///tmp/warehouse/db/events/data/00000.parquet"
+        );
+        assert_eq!(
+            qualify_data_file_path("/tmp/warehouse/db/events", "data/00000.parquet"),
             "file:///tmp/warehouse/db/events/data/00000.parquet"
         );
     }

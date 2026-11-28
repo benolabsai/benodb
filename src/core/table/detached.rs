@@ -203,16 +203,17 @@ fn normalize_uri(uri: &str) -> String {
 /// Iceberg manifests store absolute URIs, so the data store must be rooted at
 /// the bucket (or filesystem root) rather than the table directory.
 pub(crate) fn upstream_data_store_uri(location: &str) -> Result<String> {
-    if location.starts_with("file://")
-        || location.starts_with("file:/")
-        || location.starts_with('/')
-    {
+    // Hadoop's S3AFileSystem records `s3a://` (and legacy `s3n://`) locations;
+    // Iceberg's S3FileIO records `s3://`. Normalize before deriving the root so
+    // both writer families resolve the same absolute data-file paths.
+    let location = benodb_iceberg::normalize_scheme(location);
+    if location.starts_with("file://") || location.starts_with('/') {
         Ok("file:///".to_string())
     } else if location.starts_with("s3://") {
-        let url = url::Url::parse(location)?;
+        let url = url::Url::parse(&location)?;
         Ok(format!("s3://{}/", url.host_str().unwrap_or("")))
     } else {
-        Ok(location.to_string())
+        Ok(location)
     }
 }
 
@@ -495,6 +496,16 @@ mod tests {
             upstream_data_store_uri("s3://enterprise-data/warehouse").unwrap(),
             "s3://enterprise-data/"
         );
+        // Hadoop S3AFileSystem locations must root at the bucket, not the table
+        // directory; otherwise absolute `s3a://` manifest paths cannot resolve.
+        assert_eq!(
+            upstream_data_store_uri("s3a://enterprise-data/warehouse").unwrap(),
+            "s3://enterprise-data/"
+        );
+        assert_eq!(
+            upstream_data_store_uri("s3n://enterprise-data/warehouse").unwrap(),
+            "s3://enterprise-data/"
+        );
         assert_eq!(
             crate::core::segment::relativize_against(
                 "file:///tmp/overlay",
@@ -755,5 +766,245 @@ mod tests {
             upstream_version_before,
             "upstream table must never be mutated by overlay mounts or builds"
         );
+    }
+
+    #[tokio::test]
+    async fn mount_external_iceberg_serves_bare_path_hadoop_manifests() {
+        use crate::core::manifest::IndexAlgorithm;
+        use arrow::array::{Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use benodb_iceberg::manifest_types::{
+            ManifestListEntry, PartitionSpec, Schema as IcebergSchema, SchemaField,
+        };
+        use benodb_iceberg::types::{IcebergDataFile, IcebergManifestEntry};
+        use benodb_iceberg::writer::IcebergWriter;
+        use parquet::arrow::ArrowWriter;
+
+        let root = tempfile::tempdir().unwrap();
+        let upstream_dir = root.path().join("warehouse/db/events");
+        let data_dir = upstream_dir.join("data");
+        let meta_dir = upstream_dir.join("metadata");
+        let overlay_dir = root.path().join("overlay");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        std::fs::create_dir_all(&overlay_dir).unwrap();
+
+        // 1. Write an upstream Parquet data file with 3 rows.
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("title", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["alpha", "beta", "gamma"])),
+            ],
+        )
+        .unwrap();
+        let parquet_path = data_dir.join("00000-0-hadoop.parquet");
+        {
+            let file = std::fs::File::create(&parquet_path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, arrow_schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        let parquet_size = std::fs::metadata(&parquet_path).unwrap().len() as i64;
+
+        // 2. Write Iceberg V2 manifest, manifest list, and v1.metadata.json using
+        //    bare `/...` filesystem paths (the shape Spark HadoopCatalog emits
+        //    when configured with a bare local warehouse directory).
+        let bare_table_loc = upstream_dir.to_string_lossy().to_string();
+        let bare_parquet_path = parquet_path.to_string_lossy().to_string();
+        let manifest_path = meta_dir.join("m0.avro");
+        let bare_manifest_path = manifest_path.to_string_lossy().to_string();
+        let snap_path = meta_dir.join("snap-100.avro");
+        let bare_snap_path = snap_path.to_string_lossy().to_string();
+
+        let iceberg_schema = IcebergSchema {
+            schema_id: 0,
+            fields: vec![
+                SchemaField {
+                    id: 1,
+                    name: "id".to_string(),
+                    type_str: "long".to_string(),
+                    required: true,
+                    ..Default::default()
+                },
+                SchemaField {
+                    id: 2,
+                    name: "title".to_string(),
+                    type_str: "string".to_string(),
+                    required: true,
+                    ..Default::default()
+                },
+            ],
+            identifier_field_ids: Vec::new(),
+        };
+        let partition_spec = PartitionSpec {
+            spec_id: 0,
+            fields: Vec::new(),
+        };
+        let writer = IcebergWriter::new();
+        let manifest_bytes = writer
+            .write_manifest_file(
+                &[IcebergManifestEntry {
+                    status: 1,
+                    snapshot_id: Some(100),
+                    data_file: IcebergDataFile {
+                        content: 0,
+                        file_path: bare_parquet_path,
+                        file_format: "PARQUET".to_string(),
+                        partition: Vec::new(),
+                        record_count: 3,
+                        file_size_in_bytes: parquet_size,
+                        column_sizes: None,
+                        value_counts: None,
+                        null_value_counts: None,
+                        nan_value_counts: None,
+                        lower_bounds: None,
+                        upper_bounds: None,
+                        equality_ids: None,
+                        referenced_data_file: None,
+                        content_offset: None,
+                        content_size_in_bytes: None,
+                        index_files: None,
+                        file_checksum: None,
+                        first_row_id: None,
+                    },
+                    delete_files: Vec::new(),
+                }],
+                &partition_spec,
+                &iceberg_schema,
+                100,
+                1,
+            )
+            .unwrap();
+        std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+
+        let manifest_list_bytes = writer
+            .write_manifest_list(&[ManifestListEntry {
+                manifest_path: bare_manifest_path,
+                manifest_length: manifest_bytes.len() as i64,
+                partition_spec_id: 0,
+                content: 0,
+                sequence_number: 1,
+                min_sequence_number: 1,
+                added_snapshot_id: 100,
+                added_files_count: 1,
+                existing_files_count: 0,
+                deleted_files_count: 0,
+                added_rows_count: 3,
+                existing_rows_count: 0,
+                deleted_rows_count: 0,
+                partition_stats: Default::default(),
+            }])
+            .unwrap();
+        std::fs::write(&snap_path, &manifest_list_bytes).unwrap();
+
+        let metadata_json = serde_json::json!({
+            "format-version": 2,
+            "table-uuid": "11111111-2222-3333-4444-555555555555",
+            "location": bare_table_loc,
+            "last-sequence-number": 1,
+            "last-updated-ms": 1700000000000i64,
+            "last-column-id": 2,
+            "current-schema-id": 0,
+            "schemas": [{
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [
+                    { "id": 1, "name": "id", "required": true, "type": "long" },
+                    { "id": 2, "name": "title", "required": true, "type": "string" }
+                ]
+            }],
+            "default-spec-id": 0,
+            "partition-specs": [{ "spec-id": 0, "fields": [] }],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{ "order-id": 0, "fields": [] }],
+            "current-snapshot-id": 100,
+            "snapshots": [{
+                "sequence-number": 1,
+                "snapshot-id": 100,
+                "timestamp-ms": 1700000000000i64,
+                "summary": { "operation": "append" },
+                "manifest-list": bare_snap_path,
+                "schema-id": 0
+            }]
+        });
+        std::fs::write(
+            meta_dir.join("v1.metadata.json"),
+            serde_json::to_vec_pretty(&metadata_json).unwrap(),
+        )
+        .unwrap();
+
+        // 3. Mount detached overlay, build a BM25 index, and verify SQL queries
+        //    resolve the bare-path upstream Parquet file and sidecar index.
+        let table = Table::mount_external_iceberg(
+            format!("file://{}", upstream_dir.display()),
+            format!("file://{}", overlay_dir.display()),
+        )
+        .await
+        .unwrap();
+        table
+            .add_index(
+                "title".to_string(),
+                IndexAlgorithm::Bm25 {
+                    tokenizer: "default".to_string(),
+                    k1: 1.2,
+                    b: 0.75,
+                },
+            )
+            .await
+            .unwrap();
+        table.wait_for_background_tasks_async().await.unwrap();
+
+        let manifest = table.manifest().await.unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert!(
+            manifest.entries[0].file_path.starts_with("file:///"),
+            "bare upstream path must normalize to file:/// URI: {}",
+            manifest.entries[0].file_path
+        );
+        assert!(
+            !manifest.entries[0].index_files.is_empty(),
+            "BM25 sidecar index must be built for bare-path upstream Parquet"
+        );
+
+        let batches = table.sql("SELECT id FROM t").await.unwrap();
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3]);
+
+        let bm25_batches = table
+            .sql("SELECT id FROM t WHERE title = 'alpha'")
+            .await
+            .unwrap();
+        let bm25_ids: Vec<i64> = bm25_batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(bm25_ids, vec![1]);
     }
 }
