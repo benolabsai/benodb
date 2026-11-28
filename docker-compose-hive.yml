@@ -19,29 +19,37 @@ services:
     networks:
       - hive_net
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/rustfs/health/live"]
+      test: ["CMD", "curl", "-f", "http://localhost:9000/health/live"]
       interval: 5s
       timeout: 5s
       retries: 5
 
   # RustFS Setup (Creates buckets for testing)
+  #
+  # There is no standalone `rustfs/mc` image on Docker Hub; the RustFS server
+  # image ships `curl`, which supports AWS SigV4 signing, so buckets are created
+  # through the S3 API without pulling a separate client image.
   rustfs-init:
-    image: rustfs/mc:latest
+    image: rustfs/rustfs:latest
     container_name: rustfs-init
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for bucket in warehouse benodb; do
+          curl -s --aws-sigv4 "aws:amz:us-east-1:s3" \
+            --user "$${RUSTFS_ROOT_USER:-admin}:$${RUSTFS_ROOT_PASSWORD:-admin123}" \
+            -X PUT "http://rustfs:9000/$$bucket" -o /dev/null
+        done
+        echo "RustFS buckets ready"
+    environment:
+      - RUSTFS_ROOT_USER=admin
+      - RUSTFS_ROOT_PASSWORD=admin123
     networks:
       - hive_net
     depends_on:
       rustfs:
         condition: service_healthy
-    entrypoint: >
-      /bin/sh -c "
-      mc alias set rustfs http://rustfs:9000 admin admin123;
-      mc mb rustfs/warehouse --ignore-existing;
-      mc mb rustfs/benodb --ignore-existing;
-      mc policy set public rustfs/warehouse;
-      mc policy set public rustfs/benodb;
-      exit 0;
-      "
 
   # ---------------------
   # 2. Hive Metastore Catalog (Derby backed standalone)
