@@ -4,6 +4,8 @@ This document outlines the formal recovery procedures for BenoDB, detailing RPO/
 
 BenoDB is designed around a strict separation of **authoritative state** (Iceberg snapshots, Parquet data files) and **derived state** (HNSW/BM25 indexes). This architecture ensures that most "database corruption" events are merely cache-invalidation events that can be resolved without data loss.
 
+> **Deployment prerequisite for remote tables.** If the table URI is `s3://`, `gs://`, or `az://`, you **must** point `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) at persistent local storage and keep `WalDurability::Sync` (the default). Without it the WAL lives in `/tmp` and a node loss discards every write acknowledged since the last manifest commit, turning the **RPO = 0** guarantee into a non-zero loss window. See [`RELEASING.md`](RELEASING.md#durability-prerequisite-read-this-before-deploying).
+
 ## Recovery Objectives
 
 ### RPO (Recovery Point Objective)

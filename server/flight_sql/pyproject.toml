@@ -28,7 +28,7 @@ classifiers = [
     "Topic :: Database",
 ]
 dependencies = [
-    "benodb>=0.17.3",
+    "benodb>=0.17.4",
 ]
 
 [tool.maturin]

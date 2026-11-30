@@ -1,4 +1,31 @@
-## [0.17.3] - Unreleased
+## [0.17.4] - Unreleased
+
+Stabilization pass on top of the released 0.17.3. No new SQL functions, index
+families, or Iceberg V3 surface; see [`docs/RELEASING.md`](docs/RELEASING.md).
+
+### Security & Hardening
+- **Flight SQL and MCP no-panic gate**: `server/flight_sql` and `contrib/benodb-mcp` (lib + bin) now `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)`, matching the production-serving `src/bin` targets. Dev/bench utilities are documented as exempt in `docs/NO_PANIC_POLICY.md`.
+
+### Observability
+- **WAL backlog metrics**: `bdb_wal_sealed_segments`, `bdb_wal_unpruned_bytes`, `bdb_wal_prune_failures_total`, `bdb_wal_tx_archive_depth`. Gauges refresh on seal/recover/prune/truncate; archive depth is persisted on `WalTxArchive` and extended per rollover.
+- **Index freshness metrics**: `bdb_index_unindexed_segments`, `bdb_index_lag_versions`, `bdb_index_build_queue_depth`, published from manifest snapshots, backfill completion, and an RAII guard around every queued build.
+
+### Fixed
+- **Async `Table` no longer panics on a sync call**: `Table::runtime()` returns a shared process runtime for asynchronously constructed tables instead of `expect`-ing `rt`; `block_on_io` delegates to it.
+- **Corrupt index artifacts degrade to exact scans**: `ClusterIndex::load` decodes inside `catch_unwind`, returning `Err` instead of unwinding on a truncated/garbage Puffin file.
+- **Ingest RAM limit unit mismatch**: derived defaults divided by `10^9` while `BDB_MAX_INGEST_RAM_GB` / `BDB_DATAFUSION_MEMORY_GB` multiplied by `1024^3`; both now use `resources::BYTES_PER_GIB` (GiB).
+- **Shared index-build gate per table root**: multiple handles on one table previously multiplied the build concurrency; the gate is now process-wide and keyed by table root.
+- **Blocking ingest reads**: `read_range` runs on `spawn_blocking`, so Parquet/CSV/JSON parsing no longer holds a Tokio worker.
+
+### GPU
+- **CUDA L1 batch kernel**: added `batch_l1_distance_kernel` so the L1 batch path stops failing `load_ptx` and silently falling back to CPU.
+- **Kernel-source drift guard**: `benodb-gpu-ann/tests/kernel_source_consistency.rs` cross-checks every kernel literal the backend requests against the compiled `.cu` sources.
+- **Thread-local vs global GPU context**: `set_thread_gpu_context` is thread-local again; new `set_global_gpu_context` for process-wide pins. Extended CPU-oracle parity suite covers metrics, binary metrics, k-means, and PQ/SQ/BenoQuant.
+
+### Docs
+- **Release discipline**: new `docs/RELEASING.md` states the `0.17.x` stabilization-line deferral policy, the pre-tag gate list, and the remote-table `BDB_WAL_DIR` + `WalDurability::Sync` prerequisite, now also called out at the top of `docs/RECOVERY_RUNBOOK.md` and in `docs/CONCURRENCY.md`.
+
+## [0.17.3] - Released
 
 ### Security & Hardening
 - **`benodb-iceberg` Extracted & Added to the No-Panic Ratchet**: Extracted the standalone Apache Iceberg format crate (`crates/benodb-iceberg`, spec types, catalog/transaction/scan planning), carrying its own staged `no-panic` feature (`crates/benodb-iceberg/Cargo.toml`, `crates/benodb-iceberg/src/lib.rs`); `scripts/no_panic_check.sh` ratchets its `--lib` target against the shared baseline and gates it separately under `--features no-panic`, and `docs/NO_PANIC_POLICY.md` documents the fifth target entering at 0 production panic sites.

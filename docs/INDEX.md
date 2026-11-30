@@ -3,6 +3,8 @@
 BenoDB is an index-overlay engine for the lakehouse built in Rust. It layers reconstructible, persistent secondary indexes—HNSW vector search, BM25 Okapi full-text, Roaring Bitmaps, JSON path filters, and CSR graphs—directly onto Apache Iceberg tables in object storage.
 
 > **⚠️ Deployment Security Notice:** BenoDB network servers (`benodb-flight`, `bdb-search`, and `benodb-mcp`) do not terminate TLS natively. They support stateless authentication (`BDB_API_KEY` or JWT tokens), but should be deployed on a trusted internal network or bound to `127.0.0.1` behind a reverse proxy that terminates TLS. See [SECURITY.md](https://github.com/benolabsai/benodb/blob/main/SECURITY.md).
+>
+> **⚠️ Durability Notice:** remote tables (`s3://`, `gs://`, `az://`) require `BDB_WAL_DIR` pointing at persistent local storage and `WalDurability::Sync` (the default) for RPO = 0. See [RELEASING.md](RELEASING.md#durability-prerequisite-read-this-before-deploying).
 
 ---
 
@@ -58,6 +60,7 @@ BenoDB provides native connectors and API bridges for data engineering and AI ec
 * **[Resource Limits & Memory Budget](RESOURCE_LIMITS.md)**: Engine memory caps, block cache tuning, and Rayon thread pool scaling.
 * **[Admin CLI Reference](ADMIN_CLI.md)**: Command-line utilities for table inspection, index verification, compaction, and diagnostics.
 * **[Monitoring & Observability](MONITORING.md)**: Prometheus metrics endpoints, OpenTelemetry traces, and health check probes.
+* **[Releasing & Stabilization Policy](RELEASING.md)**: Release-line deferral rules, the pre-tag gate list, and the remote-table WAL durability prerequisite.
 * **[Recovery Runbook](RECOVERY_RUNBOOK.md)**: Operational runbook for crash recovery, WAL truncation, and index reconciliation.
 * **[Zero-Panic Policy](NO_PANIC_POLICY.md)**: Engineering invariants ensuring production paths fail gracefully with descriptive errors instead of crashing.
 * **[Dependency Risk Analysis](https://github.com/benolabsai/benodb/blob/main/docs/governance/DEPENDENCY_RISK.md)**: Supply chain posture, reviewed dependency advisories, and dated resolution tracking.

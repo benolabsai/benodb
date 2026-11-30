@@ -32,6 +32,13 @@ BenoDB includes a built-in cloud-agnostic distributed lock mechanism (`FileBased
 
 ## Write-Ahead Log (WAL) Durability Modes
 
+> **Remote tables require a persistent local WAL.** For `s3://`, `gs://`, and
+> `az://` URIs, set `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) to durable
+> local storage. The default `/tmp/benostream_wal` is per-node and lost on
+> restart, which breaks the `WalDurability::Sync` RPO = 0 guarantee. Details in
+> [`RECOVERY_RUNBOOK.md`](RECOVERY_RUNBOOK.md) and
+> [`RELEASING.md`](RELEASING.md#durability-prerequisite-read-this-before-deploying).
+
 BenoDB writes each incoming batch as a transaction-tagged Arrow IPC record (`benodb:tx_id`, `benodb:seq`) into rotated WAL segment files (`log_<timestamp>_<pid>_<seq>.arrow` under `BDB_WAL_DIR` or `{table_uri}/_wal`). Before committing a snapshot, the active segment is flushed and sealed via `rotate_async()` so concurrent writes open a fresh segment, and `prune_committed_segments()` removes sealed segments only once every transaction ID in that file appears in the durable manifest (`benodb.committed_wal_tx`). If a sealed segment remains unpruned across commits, its committed TX IDs remain pinned in `benodb.committed_wal_tx` and older evicted TX IDs roll into `_manifest/wal_tx_archive_*.json` (`benodb.wal_tx_archive`).
 
 Two `WalDurability` policies are supported via `BDB_WAL_DURABILITY` or `TableBuilder::with_durability(...)`:
