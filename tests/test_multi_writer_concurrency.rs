@@ -744,15 +744,14 @@ async fn distributed_lock_mutual_exclusion() -> Result<()> {
 ///   AWS_ACCESS_KEY_ID=rustfsadmin
 ///   AWS_SECRET_ACCESS_KEY=rustfsadmin
 ///   AWS_REGION=us-east-1
-///   BDB_TEST_S3_BUCKET=mstar-staging
+///   BDB_TEST_S3_BUCKET=benodb-test
 #[tokio::test]
 async fn s3_shared_store_multi_writer_no_lost_updates() -> Result<()> {
     if std::env::var("AWS_ENDPOINT_URL").is_err() {
         eprintln!("skipping: AWS_ENDPOINT_URL not set (see docker-compose-rustfs-nessie.yml)");
         return Ok(());
     }
-    let bucket =
-        std::env::var("BDB_TEST_S3_BUCKET").unwrap_or_else(|_| "mstar-staging".to_string());
+    let bucket = std::env::var("BDB_TEST_S3_BUCKET").unwrap_or_else(|_| "benodb-test".to_string());
     let prefix = format!(
         "ws3-{}",
         std::time::SystemTime::now()
@@ -810,8 +809,7 @@ async fn s3_full_lifecycle_round_trip() -> Result<()> {
         eprintln!("skipping: AWS_ENDPOINT_URL not set (see docker-compose-rustfs-nessie.yml)");
         return Ok(());
     }
-    let bucket =
-        std::env::var("BDB_TEST_S3_BUCKET").unwrap_or_else(|_| "mstar-staging".to_string());
+    let bucket = std::env::var("BDB_TEST_S3_BUCKET").unwrap_or_else(|_| "benodb-test".to_string());
     let prefix = format!(
         "ws3-lifecycle-{}",
         std::time::SystemTime::now()

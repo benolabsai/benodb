@@ -726,6 +726,59 @@ jobs:
   # tag-only jobs (which are otherwise exercised only at release time) are at
   # least statically checked on every PR.
   #########################
+  #########################
+  # S3 durability (real S3-compatible object store)
+  #
+  # Every S3-gated Rust test skips when `AWS_ENDPOINT_URL` is unset, so before
+  # this job existed nothing in CI ever set it: the multi-writer OCC tests, the
+  # full lifecycle over HTTP, and the WAL mirror all ran only on a developer's
+  # machine. The SSRF guard's loopback allowlist is what lets a container
+  # endpoint through; it accepts loopback only, so it cannot reach a network.
+  #########################
+  s3-durability:
+    name: S3 Durability (RustFS)
+    runs-on: ubuntu-24.04
+    services:
+      rustfs:
+        image: rustfs/rustfs:latest
+        env:
+          RUSTFS_ROOT_USER: rustfsadmin
+          RUSTFS_ROOT_PASSWORD: rustfsadmin
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/rustfs/health/live"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      AWS_ENDPOINT_URL: http://localhost:9000
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfsadmin
+      AWS_REGION: us-east-1
+      BDB_TEST_S3_BUCKET: benodb-test
+      BDB_SSRF_ALLOW_HOSTS: localhost
+      BDB_REQUIRE_S3_TESTS: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-v2"
+
+      - name: Create the test bucket
+        run: aws --endpoint-url "$AWS_ENDPOINT_URL" s3 mb "s3://$BDB_TEST_S3_BUCKET"
+
+      - name: Run the S3-gated durability tests
+        run: |
+          cargo test --lib mirrored_wal -- --nocapture
+          cargo test --test test_multi_writer_concurrency s3_ -- --nocapture
+          cargo test --test test_multi_writer_differential s3_ -- --nocapture
+
   workflow-lint:
     name: Workflow Lint
     runs-on: ubuntu-24.04

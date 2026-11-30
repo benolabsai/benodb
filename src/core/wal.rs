@@ -167,12 +167,15 @@ impl WalMirror {
                         .parts()
                         .map(|p| p.as_ref().to_string())
                         .collect();
-                    // `_wal/<segment>/part-<seq>.arrow`
-                    if segments.len() < 3 {
+                    // `<prefix…>/<segment>/part-<seq>.arrow`. The mirror prefix is
+                    // the table root plus `_wal`, so it holds more than one
+                    // component; keying off the first two silently parsed every
+                    // object of a prefixed table as "not a part".
+                    if segments.len() < 2 {
                         continue;
                     }
-                    let name = segments[1].clone();
-                    let file = segments[2].clone();
+                    let name = segments[segments.len() - 2].clone();
+                    let file = segments[segments.len() - 1].clone();
                     let Some(seq) = file
                         .strip_prefix("part-")
                         .and_then(|s| s.strip_suffix(".arrow"))
@@ -2514,6 +2517,70 @@ mod tests {
             outcome.is_err(),
             "an append whose upload failed must not be acknowledged"
         );
+        Ok(())
+    }
+
+    /// The same durability contract over a real S3-compatible store.
+    ///
+    /// An in-memory store cannot show that the parts are visible through HTTP
+    /// `put`/`list`/`get`, that the prefix layout survives path-style requests,
+    /// or that a second process sees them. Gated on `AWS_ENDPOINT_URL`
+    /// (RustFS: `docker compose -f docker-compose-rustfs-nessie.yml up -d`).
+    #[tokio::test]
+    async fn mirrored_wal_survives_losing_staging_on_s3() -> Result<()> {
+        if std::env::var("AWS_ENDPOINT_URL").is_err() {
+            // CI sets BDB_REQUIRE_S3_TESTS so a skipped run cannot be mistaken
+            // for a passing one; a developer run still skips cleanly.
+            if std::env::var("BDB_REQUIRE_S3_TESTS").as_deref() == Ok("1") {
+                anyhow::bail!("BDB_REQUIRE_S3_TESTS=1 but AWS_ENDPOINT_URL is not set");
+            }
+            eprintln!("skipping: AWS_ENDPOINT_URL not set (see docker-compose-rustfs-nessie.yml)");
+            return Ok(());
+        }
+        let bucket = std::env::var("BDB_TEST_S3_BUCKET").unwrap_or_else(|_| "benodb-test".into());
+        let prefix = format!(
+            "wal-mirror-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let uri = format!("s3://{bucket}/{prefix}");
+        let store = crate::core::storage::create_object_store(&uri)?;
+        let table_prefix = object_store::path::Path::from(format!("{prefix}/_wal"));
+
+        let staging_a = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(store.clone(), table_prefix.clone());
+        wal.spawn_worker()?;
+        let tagged = tag_batch_with_wal_tx(&create_test_batch(0, 7), uuid::Uuid::new_v4(), 0)?;
+        wal.append_sync(tagged).await?;
+
+        // Host loss: staging is gone, the bucket is the only copy. The second WAL
+        // is a separate process-equivalent with its own staging directory.
+        let staging_b = tempdir()?;
+        let recovered = WriteAheadLog::new(staging_b.path())
+            .with_object_store_mirror(store.clone(), table_prefix.clone());
+        assert_eq!(
+            recovered.restore_from_mirror().await?,
+            1,
+            "the part uploaded over S3 must be visible to a new staging directory"
+        );
+        let (batches, segments) = recovered.replay_with_segments()?;
+        assert_eq!(segments.len(), 1, "exactly one recovered segment");
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 7);
+
+        // Leave the bucket as we found it.
+        let mut stream = store.list(Some(&table_prefix));
+        let mut keys = Vec::new();
+        while let Some(meta) = futures::TryStreamExt::try_next(&mut stream).await? {
+            keys.push(meta.location.clone());
+        }
+        for key in keys {
+            let _ = store.delete(&key).await;
+        }
         Ok(())
     }
 }

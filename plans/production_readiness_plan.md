@@ -807,7 +807,7 @@ after a delete, and no delete file appeared in the bucket.
 the delete-file path from the table URI and wrote it with
 `std::fs::File::create`. For `file://` that happens to work (the URI is a local
 path), but for any remote store it wrote to a bogus local path — the test left a
-`./s3:/mstar-staging/…/del-pos-….avro` directory in the workspace — and the
+`./s3:/benodb-test/…/del-pos-….avro` directory in the workspace — and the
 delete file never reached the object store. The reader had a matching bug: it
 only relativized `file://` delete paths against the table root, so an `s3://`
 path was passed to the store verbatim.
@@ -824,6 +824,6 @@ delete-file URI against the table root for any scheme. Callers updated:
 [`s3_shared_store_multi_writer_no_lost_updates`](https://github.com/benolabsai/benodb/blob/main/tests/test_multi_writer_concurrency.rs#L465)
 and [`s3_full_lifecycle_round_trip`](https://github.com/benolabsai/benodb/blob/main/tests/test_multi_writer_concurrency.rs#L530)
 run against RustFS (`docker compose -f docker-compose-rustfs-nessie.yml up -d`,
-`AWS_ENDPOINT_URL=http://localhost:9000`, bucket `mstar-staging`) and pass:
+`AWS_ENDPOINT_URL=http://localhost:9000`, bucket `benodb-test`) and pass:
 write → delete → compact → vacuum over a real S3 store. The delete file now
 lands in the bucket. The full local-FS suite stays green.

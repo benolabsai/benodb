@@ -1009,8 +1009,7 @@ async fn s3_multi_writer_differential_matches_model() -> Result<()> {
         return Ok(());
     }
 
-    let bucket =
-        std::env::var("BDB_TEST_S3_BUCKET").unwrap_or_else(|_| "mstar-staging".to_string());
+    let bucket = std::env::var("BDB_TEST_S3_BUCKET").unwrap_or_else(|_| "benodb-test".to_string());
     let prefix = format!(
         "mw-diff-{}",
         std::time::SystemTime::now()
