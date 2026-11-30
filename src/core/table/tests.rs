@@ -10,7 +10,7 @@ use tempfile::tempdir;
 fn index_build_gate_is_bounded_and_releases_permits() {
     // The gate exists so the runtime cannot fan out `nproc` multi-GB index
     // builds at once (the Wikipedia load OOM-killed at 105 GB RSS).
-    let gate = new_index_build_gate();
+    let gate = new_index_build_gate("file:///gate-test-bounded");
     let n = gate.available_permits();
     assert!(n >= 1, "gate must admit at least one build, got {n}");
 
@@ -24,6 +24,25 @@ fn index_build_gate_is_bounded_and_releases_permits() {
     // Dropping a holder returns its permit.
     drop(held);
     assert_eq!(gate.available_permits(), n);
+}
+
+#[test]
+fn index_build_gate_is_shared_per_table_root() {
+    // Multiple handles on the same table must share one gate, otherwise each
+    // handle multiplies the intended build concurrency. Different tables keep
+    // independent gates so they can still build in parallel.
+    let a = new_index_build_gate("file:///gate-test-shared/");
+    let b = new_index_build_gate("file:///gate-test-shared");
+    assert!(
+        Arc::ptr_eq(&a, &b),
+        "trailing-slash variants of one table root must share a gate"
+    );
+
+    let c = new_index_build_gate("file:///gate-test-other");
+    assert!(
+        !Arc::ptr_eq(&a, &c),
+        "independent tables must not share a gate"
+    );
 }
 
 #[tokio::test]

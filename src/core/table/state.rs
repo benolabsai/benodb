@@ -66,6 +66,9 @@ pub(crate) struct TableIndexState {
     /// backfill path so every segment in one pass assigns against the same
     /// centroid set. Empty for ordinary builds.
     pub global_centroids: Arc<parking_lot::RwLock<HashMap<String, Vec<Vec<f32>>>>>,
+    /// Newest manifest version at which every segment present had index
+    /// artifacts. Used to publish `bdb_index_lag_versions`.
+    pub indexed_through_version: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Catalog identity and synchronization state for a Table
@@ -81,6 +84,39 @@ pub(crate) struct TableCatalogState {
 // ---------------------------------------------------------------------------
 
 impl Table {
+    /// Publish the index-freshness gauges from a manifest snapshot.
+    ///
+    /// `bdb_index_unindexed_segments` is the number of active segments carrying
+    /// no index artifacts at all. `bdb_index_lag_versions` is how many manifest
+    /// versions have landed since the newest fully-indexed version; it is zero
+    /// when every segment is indexed.
+    pub(crate) fn observe_index_freshness(
+        &self,
+        entries: &[crate::core::manifest::ManifestEntry],
+        manifest_version: u64,
+    ) {
+        let unindexed = entries.iter().filter(|e| e.index_files.is_empty()).count();
+        crate::telemetry::metrics::INDEX_UNINDEXED_SEGMENTS_GAUGE.set(unindexed as i64);
+
+        let lag = if unindexed == 0 {
+            0
+        } else {
+            let indexed_through = self
+                .indexing
+                .indexed_through_version
+                .load(std::sync::atomic::Ordering::Relaxed);
+            manifest_version.saturating_sub(indexed_through)
+        };
+        crate::telemetry::metrics::INDEX_LAG_VERSIONS_GAUGE.set(lag as i64);
+    }
+
+    /// Record that every segment present at `version` has index artifacts.
+    pub(crate) fn mark_indexes_current(&self, version: u64) {
+        self.indexing
+            .indexed_through_version
+            .fetch_max(version, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Get the current SegmentConfig derived from the table's state.
     pub fn get_config(&self) -> SegmentConfig {
         SegmentConfig::new(&self.uri, "")

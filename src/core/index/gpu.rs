@@ -1963,26 +1963,27 @@ mod tests {
     fn thread_context_is_thread_local_and_global_is_process_wide() {
         let cpu = context_from_device_str("cpu");
 
+        // Assert on the storage itself, not the `get_thread_gpu_context`
+        // fallback chain: a parallel test that installs a device pool would
+        // otherwise make a spawned thread resolve a context for unrelated
+        // reasons and mask (or fake) the leak this test exists to catch.
         set_thread_gpu_context(Some(cpu.clone()));
-        assert!(get_thread_gpu_context().is_some());
-
-        // Another thread must not observe this thread's override.
-        let observed = std::thread::spawn(|| get_thread_gpu_context().is_some())
+        let leaked = std::thread::spawn(|| THREAD_GPU_CONTEXT.with(|c| c.borrow().is_some()))
             .join()
             .expect("thread");
         assert!(
-            !observed,
+            !leaked,
             "a per-thread GPU context must not leak to other threads"
         );
-
-        // A process-wide pin is visible everywhere.
         set_thread_gpu_context(None);
+
+        // A process-wide pin is stored in the shared slot, visible to workers.
         set_global_gpu_context(Some(cpu));
-        let observed = std::thread::spawn(|| get_thread_gpu_context().is_some())
+        let visible = std::thread::spawn(|| GLOBAL_GPU_CONTEXT.read().is_some())
             .join()
             .expect("thread");
-        assert!(observed, "a global GPU context must be visible to workers");
         set_global_gpu_context(None);
+        assert!(visible, "a global GPU context must be visible to workers");
     }
 
     #[test]

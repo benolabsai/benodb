@@ -40,6 +40,15 @@ pub const FALLBACK_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// `BDB_DATAFUSION_MEMORY_GB`, `BDB_INDEX_BUILD_CONCURRENCY`.
 pub const MEMORY_BUDGET_FRACTION: f64 = 0.8;
 
+/// Bytes in one gibibyte.
+///
+/// Every `*_GB` knob in this module and the ingest back-pressure is actually a
+/// GiB: the environment overrides have always converted with `1024^3`. The
+/// derived defaults used to divide by `10^9` instead, so `BDB_MAX_INGEST_RAM_GB`
+/// and the memory-derived default disagreed by ~7.4%. They now share this
+/// constant so a value means the same thing however it was set.
+pub const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
 /// Default minimum free disk space for local (`file://`) tables, in GiB.
 pub const DEFAULT_MIN_FREE_DISK_GB: f64 = 1.0;
 
@@ -185,11 +194,13 @@ pub fn effective_memory_bytes() -> u64 {
     usable_memory_bytes().unwrap_or(FALLBACK_MEMORY_BYTES)
 }
 
-/// Ingest RAM high-water mark in GB for a given memory budget.
+/// Ingest RAM high-water mark in GiB for a given memory budget.
 ///
-/// Pure so the derivation can be asserted for a specific container size.
+/// Pure so the derivation can be asserted for a specific container size. The
+/// result is in GiB (`BYTES_PER_GIB`), matching how `BDB_MAX_INGEST_RAM_GB` is
+/// interpreted, so the derived and overridden values are directly comparable.
 pub fn max_ingest_ram_gb_for(memory_bytes: u64) -> f64 {
-    (memory_bytes as f64 * MEMORY_BUDGET_FRACTION) / 1_000_000_000.0
+    (memory_bytes as f64 * MEMORY_BUDGET_FRACTION) / BYTES_PER_GIB
 }
 
 /// Heap-trim budget in bytes for a given memory budget.
@@ -225,7 +236,7 @@ pub fn default_datafusion_memory_bytes() -> u64 {
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|g| *g > 0.0)
     {
-        return (gb * 1024.0 * 1024.0 * 1024.0) as u64;
+        return (gb * BYTES_PER_GIB) as u64;
     }
     (effective_memory_bytes() as f64 * DATAFUSION_MEMORY_FRACTION) as u64
 }
@@ -438,7 +449,7 @@ mod tests {
         // The derivation is pure; assert it against a fixed budget so the test
         // is not sensitive to `MemAvailable` fluctuating between calls.
         let bytes = 16 * 1024 * 1024 * 1024;
-        let expected_gb = (bytes as f64 * MEMORY_BUDGET_FRACTION) / 1_000_000_000.0;
+        let expected_gb = (bytes as f64 * MEMORY_BUDGET_FRACTION) / BYTES_PER_GIB;
         assert!((max_ingest_ram_gb_for(bytes) - expected_gb).abs() < 1e-6);
         assert_eq!(
             memory_budget_bytes_for(bytes),
@@ -450,14 +461,15 @@ mod tests {
     }
 
     #[test]
-    fn four_gb_container_derives_safe_defaults() {
-        // A 4 GiB container must get a ~3.4 GB high-water mark, not the host's.
+    fn four_gib_container_derives_safe_defaults() {
+        // A 4 GiB container must get a 3.2 GiB high-water mark (80% of 4 GiB),
+        // not the host's, and the GiB value must round-trip through bytes.
         let four_gib = 4 * 1024 * 1024 * 1024;
         let gb = max_ingest_ram_gb_for(four_gib);
-        assert!((gb - 3.435).abs() < 0.01, "expected ~3.4 GB, got {gb}");
-        assert_eq!(memory_budget_bytes_for(four_gib), (gb * 1e9) as u64);
+        assert!((gb - 3.2).abs() < 1e-6, "expected 3.2 GiB, got {gb}");
+        assert_eq!(memory_budget_bytes_for(four_gib), (gb * BYTES_PER_GIB) as u64);
         // And it must be strictly below the container's own limit.
-        assert!(gb * 1e9 < four_gib as f64);
+        assert!(gb * BYTES_PER_GIB < four_gib as f64);
     }
 
     #[test]

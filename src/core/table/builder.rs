@@ -528,6 +528,7 @@ impl TableBuilder {
                 global_centroids: Arc::new(parking_lot::RwLock::new(
                     std::collections::HashMap::new(),
                 )),
+                indexed_through_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             },
 
             catalog_state: crate::core::table::TableCatalogState {
@@ -579,7 +580,7 @@ impl TableBuilder {
                 max_ingest_ram_gb: self.max_ingest_ram_gb,
                 memory_reclaimed: Arc::new(tokio::sync::Notify::new()),
                 caller_reserved_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                index_build_gate: super::new_index_build_gate(),
+                index_build_gate: super::new_index_build_gate(&uri),
             },
             autocommit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             read_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),

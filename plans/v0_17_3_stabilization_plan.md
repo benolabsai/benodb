@@ -206,7 +206,7 @@ Fix broken CUDA kernel loading in `benodb-gpu-ann`, fix `set_thread_gpu_context`
 
 ---
 
-## Workstream 5 (Medium): Production Observability & Resource Isolation
+## Workstream 5 (Medium): Production Observability & Resource Isolation — COMPLETED (v0.17.3)
 
 **Targets:** `src/telemetry/metrics.rs`, `src/core/resources.rs`, `src/core/wal.rs`, `src/core/index/`
 
@@ -223,6 +223,14 @@ Expose WAL backlog and index freshness lag to operators, align unit/gate scoping
 
 ### Exit Criteria
 - Prometheus metrics expose WAL backlog and index lag cleanly; sustained mixed-load soak completes without OOM, Tokio worker starvation, or unbounded WAL/RSS growth.
+
+### Delivered (v0.17.3)
+- **WAL backlog metrics** (`src/telemetry/metrics.rs`, `src/core/wal.rs`): `bdb_wal_sealed_segments`, `bdb_wal_unpruned_bytes`, `bdb_wal_prune_failures_total`, `bdb_wal_tx_archive_depth`. Gauges are refreshed whenever the sealed set changes (`seal_active_writer`, `register_recovered_segment`, `prune_committed_segments`, `truncate`); the prune path counts failed removals. Archive depth is persisted in `WalTxArchive.depth` (serde-defaulted for older archives) and extended by one on each rollover.
+- **Index freshness metrics**: `bdb_index_unindexed_segments`, `bdb_index_lag_versions`, `bdb_index_build_queue_depth`. `Table::observe_index_freshness` publishes unindexed-segment count and version lag; `Table::mark_indexes_current` records the newest fully-indexed version. The queue-depth gauge is an RAII `IndexBuildQueueGuard` around every queued build (flush, backfill, staged, compaction).
+- **Unit alignment**: added `resources::BYTES_PER_GIB` and made `max_ingest_ram_gb_for`, the `BDB_MAX_INGEST_RAM_GB`/`BDB_DATAFUSION_MEMORY_GB` overrides, and the ingest back-pressure all use it. The derived default previously divided by `10^9` while overrides multiplied by `1024^3`, disagreeing by ~7.4%; both now mean GiB. Tests updated (`four_gib_container_derives_safe_defaults` asserts 3.2 GiB).
+- **Shared build gate**: `new_index_build_gate(table_uri)` now returns a process-wide semaphore keyed by table root (weakly held), so N handles on one table share one budget instead of multiplying it. Wired into the flush path, `backfill_indexes_inner`, `build_staged_indexes`, and `Compactor`. Regression test `index_build_gate_is_shared_per_table_root`.
+- **Blocking work**: `read_range` (Parquet/CSV/JSON/IPC parse + disk read) moved to `spawn_blocking` via `read_range_async`. `HybridSegmentWriter::build_indexes` already runs on a dedicated Rayon pool under `run_blocking`/`block_in_place`; a full `spawn_blocking` conversion needs an owned/`'static` writer and is left for the incremental split in WS6.
+- **Verification**: 543 lib tests, `test_core_ingestion`, `test_concurrent_writers`, `test_compact_indexes`, `test_detached_overlay`, `test_m2_commit_state_machine` all pass; a 20s `mixed_workload_soak` completed 138 writes / 28k rows at 249 MB peak RSS. Longer soaks remain available via `BDB_SOAK_SECONDS`.
 
 ---
 

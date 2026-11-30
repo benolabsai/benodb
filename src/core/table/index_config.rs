@@ -594,6 +594,8 @@ impl Table {
                 let global_centroids = global_centroids.clone();
 
                 async move {
+                    // Count queued + running builds for the freshness gauge.
+                    let _queue_guard = super::IndexBuildQueueGuard::new();
                     // Share the write path's build gate (see `Table::index_build_gate`).
                     let _permit = gate
                         .acquire_owned()
@@ -794,6 +796,16 @@ impl Table {
 
         if !updated_entries.is_empty() {
             manager.commit_imported_entries(updated_entries).await?;
+        }
+
+        // Refresh the freshness gauges from the post-backfill manifest. This is
+        // one extra manifest read per backfill (a rare, explicit operation) and
+        // is what clears `bdb_index_unindexed_segments` after `add_index`.
+        if let Ok((_, entries, version)) = manager.load_latest_full().await {
+            self.observe_index_freshness(&entries, version);
+            if entries.iter().all(|e| !e.index_files.is_empty()) {
+                self.mark_indexes_current(version);
+            }
         }
 
         Ok(())

@@ -151,6 +151,61 @@ lazy_static! {
     ).unwrap();
 
     // ------------------------------------------------------------------
+    // WAL backlog observability. A sealed segment is a closed WAL file that
+    // cannot be deleted until every transaction it contains has committed to
+    // the manifest; a backlog here is the earliest sign that commit or prune is
+    // falling behind. See plans/v0_17_3_stabilization_plan.md §WS5.
+    // ------------------------------------------------------------------
+
+    /// Number of sealed WAL segments currently retained on disk.
+    pub static ref WAL_SEALED_SEGMENTS_GAUGE: IntGauge = register_int_gauge!(
+        "bdb_wal_sealed_segments",
+        "Number of sealed WAL segments still retained on disk"
+    ).unwrap();
+
+    /// Total bytes held by sealed WAL segments that have not been pruned yet.
+    pub static ref WAL_UNPRUNED_BYTES_GAUGE: IntGauge = register_int_gauge!(
+        "bdb_wal_unpruned_bytes",
+        "Total bytes held by unpruned sealed WAL segments"
+    ).unwrap();
+
+    /// Number of sealed-segment prune attempts that failed to remove a file.
+    pub static ref WAL_PRUNE_FAILURES_TOTAL: IntCounter = register_int_counter!(
+        "bdb_wal_prune_failures_total",
+        "Number of sealed WAL segments that failed to be pruned"
+    ).unwrap();
+
+    /// Depth of the chained `benodb.wal_tx_archive` property, in archive files.
+    pub static ref WAL_TX_ARCHIVE_DEPTH_GAUGE: IntGauge = register_int_gauge!(
+        "bdb_wal_tx_archive_depth",
+        "Depth of the chained committed-WAL-transaction archive, in archive files"
+    ).unwrap();
+
+    // ------------------------------------------------------------------
+    // Index freshness observability. These expose how far the ANN/BM25 indexes
+    // lag the manifest, which is otherwise only visible as a query-latency
+    // cliff after a large ingest. See plans/v0_17_3_stabilization_plan.md §WS5.
+    // ------------------------------------------------------------------
+
+    /// Number of manifest segments that have no corresponding index artifacts.
+    pub static ref INDEX_UNINDEXED_SEGMENTS_GAUGE: IntGauge = register_int_gauge!(
+        "bdb_index_unindexed_segments",
+        "Number of active segments that have not yet been indexed"
+    ).unwrap();
+
+    /// Difference between the manifest version and the newest indexed version.
+    pub static ref INDEX_LAG_VERSIONS_GAUGE: IntGauge = register_int_gauge!(
+        "bdb_index_lag_versions",
+        "Manifest versions by which the newest index artifact lags the head"
+    ).unwrap();
+
+    /// Number of index builds currently queued or running.
+    pub static ref INDEX_BUILD_QUEUE_DEPTH_GAUGE: IntGauge = register_int_gauge!(
+        "bdb_index_build_queue_depth",
+        "Number of index builds currently queued or running"
+    ).unwrap();
+
+    // ------------------------------------------------------------------
     // Merge-on-read delete-path observability. These break the delete-merge
     // latency down by phase so the dominant contributor is measurable in
     // production (see plans/production_readiness_plan.md §8).
@@ -335,5 +390,37 @@ mod tests {
             text.contains("# TYPE bdb_ingest_rows_total counter"),
             "gather_text() missing the TYPE line:\n{text}"
         );
+    }
+
+    #[test]
+    fn wal_and_index_freshness_metrics_are_registered() {
+        // A scrape must expose the backlog/freshness surface operators rely on;
+        // a renamed or unregistered metric silently disappears from dashboards.
+        // These are lazy_static values, so touch each one first: registration
+        // happens on first access, and `gather()` only sees registered metrics.
+        let _ = (
+            WAL_SEALED_SEGMENTS_GAUGE.get(),
+            WAL_UNPRUNED_BYTES_GAUGE.get(),
+            WAL_PRUNE_FAILURES_TOTAL.get(),
+            WAL_TX_ARCHIVE_DEPTH_GAUGE.get(),
+            INDEX_UNINDEXED_SEGMENTS_GAUGE.get(),
+            INDEX_LAG_VERSIONS_GAUGE.get(),
+            INDEX_BUILD_QUEUE_DEPTH_GAUGE.get(),
+        );
+        let text = gather_text();
+        for name in [
+            "bdb_wal_sealed_segments",
+            "bdb_wal_unpruned_bytes",
+            "bdb_wal_prune_failures_total",
+            "bdb_wal_tx_archive_depth",
+            "bdb_index_unindexed_segments",
+            "bdb_index_lag_versions",
+            "bdb_index_build_queue_depth",
+        ] {
+            assert!(
+                text.contains(name),
+                "gather_text() is missing the {name} metric"
+            );
+        }
     }
 }

@@ -45,6 +45,11 @@ pub(crate) const WORK_UNITS_ARCHIVE_BATCH: usize = 256;
 pub(crate) struct WalTxArchive {
     pub prev: Option<String>,
     pub tx_ids: Vec<String>,
+    /// Number of archive files in the chain ending at this object (1-based).
+    /// Absent on archives written before the field existed; defaults to 0 and
+    /// is treated as "unknown" by the depth gauge.
+    #[serde(default)]
+    pub depth: u32,
 }
 
 // ── ManifestManager struct ──────────────────────────────────────────────────

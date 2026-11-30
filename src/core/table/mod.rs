@@ -448,10 +448,63 @@ pub(crate) fn index_build_concurrency_for(memory_bytes: u64, cpus: usize) -> usi
     by_memory.clamp(1, cpus.max(1))
 }
 
-pub(crate) fn new_index_build_gate() -> Arc<tokio::sync::Semaphore> {
+/// Process-wide registry of index-build gates, keyed by table root.
+///
+/// A gate used to be created per `Table` value, so opening N handles on the same
+/// table produced N independent semaphores and N times the intended build
+/// concurrency — the exact oversubscription the gate exists to prevent. Sharing
+/// one gate per table root fixes that while still letting independent tables
+/// build in parallel. Entries hold a `Weak` so a table's gate is reclaimed once
+/// every handle on it is dropped.
+fn index_build_gate_registry(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>
+{
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
+        >,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Acquire the process-wide index-build gate for `table_uri`, creating it on
+/// first use.
+pub(crate) fn new_index_build_gate(table_uri: &str) -> Arc<tokio::sync::Semaphore> {
+    let key = table_uri.trim_end_matches('/').to_string();
+    let mut reg = index_build_gate_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = reg.get(&key).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
     let permits = index_build_concurrency();
-    tracing::debug!(permits, "index build concurrency gate initialised");
-    Arc::new(tokio::sync::Semaphore::new(permits))
+    let gate = Arc::new(tokio::sync::Semaphore::new(permits));
+    // Drop keys whose table has been fully closed so a long-lived process that
+    // opens many short-lived tables does not accumulate them.
+    reg.retain(|_, weak| weak.strong_count() > 0);
+    reg.insert(key, Arc::downgrade(&gate));
+    tracing::debug!(permits, %table_uri, "index build concurrency gate initialised");
+    gate
+}
+
+/// RAII gauge for `bdb_index_build_queue_depth`.
+///
+/// Increments when a build is queued (including while it waits on the gate) and
+/// decrements when it finishes or fails, so the gauge tracks queued + running
+/// builds rather than only the ones that got a permit.
+pub(crate) struct IndexBuildQueueGuard;
+
+impl IndexBuildQueueGuard {
+    pub(crate) fn new() -> Self {
+        crate::telemetry::metrics::INDEX_BUILD_QUEUE_DEPTH_GAUGE.inc();
+        Self
+    }
+}
+
+impl Drop for IndexBuildQueueGuard {
+    fn drop(&mut self) {
+        crate::telemetry::metrics::INDEX_BUILD_QUEUE_DEPTH_GAUGE.dec();
+    }
 }
 
 impl Clone for Table {

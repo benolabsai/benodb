@@ -1323,10 +1323,17 @@ impl ManifestManager {
 
             if evictable.len() >= archive_batch {
                 let prev = new_manifest.properties.get(archive_key).cloned();
+                let prev_depth = match prev.as_deref() {
+                    Some(name) => self.read_archive_depth(name).await.unwrap_or(0),
+                    None => 0,
+                };
+                let depth = prev_depth.saturating_add(1);
                 let archive = WalTxArchive {
                     prev,
                     tx_ids: evictable,
+                    depth,
                 };
+                crate::telemetry::metrics::WAL_TX_ARCHIVE_DEPTH_GAUGE.set(i64::from(depth));
                 let archive_bytes = serde_json::to_vec(&archive)?;
                 let archive_filename =
                     format!("{}_v{}_{}.json", archive_prefix, new_ver, uuid::Uuid::new_v4());
@@ -1350,6 +1357,22 @@ impl ManifestManager {
                 .insert(prop_key.to_string(), merged.join(","));
         }
         Ok(written_archive_path)
+    }
+
+    /// Read the `depth` recorded in an existing token-archive object.
+    ///
+    /// Used to extend the archive chain with a correct 1-based depth without
+    /// walking the whole chain on every commit. Archives written before the
+    /// `depth` field existed deserialize as `0`, which callers treat as unknown.
+    async fn read_archive_depth(&self, filename: &str) -> Option<u32> {
+        let path = if filename.contains('/') {
+            object_store::path::Path::from(filename)
+        } else {
+            self.manifest_dir.child(filename)
+        };
+        let bytes = self.store.get(&path).await.ok()?.bytes().await.ok()?;
+        let archive: WalTxArchive = serde_json::from_slice(&bytes).ok()?;
+        Some(archive.depth)
     }
 
     pub(crate) fn root_uri(&self) -> &str {

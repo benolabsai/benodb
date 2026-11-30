@@ -62,6 +62,35 @@ struct WalSegmentRegistry {
     sealed: Vec<WalSegmentEntry>,
 }
 
+impl WalSegmentRegistry {
+    /// Number of sealed segments currently retained.
+    fn sealed_count(&self) -> usize {
+        self.sealed.len()
+    }
+
+    /// Total on-disk bytes held by sealed segments. Missing files count as 0
+    /// bytes; they are pruned by the next `prune_committed_segments` pass.
+    fn sealed_bytes(&self) -> u64 {
+        self.sealed
+            .iter()
+            .filter_map(|e| std::fs::metadata(&e.path).ok())
+            .map(|m| m.len())
+            .sum()
+    }
+}
+
+/// Publish the sealed-segment backlog gauges.
+///
+/// Called whenever the sealed set changes (seal, recover, prune, truncate) so
+/// an operator scraping between commits still sees the current backlog. The
+/// registry lock is held by every caller, so this must stay cheap: it only
+/// stats the sealed files, which are few (one per WAL rotation not yet pruned).
+fn observe_wal_backlog(reg: &WalSegmentRegistry) {
+    use crate::telemetry::metrics::{WAL_SEALED_SEGMENTS_GAUGE, WAL_UNPRUNED_BYTES_GAUGE};
+    WAL_SEALED_SEGMENTS_GAUGE.set(reg.sealed_count() as i64);
+    WAL_UNPRUNED_BYTES_GAUGE.set(reg.sealed_bytes() as i64);
+}
+
 /// Recovered batches grouped by source WAL segment file.
 #[derive(Debug, Clone)]
 pub struct WalRecoveredSegment {
@@ -395,6 +424,7 @@ fn seal_active_writer(
     if let Some(active) = reg.active.take() {
         reg.sealed.push(active);
     }
+    observe_wal_backlog(&reg);
 }
 
 fn sync_and_notify_pending(
@@ -688,6 +718,7 @@ impl WriteAheadLog {
                 has_untagged: false,
             });
         }
+        observe_wal_backlog(&reg);
     }
 
     /// Prune sealed WAL segments whose transaction sets are completely contained in
@@ -723,6 +754,7 @@ impl WriteAheadLog {
                     removed.push(entry.path);
                 }
                 Err(e) => {
+                    crate::telemetry::metrics::WAL_PRUNE_FAILURES_TOTAL.inc();
                     if first_err.is_none() {
                         first_err = Some(anyhow::Error::from(e));
                     }
@@ -731,9 +763,12 @@ impl WriteAheadLog {
             }
         }
 
-        if !failed.is_empty() {
+        {
             let mut reg = self.segments.lock();
-            reg.sealed.extend(failed);
+            if !failed.is_empty() {
+                reg.sealed.extend(failed);
+            }
+            observe_wal_backlog(&reg);
         }
 
         if let Some(err) = first_err {
@@ -1254,6 +1289,7 @@ impl WriteAheadLog {
             let mut reg = self.segments.lock();
             reg.active = None;
             reg.sealed.clear();
+            observe_wal_backlog(&reg);
         }
         remove_all_wal_files(&self.dir)
     }
@@ -1435,6 +1471,38 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
         let ids = Int32Array::from((start..start + count).collect::<Vec<i32>>());
         RecordBatch::try_new(schema, vec![Arc::new(ids)]).unwrap()
+    }
+
+    #[test]
+    fn sealed_segment_stats_count_and_size() -> Result<()> {
+        // The backlog gauges read from these helpers; keep them exact. The
+        // gauges themselves are process-global, so this test asserts the pure
+        // inputs rather than racing other tests on the global value.
+        let temp_dir = tempdir()?;
+        let a = temp_dir.path().join("a.wal");
+        let b = temp_dir.path().join("b.wal");
+        std::fs::write(&a, vec![0u8; 100])?;
+        std::fs::write(&b, vec![0u8; 250])?;
+
+        let reg = WalSegmentRegistry {
+            active: None,
+            sealed: vec![
+                WalSegmentEntry {
+                    path: a,
+                    txs: HashSet::new(),
+                    has_untagged: false,
+                },
+                WalSegmentEntry {
+                    path: b,
+                    txs: HashSet::new(),
+                    has_untagged: false,
+                },
+            ],
+        };
+
+        assert_eq!(reg.sealed_count(), 2);
+        assert_eq!(reg.sealed_bytes(), 350);
+        Ok(())
     }
 
     #[test]

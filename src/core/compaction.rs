@@ -514,7 +514,17 @@ impl Compactor {
             // write_batch writes DATA only: mirror the table's flush path by
             // explicitly building and finishing indexes, otherwise compacted
             // segments silently lose their vector/inverted indexes.
+            //
+            // Compaction takes the table's shared process-wide build gate so it
+            // cannot run more multi-GB builds than the memory budget allows
+            // alongside concurrent flushes (see `Table::index_build_gate`).
             if self.index_all || !cols_to_index.is_empty() {
+                let _queue_guard = crate::core::table::IndexBuildQueueGuard::new();
+                let gate = crate::core::table::new_index_build_gate(&self.root_uri);
+                let _permit = gate
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("index build gate closed: {e}"))?;
                 writer.build_indexes(&chunk_batch, 0)?;
                 writer.finish_indexing().await?;
             }

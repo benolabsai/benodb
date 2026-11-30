@@ -213,7 +213,10 @@ impl Table {
         }
 
         if let Some(max_gb) = self.resource_limits.max_ingest_ram_gb {
-            let max_bytes = (max_gb * 1_000_000_000.0) as usize;
+            // `max_ingest_ram_gb` is in GiB; keep the byte conversion on the same
+            // constant as `resources::max_ingest_ram_gb_for` and the env override.
+            let max_bytes =
+                (max_gb * crate::core::resources::BYTES_PER_GIB) as usize;
             // The caller may hold memory outside the engine (e.g. a Python
             // DataFrame). Count only the engine's own footprint against the
             // budget, otherwise a large caller-side frame blocks the write
@@ -260,10 +263,10 @@ impl Table {
 
                 if !logged {
                     tracing::warn!(
-                        "Engine RSS ({:.2} GB, excluding {:.2} GB caller-reserved; baseline {:.2} GB) is at/above the max ingest RAM limit ({:.2} GB). Pausing ingestion until background tasks reclaim memory...",
-                        rss as f64 / 1_000_000_000.0,
-                        caller_reserved as f64 / 1_000_000_000.0,
-                        baseline as f64 / 1_000_000_000.0,
+                        "Engine RSS ({:.2} GiB, excluding {:.2} GiB caller-reserved; baseline {:.2} GiB) is at/above the max ingest RAM limit ({:.2} GiB). Pausing ingestion until background tasks reclaim memory...",
+                        rss as f64 / crate::core::resources::BYTES_PER_GIB,
+                        caller_reserved as f64 / crate::core::resources::BYTES_PER_GIB,
+                        baseline as f64 / crate::core::resources::BYTES_PER_GIB,
                         max_gb
                     );
                     logged = true;
@@ -307,8 +310,8 @@ impl Table {
                 if failed_open {
                     tracing::error!(
                         paused_seconds = paused_secs,
-                        baseline_gb = baseline as f64 / 1_000_000_000.0,
-                        max_gb,
+                        baseline_gib = baseline as f64 / crate::core::resources::BYTES_PER_GIB,
+                        max_gib = max_gb,
                         "Ingest RAM limit exceeded by pre-existing process memory that no background task can reclaim (paused {:.1}s). Proceeding without further back-pressure (fail-open) so the writer does not block forever.",
                         paused_secs
                     );
@@ -1095,11 +1098,15 @@ impl Table {
             let memory_reclaimed_c = memory_reclaimed_cap.clone();
             let manifest_manager_c = manifest_manager_cap.clone();
 
+            // Count this build as queued before it waits for a permit; the guard
+            // is moved into the task and released when the build finishes.
+            let queue_guard = crate::core::table::IndexBuildQueueGuard::new();
             // Bound concurrent index builds (see `Table::index_build_gate`).
             let permit = self.acquire_index_build_permit().await?;
 
             let handle = tokio::spawn(async move {
                 let _permit = permit;
+                let _queue_guard = queue_guard;
                 let hive_path = spec_c.partition_to_path(&partition_values_c);
                 let full_base_path = if hive_path.is_empty() {
                     base_path_c

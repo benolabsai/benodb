@@ -639,6 +639,12 @@ impl Table {
         default_device: Option<String>,
         primary_key: &[String],
     ) -> Result<Vec<IndexFile>> {
+        // Route staged builds through the same process-wide gate as the flush
+        // path so a bulk `stage` cannot exceed the index-build memory budget
+        // alongside concurrent writers.
+        let _queue_guard = super::IndexBuildQueueGuard::new();
+        let _permit = self.acquire_index_build_permit().await?;
+
         let base_path = self
             .uri
             .strip_prefix("file://")

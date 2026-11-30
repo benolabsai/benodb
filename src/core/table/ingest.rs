@@ -198,6 +198,18 @@ fn read_ipc(path: &str) -> Result<RecordBatch> {
 }
 
 /// Read a work unit's rows, dispatching on the detected format.
+/// Read a row range on the blocking pool.
+///
+/// `read_range` parses Parquet/CSV/JSON/IPC synchronously; a large range can
+/// hold a Tokio worker for hundreds of milliseconds, starving query tasks on a
+/// small runtime. Dispatch it to `spawn_blocking` with owned inputs so the
+/// async worker is released immediately.
+async fn read_range_async(path: String, start: usize, end: usize) -> Result<RecordBatch> {
+    tokio::task::spawn_blocking(move || read_range(&path, start, end))
+        .await
+        .map_err(|e| anyhow::anyhow!("ingest read task failed: {e}"))?
+}
+
 fn read_range(path: &str, start: usize, end: usize) -> Result<RecordBatch> {
     match IngestFormat::from_path(path) {
         Some(IngestFormat::Parquet) => read_parquet_range(path, start, end),
@@ -497,7 +509,12 @@ impl Table {
                 let default_device = default_device.clone();
                 let pk = pk.clone();
                 async move {
-                    let batch = read_range(&unit.path, unit.row_start, unit.row_end)?;
+                    let batch = read_range_async(
+                        unit.path.clone(),
+                        unit.row_start,
+                        unit.row_end,
+                    )
+                    .await?;
                     table.ensure_in_memory_schema_from_batch(&batch);
                     let rows = batch.num_rows();
                     let entries = table
@@ -668,7 +685,12 @@ impl Table {
                 let default_device = default_device.clone();
                 let pk = pk.clone();
                 async move {
-                    let batch = read_range(&unit.path, unit.row_start, unit.row_end)?;
+                    let batch = read_range_async(
+                        unit.path.clone(),
+                        unit.row_start,
+                        unit.row_end,
+                    )
+                    .await?;
                     table.ensure_in_memory_schema_from_batch(&batch);
                     let rows = batch.num_rows();
                     let entries = table

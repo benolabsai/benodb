@@ -131,7 +131,10 @@ impl Table {
         let mut stats = PreloadStats::default();
 
         let manager = self.manifest_manager();
-        let (_manifest, entries, _version) = manager.load_latest_full().await?;
+        let (_manifest, entries, version) = manager.load_latest_full().await?;
+        // Startup is the first place an operator can observe index freshness, so
+        // publish it before warming rather than waiting for the first query.
+        self.observe_index_freshness(&entries, version);
 
         // Collect (rel_entry_path, index_file) pairs. The index file path may be
         // relative to the segment's data-file directory or already relative
