@@ -179,8 +179,7 @@ pub fn compute_aggregations<'a>(
     table: &'a Table,
     filter: Option<&'a str>,
     aggs: &'a Value,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, BenoDbError>> + Send + 'a>>
-{
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, BenoDbError>> + Send + 'a>> {
     // Boxed so the recursive bucket → nested-aggs cycle has a bounded future
     // size.
     Box::pin(compute_aggregations_inner(table, filter, aggs))
@@ -525,11 +524,7 @@ async fn metric(
     Ok(json!({ "value": v }))
 }
 
-async fn stats(
-    table: &Table,
-    filter: Option<&str>,
-    body: &Value,
-) -> Result<Value, BenoDbError> {
+async fn stats(table: &Table, filter: Option<&str>, body: &Value) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let sql = format!(
         "SELECT COUNT({field}) AS count, MIN({field}) AS min, MAX({field}) AS max, AVG({field}) AS avg, SUM({field}) AS sum, SUM({field} * {field}) AS sum_sq FROM t{}",

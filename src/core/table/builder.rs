@@ -604,9 +604,9 @@ impl TableBuilder {
         if let Ok(Some(catalog)) =
             crate::core::table::detached::DetachedOverlayCatalog::load(&table.store).await
         {
-            if let Ok(root) = crate::core::table::detached::upstream_data_store_uri(
-                &catalog.upstream_table_uri,
-            ) {
+            if let Ok(root) =
+                crate::core::table::detached::upstream_data_store_uri(&catalog.upstream_table_uri)
+            {
                 if let Ok(data_store) = crate::core::storage::create_object_store(&root) {
                     table.data_store = Some(data_store);
                 }

@@ -36,12 +36,7 @@ fn dataset(n_queries: usize, n_vectors: usize, dim: usize) -> (Vec<f32>, Vec<f32
 }
 
 /// Scalar reference implementation: one pair at a time.
-fn cpu_oracle(
-    queries: &[f32],
-    vectors: &[f32],
-    dim: usize,
-    metric: VectorMetric,
-) -> Vec<f32> {
+fn cpu_oracle(queries: &[f32], vectors: &[f32], dim: usize, metric: VectorMetric) -> Vec<f32> {
     let n_q = queries.len() / dim;
     let n_v = vectors.len() / dim;
     let mut out = Vec::with_capacity(n_q * n_v);
@@ -239,15 +234,10 @@ fn separated_vectors(n: usize, dim: usize) -> Vec<Vec<f32>> {
 fn pq_lut_distance_matches_scalar_adc_oracle() -> Result<()> {
     let dim = 32;
     let vectors = separated_vectors(16, dim);
-    let pq = PqEncoder::train(
-        &vectors,
-        PqConfig {
-            m: 8,
-            k: 16,
-            dim,
-        },
-    )?;
-    let query: Vec<f32> = (0..dim).map(|d| ((d * 13) % 29) as f32 / 29.0 - 0.5).collect();
+    let pq = PqEncoder::train(&vectors, PqConfig { m: 8, k: 16, dim })?;
+    let query: Vec<f32> = (0..dim)
+        .map(|d| ((d * 13) % 29) as f32 / 29.0 - 0.5)
+        .collect();
 
     let prepared = pq.prepare_query(&query, VectorMetric::L2);
     for (i, v) in vectors.iter().enumerate() {
@@ -271,14 +261,7 @@ fn quantizers_rank_their_own_vector_first() -> Result<()> {
     let vectors = separated_vectors(16, dim);
     let sq = SqEncoder::train(&vectors, 8, VectorMetric::L2)?;
     let bq = BenoQuantEncoder::train(&vectors, 8, VectorMetric::L2)?;
-    let pq = PqEncoder::train(
-        &vectors,
-        PqConfig {
-            m: 8,
-            k: 16,
-            dim,
-        },
-    )?;
+    let pq = PqEncoder::train(&vectors, PqConfig { m: 8, k: 16, dim })?;
 
     for target in [0usize, 5, 11, 15] {
         let query = &vectors[target];
@@ -300,10 +283,16 @@ fn quantizers_rank_their_own_vector_first() -> Result<()> {
             .collect();
 
         for (name, dist) in [("sq", &sq_dist), ("benoquant", &bq_dist), ("pq", &pq_dist)] {
-            let (argmin, _) = dist.iter().enumerate().fold(
-                (0usize, f32::INFINITY),
-                |(bi, bd), (i, &d)| if d < bd { (i, d) } else { (bi, bd) },
-            );
+            let (argmin, _) =
+                dist.iter()
+                    .enumerate()
+                    .fold((0usize, f32::INFINITY), |(bi, bd), (i, &d)| {
+                        if d < bd {
+                            (i, d)
+                        } else {
+                            (bi, bd)
+                        }
+                    });
             assert_eq!(
                 argmin, target,
                 "{name}: query {target} did not return its own code first"

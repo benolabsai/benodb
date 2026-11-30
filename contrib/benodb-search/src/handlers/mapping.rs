@@ -178,10 +178,7 @@ pub async fn get_mapping(
     es_response(get_mapping_core(&state, &index).await)
 }
 
-pub(crate) async fn get_mapping_core(
-    state: &AppState,
-    index: &str,
-) -> Result<Value, BenoDbError> {
+pub(crate) async fn get_mapping_core(state: &AppState, index: &str) -> Result<Value, BenoDbError> {
     // Mapping is a schema-revealing read: it is subject to the catalog policy.
     state.ensure_index_readable(index)?;
     if !state.index_exists(index).await {
@@ -312,11 +309,12 @@ pub(crate) async fn put_mapping_core(
                 // Same type: no-op.
             }
             Err(_) => {
-                table.add_column(name, dt).await.map_err(|e| {
-                    BenoDbError::SchemaIncompatible {
+                table
+                    .add_column(name, dt)
+                    .await
+                    .map_err(|e| BenoDbError::SchemaIncompatible {
                         reason: format!("failed to add column '{name}': {e}"),
-                    }
-                })?;
+                    })?;
             }
         }
     }

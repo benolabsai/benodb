@@ -190,7 +190,10 @@ mod equality_delete_mask_tests {
 
     fn batch() -> RecordBatch {
         RecordBatch::try_from_iter(vec![
-            ("id", Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef),
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+            ),
             (
                 "region",
                 Arc::new(StringArray::from(vec!["US", "US", "CA", "CA"])) as ArrayRef,

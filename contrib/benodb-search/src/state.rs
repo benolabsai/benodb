@@ -497,9 +497,7 @@ impl AppState {
         // building the indexes in the background.
         if index_all {
             table.index_all_columns_async().await.map_err(|e| {
-                BenoDbError::internal(format!(
-                    "failed to build search indexes for '{index}': {e}"
-                ))
+                BenoDbError::internal(format!("failed to build search indexes for '{index}': {e}"))
             })?;
         } else {
             table

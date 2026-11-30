@@ -80,8 +80,7 @@ async fn test_connector_simulation() -> Result<(), Box<dyn std::error::Error>> {
                 // Note: In real Spark/Trino, this happens in a thread that is NOT a Tokio async runtime thread.
                 // Hence why BenoDbSession uses its own RUNTIME.block_on internally.
                 // spawn_blocking moves us to a thread where blocking is allowed.
-                let mut session =
-                    BenoDbSession::new(path, None).expect("Failed to create session");
+                let mut session = BenoDbSession::new(path, None).expect("Failed to create session");
 
                 while let Some(batch) = session.next_batch() {
                     println!("Read batch with {} rows", batch.num_rows());

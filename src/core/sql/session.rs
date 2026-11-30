@@ -329,8 +329,7 @@ impl BenoDbSession {
                     let Ok(Some(provider)) = sch.table(&tbl_name).await else {
                         continue;
                     };
-                    let Some(bs) = provider.as_any().downcast_ref::<BenoDbTableProvider>()
-                    else {
+                    let Some(bs) = provider.as_any().downcast_ref::<BenoDbTableProvider>() else {
                         continue;
                     };
                     let meta = bs.table.graph_metadata_async().await.unwrap_or_default();

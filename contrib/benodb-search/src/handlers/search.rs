@@ -1604,8 +1604,7 @@ pub(crate) fn resolve_relation_queries<'a>(
     state: &'a AppState,
     target_index: &'a str,
     val: &'a Value,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, BenoDbError>> + Send + 'a>>
-{
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, BenoDbError>> + Send + 'a>> {
     Box::pin(resolve_relation_queries_inner(state, target_index, val))
 }
 
@@ -1633,11 +1632,11 @@ async fn resolve_relation_queries_inner(
             }
 
             if let Some(spec) = map.get("nested") {
-                let spec_obj =
-                    spec.as_object()
-                        .ok_or_else(|| BenoDbError::SchemaIncompatible {
-                            reason: "nested: expected an object with 'path' and 'query'".into(),
-                        })?;
+                let spec_obj = spec
+                    .as_object()
+                    .ok_or_else(|| BenoDbError::SchemaIncompatible {
+                        reason: "nested: expected an object with 'path' and 'query'".into(),
+                    })?;
                 let path = spec_obj.get("path").and_then(Value::as_str).unwrap_or("");
                 let inner_query =
                     spec_obj
@@ -1654,11 +1653,11 @@ async fn resolve_relation_queries_inner(
             }
 
             if let Some(spec) = map.get("has_child") {
-                let spec_obj =
-                    spec.as_object()
-                        .ok_or_else(|| BenoDbError::SchemaIncompatible {
-                            reason: "has_child: expected an object".into(),
-                        })?;
+                let spec_obj = spec
+                    .as_object()
+                    .ok_or_else(|| BenoDbError::SchemaIncompatible {
+                        reason: "has_child: expected an object".into(),
+                    })?;
                 let child_type = spec_obj
                     .get("type")
                     .and_then(Value::as_str)
@@ -1764,11 +1763,11 @@ async fn resolve_relation_queries_inner(
             }
 
             if let Some(spec) = map.get("has_parent") {
-                let spec_obj =
-                    spec.as_object()
-                        .ok_or_else(|| BenoDbError::SchemaIncompatible {
-                            reason: "has_parent: expected an object".into(),
-                        })?;
+                let spec_obj = spec
+                    .as_object()
+                    .ok_or_else(|| BenoDbError::SchemaIncompatible {
+                        reason: "has_parent: expected an object".into(),
+                    })?;
                 let parent_type = spec_obj
                     .get("parent_type")
                     .and_then(Value::as_str)
@@ -2227,8 +2226,7 @@ fn parse_scroll_ttl_secs(s: &str) -> u64 {
 }
 
 pub fn encode_scroll_token(token: &ScrollToken) -> Result<String, BenoDbError> {
-    let json_bytes =
-        serde_json::to_vec(token).map_err(|e| BenoDbError::internal(e.to_string()))?;
+    let json_bytes = serde_json::to_vec(token).map_err(|e| BenoDbError::internal(e.to_string()))?;
     Ok(URL_SAFE_NO_PAD.encode(json_bytes))
 }
 

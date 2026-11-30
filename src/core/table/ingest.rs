@@ -509,12 +509,8 @@ impl Table {
                 let default_device = default_device.clone();
                 let pk = pk.clone();
                 async move {
-                    let batch = read_range_async(
-                        unit.path.clone(),
-                        unit.row_start,
-                        unit.row_end,
-                    )
-                    .await?;
+                    let batch =
+                        read_range_async(unit.path.clone(), unit.row_start, unit.row_end).await?;
                     table.ensure_in_memory_schema_from_batch(&batch);
                     let rows = batch.num_rows();
                     let entries = table
@@ -580,12 +576,12 @@ impl Table {
                             Some(unit_slug.clone()),
                             Some(lease.fencing_verifier()),
                         );
-                        let new_manifest = manifest_manager
-                            .commit(&entries, &[], commit_meta)
-                            .await?;
+                        let new_manifest =
+                            manifest_manager.commit(&entries, &[], commit_meta).await?;
                         // Only advance Iceberg snapshot & report if our entries were actually
                         // committed rather than converging idempotently on a racer's commit.
-                        let committed_entries = manifest_manager.load_all_entries(&new_manifest).await?;
+                        let committed_entries =
+                            manifest_manager.load_all_entries(&new_manifest).await?;
                         let our_entries_landed = paths
                             .first()
                             .is_some_and(|p| committed_entries.iter().any(|e| e.file_path == *p));
@@ -685,12 +681,8 @@ impl Table {
                 let default_device = default_device.clone();
                 let pk = pk.clone();
                 async move {
-                    let batch = read_range_async(
-                        unit.path.clone(),
-                        unit.row_start,
-                        unit.row_end,
-                    )
-                    .await?;
+                    let batch =
+                        read_range_async(unit.path.clone(), unit.row_start, unit.row_end).await?;
                     table.ensure_in_memory_schema_from_batch(&batch);
                     let rows = batch.num_rows();
                     let entries = table
@@ -732,9 +724,7 @@ impl Table {
                 let _commit_guard = self.locks.commit_lock.lock().await;
                 let (pre_manifest, _) = manifest_manager.load_latest_direct().await?;
                 let commit_meta = self.build_ingest_commit_metadata(&pre_manifest, None, None);
-                let new_manifest = manifest_manager
-                    .commit(&entries, &[], commit_meta)
-                    .await?;
+                let new_manifest = manifest_manager.commit(&entries, &[], commit_meta).await?;
                 self.publish_snapshot_async(&new_manifest, "append").await?;
                 self.sync_empty_schema_from_manifest(&new_manifest).await;
             }

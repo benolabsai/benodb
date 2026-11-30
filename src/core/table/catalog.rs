@@ -619,9 +619,7 @@ impl Table {
         link_delete_files(&mut all_data_entries, &all_delete_files);
         all_entries.extend(all_data_entries);
 
-    
-
-    let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
         manifest_manager.commit_synced_snapshot(all_entries).await?;
 
         Ok(())

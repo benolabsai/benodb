@@ -549,11 +549,7 @@ fn parse_named_f64(args: &str, key: &str) -> Option<f64> {
 // Catalog / namespace
 // ---------------------------------------------------------------------------
 
-async fn create_database(
-    session: &BenoDbSession,
-    name: &str,
-    if_not_exists: bool,
-) -> Result<()> {
+async fn create_database(session: &BenoDbSession, name: &str, if_not_exists: bool) -> Result<()> {
     let ctx = session.get_ctx();
     if ctx.catalog(name).is_some() {
         if if_not_exists {

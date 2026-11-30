@@ -762,9 +762,8 @@ impl SchemaPermissions {
         match state {
             PolicyState::Present(_) => {
                 perms.read_schemas_all = false;
-                perms.no_access_schemas = policy
-                    .and_then(|p| p.no_access_schemas)
-                    .unwrap_or_default();
+                perms.no_access_schemas =
+                    policy.and_then(|p| p.no_access_schemas).unwrap_or_default();
             }
             PolicyState::Absent => {
                 perms.read_schemas_all = true;
@@ -1196,5 +1195,4 @@ mod tests {
         assert!(!server.is_schema_readable("analytics"));
         assert!(!server.is_schema_writable(SCRATCH_SCHEMA));
     }
-
 }

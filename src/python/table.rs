@@ -2232,10 +2232,9 @@ impl PyTable {
                 rt.block_on(async move {
                     use datafusion::prelude::SessionContext;
                     let ctx = SessionContext::new();
-                    let provider =
-                        std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
-                            std::sync::Arc::new(self.table.clone()),
-                        ));
+                    let provider = std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
+                        std::sync::Arc::new(self.table.clone()),
+                    ));
                     ctx.register_table("t", provider)
                         .map_err(|e| e.to_string())?;
                     let tmp =

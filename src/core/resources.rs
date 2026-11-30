@@ -467,7 +467,10 @@ mod tests {
         let four_gib = 4 * 1024 * 1024 * 1024;
         let gb = max_ingest_ram_gb_for(four_gib);
         assert!((gb - 3.2).abs() < 1e-6, "expected 3.2 GiB, got {gb}");
-        assert_eq!(memory_budget_bytes_for(four_gib), (gb * BYTES_PER_GIB) as u64);
+        assert_eq!(
+            memory_budget_bytes_for(four_gib),
+            (gb * BYTES_PER_GIB) as u64
+        );
         // And it must be strictly below the container's own limit.
         assert!(gb * BYTES_PER_GIB < four_gib as f64);
     }

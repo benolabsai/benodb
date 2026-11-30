@@ -279,9 +279,7 @@ impl<R: Read + Seek> PuffinIndexReader<R> {
                     footer
                         .blobs
                         .iter()
-                        .position(|b| {
-                            b.r#type == blob_type && !b.properties.contains_key("column")
-                        })
+                        .position(|b| b.r#type == blob_type && !b.properties.contains_key("column"))
                 }),
             None => footer.blobs.iter().position(|b| b.r#type == blob_type),
         };

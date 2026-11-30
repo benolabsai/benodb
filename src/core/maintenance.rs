@@ -82,8 +82,11 @@ impl Maintenance {
         let (latest_m, latest_ver) = self.manifest_manager.load_latest_direct().await?;
         if latest_ver > 0 {
             let latest_entries = self.manifest_manager.load_all_entries(&latest_m).await?;
-            self.manifest_manager
-                .collect_referenced_files(&latest_m, &latest_entries, &mut valid_files);
+            self.manifest_manager.collect_referenced_files(
+                &latest_m,
+                &latest_entries,
+                &mut valid_files,
+            );
             if let Some(ref mlp) = latest_m.manifest_list_path {
                 valid_files.insert(self.manifest_manager.relativize_path(mlp));
             }
@@ -386,11 +389,7 @@ mod tests {
         let mut e1 = seg_old.clone();
         e1.delete_files.push(shared_del.clone());
         let m1 = manager
-            .commit(
-                &[e1],
-                &[],
-                crate::core::manifest::CommitMetadata::default(),
-            )
+            .commit(&[e1], &[], crate::core::manifest::CommitMetadata::default())
             .await?;
 
         let mut m2 = m1.next_version_from(2);

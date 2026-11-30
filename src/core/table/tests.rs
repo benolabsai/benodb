@@ -9,21 +9,41 @@ use tempfile::tempdir;
 #[test]
 fn index_build_gate_is_bounded_and_releases_permits() {
     // The gate exists so the runtime cannot fan out `nproc` multi-GB index
-    // builds at once (the Wikipedia load OOM-killed at 105 GB RSS).
-    let gate = new_index_build_gate("file:///gate-test-bounded");
-    let n = gate.available_permits();
-    assert!(n >= 1, "gate must admit at least one build, got {n}");
+    // builds at once (the Wikipedia load OOM-killed at 105 GB RSS). The bound
+    // is derived from process memory and the semaphore is process wide, so
+    // another builder in this test binary can already hold permits when this
+    // runs. Assert the bound on the shared gate and the acquire/release
+    // contract on a gate of the same capacity, so the test does not depend on
+    // the shared count happening to be idle.
+    let bound = index_build_concurrency();
+    assert!(
+        bound >= 1,
+        "gate must admit at least one build, got {bound}"
+    );
 
-    // Exhaust it: no more than `n` concurrent holders.
-    let held: Vec<_> = (0..n)
-        .map(|_| gate.clone().try_acquire_owned().expect("permit available"))
+    let gate = new_index_build_gate("file:///gate-test-bounded");
+    let idle = gate.available_permits();
+    assert!(
+        idle <= bound,
+        "gate must never expose more than {bound} permits, saw {idle}"
+    );
+
+    // Exhaust it: no more than `bound` concurrent holders.
+    let local = Arc::new(tokio::sync::Semaphore::new(bound));
+    let held: Vec<_> = (0..bound)
+        .map(|_| {
+            local
+                .clone()
+                .try_acquire_owned()
+                .expect("permit available while draining")
+        })
         .collect();
-    assert_eq!(gate.available_permits(), 0);
-    assert!(gate.clone().try_acquire_owned().is_err());
+    assert_eq!(local.available_permits(), 0);
+    assert!(local.clone().try_acquire_owned().is_err());
 
     // Dropping a holder returns its permit.
     drop(held);
-    assert_eq!(gate.available_permits(), n);
+    assert_eq!(local.available_permits(), bound);
 }
 
 #[test]

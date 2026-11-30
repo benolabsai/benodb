@@ -6423,7 +6423,6 @@ id,title,author,comment
     }
 }
 
-
 /// True when an SSE bind address targets the loopback interface.
 pub(crate) fn bind_is_loopback(bind: &str) -> bool {
     let host = if let Some(rest) = bind.strip_prefix('[') {
@@ -6433,7 +6432,10 @@ pub(crate) fn bind_is_loopback(bind: &str) -> bool {
         bind.rsplit_once(':').map(|(h, _)| h).unwrap_or(bind)
     };
     let host = host.trim();
-    host == "localhost" || host == "127.0.0.1" || host == "::1" || host.ends_with(".localhost")
+    host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host.ends_with(".localhost")
         || host.starts_with("127.")
 }
 

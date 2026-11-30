@@ -12,11 +12,11 @@ use ax_lib::{
     routing::{get, post},
     Json, Router,
 };
+use benodb::core::auth::{extract_auth_token, AuthConfig};
 use benodb::core::manifest::ManifestManager;
 use benodb::core::metadata::TableMetadata;
 use futures::StreamExt;
 use object_store::ObjectStore;
-use benodb::core::auth::{extract_auth_token, AuthConfig};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;

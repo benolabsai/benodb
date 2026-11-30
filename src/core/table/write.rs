@@ -215,8 +215,7 @@ impl Table {
         if let Some(max_gb) = self.resource_limits.max_ingest_ram_gb {
             // `max_ingest_ram_gb` is in GiB; keep the byte conversion on the same
             // constant as `resources::max_ingest_ram_gb_for` and the env override.
-            let max_bytes =
-                (max_gb * crate::core::resources::BYTES_PER_GIB) as usize;
+            let max_bytes = (max_gb * crate::core::resources::BYTES_PER_GIB) as usize;
             // The caller may hold memory outside the engine (e.g. a Python
             // DataFrame). Count only the engine's own footprint against the
             // budget, otherwise a large caller-side frame blocks the write

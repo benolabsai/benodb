@@ -1211,9 +1211,8 @@ async fn pillar1_axum_rest_catalog_409_conflict_requirements_and_diverged_locati
         let _ = axum::serve(listener, app).await;
     });
 
-    let rest_catalog = Arc::new(
-        RestCatalogClient::new(format!("http://{addr}"), None).with_no_proxy(),
-    );
+    let rest_catalog =
+        Arc::new(RestCatalogClient::new(format!("http://{addr}"), None).with_no_proxy());
     let table = TableBuilder::new(&table_uri)
         .with_index_all(false)
         .with_durability(WalDurability::Sync)
@@ -2408,12 +2407,13 @@ async fn pillar4_wal_prune_failure_across_over_256_commits_no_duplicate_replay()
         0,
         "already-committed WAL batches must NOT be replayed after >256 commits"
     );
-    assert_eq!(read_ids_sorted_unique(&reopened).await?, vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        read_ids_sorted_unique(&reopened).await?,
+        vec![1, 2, 3, 4, 5]
+    );
 
     // 4. Subsequent write + commit prunes the recovered WAL segment cleanly without duplicates.
-    reopened
-        .write_async(vec![make_scalar_batch(6, 5)?])
-        .await?;
+    reopened.write_async(vec![make_scalar_batch(6, 5)?]).await?;
     reopened.commit_async().await?;
     assert!(
         list_wal_arrow_files(&dir.path().join("_wal"))?.is_empty(),

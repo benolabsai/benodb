@@ -142,8 +142,12 @@ impl Table {
                     .with_v3_lineage(row_id_base, sequence_number);
 
                 // Prune segments
-                let pruned_entries =
-                    planner.prune_segments(&self.uri, candidate_entries, &key_cols, &source_batch)?;
+                let pruned_entries = planner.prune_segments(
+                    &self.uri,
+                    candidate_entries,
+                    &key_cols,
+                    &source_batch,
+                )?;
 
                 // Execute merge
                 let commit_actions = planner.execute_merge(

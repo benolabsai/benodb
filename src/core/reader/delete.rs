@@ -441,8 +441,7 @@ impl HybridReader {
                         let mut key_columns: Vec<(String, arrow::array::ArrayRef)> = Vec::new();
                         let mut resolved_all = true;
                         for (position, field_id) in equality_ids.iter().enumerate() {
-                            let Some(field) =
-                                schema.fields.iter().find(|f| f.id == *field_id)
+                            let Some(field) = schema.fields.iter().find(|f| f.id == *field_id)
                             else {
                                 tracing::warn!(
                                     "Equality delete references unknown field id {}; skipping file",

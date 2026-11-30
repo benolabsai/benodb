@@ -310,10 +310,7 @@ impl Table {
     /// path. Detached overlays read an upstream table BenoDB does not own, so
     /// they are permanently write-blocked.
     pub fn ensure_writable(&self) -> Result<()> {
-        if self
-            .read_only
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.read_only.load(std::sync::atomic::Ordering::Relaxed) {
             anyhow::bail!(
                 "table is mounted read-only (detached overlay over an external table); writes are not permitted"
             );

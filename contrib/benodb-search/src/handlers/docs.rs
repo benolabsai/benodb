@@ -625,10 +625,7 @@ pub async fn reindex(State(state): State<Arc<AppState>>, Json(body): Json<Value>
     es_response(reindex_core(&state, &body).await)
 }
 
-pub async fn reindex_core(
-    state: &AppState,
-    body: &Value,
-) -> Result<ReindexResponse, BenoDbError> {
+pub async fn reindex_core(state: &AppState, body: &Value) -> Result<ReindexResponse, BenoDbError> {
     let start = std::time::Instant::now();
 
     let source = body
@@ -812,10 +809,7 @@ pub async fn reindex_core(
     })
 }
 
-pub async fn refresh_core(
-    state: &AppState,
-    index: &str,
-) -> Result<RefreshResponse, BenoDbError> {
+pub async fn refresh_core(state: &AppState, index: &str) -> Result<RefreshResponse, BenoDbError> {
     state.ensure_index_writable(index)?;
 
     if !state.index_exists(index).await {
@@ -1021,10 +1015,7 @@ mod tests {
 
         // Refreshing an unknown index is a 404-shaped error.
         let err = refresh_core(&state, "ghost").await.unwrap_err();
-        assert!(
-            matches!(&err, BenoDbError::TableNotFound { .. }),
-            "{err}"
-        );
+        assert!(matches!(&err, BenoDbError::TableNotFound { .. }), "{err}");
     }
 
     #[tokio::test]

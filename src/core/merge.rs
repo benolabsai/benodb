@@ -93,7 +93,8 @@ fn attach_v3_columns(
 ) -> Result<RecordBatch> {
     use arrow::datatypes::{DataType, Field};
 
-    let mut fields: Vec<arrow::datatypes::FieldRef> = batch.schema().fields().iter().cloned().collect();
+    let mut fields: Vec<arrow::datatypes::FieldRef> =
+        batch.schema().fields().iter().cloned().collect();
     fields.push(Arc::new(Field::new("_row_id", DataType::Int64, false)));
     fields.push(Arc::new(Field::new(
         "_last_updated_sequence_number",
@@ -501,7 +502,9 @@ impl MergePlanner {
                     }
                     if !eq_deletes.is_empty() {
                         let eq_batch = if eq_cols.iter().any(|c| b.column_by_name(c).is_none()) {
-                            reader.pad_missing_schema_columns(b.clone(), &eq_cols).await?
+                            reader
+                                .pad_missing_schema_columns(b.clone(), &eq_cols)
+                                .await?
                         } else {
                             b.clone()
                         };
@@ -694,12 +697,11 @@ impl MergePlanner {
                     )?;
                     let filtered_v3 = attach_v3_columns(&filtered_batch, kept_row_ids, kept_seqs)?;
                     let update_first_row_id = next_row_id;
-                    let updates_v3 =
-                        crate::core::table::Table::add_v3_metadata_columns_to_batch(
-                            &updates_user_batch,
-                            self.v3_sequence_number,
-                            update_first_row_id,
-                        )?;
+                    let updates_v3 = crate::core::table::Table::add_v3_metadata_columns_to_batch(
+                        &updates_user_batch,
+                        self.v3_sequence_number,
+                        update_first_row_id,
+                    )?;
                     next_row_id += updates_v3.num_rows() as i64;
                     let combined = arrow::compute::concat_batches(
                         &filtered_v3.schema(),

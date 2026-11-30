@@ -101,10 +101,7 @@ pub async fn get_index(State(state): State<Arc<AppState>>, Path(index): Path<Str
     es_response(get_index_core(&state, &index).await)
 }
 
-pub(crate) async fn get_index_core(
-    state: &AppState,
-    index: &str,
-) -> Result<Value, BenoDbError> {
+pub(crate) async fn get_index_core(state: &AppState, index: &str) -> Result<Value, BenoDbError> {
     if !state.index_exists(index).await {
         return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
@@ -149,10 +146,7 @@ pub async fn delete_index(
     es_response(delete_index_core(&state, &index).await)
 }
 
-pub(crate) async fn delete_index_core(
-    state: &AppState,
-    index: &str,
-) -> Result<Value, BenoDbError> {
+pub(crate) async fn delete_index_core(state: &AppState, index: &str) -> Result<Value, BenoDbError> {
     AppState::validate_index_name(index)?;
     state.ensure_index_writable(index)?;
 
@@ -178,10 +172,7 @@ pub async fn post_aliases(
     es_response(post_aliases_core(&state, body).await)
 }
 
-pub(crate) async fn post_aliases_core(
-    state: &AppState,
-    body: Value,
-) -> Result<Value, BenoDbError> {
+pub(crate) async fn post_aliases_core(state: &AppState, body: Value) -> Result<Value, BenoDbError> {
     let actions = body
         .get("actions")
         .and_then(Value::as_array)
@@ -358,9 +349,7 @@ pub(crate) async fn rebuild_cluster_core(
     table
         .rebuild_cluster_index_with_target(col.to_string(), k, m, ef_c, shard_bytes)
         .await
-        .map_err(|e| {
-            BenoDbError::internal(format!("rebuild_cluster failed for '{index}': {e}"))
-        })?;
+        .map_err(|e| BenoDbError::internal(format!("rebuild_cluster failed for '{index}': {e}")))?;
 
     Ok(serde_json::json!({
         "acknowledged": true,
@@ -633,10 +622,7 @@ mod tests {
         let err = create_index_core(&state, "default.foo", None)
             .await
             .unwrap_err();
-        assert!(
-            matches!(err, BenoDbError::PermissionDenied { .. }),
-            "{err}"
-        );
+        assert!(matches!(err, BenoDbError::PermissionDenied { .. }), "{err}");
     }
 
     #[tokio::test]
@@ -678,18 +664,12 @@ mod tests {
         let err = create_index_core(&state, "other.thing", None)
             .await
             .unwrap_err();
-        assert!(
-            matches!(err, BenoDbError::PermissionDenied { .. }),
-            "{err}"
-        );
+        assert!(matches!(err, BenoDbError::PermissionDenied { .. }), "{err}");
 
         // An immutable system schema is denied even though a policy exists.
         let err = create_index_core(&state, "default.foo", None)
             .await
             .unwrap_err();
-        assert!(
-            matches!(err, BenoDbError::PermissionDenied { .. }),
-            "{err}"
-        );
+        assert!(matches!(err, BenoDbError::PermissionDenied { .. }), "{err}");
     }
 }

@@ -298,7 +298,10 @@ async fn table_merge_respects_equality_deletes_and_preserves_v3_lineage() -> Res
                 .context("status Utf8")?;
             for i in 0..b.num_rows() {
                 assert!(rids.is_valid(i), "_row_id must be non-null");
-                assert!(seqs.is_valid(i), "_last_updated_sequence_number must be non-null");
+                assert!(
+                    seqs.is_valid(i),
+                    "_last_updated_sequence_number must be non-null"
+                );
                 let rid = rids.value(i);
                 all_physical_row_ids.push(rid);
                 // Surviving original row (id=3, status="active") in CoW file kept original _row_id == 2
@@ -332,7 +335,8 @@ async fn table_merge_respects_equality_deletes_and_preserves_v3_lineage() -> Res
 }
 
 #[tokio::test]
-async fn rebuild_cluster_index_preserves_prior_snapshot_for_time_travel_and_rollback() -> Result<()> {
+async fn rebuild_cluster_index_preserves_prior_snapshot_for_time_travel_and_rollback() -> Result<()>
+{
     let dir = tempdir()?;
     let uri = file_uri(dir.path());
     let table = Table::create_async(uri.clone(), vector_schema(4)).await?;
@@ -437,9 +441,7 @@ async fn streaming_flush_does_not_deadlock_drop_index_or_leak_on_drop() -> Resul
         )
         .await?;
 
-    table
-        .write_async(vec![make_vector_batch(0, 8, 4)?])
-        .await?;
+    table.write_async(vec![make_vector_batch(0, 8, 4)?]).await?;
 
     // Must not hang or deadlock with streaming flush / observer daemons running!
     tokio::time::timeout(
@@ -581,7 +583,9 @@ async fn coordinated_ingest_crash_before_commit_steals_expired_lease() -> Result
     assert_eq!(report.units_committed, 2);
     assert_eq!(report.rows_ingested, 200);
 
-    let batches = table_b.sql("SELECT COUNT(*), COUNT(DISTINCT id) FROM t").await?;
+    let batches = table_b
+        .sql("SELECT COUNT(*), COUNT(DISTINCT id) FROM t")
+        .await?;
     let cnt = batches[0]
         .column(0)
         .as_any()
@@ -680,7 +684,9 @@ async fn coordinated_ingest_crash_after_put_before_complete_converges_idempotent
         "unit 0 done marker must be repaired upon idempotent convergence"
     );
 
-    let batches = table_b.sql("SELECT COUNT(*), COUNT(DISTINCT id) FROM t").await?;
+    let batches = table_b
+        .sql("SELECT COUNT(*), COUNT(DISTINCT id) FROM t")
+        .await?;
     let cnt = batches[0]
         .column(0)
         .as_any()
@@ -693,7 +699,10 @@ async fn coordinated_ingest_crash_after_put_before_complete_converges_idempotent
         .downcast_ref::<Int64Array>()
         .context("distinct")?
         .value(0);
-    assert_eq!(cnt, 200, "zero duplicate rows allowed after post-PutMode::Create crash");
+    assert_eq!(
+        cnt, 200,
+        "zero duplicate rows allowed after post-PutMode::Create crash"
+    );
     assert_eq!(distinct, 200);
 
     // Also test direct CommitMetadata idempotency in ManifestManager::commit when racing:
