@@ -426,6 +426,16 @@ def parquet_files(db_dir: str) -> list:
     return sorted(out)
 
 
+def puffin_files(db_dir: str) -> list:
+    """Every Puffin index file under the table directory."""
+    out = []
+    for root, _dirs, files in os.walk(db_dir):
+        for name in files:
+            if name.endswith(".puffin"):
+                out.append(os.path.join(root, name))
+    return sorted(out)
+
+
 def clear_evaluation_caches(table=None, paths=None, label: str = ""):
     """Flush engine memory caches, sync, and evict OS page caches.
 
@@ -772,8 +782,16 @@ def search_pass(table, args, queries, gt_indices, ef_search: int, n_probe: int, 
     # query in flight, so the pool is forced to a single worker and the record
     # says so.
     evict_mode = os.environ.get("BDB_BENCH_EVICT", "pass").strip().lower()
-    cold_paths = parquet_files(args.db_dir) if evict_mode == "query" else []
-    workers = 1 if evict_mode == "query" else args.threads
+    if evict_mode == "query":
+        cold_paths = parquet_files(args.db_dir)
+    elif evict_mode == "puffin":
+        cold_paths = puffin_files(os.environ.get("BDB_BENCH_OVERLAY", "").strip() or args.db_dir)
+    elif evict_mode == "all":
+        overlay = os.environ.get("BDB_BENCH_OVERLAY", "").strip()
+        cold_paths = parquet_files(args.db_dir) + puffin_files(overlay or args.db_dir)
+    else:
+        cold_paths = []
+    workers = 1 if evict_mode in ("query", "puffin", "all") else args.threads
 
     def search_worker(idx):
         if cold_paths:
@@ -822,6 +840,12 @@ def search_pass(table, args, queries, gt_indices, ef_search: int, n_probe: int, 
         "k": args.k,
         "threads": workers,
         "evict": evict_mode,
+        "cluster_ablation": {
+            "search_mode": os.environ.get("BDB_CLUSTER_SEARCH_MODE", "auto").strip().lower(),
+            "prefetch": os.environ.get("BDB_CLUSTER_PREFETCH", "1").strip().lower(),
+            "selective_meta": os.environ.get("BDB_CLUSTER_SELECTIVE_META", "1").strip().lower(),
+            "cluster_cache_kib": os.environ.get("BDB_CLUSTER_CACHE_KIB", "").strip() or None,
+        },
         "ef_search": ef_search,
         "n_probe": n_probe,
         # Recorded so a refined point is distinguishable from an unrefined one in the
@@ -1824,7 +1848,9 @@ def main():
             table, meta = reindex_and_preload(bdb, args, mode)
 
             # Untimed warmup pass to prefault active Voronoi index shards into RAM
-            nw = min(getattr(args, "warmup_queries", 500), len(test_queries))
+            warmup_override = os.environ.get("BDB_BENCH_WARMUP_QUERIES", "").strip()
+            nw_target = int(warmup_override) if warmup_override else getattr(args, "warmup_queries", 500)
+            nw = min(nw_target, len(test_queries))
             if nw > 0:
                 if hasattr(table, "warmup"):
                     print(f"    -> Warming index cache via native Tier C centroid probing ({nw} probes) ...", flush=True)
