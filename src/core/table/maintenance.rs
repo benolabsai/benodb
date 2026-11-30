@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 /// Table maintenance, compaction, vacuuming, and file management.
 ///
@@ -772,11 +772,11 @@ impl Table {
                 }
                 Err(err) => {
                     let is_conflict = err
-                        .downcast_ref::<crate::core::error::BenoStreamError>()
+                        .downcast_ref::<crate::core::error::BenoDbError>()
                         .is_some_and(|e| {
                             matches!(
                                 e,
-                                crate::core::error::BenoStreamError::CatalogRequest {
+                                crate::core::error::BenoDbError::CatalogRequest {
                                     status: Some(409),
                                     ..
                                 }
@@ -1096,7 +1096,7 @@ impl Table {
     ///
     /// This recovers tables when an external Iceberg engine (such as Apache Spark
     /// `rewriteDataFiles`, Trino `OPTIMIZE`, or PyIceberg) has compacted or rewritten
-    /// data files, which creates new Parquet files lacking BenoStreamDB sidecars.
+    /// data files, which creates new Parquet files lacking BenoDB sidecars.
     /// True when every manifest entry already carries at least one overlay index.
     ///
     /// `add_index` schedules its build on a detached task, so a `build_index`

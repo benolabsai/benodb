@@ -1,7 +1,7 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 #![allow(deprecated)]
 
-use crate::core::sql::session::BenoStreamSession;
+use crate::core::sql::session::BenoDbSession;
 use crate::python::helpers::{arrow_batches_to_pyarrow, TOKIO_RUNTIME};
 use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::prelude::*;
@@ -55,7 +55,7 @@ impl PyGraphAPI {
         #[allow(deprecated)]
         let (batches, schema) = py.allow_threads(|| {
             TOKIO_RUNTIME.block_on(async {
-                let session = BenoStreamSession::new(None);
+                let session = BenoDbSession::new(None);
                 session.register_table("edges", Arc::new(table_clone))?;
                 let ctx = session.get_ctx();
 

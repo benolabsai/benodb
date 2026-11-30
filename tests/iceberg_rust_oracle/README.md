@@ -1,6 +1,6 @@
 # iceberg-rust reader oracle
 
-Verifies that a table written by BenoStreamDB is readable by the upstream
+Verifies that a table written by BenoDB is readable by the upstream
 [`apache/iceberg-rust`](https://github.com/apache/iceberg-rust) crate — the
 reference Rust implementation, which shares no code with this engine.
 
@@ -64,7 +64,7 @@ deliberately absent from `current_schema()`, so the oracle checks lineage throug
 ## Bugs this harness caught
 
 Added during the `v0.16.0` V3.4 workstream; each was invisible to
-BenoStreamDB's own reader and to PyIceberg.
+BenoDB's own reader and to PyIceberg.
 
 1. **Manifest `content` metadata used numbers.** We wrote `content = "0"` / `"1"`.
    `iceberg-rust` parses that key with a strict `FromStr` that accepts only

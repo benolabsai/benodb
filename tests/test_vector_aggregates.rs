@@ -1,13 +1,13 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Tests for the vector companion aggregates (`centroid`, `vector_min`,
 //! `vector_max`, `vector_stddev`, `vector_median`) and the text-scoring UDFs
 //! (`bm25_score`, `tf_idf`).
 
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 
-fn session() -> BenoStreamSession {
-    BenoStreamSession::new(None)
+fn session() -> BenoDbSession {
+    BenoDbSession::new(None)
 }
 
 #[tokio::test]

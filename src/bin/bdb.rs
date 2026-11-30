@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 // No-panic policy for production binaries (see NO_PANIC_POLICY.md).
 #![cfg_attr(
@@ -7,7 +7,7 @@
 )]
 
 use arrow::util::pretty::print_batches;
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 use benodb::core::table::Table;
 use clap::{Parser, Subcommand};
 use rustyline::error::ReadlineError;
@@ -17,7 +17,7 @@ use std::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "bdb")]
-#[command(about = "BenoStreamDB CLI", long_about = None)]
+#[command(about = "BenoDB CLI", long_about = None)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -119,7 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = benodb::telemetry::tracing::init_tracing("bdb")?;
 
     let cli = Cli::parse();
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
 
     match cli.command {
         Some(Commands::Query { query }) => {
@@ -281,13 +281,13 @@ async fn ingest_table(
     Ok(())
 }
 
-async fn run_repl(session: BenoStreamSession) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_repl(session: BenoDbSession) -> Result<(), Box<dyn std::error::Error>> {
     let mut rl = DefaultEditor::new()?;
     if rl.load_history("history.txt").is_err() {
         println!("No previous history.");
     }
 
-    println!("Welcome to BenoStreamDB CLI (bdb)");
+    println!("Welcome to BenoDB CLI (bdb)");
     println!("Type 'exit' or 'quit' to leave.");
     println!("Type 'register table_name uri' to register a table.");
 
@@ -345,7 +345,7 @@ async fn run_repl(session: BenoStreamSession) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-async fn run_query(session: &BenoStreamSession, query: &str) {
+async fn run_query(session: &BenoDbSession, query: &str) {
     let start = Instant::now();
     match session.sql(query).await {
         Ok((batches, _schema)) => {

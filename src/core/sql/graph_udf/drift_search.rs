@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 //
 // Portions of this file are adapted from the Microsoft GraphRAG project
 // (https://github.com/microsoft/graphrag), which is licensed under the
@@ -7,7 +7,7 @@
 // The DRIFT (Dynamic Reasoning and Inference with Flexible Traversal) search
 // algorithm, including the multi-phase primer/follow-up/reduction architecture,
 // the DriftAction search tree, and the DriftQueryState traversal management,
-// has been adapted to use BenoStreamDB-native graph primitives.
+// has been adapted to use BenoDB-native graph primitives.
 
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use arrow::array::{

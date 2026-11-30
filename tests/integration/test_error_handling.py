@@ -1,5 +1,5 @@
 """
-Error handling and edge case tests for BenoStreamDB.
+Error handling and edge case tests for BenoDB.
 
 Tests various error scenarios including disk full, network failures,
 invalid data, schema mismatches, and resource exhaustion.

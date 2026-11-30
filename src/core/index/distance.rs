@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 #![allow(clippy::chunks_exact_to_as_chunks, unknown_lints)]
 

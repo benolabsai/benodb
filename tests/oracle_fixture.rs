@@ -1,8 +1,8 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 //
 // Fixture generator for the independent `iceberg-rust` oracle
 // (`tests/iceberg_rust_oracle`). This is the only bridge between the two: the
-// oracle itself never links BenoStreamDB, because a reader built from the
+// oracle itself never links BenoDB, because a reader built from the
 // writer's own assumptions proves nothing.
 //
 // Ignored by default. Run it, then point the oracle at the printed path:

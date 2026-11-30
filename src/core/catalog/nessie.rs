@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -13,7 +13,7 @@ use super::common::{
     table_root_from_metadata_location, validate_requirements_against_metadata,
 };
 use super::{Catalog, TableMetadata};
-use crate::core::error::BenoStreamError;
+use crate::core::error::BenoDbError;
 use arrow::datatypes::SchemaRef;
 
 #[derive(Clone)]
@@ -135,7 +135,7 @@ fn nessie_http_error(status: reqwest::StatusCode, operation: &str, body: String)
     } else {
         status.as_u16()
     };
-    anyhow::Error::new(BenoStreamError::CatalogRequest {
+    anyhow::Error::new(BenoDbError::CatalogRequest {
         catalog: "nessie".to_string(),
         status: Some(effective_status),
         reason: format!("Nessie {operation} failed ({status}): {body}"),
@@ -240,7 +240,7 @@ impl Catalog for NessieClient {
             .ok_or_else(|| anyhow!("Branch {} has no hash", namespace))?;
 
         let existing = self.fetch_content(namespace, &hash, table_name).await;
-        if matches!(existing, Err(ref e) if e.downcast_ref::<BenoStreamError>().is_some_and(|b| matches!(b, BenoStreamError::CatalogRequest { status: Some(404), .. })))
+        if matches!(existing, Err(ref e) if e.downcast_ref::<BenoDbError>().is_some_and(|b| matches!(b, BenoDbError::CatalogRequest { status: Some(404), .. })))
         {
             return Ok(());
         }

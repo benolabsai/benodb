@@ -1,8 +1,8 @@
 """
-BenoStreamDB pgvector SQL Examples - Python API (SciFact Scientific Benchmark)
+BenoDB pgvector SQL Examples - Python API (SciFact Scientific Benchmark)
 
 This file demonstrates how to use pgvector-compatible SQL syntax
-through the BenoStreamDB Python API on real scientific literature from Hugging Face.
+through the BenoDB Python API on real scientific literature from Hugging Face.
 """
 
 import os
@@ -30,7 +30,7 @@ def get_model():
 # ============================================================================
 
 def setup_session():
-    """Download SciFact from Hugging Face, compute embeddings, and register in BenoStreamDB."""
+    """Download SciFact from Hugging Face, compute embeddings, and register in BenoDB."""
     print("Loading SciFact dataset from Hugging Face for pgvector demonstrations...")
     try:
         corpus = load_dataset("mteb/scifact", "corpus", split="corpus[:100]")
@@ -68,7 +68,7 @@ def setup_session():
 
     session = bdb.Session()
     session.register("documents", table)
-    print(f"Registered {len(df)} peer-reviewed documents in BenoStreamDB pgvector session.")
+    print(f"Registered {len(df)} peer-reviewed documents in BenoDB pgvector session.")
     return session, model
 
 
@@ -278,7 +278,7 @@ def measure_latency(session: bdb.Session, query_vector: List[float], num_queries
 # ============================================================================
 
 def main():
-    print("=== BenoStreamDB pgvector SQL API Demo (SciFact Benchmark) ===")
+    print("=== BenoDB pgvector SQL API Demo (SciFact Benchmark) ===")
     session, model = setup_session()
 
     query_text = "Microstructural development of human cerebral cortex and white matter"

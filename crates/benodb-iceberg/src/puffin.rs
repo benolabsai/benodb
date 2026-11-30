@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::{Context, Result};
 use object_store::ObjectStore;
@@ -638,7 +638,7 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 /// and the trailing checksum. The CRC covers exactly the same bytes as the
 /// length (magic + bitmap).
 ///
-/// Iceberg V3 stores row positions as 64-bit values. BenoStreamDB row positions
+/// Iceberg V3 stores row positions as 64-bit values. BenoDB row positions
 /// are `u32` today (`RoaringBitmap`), so anything above `u32::MAX` is an error
 /// rather than a silent truncation.
 pub fn encode_deletion_vector_v1(bitmap: &roaring::RoaringBitmap) -> Result<Vec<u8>> {

@@ -1,6 +1,6 @@
 # Fuzzing
 
-Coverage-guided fuzzing for BenoStreamDB's untrusted-input parsers, using
+Coverage-guided fuzzing for BenoDB's untrusted-input parsers, using
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer). The goal is
 the GA requirement that **malformed input returns an error, never crashes the
 process** — the parser and request-body surfaces are the places where bytes from

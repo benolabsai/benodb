@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Table-type metadata: `table_type` (`node` / `edge` / `table`) and the
 //! endpoint column names, stored in the table's `Manifest.properties`.

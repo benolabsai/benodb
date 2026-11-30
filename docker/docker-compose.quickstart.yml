@@ -1,6 +1,6 @@
 # ---------------------------------------------------------------------------
-# BenoStreamDB Quickstart — Full Stack
-# Single command to launch RustFS + Nessie + BenoStreamDB (all APIs)
+# BenoDB Quickstart — Full Stack
+# Single command to launch RustFS + Nessie + BenoDB (all APIs)
 #
 # Usage:
 #   docker compose -f docker-compose.quickstart.yml up
@@ -88,7 +88,7 @@ services:
       retries: 5
 
   # ---------------------
-  # 3. BenoStreamDB (All APIs)
+  # 3. BenoDB (All APIs)
   # ---------------------
   benodb:
     build:

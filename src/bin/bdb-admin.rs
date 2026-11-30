@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 // No-panic policy for production binaries (see NO_PANIC_POLICY.md).
 #![cfg_attr(
@@ -44,7 +44,7 @@ use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
 #[command(name = "benodb-admin")]
-#[command(about = "Administrative tooling for BenoStreamDB", version)]
+#[command(about = "Administrative tooling for BenoDB", version)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -54,7 +54,7 @@ struct Cli {
 enum Commands {
     /// Run compaction on a table to merge small data files and optimize query performance
     Compact {
-        /// URI of the BenoStreamDB table
+        /// URI of the BenoDB table
         #[arg(long, short)]
         uri: String,
 
@@ -64,7 +64,7 @@ enum Commands {
     },
     /// Remove unreferenced data files to reclaim storage space
     Vacuum {
-        /// URI of the BenoStreamDB table
+        /// URI of the BenoDB table
         #[arg(long, short)]
         uri: String,
 

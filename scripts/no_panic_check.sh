@@ -120,7 +120,7 @@ echo "no-panic: ${total} production panic site(s), baseline ${baseline}"
 
 if ((total > baseline)); then
     echo "no-panic: FAIL - production panic sites increased (${baseline} -> ${total})." >&2
-    echo "no-panic: replace unwrap()/expect()/panic! with ? / BenoStreamError," >&2
+    echo "no-panic: replace unwrap()/expect()/panic! with ? / BenoDbError," >&2
     echo "no-panic: or document a justified #[allow] if it is a true invariant." >&2
     exit 1
 fi

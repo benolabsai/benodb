@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Integration test for the shared [`GraphMode`] resolver on [`Table`].
 //!
@@ -206,7 +206,7 @@ async fn regional_drift_is_mode_invariant() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn udafs_are_mode_invariant() -> anyhow::Result<()> {
-    use benodb::core::sql::session::BenoStreamSession;
+    use benodb::core::sql::session::BenoDbSession;
     // Surface the graph-loading debug logs if a mode diverges.
     let _ = tracing_subscriber::fmt()
         .with_env_filter("benodb=debug")
@@ -218,7 +218,7 @@ async fn udafs_are_mode_invariant() -> anyhow::Result<()> {
 
     let table = build_edge_table(&uri).await?;
 
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.register_table("edges", Arc::new(table)).unwrap();
 
     let modes = vec!["in_memory", "out_of_core", "cached", "auto"];

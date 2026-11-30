@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use crate::core::manifest::ManifestEntry;
 use crate::core::table::Table;
 
 #[derive(Debug)]
-pub struct BenoStreamExec {
+pub struct BenoDbExec {
     pub table: Arc<Table>,
     // Partitions: Each partition is a list of segments to read
     pub partitions: Vec<Vec<ManifestEntry>>,
@@ -43,7 +43,7 @@ pub struct BenoStreamExec {
     write_buffer: Arc<Vec<arrow::record_batch::RecordBatch>>,
 }
 
-impl BenoStreamExec {
+impl BenoDbExec {
     pub fn new(
         table: Arc<Table>,
         partitions: Vec<Vec<ManifestEntry>>,
@@ -97,7 +97,7 @@ impl BenoStreamExec {
     /// Attach the write-buffer batches captured alongside `partitions`.
     ///
     /// The batches must come from the same consistent scan snapshot that produced
-    /// the partitions; `BenoStreamTableProvider::scan` is the only intended caller.
+    /// the partitions; `BenoDbTableProvider::scan` is the only intended caller.
     pub fn with_write_buffer(mut self, buffer: Arc<Vec<arrow::record_batch::RecordBatch>>) -> Self {
         self.write_buffer = buffer;
         self
@@ -153,7 +153,7 @@ fn normalize_batch_to_expected(
     }
 }
 
-impl DisplayAs for BenoStreamExec {
+impl DisplayAs for BenoDbExec {
     fn fmt_as(
         &self,
         t: datafusion::physical_plan::DisplayFormatType,
@@ -164,7 +164,7 @@ impl DisplayAs for BenoStreamExec {
             | datafusion::physical_plan::DisplayFormatType::Verbose => {
                 write!(
                     f,
-                    "BenoStreamExec: partitions={}, filter={:?}, projection={:?}, limit={:?}",
+                    "BenoDbExec: partitions={}, filter={:?}, projection={:?}, limit={:?}",
                     self.partitions.len(),
                     self.filter,
                     self.projection,
@@ -180,9 +180,9 @@ impl DisplayAs for BenoStreamExec {
     }
 }
 
-impl ExecutionPlan for BenoStreamExec {
+impl ExecutionPlan for BenoDbExec {
     fn name(&self) -> &str {
-        "BenoStreamExec"
+        "BenoDbExec"
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -206,7 +206,7 @@ impl ExecutionPlan for BenoStreamExec {
         _: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(
-            BenoStreamExec::new(
+            BenoDbExec::new(
                 self.table.clone(),
                 self.partitions.clone(),
                 self.projection.clone(),
@@ -226,7 +226,7 @@ impl ExecutionPlan for BenoStreamExec {
     ) -> Result<SendableRecordBatchStream> {
         if partition >= self.partitions.len() && !self.partitions.is_empty() {
             return Err(DataFusionError::Internal(format!(
-                "BenoStreamExec invalid partition {} (count {})",
+                "BenoDbExec invalid partition {} (count {})",
                 partition,
                 self.partitions.len()
             )));
@@ -265,7 +265,7 @@ impl ExecutionPlan for BenoStreamExec {
                 match FilterExpr::parse_sql(f, base_schema.clone()).await {
                     Ok(fe) => Some(fe),
                     Err(e) => {
-                        tracing::debug!(error = %e, filter = %f, "BenoStreamExec::execute parse_sql fallback");
+                        tracing::debug!(error = %e, filter = %f, "BenoDbExec::execute parse_sql fallback");
                         FilterExpr::from_filters(QueryFilter::parse_multi(f))
                     }
                 }

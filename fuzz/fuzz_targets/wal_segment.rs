@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Fuzz the WAL segment header validator, Arrow IPC reader, torn-EOF tail
 //! recovery wrapper, and `benostream:tx_id` schema metadata parser.

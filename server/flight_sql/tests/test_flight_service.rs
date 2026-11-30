@@ -4,15 +4,15 @@ use arrow_flight::sql::{
     CommandGetTables, CommandStatementQuery, TicketStatementQuery,
 };
 use arrow_flight::{FlightDescriptor, Ticket};
-use benodb::core::sql::session::BenoStreamSession;
-use benodb_flight::BenoStreamFlightSqlService;
+use benodb::core::sql::session::BenoDbSession;
+use benodb_flight::BenoDbFlightSqlService;
 use futures::StreamExt;
 use tonic::Request;
 
 #[tokio::test]
 async fn test_flight_sql_info() {
-    let session = BenoStreamSession::new(None);
-    let service = BenoStreamFlightSqlService::new(session);
+    let session = BenoDbSession::new(None);
+    let service = BenoDbFlightSqlService::new(session);
 
     let query = CommandGetSqlInfo { info: vec![] };
     let desc = FlightDescriptor::new_cmd(vec![]);
@@ -43,8 +43,8 @@ async fn test_flight_sql_info() {
 
 #[tokio::test]
 async fn test_flight_statement_query() {
-    let session = BenoStreamSession::new(None);
-    let service = BenoStreamFlightSqlService::new(session);
+    let session = BenoDbSession::new(None);
+    let service = BenoDbFlightSqlService::new(session);
 
     let sql = "SELECT 42 AS answer, 'benodb' AS engine";
     let cmd = CommandStatementQuery {
@@ -84,8 +84,8 @@ async fn test_flight_statement_query() {
 
 #[tokio::test]
 async fn test_flight_metadata_catalogs_schemas_tables() {
-    let session = BenoStreamSession::new(None);
-    let service = BenoStreamFlightSqlService::new(session);
+    let session = BenoDbSession::new(None);
+    let service = BenoDbFlightSqlService::new(session);
 
     // Catalogs
     let cat_resp = service
@@ -135,8 +135,8 @@ async fn test_flight_metadata_catalogs_schemas_tables() {
 
 #[tokio::test]
 async fn test_flight_concurrent_queries() {
-    let session = BenoStreamSession::new(None);
-    let service = BenoStreamFlightSqlService::new(session);
+    let session = BenoDbSession::new(None);
+    let service = BenoDbFlightSqlService::new(session);
 
     let mut handles = Vec::new();
     for i in 0..8 {
@@ -179,8 +179,8 @@ async fn test_flight_concurrent_queries() {
 
 #[tokio::test]
 async fn test_flight_large_arrow_batches() {
-    let session = BenoStreamSession::new(None);
-    let service = BenoStreamFlightSqlService::new(session);
+    let session = BenoDbSession::new(None);
+    let service = BenoDbFlightSqlService::new(session);
 
     // Generate large batch through DataFusion unnest range
     let sql = "SELECT unnest(range(0, 10000)) AS id, 'payload_chunk_data' AS marker";
@@ -215,8 +215,8 @@ async fn test_flight_large_arrow_batches() {
 
 #[tokio::test]
 async fn test_flight_error_handling() {
-    let session = BenoStreamSession::new(None);
-    let service = BenoStreamFlightSqlService::new(session);
+    let session = BenoDbSession::new(None);
+    let service = BenoDbFlightSqlService::new(session);
 
     // 1. Syntax Error
     let bad_sql = "SELECT NONEXISTENT SYNTAX FROM";
@@ -243,8 +243,8 @@ async fn test_flight_error_handling() {
 
 #[tokio::test]
 async fn test_flight_stream_cancellation() {
-    let session = BenoStreamSession::new(None);
-    let service = BenoStreamFlightSqlService::new(session);
+    let session = BenoDbSession::new(None);
+    let service = BenoDbFlightSqlService::new(session);
 
     let sql = "SELECT unnest(range(0, 50000)) AS id";
     let ticket_query = TicketStatementQuery {

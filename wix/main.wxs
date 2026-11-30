@@ -62,15 +62,15 @@
         Id='*'
         Name='benodb'
         UpgradeCode='17C8C3B0-E533-4494-A5CF-5BBD03DCDE04'
-        Manufacturer='Richard Albright and BenoStreamDB Contributors'
+        Manufacturer='Richard Albright and BenoDB Contributors'
         Language='1033'
         Codepage='1252'
         Version='$(var.Version)'>
 
         <Package Id='*'
             Keywords='Installer'
-            Description='BenoStreamDB - Serverless Index-Streaming Database with Overlay Indexing and Vector Search'
-            Manufacturer='Richard Albright and BenoStreamDB Contributors'
+            Description='BenoDB - Serverless Index-Streaming Database with Overlay Indexing and Vector Search'
+            Manufacturer='Richard Albright and BenoDB Contributors'
             InstallerVersion='450'
             Languages='1033'
             Compressed='yes'

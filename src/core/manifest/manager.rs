@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! ManifestManager: coordinates loading, committing, schema evolution, and partition management.
 //!
@@ -97,7 +97,7 @@ pub struct CommitMetadata {
     /// rows. The only correct outcome is to discard this compaction entirely.
     pub discard_add_on_missing_remove: bool,
     /// Optional OCC strict-version guard: when `Some(expected)`, the commit
-    /// fails with [`crate::core::error::BenoStreamError::ManifestVersionMismatch`] instead of
+    /// fails with [`crate::core::error::BenoDbError::ManifestVersionMismatch`] instead of
     /// silently rebasing onto a newer version (used by V3 writers to guarantee
     /// strictly contiguous non-overlapping `_row_id` ranges).
     pub expected_version: Option<u64>,

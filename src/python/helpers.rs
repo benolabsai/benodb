@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::index::VectorMetric;
 use crate::core::manifest::IndexAlgorithm;
@@ -78,7 +78,7 @@ pub fn sanitize_sql(query: &str) -> PyResult<String> {
 /// a documented residual invariant in NO_PANIC_POLICY.md.
 #[allow(clippy::expect_used)]
 pub static TOKIO_RUNTIME: Lazy<Arc<Runtime>> = Lazy::new(|| {
-    Arc::new(Runtime::new().expect("Failed to create unified Tokio runtime for BenoStreamDB"))
+    Arc::new(Runtime::new().expect("Failed to create unified Tokio runtime for BenoDB"))
 });
 
 /// Load a memory-mapped [`MultiSegmentCsrGraph`] for `graph_column` from the
@@ -862,7 +862,7 @@ pub fn registered_table_actions() -> Vec<String> {
     crate::core::sql::catalog_ddl::table_action_names()
 }
 
-/// Invalidate global BenoStreamDB in-memory caches without rebuilding indexes.
+/// Invalidate global BenoDB in-memory caches without rebuilding indexes.
 #[pyfunction]
 #[pyo3(signature = (all=false))]
 pub fn clear_cache(all: bool) -> pyo3::PyResult<()> {

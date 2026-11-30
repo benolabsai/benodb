@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use arrow::array::{FixedSizeListArray, Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Float32Type, Schema};

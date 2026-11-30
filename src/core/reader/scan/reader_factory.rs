@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Parquet reader construction: the small file bytes cache, the
 //! in-memory `BytesReader`, and the metadata cache loader.

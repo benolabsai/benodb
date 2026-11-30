@@ -1,4 +1,4 @@
-# BenoStreamDB Workflow Tutorials
+# BenoDB Workflow Tutorials
 
 One runnable tutorial per core workflow. The **Python** versions are Jupyter
 notebooks (open them in JupyterLab); the **SQL / connector** versions are

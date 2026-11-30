@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 //
 // Iceberg V3 manifest conformance, verified with an **independent** Avro
 // object-container reader written here rather than the `apache_avro` crate the

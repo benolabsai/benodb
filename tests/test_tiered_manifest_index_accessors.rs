@@ -1,9 +1,9 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! WS1 regression: index-management code paths must resolve the **tiered**
 //! manifest list, not the (always-empty) inline `Manifest.entries`.
 //!
-//! BenoStreamDB commits through tiered manifests (`ManifestList` → `*.avro`),
+//! BenoDB commits through tiered manifests (`ManifestList` → `*.avro`),
 //! so `Manifest.entries` is empty by design. Any code that iterates it directly
 //! silently sees zero segments. Two such paths were fixed:
 //!

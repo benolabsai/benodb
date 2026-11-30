@@ -1,6 +1,6 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-//! Graph traversal and neighborhood analysis primitives for BenoStreamDB tables.
+//! Graph traversal and neighborhood analysis primitives for BenoDB tables.
 //!
 //! Provides first-class graph querying over tables:
 //! - High-speed zero-copy CSR (Compressed Sparse Row) index path (`.graph_v2.csr.*`)

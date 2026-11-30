@@ -1,7 +1,7 @@
 """
-Example: Choosing Vector Index Types and Quantization in BenoStreamDB (SciFact Benchmark)
+Example: Choosing Vector Index Types and Quantization in BenoDB (SciFact Benchmark)
 
-BenoStreamDB provides native vector index strategies in the free community core:
+BenoDB provides native vector index strategies in the free community core:
 1. HNSW (Uncompressed) - Exact float32 vectors, highest precision.
 2. HNSW + TurboQuant 8-bit (hnsw_tq8) - 4x compression via Fast Walsh-Hadamard Transform (FWHT), >99% recall retention.
 3. HNSW + TurboQuant 4-bit (hnsw_tq4) - 8x compression for massive datasets, maximum memory efficiency.

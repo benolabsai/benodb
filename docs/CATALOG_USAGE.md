@@ -16,7 +16,7 @@ BenoDB supports enterprise-grade data catalogs to provide table discovery, atomi
 | **Unity Catalog (`unity`)** | Databricks Unity REST & Iceberg REST | Supports both standard Unity Tables REST (`PATCH` with `previous_metadata_location` + `TableRequirement` verification) and **Databricks Unity Iceberg REST** (`/api/2.1/unity-catalog/iceberg-rest` full `/v1` `409` CAS). | Databricks Lakehouse integration. |
 
 > [!NOTE]
-> Multi-writer optimistic concurrency convergence relies on `commit_table_with_requirements` returning `BenoStreamError::CatalogRequest { status: Some(409), .. }` when a concurrent commit advances `metadata_location` or `current-snapshot-id`. All catalog adapters enforce this CAS contract (`MAX_CATALOG_RETRIES = 8` in [`maintenance.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/table/maintenance.rs)). All remote HTTP/object-store URIs entered via `create_catalog_async` are checked by the built-in SSRF guard against loopback, private, and link-local hosts.
+> Multi-writer optimistic concurrency convergence relies on `commit_table_with_requirements` returning `BenoDbError::CatalogRequest { status: Some(409), .. }` when a concurrent commit advances `metadata_location` or `current-snapshot-id`. All catalog adapters enforce this CAS contract (`MAX_CATALOG_RETRIES = 8` in [`maintenance.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/table/maintenance.rs)). All remote HTTP/object-store URIs entered via `create_catalog_async` are checked by the built-in SSRF guard against loopback, private, and link-local hosts.
 
 ---
 

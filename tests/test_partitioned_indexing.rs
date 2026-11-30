@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! End-to-end verification matrix for Hive-partitioned indexing, query pushdown,
 //! ANN/KNN routing, maintenance (backfill/reindex/compaction/vacuum/merge), and
@@ -24,7 +24,7 @@ use benodb::core::puffin::{
     PUFFIN_BLOB_LEXICAL_BM25, PUFFIN_BLOB_LEXICAL_DOCLEN, PUFFIN_BLOB_VECTOR_HNSW_GRAPH,
 };
 use benodb::core::search::KeywordSearchParams;
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 use benodb::core::storage::create_object_store;
 use benodb::core::table::{MergeMode, PreloadOptions, Table, VectorSearchParams};
 use tempfile::tempdir;
@@ -779,7 +779,7 @@ async fn partitioned_knn_routing_prunes_decoy_and_sql_projection_safety() -> Res
 
     // 2. Verify SQL pushdown with partition filter + SELECT projecting ONLY `id` (disjoint from filter & vector col).
     let table = Arc::new(table);
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.register_table("t", table.clone())?;
 
     let (batches, out_schema) = session
@@ -1075,7 +1075,7 @@ async fn partitioned_write_buffer_and_split_reader_edge_cases() -> Result<()> {
         assert_eq!(b.schema().field(0).name(), "id");
     }
 
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.register_table("t", table.clone())?;
     let (sql_batches, sql_schema) = session.sql("SELECT id FROM t WHERE category = 'A'").await?;
     assert_eq!(sql_schema.fields().len(), 1);
@@ -1294,7 +1294,7 @@ async fn partitioned_merge_compaction_vacuum_schema_evolution_and_memory_uri() -
         .await??;
 
         let table_arc = Arc::new(table);
-        let session = BenoStreamSession::new(None);
+        let session = BenoDbSession::new(None);
         session.register_table("t", table_arc.clone())?;
         let (rows, _) = session
             .sql("SELECT id, category, val, extra FROM t ORDER BY id")

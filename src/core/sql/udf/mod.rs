@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Vector UDF modules decomposed from the original monolithic vector_udf module.
 //!
@@ -96,7 +96,7 @@ pub fn registered_function_names() -> Vec<String> {
 /// aggregates, JSON UDFs, and graph UDAFs) onto a DataFusion `SessionContext`.
 ///
 /// This is the counterpart to [`registered_function_names`] and must be used by
-/// *every* DataFusion context the engine builds (the primary `BenoStreamSession`
+/// *every* DataFusion context the engine builds (the primary `BenoDbSession`
 /// and the ad-hoc context behind `Table::sql()` used by the connector
 /// query/pass-through path), otherwise functions silently resolve as
 /// "Invalid function" there.

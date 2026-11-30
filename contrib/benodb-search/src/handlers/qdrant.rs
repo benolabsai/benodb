@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Qdrant REST API handlers.
 //!
@@ -9,7 +9,7 @@
 //!
 //! ## Storage model
 //!
-//! A Qdrant collection is a BenoStreamDB table with a reserved `_id` (Utf8)
+//! A Qdrant collection is a BenoDB table with a reserved `_id` (Utf8)
 //! column and a `vector` (`FixedSizeList<Float32>`) column; payload fields are
 //! inferred as additional Arrow columns. Collection parameters that the engine
 //! has no native home for (the distance metric, HNSW config) are persisted in

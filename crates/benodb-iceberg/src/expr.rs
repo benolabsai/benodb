@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! The Iceberg expression model: the spec's predicate tree, addressed by
 //! field id, with three-valued evaluation.

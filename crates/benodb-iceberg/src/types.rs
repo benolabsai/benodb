@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -101,9 +101,9 @@ pub struct IcebergDataFile {
     pub referenced_data_file: Option<String>,
     pub content_offset: Option<i64>,
     pub content_size_in_bytes: Option<i64>,
-    /// BenoStream Extension: Serialized Index Files (JSON)
+    /// BenoDB Extension: Serialized Index Files (JSON)
     pub index_files: Option<String>,
-    /// BenoStream Extension: File Checksum for integrity validation
+    /// BenoDB Extension: File Checksum for integrity validation
     pub file_checksum: Option<String>,
     /// Iceberg V3 Row Lineage: first `_row_id` assigned in this data file.
     pub first_row_id: Option<i64>,

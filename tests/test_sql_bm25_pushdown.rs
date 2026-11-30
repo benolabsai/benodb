@@ -1,10 +1,10 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use benodb::core::manifest::IndexAlgorithm;
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 use benodb::Table;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -35,7 +35,7 @@ async fn test_sql_bm25_pushdown() -> anyhow::Result<()> {
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![Arc::new(StringArray::from(vec![
-            "BenoStreamDB is a blazing fast vector database",
+            "BenoDB is a blazing fast vector database",
             "DataFusion provides the SQL engine",
             "BM25 is used for keyword search",
         ]))],
@@ -46,7 +46,7 @@ async fn test_sql_bm25_pushdown() -> anyhow::Result<()> {
 
     // 3. Execute SQL Query with Equality Filter
     // This should trigger BM25 pushdown because 'text' has a BM25 index
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.register_table("documents", table.clone())?;
 
     let (results, _) = session

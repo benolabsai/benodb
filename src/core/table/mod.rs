@@ -1,6 +1,6 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-/// Core Table API - High-level interface for BenoStreamDB tables
+/// Core Table API - High-level interface for BenoDB tables
 ///
 /// This module provides the main Table abstraction that encapsulates:
 /// - Query execution (with filters, vector search)
@@ -331,7 +331,7 @@ pub(crate) struct PendingCommit {
     pub(crate) subscribers_notified: bool,
 }
 
-/// Main Table struct - represents a BenoStreamDB table
+/// Main Table struct - represents a BenoDB table
 pub struct Table {
     pub uri: String,
     pub store: Arc<dyn ObjectStore>,

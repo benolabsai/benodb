@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+# Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 """Memory saturation: a low ingest RAM high-water mark must pause, not OOM.
 

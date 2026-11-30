@@ -52,7 +52,7 @@ def test_hybrid_search():
     print("\nExecuting Hybrid Search...")
     query_vector = [1.0] * 128
     
-    # In BenoStreamDB Python API, hybrid search is triggered by providing
+    # In BenoDB Python API, hybrid search is triggered by providing
     # a SQL-style filter string to the 'search' method.
     # The Smart Trigger detects the column name and dispatches to BM25.
     results_df = table.search(

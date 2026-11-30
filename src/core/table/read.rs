@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
 use arrow::record_batch::RecordBatch;
@@ -198,7 +198,7 @@ impl Table {
     #[tracing::instrument(skip(self))]
     pub async fn sql(&self, query: &str) -> Result<Vec<RecordBatch>> {
         use crate::core::sql::optimizer::VectorSearchConfig;
-        use crate::core::sql::BenoStreamTableProvider;
+        use crate::core::sql::BenoDbTableProvider;
         use datafusion::prelude::{SessionConfig, SessionContext};
 
         // Apply any `/*+ ... */` optimizer hints to the session configuration
@@ -214,13 +214,13 @@ impl Table {
         // aggregates, JSON UDFs, and graph UDAFs). Without this, connector
         // pass-through queries (`option("query", "SELECT vector_sum(...) ...")`)
         // fail with "Invalid function" because this ad-hoc context is separate
-        // from the engine's primary `BenoStreamSession`.
+        // from the engine's primary `BenoDbSession`.
         crate::core::sql::udf::register_all_custom_udfs(&mut ctx);
         // Graph traversal table functions (`FROM graph_neighbors(...)`).
         crate::core::sql::graph_udf::register_graph_table_functions(&mut ctx);
         crate::core::sql::subscribe_table_function::register_subscribe_table_functions(&mut ctx);
         let _ = crate::core::sql::vector_operators::register_vector_operators(&mut ctx);
-        let provider = Arc::new(BenoStreamTableProvider::new(Arc::new(self.clone())));
+        let provider = Arc::new(BenoDbTableProvider::new(Arc::new(self.clone())));
         ctx.register_table("t", provider)?;
         let df = ctx.sql(query).await?;
         Ok(df.collect().await?)
@@ -240,7 +240,7 @@ impl Table {
         query: &str,
     ) -> Result<Vec<RecordBatch>> {
         use crate::core::sql::optimizer::VectorSearchConfig;
-        use crate::core::sql::BenoStreamTableProvider;
+        use crate::core::sql::BenoDbTableProvider;
         use datafusion::prelude::{SessionConfig, SessionContext};
 
         if tables.is_empty() {
@@ -263,7 +263,7 @@ impl Table {
 
         for (alias, uri) in tables {
             let referenced = Table::new_async(uri).await?;
-            let provider = Arc::new(BenoStreamTableProvider::new(Arc::new(referenced)));
+            let provider = Arc::new(BenoDbTableProvider::new(Arc::new(referenced)));
             ctx.register_table(alias.as_str(), provider)?;
         }
 

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! DataFusion **table functions** for graph traversal, so a graph walk can be a
 //! `FROM` source rather than an aggregate:
@@ -52,7 +52,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::scalar::ScalarValue;
 
 use crate::core::sql::graph_udf::graph_view::{parse_graph_mode, GraphMode, GraphView};
-use crate::core::sql::BenoStreamTableProvider;
+use crate::core::sql::BenoDbTableProvider;
 use crate::core::table::Table;
 
 /// Hop cap for the path-finding functions, which need the regional subgraph to
@@ -695,9 +695,9 @@ pub(crate) async fn resolve_table(state: &SessionState, name: &str) -> Result<Ar
 pub(crate) fn downcast_table(provider: Arc<dyn TableProvider>, name: &str) -> Result<Arc<Table>> {
     provider
         .as_any()
-        .downcast_ref::<BenoStreamTableProvider>()
+        .downcast_ref::<BenoDbTableProvider>()
         .map(|bs| bs.table.clone())
-        .ok_or_else(|| DataFusionError::Plan(format!("'{name}' is not a BenoStreamDB table")))
+        .ok_or_else(|| DataFusionError::Plan(format!("'{name}' is not a BenoDB table")))
 }
 
 /// Extract a string literal argument.

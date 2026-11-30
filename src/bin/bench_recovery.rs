@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Benchmark: Crash Injection & Recovery Time (§7.3 in Benchmarking Plan).
 //!
@@ -134,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
     let mut md_lines = vec![
         "# Production Crash Injection & Recovery Benchmark".to_string(),
         "".to_string(),
-        "- **Engine**: BenoStreamDB (Apache Iceberg native)".to_string(),
+        "- **Engine**: BenoDB (Apache Iceberg native)".to_string(),
         "- **Failure Model**: Process aborted at named write/WAL/manifest boundaries (modeling SIGKILL)".to_string(),
         format!("- **Pre-Crash Seed Rows**: {SEED_ROWS}"),
         format!("- **In-Flight Batch Rows**: {NEW_ROWS}"),

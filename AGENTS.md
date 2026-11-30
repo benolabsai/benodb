@@ -1,4 +1,4 @@
-# BenoStreamDB Agent Steering & Release Guidelines
+# BenoDB Agent Steering & Release Guidelines
 
 All AI agents, pairing assistants, and contributors operating in this repository must strictly adhere to the following release and verification engineering rules.
 

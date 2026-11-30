@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Locks down the feature boundary between the supported CPU-only core and the
 //! experimental / deployment surfaces.

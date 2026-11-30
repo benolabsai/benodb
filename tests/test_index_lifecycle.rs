@@ -1,10 +1,10 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use benodb::core::manifest::IndexAlgorithm;
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 use benodb::Table;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -27,7 +27,7 @@ async fn test_index_lifecycle_add_drop_readd() -> anyhow::Result<()> {
         schema.clone(),
         vec![
             Arc::new(StringArray::from(vec![
-                "BenoStreamDB is a fast database",
+                "BenoDB is a fast database",
                 "DataFusion is a SQL engine",
                 "BM25 is for search",
             ])),
@@ -37,7 +37,7 @@ async fn test_index_lifecycle_add_drop_readd() -> anyhow::Result<()> {
     table.write_async(vec![batch]).await?;
     table.commit_async().await?;
 
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.register_table("docs", table.clone())?;
 
     // 3. Add BM25 Index to 'text'
@@ -162,7 +162,7 @@ async fn test_index_lifecycle_add_drop_readd() -> anyhow::Result<()> {
     // Since we dropped the index, and our TableProvider only handles = as BM25 if index exists,
     // this will now be a normal DataFusion Filter on the text column.
     // It should STILL find the row if exact match, but BM25 is keyword.
-    // Our test data "BenoStreamDB is a fast database" != "database", so expected 0 results without index.
+    // Our test data "BenoDB is a fast database" != "database", so expected 0 results without index.
     assert!(results.is_empty(), "Keyword search should return empty results if index is dropped because equality filter falls back to exact match");
 
     Ok(())

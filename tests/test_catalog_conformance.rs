@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Cross-catalog Iceberg contract & CAS conformance suite (`Workstream C4`).
 //!
@@ -40,9 +40,9 @@ use benodb::core::catalog::nessie::NessieClient;
 use benodb::core::catalog::rest::RestCatalogClient;
 use benodb::core::catalog::unity::UnityCatalogClient;
 use benodb::core::catalog::{create_catalog_async, Catalog, CatalogType};
-use benodb::core::error::BenoStreamError;
+use benodb::core::error::BenoDbError;
 use benodb::core::metadata::TableMetadata;
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 use benodb::core::table::builder::TableBuilder;
 use benodb::core::table::WalDurability;
 use benodb::Table;
@@ -72,10 +72,10 @@ fn make_events_batch(start_id: i32, count: i32) -> Result<RecordBatch> {
 }
 
 fn is_catalog_conflict(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<BenoStreamError>().is_some_and(|e| {
+    err.downcast_ref::<BenoDbError>().is_some_and(|e| {
         matches!(
             e,
-            BenoStreamError::CatalogRequest {
+            BenoDbError::CatalogRequest {
                 status: Some(409),
                 ..
             }
@@ -842,7 +842,7 @@ async fn sql_ddl_external_catalog_lifecycle_memory_and_jdbc() -> Result<()> {
             ),
         };
 
-        let mut session = BenoStreamSession::new(None);
+        let mut session = BenoDbSession::new(None);
         session.set_warehouse(Some(wh_uri.clone()));
         session
             .register_catalog("datafusion", catalog.clone())

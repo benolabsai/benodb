@@ -1,11 +1,11 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::{Context, Result};
 use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use std::sync::Arc;
 
-use crate::core::error::BenoStreamError;
+use crate::core::error::BenoDbError;
 use crate::core::manifest::ManifestManager;
 use crate::telemetry::metrics::INGEST_ROWS_TOTAL;
 use crate::SegmentConfig;
@@ -459,7 +459,7 @@ impl Table {
                         let m_val = crate::core::manifest::ManifestValue::from_array(col, i);
                         if matches!(m_val, crate::core::manifest::ManifestValue::Null) {
                             return Err(anyhow::Error::from(
-                                BenoStreamError::NullConstraintViolation {
+                                BenoDbError::NullConstraintViolation {
                                     column: pk_cols[col_idx].clone(),
                                 },
                             ));
@@ -475,7 +475,7 @@ impl Table {
                     );
 
                     if seen_keys.contains(&tuple_key) {
-                        return Err(anyhow::Error::from(BenoStreamError::PrimaryKeyViolation {
+                        return Err(anyhow::Error::from(BenoDbError::PrimaryKeyViolation {
                             key: tuple_key,
                         }));
                     }
@@ -484,7 +484,7 @@ impl Table {
                         ._check_composite_pk_in_storage_async(&pk_cols, &tuple_values)
                         .await?
                     {
-                        return Err(anyhow::Error::from(BenoStreamError::PrimaryKeyViolation {
+                        return Err(anyhow::Error::from(BenoDbError::PrimaryKeyViolation {
                             key: tuple_key,
                         }));
                     }
@@ -1735,8 +1735,8 @@ impl Table {
                 Err(err)
                     if (effective_fv >= 3 || !pk_cols.is_empty())
                         && matches!(
-                            err.downcast_ref::<BenoStreamError>(),
-                            Some(BenoStreamError::ManifestVersionMismatch { .. })
+                            err.downcast_ref::<BenoDbError>(),
+                            Some(BenoDbError::ManifestVersionMismatch { .. })
                         ) =>
                 {
                     tracing::debug!(

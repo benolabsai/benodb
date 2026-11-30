@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::{Context, Result};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -199,7 +199,7 @@ fn convert_iceberg_type_to_arrow(type_json: &serde_json::Value) -> Result<DataTy
     }
 }
 
-/// Convert Iceberg partition spec to BenoStream PartitionSpec
+/// Convert Iceberg partition spec to BenoDB PartitionSpec
 pub fn iceberg_partition_spec_to_benodb(
     spec_json: &serde_json::Value,
 ) -> Result<crate::manifest_types::PartitionSpec> {

@@ -1,4 +1,4 @@
--- BenoStreamDB pgvector SQL Examples
+-- BenoDB pgvector SQL Examples
 -- This file contains practical examples of pgvector-compatible SQL queries
 
 -- ============================================================================

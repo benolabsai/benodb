@@ -21,9 +21,14 @@ use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 
 #[derive(Clone)]
-pub struct BenoStreamFlightSqlService {
-    pub session: benodb::core::sql::session::BenoStreamSession,
-    tx: std::sync::Arc<tokio::sync::Mutex<TransactionState>>,
+pub struct BenoDbFlightSqlService {
+    pub session: benodb::core::sql::session::BenoDbSession,
+    /// Per-session transaction state. Flight SQL carries no connection handle
+    /// on the wire, so sessions are keyed by an explicit
+    /// `x-benodb-session-id` header, else the peer address, else `default`.
+    /// A single global state let one client's COMMIT publish another client's
+    /// staged statements.
+    sessions: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, TransactionState>>>,
     prepared: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<Vec<u8>, String>>>,
 }
 
@@ -32,6 +37,13 @@ fn new_statement_handle() -> Vec<u8> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     format!("stmt-{}", COUNTER.fetch_add(1, Ordering::Relaxed)).into_bytes()
+}
+
+/// Generate a unique transaction id (one per `BeginTransaction`).
+fn new_transaction_id() -> Vec<u8> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    format!("benodb-tx-{}", COUNTER.fetch_add(1, Ordering::Relaxed)).into_bytes()
 }
 
 /// Transaction state for the Flight SQL session.
@@ -176,11 +188,32 @@ fn parse_autocommit_body(body: &[u8]) -> bool {
     body[0] != 0
 }
 
-impl BenoStreamFlightSqlService {
-    pub fn new(session: benodb::core::sql::session::BenoStreamSession) -> Self {
+/// Identity used to scope transaction state to one client.
+///
+/// An explicit `x-benodb-session-id` header wins (drivers and tests can pin
+/// it); otherwise the peer address separates connections; requests with no
+/// peer (in-process calls) share the `default` session.
+fn session_key<T>(request: &Request<T>) -> String {
+    if let Some(id) = request.metadata().get("x-benodb-session-id") {
+        if let Ok(value) = id.to_str() {
+            if !value.is_empty() {
+                return format!("hdr:{value}");
+            }
+        }
+    }
+    match request.remote_addr() {
+        Some(addr) => format!("peer:{addr}"),
+        None => "default".to_string(),
+    }
+}
+
+impl BenoDbFlightSqlService {
+    pub fn new(session: benodb::core::sql::session::BenoDbSession) -> Self {
         Self {
             session,
-            tx: std::sync::Arc::new(tokio::sync::Mutex::new(TransactionState::default())),
+            sessions: std::sync::Arc::new(tokio::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             prepared: std::sync::Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashMap::new()),
             ),
@@ -275,8 +308,8 @@ fn subscribe_events_schema() -> std::sync::Arc<arrow::datatypes::Schema> {
 }
 
 #[tonic::async_trait]
-impl FlightSqlService for BenoStreamFlightSqlService {
-    type FlightService = BenoStreamFlightSqlService;
+impl FlightSqlService for BenoDbFlightSqlService {
+    type FlightService = BenoDbFlightSqlService;
 
     async fn do_handshake(
         &self,
@@ -375,9 +408,13 @@ impl FlightSqlService for BenoStreamFlightSqlService {
 
         // When autocommit is off, stage the statement and return an empty
         // result set; it runs as part of the transaction on COMMIT.
+        let key = session_key(&request);
         let can_stage = {
-            let tx = self.tx.lock().await;
-            !tx.autocommit
+            let sessions = self.sessions.lock().await;
+            !sessions
+                .get(&key)
+                .map(|tx| tx.autocommit)
+                .unwrap_or(true)
         };
         if can_stage {
             if self.session.is_ddl(&sql).await.unwrap_or(true)
@@ -385,10 +422,17 @@ impl FlightSqlService for BenoStreamFlightSqlService {
             {
                 require_write_access(&request)?;
             }
-            let mut tx = self.tx.lock().await;
-            if !tx.autocommit {
-                tx.staged.push(sql.clone());
-                drop(tx);
+            let staged = {
+                let mut sessions = self.sessions.lock().await;
+                let tx = sessions.entry(key).or_default();
+                if !tx.autocommit {
+                    tx.staged.push(sql.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if staged {
                 let options = datafusion::arrow::ipc::writer::IpcWriteOptions::default();
                 let empty = datafusion::arrow::datatypes::Schema::empty();
                 let schema_as_ipc = SchemaAsIpc::new(&empty, &options);
@@ -967,8 +1011,10 @@ impl FlightSqlService for BenoStreamFlightSqlService {
     ) -> Result<i64, Status> {
         require_write_access(&request)?;
         let sql = query.query;
+        let key = session_key(&request);
         {
-            let mut tx = self.tx.lock().await;
+            let mut sessions = self.sessions.lock().await;
+            let tx = sessions.entry(key).or_default();
             if !tx.autocommit {
                 tx.staged.push(sql);
                 return Ok(0);
@@ -1056,23 +1102,33 @@ impl FlightSqlService for BenoStreamFlightSqlService {
         // honour it: enabling autocommit commits any staged statements.
         if action_type.to_ascii_lowercase().contains("autocommit") {
             let enabled = parse_autocommit_body(&request.get_ref().body);
+            let key = session_key(&request);
             let will_commit = {
-                let tx = self.tx.lock().await;
-                enabled && !tx.autocommit && !tx.staged.is_empty()
+                let sessions = self.sessions.lock().await;
+                sessions
+                    .get(&key)
+                    .map(|tx| enabled && !tx.autocommit && !tx.staged.is_empty())
+                    .unwrap_or(false)
             };
             if will_commit {
                 require_write_access(&request)?;
             }
-            let mut tx = self.tx.lock().await;
-            if enabled && !tx.autocommit {
-                let staged = std::mem::take(&mut tx.staged);
-                tx.autocommit = true;
-                drop(tx);
+            let staged = {
+                let mut sessions = self.sessions.lock().await;
+                let tx = sessions.entry(key).or_default();
+                if enabled && !tx.autocommit {
+                    let staged = std::mem::take(&mut tx.staged);
+                    tx.autocommit = true;
+                    Some(staged)
+                } else {
+                    tx.autocommit = enabled;
+                    None
+                }
+            };
+            if let Some(staged) = staged {
                 for sql in staged {
                     self.execute_statement(&sql).await?;
                 }
-            } else {
-                tx.autocommit = enabled;
             }
             return Ok(Response::new(Box::pin(futures::stream::empty())));
         }
@@ -1160,11 +1216,13 @@ impl FlightSqlService for BenoStreamFlightSqlService {
         request: Request<Action>,
     ) -> Result<ActionBeginTransactionResult, Status> {
         require_write_access(&request)?;
-        let mut tx = self.tx.lock().await;
+        let key = session_key(&request);
+        let mut sessions = self.sessions.lock().await;
+        let tx = sessions.entry(key).or_default();
         tx.autocommit = false;
         tx.staged.clear();
         Ok(ActionBeginTransactionResult {
-            transaction_id: prost::bytes::Bytes::from_static(b"benodb-tx"),
+            transaction_id: prost::bytes::Bytes::from(new_transaction_id()),
         })
     }
 
@@ -1177,10 +1235,14 @@ impl FlightSqlService for BenoStreamFlightSqlService {
         if commit {
             require_write_access(&request)?;
         }
-        let mut tx = self.tx.lock().await;
-        let staged = std::mem::take(&mut tx.staged);
-        tx.autocommit = true;
-        drop(tx);
+        let key = session_key(&request);
+        let staged = {
+            let mut sessions = self.sessions.lock().await;
+            let tx = sessions.entry(key).or_default();
+            let staged = std::mem::take(&mut tx.staged);
+            tx.autocommit = true;
+            staged
+        };
         if commit {
             for sql in staged {
                 self.execute_statement(&sql).await?;
@@ -1387,8 +1449,8 @@ mod stream_tests {
 
     #[tokio::test]
     async fn flight_rbac_blocks_non_admin_mutations_and_allows_reads() {
-        let session = benodb::core::sql::session::BenoStreamSession::new(None);
-        let service = BenoStreamFlightSqlService::new(session);
+        let session = benodb::core::sql::session::BenoDbSession::new(None);
+        let service = BenoDbFlightSqlService::new(session);
 
         let reader_claims = benodb::core::auth::AuthClaims {
             subject: "viewer-user".to_string(),
@@ -1465,4 +1527,71 @@ mod stream_tests {
             .expect("invalid identifier must be rejected");
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
+
+    /// Two clients must never share staged statements or transaction mode.
+    /// The server previously held one global `TransactionState`, so a COMMIT
+    /// from one connection published another connection's staged SQL.
+    #[tokio::test]
+    async fn transaction_state_is_isolated_per_session() {
+        use tonic::metadata::MetadataValue;
+
+        let service = BenoDbFlightSqlService::new(
+            benodb::core::sql::session::BenoDbSession::new(None),
+        );
+
+        let session_request = |id: &'static str| {
+            let mut req = Request::new(Action {
+                r#type: "begin_transaction".to_string(),
+                body: Vec::new().into(),
+            });
+            req.metadata_mut()
+                .insert("x-benodb-session-id", MetadataValue::from_static(id));
+            req
+        };
+
+        service
+            .do_action_begin_transaction(ActionBeginTransactionRequest {}, session_request("client-a"))
+            .await
+            .expect("begin transaction for client A");
+
+        {
+            let sessions = service.sessions.lock().await;
+            let a = sessions.get("hdr:client-a").expect("client A state");
+            assert!(!a.autocommit, "client A must be in a transaction");
+            assert!(
+                !sessions
+                    .get("hdr:client-b")
+                    .map(|tx| !tx.autocommit)
+                    .unwrap_or(false),
+                "client B must not inherit client A's transaction"
+            );
+        }
+
+        // Ending A's transaction resets only A.
+        let mut end_req = Request::new(Action {
+            r#type: "end_transaction".to_string(),
+            body: Vec::new().into(),
+        });
+        end_req
+            .metadata_mut()
+            .insert("x-benodb-session-id", MetadataValue::from_static("client-a"));
+        service
+            .do_action_end_transaction(
+                ActionEndTransactionRequest {
+                    action: arrow_flight::sql::EndTransaction::Rollback as i32,
+                    transaction_id: prost::bytes::Bytes::new(),
+                },
+                end_req,
+            )
+            .await
+            .expect("rollback client A");
+
+        let sessions = service.sessions.lock().await;
+        assert!(sessions.get("hdr:client-a").expect("A state").autocommit);
+        assert!(
+            sessions.get("hdr:client-b").is_none(),
+            "client B never entered a transaction"
+        );
+    }
+
 }

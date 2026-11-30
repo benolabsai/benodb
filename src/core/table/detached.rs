@@ -1,10 +1,10 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Detached Overlay Catalog.
 //!
 //! A *detached overlay* accelerates an external, read-only Apache Iceberg table
 //! without requiring any write permission on the upstream data lake or catalog.
-//! The authoritative Parquet data stays where it is; BenoStreamDB writes only
+//! The authoritative Parquet data stays where it is; BenoDB writes only
 //! its derived overlay indexes (Puffin bundles, HNSW graphs, BM25 postings) into
 //! a separate, writable storage prefix.
 //!
@@ -107,7 +107,7 @@ impl DetachedOverlayCatalog {
 
 /// Parse the numeric version out of an Iceberg metadata filename.
 ///
-/// Handles both the BenoStreamDB `v{N}.metadata.json` convention and the
+/// Handles both the BenoDB `v{N}.metadata.json` convention and the
 /// standard Iceberg `{N}-{uuid}.metadata.json` form. Returns `None` for names
 /// that do not carry a leading version number.
 fn parse_metadata_version(name: &str) -> Option<u64> {
@@ -248,7 +248,7 @@ impl Table {
         let iceberg_meta: IcebergTableMetadata =
             serde_json::from_slice(&bytes).context("Failed to parse upstream Iceberg metadata")?;
 
-        // Map the upstream Iceberg schema to a BenoStreamDB schema.
+        // Map the upstream Iceberg schema to a BenoDB schema.
         let current_schema_json = iceberg_meta
             .schemas
             .iter()
@@ -569,7 +569,7 @@ mod tests {
             .unwrap()
         };
 
-        // 1. Create upstream BenoStreamDB table with two segments and an upstream TQ8 index.
+        // 1. Create upstream BenoDB table with two segments and an upstream TQ8 index.
         let upstream_uri = format!("file://{}", upstream_dir.display());
         let upstream = Table::create_async(upstream_uri.clone(), schema.clone())
             .await

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! WS1: the graph CSR index must be registered in the manifest under the **v2**
 //! on-disk format, and the files the reader looks for must actually exist.
@@ -21,7 +21,7 @@ use tempfile::tempdir;
 /// CSR files must be registered in the manifest under the **v2** on-disk format
 /// and the files the reader looks for must actually exist.
 ///
-/// NOTE on the accessor: BenoStreamDB commits through *tiered manifests*
+/// NOTE on the accessor: BenoDB commits through *tiered manifests*
 /// (`ManifestList` → `*.avro` manifest files), so `Manifest.entries` is empty by
 /// design — the real entries live in the manifest list. The reader
 /// (`load_multi_csr`, `get_scalar_filter_bitmap`, `explain`) resolves them via

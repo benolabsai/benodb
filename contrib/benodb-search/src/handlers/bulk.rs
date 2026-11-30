@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! ES `_bulk` endpoints: `POST /_bulk` and `POST /{index}/_bulk`.
 //!
@@ -14,7 +14,7 @@ use std::time::Instant;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use benodb::BenoStreamError;
+use benodb::BenoDbError;
 use rayon::prelude::*;
 use serde_json::{Map, Value};
 
@@ -24,8 +24,8 @@ use crate::state::AppState;
 
 use super::es_response;
 
-fn bad_request(reason: impl Into<String>) -> BenoStreamError {
-    BenoStreamError::SchemaIncompatible {
+fn bad_request(reason: impl Into<String>) -> BenoDbError {
+    BenoDbError::SchemaIncompatible {
         reason: reason.into(),
     }
 }
@@ -40,7 +40,7 @@ struct BulkItem {
 }
 
 /// Parse an NDJSON bulk body into a list of [`BulkItem`]s.
-fn parse_bulk(body: &str, default_index: Option<&str>) -> Result<Vec<BulkItem>, BenoStreamError> {
+fn parse_bulk(body: &str, default_index: Option<&str>) -> Result<Vec<BulkItem>, BenoDbError> {
     let lines: Vec<&str> = body
         .lines()
         .map(|l| l.trim())
@@ -367,12 +367,12 @@ async fn write_index_docs(
 }
 
 /// Map a typed write error to its ES status code.
-fn es_status(err: &BenoStreamError) -> u16 {
+fn es_status(err: &BenoDbError) -> u16 {
     match err {
-        BenoStreamError::PrimaryKeyViolation { .. } => 400,
-        BenoStreamError::NullConstraintViolation { .. } => 400,
-        BenoStreamError::SchemaIncompatible { .. } => 400,
-        BenoStreamError::PermissionDenied { .. } => 403,
+        BenoDbError::PrimaryKeyViolation { .. } => 400,
+        BenoDbError::NullConstraintViolation { .. } => 400,
+        BenoDbError::SchemaIncompatible { .. } => 400,
+        BenoDbError::PermissionDenied { .. } => 403,
         _ => 500,
     }
 }
@@ -382,7 +382,7 @@ pub async fn bulk_core(
     state: &AppState,
     default_index: Option<&str>,
     body: &str,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let started = Instant::now();
     let t_parse = Instant::now();
     let items = parse_bulk(body, default_index)?;
@@ -508,7 +508,7 @@ pub async fn bulk_core(
                     }
                     Err(e) => {
                         let status = if e.to_string().contains("document missing")
-                            || matches!(e, BenoStreamError::TableNotFound { .. })
+                            || matches!(e, BenoDbError::TableNotFound { .. })
                         {
                             404
                         } else {

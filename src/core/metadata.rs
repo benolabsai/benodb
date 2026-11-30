@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::manifest::{PartitionSpec, Schema, SortOrder};
 use serde::{Deserialize, Serialize};
@@ -255,7 +255,7 @@ impl TableMetadata {
     }
 
     /// Fill in the invariants Iceberg's `TableMetadataParser` enforces but that
-    /// older BenoStreamDB manifests may not have recorded.
+    /// older BenoDB manifests may not have recorded.
     ///
     /// Kept at the write boundary (rather than in the constructors) so tables
     /// written by earlier releases are upgraded as they are next committed.

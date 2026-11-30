@@ -183,7 +183,7 @@ BenoDB establishes a formal security boundary between **trusted core analytics e
 | Category | Components | Permissions Policy & Failure Mode |
 |:---|:---|:---|
 | **Trusted Engines** | Core BenoDB kernel, Arrow Flight SQL server, Spark, Trino, dbt | Standard database authority. Operates with full read/write privileges. Can manage catalogs, namespaces, and call policy management APIs (`session.set_catalog_policy(...)`). |
-| **Untrusted Connectors** | BenoDB MCP (`benodb-mcp`), BenoStream Search REST API (`benodb-search`), external AI agents | **Zero-Trust / Conservative Lockdown**: If `.benodb-policy.json` is missing from the warehouse, untrusted connectors are **strictly locked to read-only** across all persistent catalog schemas. Only the ephemeral `scratch` schema is writable. |
+| **Untrusted Connectors** | BenoDB MCP (`benodb-mcp`), BenoDB Search REST API (`benodb-search`), external AI agents | **Zero-Trust / Conservative Lockdown**: If `.benodb-policy.json` is missing from the warehouse, untrusted connectors are **strictly locked to read-only** across all persistent catalog schemas. Only the ephemeral `scratch` schema is writable. |
 
 ### 2. Authoritative Catalog Policy (`.benodb-policy.json`)
 
@@ -220,7 +220,7 @@ set_catalog_schema_access("/path/to/warehouse", "sandbox", false)?;
 lock_catalog_read_only("/path/to/warehouse")?;
 ```
 
-Or via `BenoStreamSession`:
+Or via `BenoDbSession`:
 
 ```rust
 session.set_schema_access("finance_raw", true)?;

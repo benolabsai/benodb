@@ -1,5 +1,5 @@
-# Trino with the BenoStreamDB connector plugin, so Trino can query
-# BenoStreamDB Iceberg tables directly (the strongest interop comparison).
+# Trino with the BenoDB connector plugin, so Trino can query
+# BenoDB Iceberg tables directly (the strongest interop comparison).
 #
 # The connector delegates IO/indexing to the native Rust engine via JNI, so the
 # plugin ZIP and `libbenodb.so` must both be present. The native lib is

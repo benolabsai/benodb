@@ -1,6 +1,6 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 //
-// Independent Iceberg reader oracle for BenoStreamDB conformance testing.
+// Independent Iceberg reader oracle for BenoDB conformance testing.
 //
 // This crate deliberately does **not** depend on `benodb`. It opens a
 // table tree with the upstream `apache/iceberg-rust` crate and asserts what an
@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 /// Which verification pass to run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Suite {
-    /// V2 table written by BenoStreamDB: rows, field ids, bounds.
+    /// V2 table written by BenoDB: rows, field ids, bounds.
     V2,
     /// V3 table: row lineage (`first_row_id` / `next_row_id`) plus surviving
     /// rows after a deletion vector.
@@ -37,7 +37,7 @@ impl Suite {
 /// The table the oracle should verify.
 ///
 /// Supplied through environment variables so the harness depends only on an
-/// on-disk (or object-store) artifact, never on BenoStreamDB's types:
+/// on-disk (or object-store) artifact, never on BenoDB's types:
 ///
 /// * `BDB_ORACLE_URI`          — table location, e.g. `file:///tmp/tbl`
 /// * `BDB_ORACLE_SUITE`        — `v2` or `v3` (default `v2`)
@@ -52,7 +52,7 @@ pub struct OracleTarget {
 impl OracleTarget {
     pub fn from_env() -> Result<Self> {
         let uri = std::env::var("BDB_ORACLE_URI").context(
-            "BDB_ORACLE_URI is not set; point it at a BenoStreamDB table to verify \
+            "BDB_ORACLE_URI is not set; point it at a BenoDB table to verify \
              (see tests/iceberg_rust_oracle/README.md)",
         )?;
         let suite = Suite::parse(&std::env::var("BDB_ORACLE_SUITE").unwrap_or_else(|_| "v2".into()))?;

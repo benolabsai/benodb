@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# BenoStreamDB GPU Acceleration Override for Docker Compose
+# BenoDB GPU Acceleration Override for Docker Compose
 #
 # Usage (NVIDIA):
 #   docker compose -f docker/docker-compose.quickstart.yml -f docker/docker-compose.gpu.yml up -d

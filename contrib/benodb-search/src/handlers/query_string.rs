@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Lucene-compatible `query_string` and `simple_query_string` parser.
 //!
@@ -8,7 +8,7 @@
 //! into OpenSearch/ES JSON query ASTs (`bool`, `match`, `multi_match`,
 //! `match_phrase`, `range`, `prefix`, `wildcard`).
 
-use benodb::BenoStreamError;
+use benodb::BenoDbError;
 use serde_json::{json, Map, Value};
 
 #[derive(Debug, Clone)]
@@ -29,17 +29,17 @@ impl Default for QueryStringOptions {
 }
 
 impl QueryStringOptions {
-    pub fn from_value(spec: &Value) -> Result<(String, Self), BenoStreamError> {
+    pub fn from_value(spec: &Value) -> Result<(String, Self), BenoDbError> {
         let obj = spec
             .as_object()
-            .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+            .ok_or_else(|| BenoDbError::SchemaIncompatible {
                 reason: "query_string: expected an object".into(),
             })?;
 
         let query = obj
             .get("query")
             .and_then(Value::as_str)
-            .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+            .ok_or_else(|| BenoDbError::SchemaIncompatible {
                 reason: "query_string: 'query' (string) is required".into(),
             })?
             .to_string();
@@ -613,7 +613,7 @@ pub fn parse_query_string(
     input: &str,
     opts: &QueryStringOptions,
     is_simple: bool,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let tokens = tokenize(input, is_simple);
     if tokens.is_empty() {
         return Ok(json!({ "match_all": {} }));

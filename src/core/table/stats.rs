@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::manifest::{Manifest, ManifestEntry, ManifestManager};
 use crate::core::planner::{FilterExpr, QueryFilter, QueryPlanner};
@@ -948,7 +948,7 @@ impl Table {
     // -----------------------------------------------------------------------
 
     /// Read from the in-memory write buffer with optional filter and projection.
-    /// Used by `BenoStreamExec` to include uncommitted data in SQL queries.
+    /// Used by `BenoDbExec` to include uncommitted data in SQL queries.
     pub fn read_write_buffer(
         &self,
         filter: Option<&QueryFilter>,

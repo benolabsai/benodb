@@ -19,10 +19,10 @@ Client Application (JDBC / ODBC / ADBC / Go / C++ / BI tools)
          Arrow Flight SQL (gRPC / HTTP/2)
                     │
                     ▼
-         BenoStreamFlightSqlService
+         BenoDbFlightSqlService
                     │
                     ▼
-            BenoStreamSession
+            BenoDbSession
                     │
                     ▼
        DataFusion Query Engine + BenoDB Core

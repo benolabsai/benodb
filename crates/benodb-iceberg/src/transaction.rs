@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! The transaction API: the Iceberg assertion/update commit model as a
 //! typed, pure transition on table metadata.

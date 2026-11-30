@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 /// External catalog integrations and Iceberg table registration.
 ///
@@ -27,7 +27,7 @@ impl Table {
         let client = crate::core::catalog::nessie::NessieClient::new(nessie_config.uri.clone());
         let metadata = client.load_table(namespace, table).await?;
 
-        // We use a local path for the BenoStreamDB artifacts for this external table
+        // We use a local path for the BenoDB artifacts for this external table
         let local_uri = format!("file:///tmp/benodb_nessie_{}_{}", namespace, table);
 
         tracing::info!(
@@ -155,7 +155,7 @@ impl Table {
         let iceberg_meta: crate::core::iceberg::IcebergTableMetadata =
             serde_json::from_slice(&bytes)?;
 
-        // 2. Map Iceberg Schema to BenoStreamDB Schema
+        // 2. Map Iceberg Schema to BenoDB Schema
         let current_schema_json = iceberg_meta
             .schemas
             .iter()
@@ -173,7 +173,7 @@ impl Table {
         let schema_ref = crate::core::iceberg::iceberg_json_to_arrow_schema(current_schema_json)
             .context("Failed to map upstream Iceberg schema")?;
 
-        // 3. Initialize BenoStream Table
+        // 3. Initialize BenoDB Table
         let mut table = Self::create_async(uri.clone(), schema_ref.clone()).await?;
 
         // Root data_store carefully: if file, root at / to support absolute paths in manifests.
@@ -295,7 +295,7 @@ impl Table {
             Ok(table)
         } else {
             tracing::debug!(
-                "Checking if warehouse location is a BenoStreamDB table: {}",
+                "Checking if warehouse location is a BenoDB table: {}",
                 metadata.location
             );
 
@@ -307,7 +307,7 @@ impl Table {
                     if let Ok((_, warehouse_version)) = warehouse_manager.load_latest().await {
                         if warehouse_version > 0 {
                             tracing::info!(
-                                "✅ Opening existing BenoStreamDB table from REST catalog: {}",
+                                "✅ Opening existing BenoDB table from REST catalog: {}",
                                 metadata.location
                             );
                             let mut table = TableBuilder::new(metadata.location)
@@ -320,7 +320,7 @@ impl Table {
                             return Ok(table);
                         } else {
                             tracing::info!(
-                                "✅ Creating new BenoStreamDB table at warehouse location: {}",
+                                "✅ Creating new BenoDB table at warehouse location: {}",
                                 metadata.location
                             );
                             let current_schema = metadata
@@ -451,7 +451,7 @@ impl Table {
 
     /// Read an Iceberg metadata artifact (manifest list or manifest Avro file)
     /// that may live either under `<location>/metadata/` (standard Iceberg) or
-    /// outside it (such as BenoStreamDB's `<location>/_manifest/`).
+    /// outside it (such as BenoDB's `<location>/_manifest/`).
     async fn read_iceberg_artifact(
         &self,
         artifact_uri: &str,

@@ -2,7 +2,7 @@ import tempfile
 """
 Cross-Engine Compatibility Tests for Iceberg V2/V3 Features
 
-Tests that BenoStreamDB-written tables can be read by:
+Tests that BenoDB-written tables can be read by:
 - Apache Spark
 - Trino
 - Other Iceberg-compatible engines
@@ -318,7 +318,7 @@ class TestSparkCompatibility:
 
 
 class TestTrinoCompatibility:
-    """Test BenoStreamDB → Trino compatibility"""
+    """Test BenoDB → Trino compatibility"""
     
     def setup_method(self):
         """Create and commit the test table.

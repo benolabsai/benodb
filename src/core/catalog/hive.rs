@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use ahash::AHashMap;
 use anyhow::{anyhow, Result};
@@ -467,7 +467,7 @@ impl Catalog for HiveMetastoreClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::error::BenoStreamError;
+    use crate::core::error::BenoDbError;
 
     #[test]
     fn test_hive_env_context_cas_properties() -> Result<()> {
@@ -495,10 +495,10 @@ mod tests {
         let err = map_hive_alter_exception(
             "InvalidOperationException(message: \"The table has been modified concurrently: expected_parameter_value mismatch\")",
         );
-        let beno = err.downcast_ref::<BenoStreamError>();
+        let beno = err.downcast_ref::<BenoDbError>();
         assert!(matches!(
             beno,
-            Some(BenoStreamError::CatalogRequest {
+            Some(BenoDbError::CatalogRequest {
                 status: Some(409),
                 ..
             })

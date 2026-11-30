@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 // High-Performance 2D-Tiled Batched Distance Kernels for M queries vs N vectors.
 
 #define TILE_M 16

@@ -15,7 +15,7 @@ Stages (each is idempotent and skipped when its output already exists):
   3. merge     — concatenate the per-worker parquets
   4. tier      — build articles / sections / section_texts
   5. embed     — GPU SentenceTransformer embeddings over section text
-  6. load      — load into BenoStreamDB with an edge table (CSR) + HNSW,
+  6. load      — load into BenoDB with an edge table (CSR) + HNSW,
                  then preload the index caches
 
 Usage:
@@ -44,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 DEFAULT_DUMP_DATE = "2026-09-01"
 DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_EMBED_DIMS = 384
-DEFAULT_UA = "BenoStreamDB/1.0 (https://github.com/benodb) Python-urllib/3.0"
+DEFAULT_UA = "BenoDB/1.0 (https://github.com/benodb) Python-urllib/3.0"
 
 ALL_STAGES = ["download", "parse", "merge", "tier", "embed", "load"]
 
@@ -515,7 +515,7 @@ def stage_embed(args, repo_root: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Stage 6: load into BenoStreamDB
+# Stage 6: load into BenoDB
 # ---------------------------------------------------------------------------
 
 def stage_load(args, repo_root: str) -> None:
@@ -642,7 +642,7 @@ def main():
     ap.add_argument("--out-dir", default=None,
                     help="tier parquet output (default: <data-dir>/three_tier)")
     ap.add_argument("--table-dir", default=None,
-                    help="BenoStreamDB table directory (default: <repo>/data/three_tier_db)")
+                    help="BenoDB table directory (default: <repo>/data/three_tier_db)")
     ap.add_argument("--workers", type=int, default=4, help="parallel parse/download workers")
     ap.add_argument("--dump-date", default=DEFAULT_DUMP_DATE)
     ap.add_argument("--embed-model", default=DEFAULT_EMBED_MODEL)

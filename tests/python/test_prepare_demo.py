@@ -1,6 +1,6 @@
 """Unit tests for scripts/prepare_demo.py embed/load streaming logic.
 
-No GPU / no BenoStreamDB tables required — the embed stage runs against a
+No GPU / no BenoDB tables required — the embed stage runs against a
 faked sentence-transformers model, and the load zip/deletion invariants are
 exercised directly on synthetic shards. Guards the bugs that OOM-killed the
 whole-site run (37 GB whole-shard read_table) and the delete-before-commit

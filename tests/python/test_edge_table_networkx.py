@@ -167,7 +167,7 @@ def test_networkx_parity_pagerank(temp_dir):
     # NetworkX PageRank
     nx_pr = nx.pagerank(G, alpha=0.85, max_iter=20, tol=1e-6)
 
-    # BenoStreamDB PageRank
+    # BenoDB PageRank
     db_pr_df = table.pagerank().to_pandas()
     db_pr = dict(zip(db_pr_df['node'], db_pr_df['score']))
 

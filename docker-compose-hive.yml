@@ -79,7 +79,7 @@ services:
       retries: 5
 
   # ---------------------
-  # 3. Trino (with BenoStreamDB Connector)
+  # 3. Trino (with BenoDB Connector)
   # ---------------------
   trino:
     image: trinodb/trino:latest
@@ -89,7 +89,7 @@ services:
     volumes:
       # Mount the Trino configurations (contains catalogs: iceberg_hive, benodb, memory, etc.)
       - ./trino-benodb/etc:/etc/trino
-      # Mount our compiled BenoStreamDB Trino connector plugin
+      # Mount our compiled BenoDB Trino connector plugin
       - ./trino-benodb/target/trino-benodb-0.1.0-SNAPSHOT:/usr/lib/trino/plugin/benodb
     environment:
       - TRINO_ENV=dev

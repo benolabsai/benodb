@@ -1,6 +1,7 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::{Context, Result};
+use std::net::ToSocketAddrs;
 use object_store::{
     aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder,
     http::HttpBuilder, local::LocalFileSystem, memory::InMemory, ObjectStore,
@@ -281,8 +282,11 @@ pub fn validate_external_uri(uri: &str) -> Result<()> {
     }
     match host {
         url::Host::Domain(d) => {
-            if d == "localhost" {
-                anyhow::bail!("SSRF guard: host 'localhost' is not allowed in external URIs");
+            if is_loopback_domain(d) {
+                anyhow::bail!(
+                    "SSRF guard: loopback host '{}' is not allowed in external URIs",
+                    d
+                );
             }
             // Non-special schemes (`az://`, `gs://`) parse IP literals as
             // opaque domains rather than `Host::Ipv4`/`Ipv6`, so re-check.
@@ -291,6 +295,20 @@ pub fn validate_external_uri(uri: &str) -> Result<()> {
                     anyhow::bail!(
                         "SSRF guard: internal address {ip} is not allowed in external URIs"
                     );
+                }
+            }
+            // Resolve the name: a public-looking domain can still point at
+            // loopback, RFC 1918, CGNAT, ULA, or link-local space. Bucket
+            // names in object-store schemes never resolve; that is fine.
+            if let Ok(addrs) = (d, 0u16).to_socket_addrs() {
+                for addr in addrs {
+                    if is_internal_ip(addr.ip()) {
+                        anyhow::bail!(
+                            "SSRF guard: host '{}' resolves to internal address {}",
+                            d,
+                            addr.ip()
+                        );
+                    }
                 }
             }
         }
@@ -312,14 +330,45 @@ pub fn validate_external_uri(uri: &str) -> Result<()> {
     Ok(())
 }
 
-/// True for loopback, private, link-local, or unspecified addresses.
+/// True for loopback, private, link-local, CGNAT, ULA, or unspecified
+/// addresses, including IPv4-mapped IPv6 forms.
 fn is_internal_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_unspecified() || v4.is_link_local()
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                // "This network" (0.0.0.0/8) and limited broadcast.
+                || o[0] == 0
+                || v4 == std::net::Ipv4Addr::BROADCAST
+                // RFC 6598 carrier-grade NAT (100.64.0.0/10).
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
         }
-        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified(),
+        std::net::IpAddr::V6(v6) => {
+            // IPv4-mapped (`::ffff:127.0.0.1`) and IPv4-compatible forms hide
+            // an IPv4 target; evaluate the embedded address.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_internal_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // Unique local addresses (fc00::/7).
+                || (seg[0] & 0xfe00) == 0xfc00
+                // Link-local unicast (fe80::/10).
+                || (seg[0] & 0xffc0) == 0xfe80
+        }
     }
+}
+
+/// True when a domain name denotes the loopback interface (including the
+/// fully-qualified `localhost.` form and `*.localhost` subdomains, which
+/// RFC 6761 requires to resolve to loopback).
+fn is_loopback_domain(domain: &str) -> bool {
+    let d = domain.trim_end_matches('.').to_ascii_lowercase();
+    d == "localhost" || d.ends_with(".localhost")
 }
 
 /// SSRF guard for custom object-store endpoints supplied via environment
@@ -489,6 +538,26 @@ mod tests {
         // ...but an IP-like host is still rejected regardless of scheme.
         assert!(validate_external_uri("az://127.0.0.1/prefix").is_err());
         assert!(validate_external_uri("gs://10.0.0.1/prefix").is_err());
+    }
+
+    #[test]
+    fn ssrf_guard_rejects_extended_internal_ranges() {
+        // IPv4-mapped IPv6 loopback/private.
+        assert!(validate_external_uri("http://[::ffff:127.0.0.1]:9000/").is_err());
+        assert!(validate_external_uri("http://[::ffff:10.1.2.3]/").is_err());
+        // IPv6 unique-local (fc00::/7) and link-local (fe80::/10).
+        assert!(validate_external_uri("http://[fc00::1]/").is_err());
+        assert!(validate_external_uri("http://[fd12:3456::1]/").is_err());
+        assert!(validate_external_uri("http://[fe80::1]/").is_err());
+        // RFC 6598 carrier-grade NAT and 0.0.0.0/8.
+        assert!(validate_external_uri("http://100.64.0.1/").is_err());
+        assert!(validate_external_uri("http://100.127.255.254/").is_err());
+        assert!(validate_external_uri("http://0.0.0.1/").is_err());
+        // `localhost.` and `*.localhost` are loopback per RFC 6761.
+        assert!(validate_external_uri("http://localhost.:8181/").is_err());
+        assert!(validate_external_uri("http://svc.localhost/").is_err());
+        // A public CGNAT-adjacent address stays allowed (100.128/9 is public).
+        assert!(validate_external_uri("http://100.128.0.1/").is_ok());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::index::gpu::{compute_distance, ComputeBackend};
 use crate::core::index::{distance, VectorMetric};

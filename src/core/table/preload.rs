@@ -1,9 +1,9 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Index preloading — warm the read-path caches at startup.
 //!
 //! Dgraph keeps its posting-list indexes resident in RAM; OpenSearch/Elasticsearch
-//! keep their Lucene segments warm. BenoStreamDB's indexes are Iceberg data files
+//! keep their Lucene segments warm. BenoDB's indexes are Iceberg data files
 //! served through bounded moka caches, so the first query after a cold start pays
 //! the object-store fetch + decode cost. `preload_indexes_async` pays that cost
 //! up front, at table-open time, so the first user query is instant.

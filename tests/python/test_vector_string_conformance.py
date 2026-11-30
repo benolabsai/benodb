@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+# Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 # Regression test suite for Arrow C FFI string offset conformance and hybrid search.
 
 import os

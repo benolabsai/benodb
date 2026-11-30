@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Teardown helper: undo a published BenoStreamDB release, version by version.
+"""Teardown helper: undo a published BenoDB release, version by version.
 
 Given an engine version (e.g. ``0.13.0`` or ``v0.13.0``) this walks *every*
 distribution the repository publishes and undoes it:
@@ -352,7 +352,7 @@ def build_plan(args: argparse.Namespace) -> list[tuple[str, str, str]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Delete (PyPI) and yank (crates.io) a BenoStreamDB release.",
+        description="Delete (PyPI) and yank (crates.io) a BenoDB release.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )

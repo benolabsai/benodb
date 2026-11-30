@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! `Table::reindex_inverted_column` upgrades a legacy 2-column (position-less)
 //! inverted index to the 3-column position-aware format *in place*, without

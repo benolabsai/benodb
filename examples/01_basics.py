@@ -15,7 +15,7 @@ pd.set_option('display.width', 1000)
 pd.set_option('display.max_rows', 50)
 
 def run_demo():
-    print("=== BenoStreamDB Basics Demo (SciFact Dataset) ===")
+    print("=== BenoDB Basics Demo (SciFact Dataset) ===")
 
     # 1. Setup Table Path
     db_path = "scifact_news_db"
@@ -52,8 +52,8 @@ def run_demo():
     embeddings = model.encode(df["text"].tolist())
     df["embedding"] = [list(e) for e in embeddings]
 
-    # 4. Ingest into BenoStreamDB Table
-    print("\nIngesting into BenoStreamDB...")
+    # 4. Ingest into BenoDB Table
+    print("\nIngesting into BenoDB...")
     table = bdb.Table(db_path, device=ctx)
     
     # Overlay indexing: HNSW vector index + Inverted index on text/title

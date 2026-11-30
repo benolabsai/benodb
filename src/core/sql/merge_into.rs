@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Native `MERGE INTO` support for the DataFusion SQL layer.
 //!
@@ -48,7 +48,7 @@ use datafusion::sql::TableReference;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::core::sql::BenoStreamTableProvider;
+use crate::core::sql::BenoDbTableProvider;
 use crate::core::table::{MergeMode, Table};
 
 /// Parse `sql` and, if it is a single `MERGE INTO` statement, execute it and
@@ -114,8 +114,8 @@ async fn execute_merge(
         .with_context(|| format!("MERGE target table '{target_name}' is not registered"))?;
     let provider = provider
         .as_any()
-        .downcast_ref::<BenoStreamTableProvider>()
-        .context("MERGE target is not a BenoStreamDB table")?;
+        .downcast_ref::<BenoDbTableProvider>()
+        .context("MERGE target is not a BenoDB table")?;
     let target_table: Arc<Table> = provider.table.clone();
     let target_schema = target_table.arrow_schema();
 
@@ -638,7 +638,7 @@ fn quote_ident(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::sql::session::BenoStreamSession;
+    use crate::core::sql::session::BenoDbSession;
     use arrow::array::{Int32Array, StringArray};
     use tempfile::tempdir;
 
@@ -702,7 +702,7 @@ mod tests {
         let target = make_table(&format!("file://{base}/target"), &[(1, "a"), (2, "b")]).await?;
         let source = make_table(&format!("file://{base}/source"), &[(2, "B"), (3, "c")]).await?;
 
-        let session = BenoStreamSession::new(None);
+        let session = BenoDbSession::new(None);
         session.register_table("target", target.clone())?;
         session.register_table("source", source.clone())?;
 
@@ -733,7 +733,7 @@ mod tests {
         let target = make_table(&format!("file://{base}/target"), &[(1, "a")]).await?;
         let source = make_table(&format!("file://{base}/source"), &[(5, "e"), (6, "f")]).await?;
 
-        let session = BenoStreamSession::new(None);
+        let session = BenoDbSession::new(None);
         session.register_table("target", target.clone())?;
         session.register_table("source", source.clone())?;
 
@@ -766,7 +766,7 @@ mod tests {
         .await?;
         let source = make_table(&format!("file://{base}/source"), &[(2, "x")]).await?;
 
-        let session = BenoStreamSession::new(None);
+        let session = BenoDbSession::new(None);
         session.register_table("target", target.clone())?;
         session.register_table("source", source.clone())?;
 
@@ -795,7 +795,7 @@ mod tests {
         .await?;
         let source = make_table(&format!("file://{base}/source"), &[(2, "x")]).await?;
 
-        let session = BenoStreamSession::new(None);
+        let session = BenoDbSession::new(None);
         session.register_table("target", target.clone())?;
         session.register_table("source", source.clone())?;
 
@@ -817,7 +817,7 @@ mod tests {
         let target = make_table(&format!("file://{base}/target"), &[(1, "a")]).await?;
         let source = make_table(&format!("file://{base}/source"), &[(7, "g"), (8, "h")]).await?;
 
-        let session = BenoStreamSession::new(None);
+        let session = BenoDbSession::new(None);
         session.register_table("target", target.clone())?;
         session.register_table("source", source.clone())?;
 
@@ -856,7 +856,7 @@ mod tests {
         )
         .await?;
 
-        let session = BenoStreamSession::new(None);
+        let session = BenoDbSession::new(None);
         session.register_table("target", target.clone())?;
         session.register_table("source", source.clone())?;
 

@@ -1,6 +1,6 @@
-# Contributing to BenoStreamDB
+# Contributing to BenoDB
 
-Thank you for your interest in contributing! BenoStreamDB is a serverless index-streaming database built in Rust with Python and Java bindings. This document outlines how to set up your development environment and the conventions we follow.
+Thank you for your interest in contributing! BenoDB is a serverless index-streaming database built in Rust with Python and Java bindings. This document outlines how to set up your development environment and the conventions we follow.
 
 ## Project Principles
 

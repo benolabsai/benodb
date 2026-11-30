@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 #![allow(unused_imports, unused_mut, unused_variables, dead_code)]
 
 use crate::core::sql::graph_udf::graph_view::{

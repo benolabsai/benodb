@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 def test_ingestion_optimizations():
-    print("--- BenoStreamDB Ingestion Optimization Benchmark ---")
+    print("--- BenoDB Ingestion Optimization Benchmark ---")
     
     # Setup
     db_dir = os.path.abspath("./test_ingestion_db")

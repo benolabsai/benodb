@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! JSON-path inverted index: a rebuildable overlay over selected JSON paths in
 //! a `Utf8` column.

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::index::csr_graph::MmapCsrGraph;
 use crate::core::index::hnsw_ivf::HnswIvfIndex;

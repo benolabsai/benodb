@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! The engine's manifest vocabulary: the snapshot manifest (`v{N}.json`)
 //! types and the index inventory. The Iceberg spec types (`Schema`,
@@ -235,7 +235,7 @@ pub enum SortDirection {
 /// "lowercase"` produced `nullsfirst` / `nullslast`, which the Java client
 /// rejects: `SortOrderParser` upper-cases the value and replaces `-` with `_`
 /// before `NullOrder.valueOf`, so `nullslast` becomes `NULLSLAST` and does not
-/// exist. Spark and Trino therefore refused to open any BenoStreamDB table that
+/// exist. Spark and Trino therefore refused to open any BenoDB table that
 /// had a sort order, with `IllegalArgumentException: Unexpected null order:
 /// nullslast`.
 ///
@@ -270,12 +270,12 @@ pub struct ManifestEntry {
     pub file_path: String,
     pub file_size_bytes: i64,
     pub record_count: i64,
-    /// BenoStream Extension: File checksum (e.g. SHA256) for data integrity verification
+    /// BenoDB Extension: File checksum (e.g. SHA256) for data integrity verification
     #[serde(default)]
     pub file_checksum: Option<String>,
-    /// BenoStream Extension: Sidecar Index Files
+    /// BenoDB Extension: Sidecar Index Files
     pub index_files: Vec<IndexFile>,
-    /// BenoStream Extension: Merge-on-Read Delete Files (Iceberg v2 compliant)
+    /// BenoDB Extension: Merge-on-Read Delete Files (Iceberg v2 compliant)
     #[serde(default)]
     pub delete_files: Vec<DeleteFile>,
     /// Column Statistics for Pruning (Min/Max/Nulls)
@@ -284,7 +284,7 @@ pub struct ManifestEntry {
     /// Partition values for this file
     #[serde(default)]
     pub partition_values: HashMap<String, Value>,
-    /// BenoStream Extension: Clustering metadata for advanced pruning
+    /// BenoDB Extension: Clustering metadata for advanced pruning
     #[serde(default)]
     pub clustering_strategy: Option<String>,
     #[serde(default)]
@@ -478,7 +478,7 @@ pub enum IcebergManifestObject {
     Delete(crate::core::manifest::types::DeleteFile),
 }
 
-/// Convert Iceberg Manifest Entry to BenoStream Manifest Entry or Delete File
+/// Convert Iceberg Manifest Entry to BenoDB Manifest Entry or Delete File
 pub fn convert_iceberg_to_object(
     iceberg_entry: &IcebergManifestEntry,
     schema: &crate::core::manifest::types::Schema,
@@ -550,7 +550,7 @@ pub fn convert_iceberg_to_object(
         // Two encodings are accepted for V3 Deletion Vectors:
         //  - spec shape: `content = 1` (POSITION_DELETES), `file_format = "PUFFIN"`,
         //    non-null `referenced_data_file` + `content_offset` + `content_size_in_bytes`;
-        //  - legacy BenoStreamDB shape: the custom `content = 3` code, which earlier
+        //  - legacy BenoDB shape: the custom `content = 3` code, which earlier
         //    builds wrote before the V3 spec layout was implemented.
         let dv_fields = (df.content_offset, df.content_size_in_bytes);
         let is_puffin = df.file_format.eq_ignore_ascii_case("PUFFIN");

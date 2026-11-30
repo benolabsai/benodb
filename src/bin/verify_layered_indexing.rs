@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
 use apache_avro::{types::Value as AvroValue, Schema as AvroSchema, Writer};
@@ -32,7 +32,7 @@ async fn main() -> Result<()> {
         serde_json::to_string_pretty(&metadata_json)?,
     )?;
 
-    println!("3. Registering external table in BenoStreamDB...");
+    println!("3. Registering external table in BenoDB...");
     let hdb_uri = "file:///tmp/hdb_shadow";
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("hdb_shadow"));
 

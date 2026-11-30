@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
 use arrow::array::Array;
@@ -310,7 +310,7 @@ pub struct ColumnStats {
     /// Number of distinct values (NDV) - Iceberg V2 spec field
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distinct_count: Option<i64>,
-    /// BenoStream Extension: Vector-specific statistics
+    /// BenoDB Extension: Vector-specific statistics
     #[serde(default)]
     pub vector_stats: Option<VectorStats>,
 }
@@ -320,7 +320,7 @@ pub struct VectorStats {
     pub min_norm: f32,
     pub max_norm: f32,
     pub mean_norm: f32,
-    /// BenoStream Extension: Per-dimension ranges for advanced pruning
+    /// BenoDB Extension: Per-dimension ranges for advanced pruning
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dim_min: Option<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -648,7 +648,7 @@ pub struct ManifestListEntry {
 pub struct SchemaField {
     pub id: i32,
     pub name: String,
-    /// Canonical BenoStreamDB/Arrow spelling of the column type (`int`, `long`,
+    /// Canonical BenoDB/Arrow spelling of the column type (`int`, `long`,
     /// `double`, `list`, `map`, `struct`, ...). Serialized to Iceberg's type
     /// grammar by `schema_field_to_json`.
     pub type_str: String,
@@ -660,7 +660,7 @@ pub struct SchemaField {
     pub initial_default: Option<Value>,
     /// Iceberg V3: Default value for new rows when this column is null
     pub write_default: Option<Value>,
-    /// BenoStream Extension: Multiple indexing algorithms for this column
+    /// BenoDB Extension: Multiple indexing algorithms for this column
     pub indexes: Vec<IndexAlgorithm>,
 }
 
@@ -671,7 +671,7 @@ pub struct Schema {
     pub identifier_field_ids: Vec<i32>,
 }
 
-/// Map BenoStreamDB/Arrow type spellings onto Iceberg's primitive type grammar.
+/// Map BenoDB/Arrow type spellings onto Iceberg's primitive type grammar.
 ///
 /// Iceberg's `SchemaParser` only accepts its own names (`int`, `long`, `double`,
 /// `timestamp`, `timestamptz`, `fixed[N]`, ...). Anything else is rejected, so
@@ -864,7 +864,7 @@ fn schema_field_from_json(value: &Value) -> Result<SchemaField, String> {
     let (type_str, fields) = match type_node {
         Value::String(kind) => {
             let kind = kind.to_ascii_lowercase();
-            // Legacy BenoStreamDB encoding kept nested members in `fields`
+            // Legacy BenoDB encoding kept nested members in `fields`
             // alongside a plain `list`/`map`/`struct` type string.
             let nested = if matches!(kind.as_str(), "struct" | "list" | "map") {
                 obj.get("fields")

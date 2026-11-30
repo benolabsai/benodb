@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::{anyhow, Result};
 use arrow::datatypes::SchemaRef;
@@ -6,7 +6,7 @@ use object_store::path::Path as ObjPath;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-use crate::core::error::BenoStreamError;
+use crate::core::error::BenoDbError;
 use crate::core::manifest::{ManifestManager, PartitionSpec, Schema, SortOrder};
 use crate::core::metadata::{MetadataLogEntry, Snapshot, SnapshotLogEntry, TableMetadata};
 use crate::core::storage::create_object_store;
@@ -51,7 +51,7 @@ pub enum TableRequirement {
 }
 
 pub fn catalog_conflict_error(catalog: &str, reason: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(BenoStreamError::CatalogRequest {
+    anyhow::Error::new(BenoDbError::CatalogRequest {
         catalog: catalog.to_string(),
         status: Some(409),
         reason: reason.into(),
@@ -59,7 +59,7 @@ pub fn catalog_conflict_error(catalog: &str, reason: impl Into<String>) -> anyho
 }
 
 pub fn catalog_bad_request_error(catalog: &str, reason: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(BenoStreamError::CatalogRequest {
+    anyhow::Error::new(BenoDbError::CatalogRequest {
         catalog: catalog.to_string(),
         status: Some(400),
         reason: reason.into(),
@@ -67,7 +67,7 @@ pub fn catalog_bad_request_error(catalog: &str, reason: impl Into<String>) -> an
 }
 
 pub fn catalog_not_found_error(catalog: &str, reason: impl Into<String>) -> anyhow::Error {
-    anyhow::Error::new(BenoStreamError::CatalogRequest {
+    anyhow::Error::new(BenoDbError::CatalogRequest {
         catalog: catalog.to_string(),
         status: Some(404),
         reason: reason.into(),
@@ -289,7 +289,7 @@ pub fn extract_metadata_location_from_updates(updates: &[serde_json::Value]) -> 
 /// Resolve [`TableMetadata`] stored at `meta_loc` (either a `vN.metadata.json` URI or table root).
 ///
 /// When metadata JSON cannot be read (e.g. external tables pre-registered as bare roots
-/// without BenoStream metadata files), falls back to [`TableMetadata::minimal`] anchored
+/// without BenoDB metadata files), falls back to [`TableMetadata::minimal`] anchored
 /// at [`table_root_from_metadata_location`].
 pub async fn load_table_metadata_from_location(meta_loc: &str) -> Result<TableMetadata> {
     let table_root = table_root_from_metadata_location(meta_loc);
@@ -335,7 +335,7 @@ pub async fn resolve_initial_metadata_location(table_location: &str) -> String {
     format!("{clean_root}/metadata/v1.metadata.json")
 }
 
-/// Ensure a BenoStreamDB / Iceberg table exists in object storage at `table_location`,
+/// Ensure a BenoDB / Iceberg table exists in object storage at `table_location`,
 /// initializing `_manifest/v1.json` and `metadata/v1.metadata.json` only if absent.
 ///
 /// Tolerates tables pre-created by a caller (e.g., `bdb-search` creating storage

@@ -1,7 +1,7 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 // Licensed under MIT OR Apache-2.0.
 
-//! # BenoStream GPU ANN
+//! # BenoDB GPU ANN
 //!
 //! Universal hardware-accelerated approximate nearest neighbor (ANN) vector search for Rust.
 //!

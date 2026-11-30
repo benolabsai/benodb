@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Graph-scoped search endpoint: `POST /{index}/_graph_search`.
 //!
@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::handlers::{es_response, search};
 use crate::state::AppState;
-use benodb::{BenoStreamError, GraphNeighborhoodOptions};
+use benodb::{BenoDbError, GraphNeighborhoodOptions};
 
 /// `POST /{index}/_graph_search` — graph-neighborhood-scoped search.
 ///
@@ -34,10 +34,10 @@ async fn graph_search_core(
     state: &AppState,
     index: &str,
     body: &Value,
-) -> Result<crate::es_types::SearchResponse, BenoStreamError> {
+) -> Result<crate::es_types::SearchResponse, BenoDbError> {
     let obj = body
         .as_object()
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "request body must be a JSON object".into(),
         })?;
 
@@ -45,14 +45,14 @@ async fn graph_search_core(
     let edge_index = obj
         .get("edge_index")
         .and_then(Value::as_str)
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "graph_search: 'edge_index' (string) is required".into(),
         })?;
 
     let seed_ids: Vec<u64> = obj
         .get("seed_ids")
         .and_then(Value::as_array)
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "graph_search: 'seed_ids' (array of integers) is required".into(),
         })?
         .iter()
@@ -60,7 +60,7 @@ async fn graph_search_core(
         .collect();
 
     if seed_ids.is_empty() {
-        return Err(BenoStreamError::SchemaIncompatible {
+        return Err(BenoDbError::SchemaIncompatible {
             reason: "graph_search: 'seed_ids' must contain at least one integer".into(),
         });
     }
@@ -83,7 +83,7 @@ async fn graph_search_core(
 
     // ── Resolve graph neighborhood via core Table operator ────────────
     if !state.index_exists(edge_index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: edge_index.to_string(),
         });
@@ -101,7 +101,7 @@ async fn graph_search_core(
     let visited = edge_table
         .graph_neighborhood(&graph_options)
         .await
-        .map_err(|e| BenoStreamError::internal(e.to_string()))?;
+        .map_err(|e| BenoDbError::internal(e.to_string()))?;
 
     if visited.is_empty() {
         // No neighbors found — return empty search response.

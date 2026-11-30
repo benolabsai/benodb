@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Index-lifecycle invariants: secondary indexes must survive **compaction** and
 //! **snapshot rollback**, must be **removed by `DROP TABLE`**, and must not be
@@ -18,7 +18,7 @@ use arrow::array::Int64Array;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use benodb::core::manifest::IndexAlgorithm;
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 use benodb::core::table::Table;
 use tempfile::tempdir;
 
@@ -154,7 +154,7 @@ async fn drop_table_removes_index_files() -> anyhow::Result<()> {
     let wh = dir.path().to_str().unwrap().to_string();
     let table_dir = format!("{}/default/t", wh);
 
-    let mut session = BenoStreamSession::new(None);
+    let mut session = BenoDbSession::new(None);
     session.set_warehouse(Some(wh.clone()));
 
     let table = Table::new_async(format!("file://{}", table_dir)).await?;

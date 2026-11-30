@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 pub mod catalog_ddl;
 pub mod graph_udf;
@@ -33,7 +33,7 @@ use datafusion::datasource::TableType;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 
-use crate::core::sql::physical_plan::BenoStreamExec;
+use crate::core::sql::physical_plan::BenoDbExec;
 use crate::core::table::Table;
 
 /// Effective DataFusion `target_partitions` for a query.
@@ -220,11 +220,11 @@ fn extract_or_ranges(expr: &Expr) -> Option<(String, Vec<RangeBound>)> {
 }
 
 #[derive(Debug)]
-pub struct BenoStreamTableProvider {
+pub struct BenoDbTableProvider {
     pub table: Arc<Table>,
 }
 
-impl BenoStreamTableProvider {
+impl BenoDbTableProvider {
     pub fn new(table: Arc<Table>) -> Self {
         Self { table }
     }
@@ -270,7 +270,7 @@ fn strip_metadata(schema: SchemaRef) -> SchemaRef {
 }
 
 #[async_trait]
-impl TableProvider for BenoStreamTableProvider {
+impl TableProvider for BenoDbTableProvider {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -657,7 +657,7 @@ impl TableProvider for BenoStreamTableProvider {
             }
         }
 
-        // Convert DataFusion filters into BenoStream pushdown SQL predicates.
+        // Convert DataFusion filters into BenoDB pushdown SQL predicates.
         // Returns a flattened Vec of `(ColumnName, SQLString)` conjuncts.
         fn expr_to_sql(expr: &Expr) -> Vec<(String, String)> {
             use datafusion::logical_expr::Operator as Op;
@@ -942,7 +942,7 @@ impl TableProvider for BenoStreamTableProvider {
             };
 
             Ok(Arc::new(
-                BenoStreamExec::new(
+                BenoDbExec::new(
                     self.table.clone(),
                     partitions,
                     projection.cloned(),
@@ -1060,7 +1060,7 @@ mod tests {
         table.commit_async().await.unwrap();
 
         // Create Provider
-        let provider = Arc::new(BenoStreamTableProvider::new(Arc::new(table)));
+        let provider = Arc::new(BenoDbTableProvider::new(Arc::new(table)));
 
         // Create DataFusion context and plan a scan
         let ctx = SessionContext::new();
@@ -1070,14 +1070,14 @@ mod tests {
         let logical_plan = df.logical_plan();
         let physical_plan = ctx.state().create_physical_plan(logical_plan).await?;
 
-        // Verify Physical Plan is BenoStreamExec and has partitions
+        // Verify Physical Plan is BenoDbExec and has partitions
         let display = format!(
             "{}",
             datafusion::physical_plan::displayable(physical_plan.as_ref()).indent(true)
         );
         println!("Plan: {}", display);
 
-        // We expect BenoStreamExec to be present.
+        // We expect BenoDbExec to be present.
         // And since we didn't set max_readers, default is 4.
         // We have 3 segments.
         // 3 segments < 4 partitions => Should result in 3 partitions (logic: i % 4, so 0, 1, 2).
@@ -1091,7 +1091,7 @@ mod tests {
 
         // Assert string contains "partitions=3" (based on DisplayAs impl)
         assert!(
-            display.contains("BenoStreamExec: partitions=3")
+            display.contains("BenoDbExec: partitions=3")
                 || display.contains("VectorMergeExec: k=100"),
             "Plan did not match expected structure. Plan was: {}",
             display
@@ -1122,7 +1122,7 @@ mod tests {
             table.commit_async().await.unwrap();
         }
 
-        let provider = Arc::new(BenoStreamTableProvider::new(Arc::new(table)));
+        let provider = Arc::new(BenoDbTableProvider::new(Arc::new(table)));
         let ctx = SessionContext::new();
         ctx.register_table("t", provider).unwrap();
 

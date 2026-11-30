@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# BenoStreamDB Search Service
+# BenoDB Search Service
 # Elasticsearch 7.10 (Port 9200) + Qdrant (Port 6333) compatible REST API
 # ---------------------------------------------------------------------------
 FROM rust:1.100-slim AS builder

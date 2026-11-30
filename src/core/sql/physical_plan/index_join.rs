@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ use crate::core::table::Table;
 use serde_json::Value;
 
 #[derive(Debug)]
-pub struct BenoStreamIndexJoinExec {
+pub struct BenoDbIndexJoinExec {
     pub left: Arc<dyn ExecutionPlan>,
     pub right_table: Arc<Table>,
     pub left_on: Vec<Arc<dyn PhysicalExpr>>,
@@ -36,7 +36,7 @@ pub struct BenoStreamIndexJoinExec {
     pub properties: PlanProperties,
 }
 
-impl BenoStreamIndexJoinExec {
+impl BenoDbIndexJoinExec {
     pub fn new(
         left: Arc<dyn ExecutionPlan>,
         right_table: Arc<Table>,
@@ -61,7 +61,7 @@ impl BenoStreamIndexJoinExec {
     }
 }
 
-impl DisplayAs for BenoStreamIndexJoinExec {
+impl DisplayAs for BenoDbIndexJoinExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let left_str = self
             .left_on
@@ -72,15 +72,15 @@ impl DisplayAs for BenoStreamIndexJoinExec {
         let right_str = self.right_cols.join(", ");
         write!(
             f,
-            "BenoStreamIndexJoinExec: on ({}) = ({})",
+            "BenoDbIndexJoinExec: on ({}) = ({})",
             left_str, right_str
         )
     }
 }
 
-impl ExecutionPlan for BenoStreamIndexJoinExec {
+impl ExecutionPlan for BenoDbIndexJoinExec {
     fn name(&self) -> &str {
-        "BenoStreamIndexJoinExec"
+        "BenoDbIndexJoinExec"
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -103,7 +103,7 @@ impl ExecutionPlan for BenoStreamIndexJoinExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(BenoStreamIndexJoinExec::new(
+        Ok(Arc::new(BenoDbIndexJoinExec::new(
             children[0].clone(),
             self.right_table.clone(),
             self.left_on.clone(),
@@ -238,7 +238,7 @@ async fn process_join_batch(
         .read_filter_async(filters, None, None)
         .await
         .map_err(|e| {
-            datafusion::error::DataFusionError::Execution(format!("BenoStream read error: {}", e))
+            datafusion::error::DataFusionError::Execution(format!("BenoDB read error: {}", e))
         })?;
 
     if right_batches.is_empty() {

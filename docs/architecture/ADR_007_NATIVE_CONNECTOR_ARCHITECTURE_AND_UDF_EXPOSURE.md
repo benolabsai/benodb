@@ -16,7 +16,7 @@
   `produceResult(InternalRow)` (required by Spark 4.x, accepted by 3.4+).
 - **B2 — all four items closed (2026-11-10, v0.15.1).**
   (1) pass-through `option("query", sql)` reads through the engine DataFusion
-  session (`BenoStreamQueryTable`).
+  session (`BenoDbQueryTable`).
   (2) `BenoDBScanBuilder` now implements `SupportsPushDownTopN`, so
   `ORDER BY <distance> LIMIT k` written in Spark SQL is rendered back into the
   scan SQL and reaches the engine's KNN rule; a pushed TopN forces the single
@@ -59,7 +59,7 @@ Three interlocking requirements emerged while testing the Spark connector:
 1. **Remove the Iceberg Java dependency.** The Spark connector currently wraps
    `IcebergSource`/`SparkTable`/`SparkCatalog`. This (a) couples the connector to
    a per-Spark-minor `iceberg-spark-runtime` jar, and (b) is a dead end: the
-   row-level writer (`BenoStreamPositionDeltaWriter`) has **stubbed
+   row-level writer (`BenoDbPositionDeltaWriter`) has **stubbed
    `insert()`/`update()`**, so MERGE INSERT/UPDATE silently drops rows. Reads
    delegate to Iceberg and use JNI only as a discarded hint.
 2. **Spark version matrix.** Environment has Spark 3.5.9 (Scala 2.12) and 4.2.0

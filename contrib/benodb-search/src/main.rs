@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! `bdb-search` — OpenSearch / Elasticsearch 7.10-compatible REST server.
 //!

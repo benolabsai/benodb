@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Staged data-file writes for distributed connectors.
 //!
@@ -287,8 +287,8 @@ impl Table {
                 }
                 Err(err)
                     if matches!(
-                        err.downcast_ref::<crate::core::error::BenoStreamError>(),
-                        Some(crate::core::error::BenoStreamError::ManifestVersionMismatch { .. })
+                        err.downcast_ref::<crate::core::error::BenoDbError>(),
+                        Some(crate::core::error::BenoDbError::ManifestVersionMismatch { .. })
                     ) =>
                 {
                     tracing::debug!(
@@ -383,7 +383,7 @@ impl Table {
                     let value = ManifestValue::from_array(column, row);
                     if matches!(value, ManifestValue::Null) {
                         return Err(anyhow::Error::from(
-                            crate::core::error::BenoStreamError::NullConstraintViolation {
+                            crate::core::error::BenoDbError::NullConstraintViolation {
                                 column: pk_columns[col_idx].clone(),
                             },
                         ));
@@ -395,7 +395,7 @@ impl Table {
                 );
                 if !seen.insert(key.clone()) {
                     return Err(anyhow::Error::from(
-                        crate::core::error::BenoStreamError::PrimaryKeyViolation { key },
+                        crate::core::error::BenoDbError::PrimaryKeyViolation { key },
                     ));
                 }
             }
@@ -425,7 +425,7 @@ impl Table {
                     .await?
                 {
                     return Err(anyhow::Error::from(
-                        crate::core::error::BenoStreamError::PrimaryKeyViolation { key: key_str },
+                        crate::core::error::BenoDbError::PrimaryKeyViolation { key: key_str },
                     ));
                 }
             }
@@ -481,7 +481,7 @@ impl Table {
                 Ok(field) => pk_fields.push(field.clone()),
                 Err(_) => {
                     return Err(anyhow::Error::from(
-                        crate::core::error::BenoStreamError::ColumnNotFound {
+                        crate::core::error::BenoDbError::ColumnNotFound {
                             column: name.clone(),
                             table: Some(self.uri.clone()),
                         },
@@ -503,7 +503,7 @@ impl Table {
                     .collect();
                 if key_columns.len() != pk_columns.len() {
                     return Err(anyhow::Error::from(
-                        crate::core::error::BenoStreamError::SchemaIncompatible {
+                        crate::core::error::BenoDbError::SchemaIncompatible {
                             reason: format!(
                                 "Staged file batch is missing required primary key columns: expected {:?}, found {:?}",
                                 pk_columns,
@@ -519,7 +519,7 @@ impl Table {
                         let value = ManifestValue::from_array(column, row);
                         if matches!(value, ManifestValue::Null) {
                             return Err(anyhow::Error::from(
-                                crate::core::error::BenoStreamError::NullConstraintViolation {
+                                crate::core::error::BenoDbError::NullConstraintViolation {
                                     column: pk_columns[col_idx].clone(),
                                 },
                             ));
@@ -532,7 +532,7 @@ impl Table {
                     );
                     if !seen.insert(key.clone()) {
                         return Err(anyhow::Error::from(
-                            crate::core::error::BenoStreamError::PrimaryKeyViolation { key },
+                            crate::core::error::BenoDbError::PrimaryKeyViolation { key },
                         ));
                     }
                     if self
@@ -540,7 +540,7 @@ impl Table {
                         .await?
                     {
                         return Err(anyhow::Error::from(
-                            crate::core::error::BenoStreamError::PrimaryKeyViolation { key },
+                            crate::core::error::BenoDbError::PrimaryKeyViolation { key },
                         ));
                     }
                 }

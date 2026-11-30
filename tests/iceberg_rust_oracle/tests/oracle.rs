@@ -1,6 +1,6 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 //
-// Verifies a BenoStreamDB table with the upstream `apache/iceberg-rust` reader.
+// Verifies a BenoDB table with the upstream `apache/iceberg-rust` reader.
 //
 // Run with:
 //   BDB_ORACLE_URI=file:///tmp/tbl BDB_ORACLE_SUITE=v3 \
@@ -8,7 +8,7 @@
 //   cargo test --manifest-path tests/iceberg_rust_oracle/Cargo.toml -- --nocapture
 //
 // Nothing here imports `benodb`: the oracle shares no code with the writer,
-// which is the point. If the table only makes sense to BenoStreamDB, this fails.
+// which is the point. If the table only makes sense to BenoDB, this fails.
 
 use anyhow::{Context, Result};
 use benodb_iceberg_oracle::{OracleTarget, Suite};

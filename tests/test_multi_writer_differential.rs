@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Dedicated multi-writer differential oracle tests (separate from single-writer
 //! `test_randomized_differential_workload.rs`).

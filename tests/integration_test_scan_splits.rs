@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Covers `Table::list_scan_splits`, the primitive behind the Spark and Trino
 //! multi-partition reads.

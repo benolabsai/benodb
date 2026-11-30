@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! The catalog abstraction: the Iceberg REST spec's table requirements and
 //! updates as typed enums, and the `Catalog` trait third parties implement

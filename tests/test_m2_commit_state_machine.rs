@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! M2 PendingCommit transaction state machine certification suite (Pillars 1–9).
 //!
@@ -27,7 +27,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use benodb::core::catalog::rest::RestCatalogClient;
 use benodb::core::catalog::Catalog;
-use benodb::core::error::BenoStreamError;
+use benodb::core::error::BenoDbError;
 use benodb::core::fault_injection::{arm, disarm, CrashPoint};
 use benodb::core::index::{VectorMetric, VectorValue};
 use benodb::core::manifest::{
@@ -799,7 +799,7 @@ impl Catalog for MockCatalog {
 
         if st.fail_next_commits > 0 {
             st.fail_next_commits -= 1;
-            return Err(anyhow::Error::new(BenoStreamError::CatalogRequest {
+            return Err(anyhow::Error::new(BenoDbError::CatalogRequest {
                 catalog: "mock".to_string(),
                 status: Some(500),
                 reason: "simulated HTTP 500 error from mock catalog".to_string(),
@@ -1980,8 +1980,8 @@ async fn pillar6_pre_manifest_failure_restores_buffer_index_and_pk() -> Result<(
             .expect_err("duplicate PK must be rejected after rollback");
         assert!(
             matches!(
-                dup_err.downcast_ref::<BenoStreamError>(),
-                Some(BenoStreamError::PrimaryKeyViolation { .. })
+                dup_err.downcast_ref::<BenoDbError>(),
+                Some(BenoDbError::PrimaryKeyViolation { .. })
             ),
             "expected PrimaryKeyViolation after {cp}, got {dup_err:?}"
         );
@@ -2028,8 +2028,8 @@ async fn pillar6_pre_manifest_failure_restores_buffer_index_and_pk() -> Result<(
             .await
             .expect_err("both restored and concurrent PKs must remain enforced");
         assert!(matches!(
-            err.downcast_ref::<BenoStreamError>(),
-            Some(BenoStreamError::PrimaryKeyViolation { .. })
+            err.downcast_ref::<BenoDbError>(),
+            Some(BenoDbError::PrimaryKeyViolation { .. })
         ));
     }
 

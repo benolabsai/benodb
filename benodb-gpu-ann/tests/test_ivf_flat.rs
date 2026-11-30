@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 // Licensed under MIT OR Apache-2.0.
 
 use benodb_gpu_ann::{ComputeContext, IndexBuilder, Metric};

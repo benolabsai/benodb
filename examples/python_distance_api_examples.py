@@ -1,7 +1,7 @@
 """
 Python Distance API Examples
 
-This file demonstrates the usage of BenoStreamDB's Python distance API with GPU acceleration.
+This file demonstrates the usage of BenoDB's Python distance API with GPU acceleration.
 It covers:
 - Single-pair distance computations
 - Batch operations for efficient similarity search
@@ -368,7 +368,7 @@ def main():
     """Run all examples"""
     print("\n")
     print("*" * 80)
-    print("BenoStreamDB Python Distance API Examples")
+    print("BenoDB Python Distance API Examples")
     print("*" * 80)
     print("\n")
     

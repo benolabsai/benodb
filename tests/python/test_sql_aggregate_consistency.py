@@ -167,7 +167,7 @@ def test_vector_avg(aggregate_data, tmpdir):
     table.write(df)
     table.commit()
     
-    # In BenoStreamDB, we need to register the UDFs to the session.
+    # In BenoDB, we need to register the UDFs to the session.
     # Usually execute_sql does this automatically if Table method is used, but for specific vector_avg
     # it might need session. Wait, the existing test_sql_agg_order.py has logic for this.
     

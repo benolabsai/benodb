@@ -4120,7 +4120,7 @@ class Table:
         return getattr(self._inner, name)
 
     def __repr__(self):
-        return f"BenoStreamTable(uri={self._inner.table_uri()})"
+        return f"BenoDBTable(uri={self._inner.table_uri()})"
 
 class Session:
     """

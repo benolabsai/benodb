@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+# Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 """Manual FFI probe for the JNI bridge cdylib.
 

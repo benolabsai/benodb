@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 pub mod catalog;
 pub mod drift_bindings;
@@ -24,7 +24,7 @@ pub use table::*;
 
 use pyo3::prelude::*;
 
-/// Register all BenoStreamDB Python bindings into the given module.
+/// Register all BenoDB Python bindings into the given module.
 pub fn migrate_benodb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Helper functions
     m.add_function(wrap_pyfunction!(helpers::init_logging, m)?)?;

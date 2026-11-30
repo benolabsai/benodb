@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/install_hooks.sh
-# Installs BenoStreamDB git hooks into .git/hooks/
+# Installs BenoDB git hooks into .git/hooks/
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

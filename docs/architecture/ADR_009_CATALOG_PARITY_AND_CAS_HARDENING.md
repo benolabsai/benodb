@@ -24,7 +24,7 @@ Comparing the adapter surface against [`apache/iceberg-rust`](https://github.com
 ## 2. Decision
 
 1. **Parity is a requirement, not a nice-to-have.** Ship the two missing catalogs (`s3tables`, `memory`) so the adapter surface matches `iceberg-rust`.
-2. **Conflict is a first-class error.** Every adapter maps a lost CAS to `BenoStreamError::CatalogRequest { status: Some(409), .. }`. Callers already retry on 409 (`MAX_CATALOG_RETRIES = 8` in `commit_catalog_step_async`), so the retry loop becomes catalog-agnostic.
+2. **Conflict is a first-class error.** Every adapter maps a lost CAS to `BenoDbError::CatalogRequest { status: Some(409), .. }`. Callers already retry on 409 (`MAX_CATALOG_RETRIES = 8` in `commit_catalog_step_async`), so the retry loop becomes catalog-agnostic.
 3. **Shared semantics live in `common.rs`.** `ensure_storage_table_initialized`, `extract_metadata_location_from_updates`, `load_table_metadata_from_location`, `persist_updates_to_storage`, `table_root_from_metadata_location`, `validate_requirements_against_metadata`, and `catalog_conflict_error` are shared by all adapters instead of reimplemented per backend — which is precisely how the `manifest.json` path divergence happened.
 4. **One contract, many backends.** A single conformance suite runs an identical contract against every catalog, including mocked REST surfaces. A new adapter is not "done" until it passes the same suite.
 
@@ -34,7 +34,7 @@ Comparing the adapter surface against [`apache/iceberg-rust`](https://github.com
 
 ### 3.1 `CatalogType::Memory` — in-process reference catalog — [`memory.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/catalog/memory.rs)
 
-Backed by `Arc<parking_lot::RwLock<MemoryCatalogState>>`. Two clients naming the same `memory://<name>` URI share one process-wide state, so concurrent writers observe each other's commits and conflicts. Enforces full `commit_table_with_requirements` semantics (`assert-table-uuid`, `assert-ref-snapshot-id`, `assert-current-schema-id`, `assert-last-assigned-field-id`, `assert-default-spec-id`) and returns `BenoStreamError::CatalogRequest { status: Some(409), .. }` on conflict. Implements `create_namespace`, `create_table`, `drop_table`, `list_tables`, `load_table`, `table_exists`, `commit_table`, and `commit_table_with_requirements`.
+Backed by `Arc<parking_lot::RwLock<MemoryCatalogState>>`. Two clients naming the same `memory://<name>` URI share one process-wide state, so concurrent writers observe each other's commits and conflicts. Enforces full `commit_table_with_requirements` semantics (`assert-table-uuid`, `assert-ref-snapshot-id`, `assert-current-schema-id`, `assert-last-assigned-field-id`, `assert-default-spec-id`) and returns `BenoDbError::CatalogRequest { status: Some(409), .. }` on conflict. Implements `create_namespace`, `create_table`, `drop_table`, `list_tables`, `load_table`, `table_exists`, `commit_table`, and `commit_table_with_requirements`.
 
 The point is not the catalog itself; it is that multi-writer convergence and HTTP-409 semantics are now testable with zero infrastructure and zero network flakiness.
 

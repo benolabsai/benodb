@@ -6,7 +6,7 @@ from sentence_transformers import SentenceTransformer
 import benodb as bdb
 
 def verify_explain():
-    print("=== Verifying BenoStreamDB EXPLAIN (SciFact Scientific Benchmark) ===")
+    print("=== Verifying BenoDB EXPLAIN (SciFact Scientific Benchmark) ===")
     
     db_path = "test_explain_db"
     if os.path.exists(db_path):

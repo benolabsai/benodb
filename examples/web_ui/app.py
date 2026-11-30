@@ -1,10 +1,10 @@
-"""BenoStreamDB — full-site Wikipedia Graph RAG demo.
+"""BenoDB — full-site Wikipedia Graph RAG demo.
 
 Runs against the WHOLE English-Wikipedia graph prepared by:
 
     python scripts/prepare_demo.py
 
-Two persistent BenoStreamDB tables are used:
+Two persistent BenoDB tables are used:
   * data/wiki_graph_db/edges — (source, target) int64 + CSR graph index
   * data/wiki_graph_db/nodes — (id, title, summary, embedding) + HNSW-TQ
                                vector index (384-d article centroids) + BM25
@@ -49,8 +49,8 @@ EDGES_URI = f"file://{os.path.join(DB, 'edges')}"
 NODES_URI = f"file://{os.path.join(DB, 'nodes')}"
 EMBED_MODEL = os.environ.get("BDB_DEMO_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
 
-st.set_page_config(page_title="BenoStreamDB — Wikipedia Graph RAG", layout="wide")
-st.title("BenoStreamDB — Wikipedia Graph RAG")
+st.set_page_config(page_title="BenoDB — Wikipedia Graph RAG", layout="wide")
+st.title("BenoDB — Wikipedia Graph RAG")
 st.warning(
     "Work in progress: this full-site Wikipedia demo is under active development; "
     "the data, SQL surface, and UI may change."
@@ -118,7 +118,7 @@ def embed_text(text: str, model=None):
 
 
 # ── Tables ──────────────────────────────────────────────────────────────────
-@st.cache_resource(show_spinner="Opening BenoStreamDB tables...")
+@st.cache_resource(show_spinner="Opening BenoDB tables...")
 def open_tables():
     edges_dir = os.path.join(DB, "edges")
     nodes_dir = os.path.join(DB, "nodes")

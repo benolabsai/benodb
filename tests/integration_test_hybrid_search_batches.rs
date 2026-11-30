@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Covers `Table::hybrid_search_batches`, the entry point behind the Trino
 //! `system.hybrid_search` table function and its JNI shim.

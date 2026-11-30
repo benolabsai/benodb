@@ -1,6 +1,6 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-//! Query optimizer rules for BenoStreamDB.
+//! Query optimizer rules for BenoDB.
 //!
 //! Provides physical optimizer rules for DataFusion that detect and rewrite
 //! common patterns like vector search KNN queries and index joins.

@@ -1,10 +1,10 @@
 """
-WS4: BenoStreamDB -> PyIceberg interoperability.
+WS4: BenoDB -> PyIceberg interoperability.
 
-Validates that a table written by BenoStreamDB can be read by an *independent*
-Iceberg implementation (PyIceberg), not just by BenoStreamDB itself. This is the
+Validates that a table written by BenoDB can be read by an *independent*
+Iceberg implementation (PyIceberg), not just by BenoDB itself. This is the
 reverse direction of `test_pyiceberg_compat.py` (which reads a PyIceberg table
-with BenoStreamDB).
+with BenoDB).
 
 Requires: pyiceberg + pyarrow (installed in the project `.venv`).
 
@@ -35,7 +35,7 @@ def _latest_metadata(table_path: str) -> str:
 
 
 def test_bdb_table_is_readable_by_pyiceberg():
-    """BenoStreamDB -> PyIceberg: schema + data must round-trip."""
+    """BenoDB -> PyIceberg: schema + data must round-trip."""
     tmp = tempfile.mkdtemp(prefix="bdb_pyiceberg_")
     table_path = os.path.join(tmp, "t")
     uri = f"file://{table_path}"
@@ -90,4 +90,4 @@ def test_bdb_multi_commit_manifest_list_is_readable():
 if __name__ == "__main__":
     test_bdb_table_is_readable_by_pyiceberg()
     test_bdb_multi_commit_manifest_list_is_readable()
-    print("=== BenoStreamDB -> PyIceberg interop OK ===")
+    print("=== BenoDB -> PyIceberg interop OK ===")

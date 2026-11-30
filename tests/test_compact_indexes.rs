@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Integration tests for Table::compact_indexes manual index compaction in Community Edition.
 //!
@@ -828,7 +828,7 @@ async fn test_sql_execute_cluster_index_and_warmup() -> anyhow::Result<()> {
     table.commit_async().await?;
     table.wait_for_background_tasks_async().await?;
 
-    let session = benodb::core::sql::session::BenoStreamSession::new(None);
+    let session = benodb::core::sql::session::BenoDbSession::new(None);
     session.register_table("events", Arc::new(table.clone()))?;
 
     // 1. Run rebuild_cluster_index via standard SQL DDL

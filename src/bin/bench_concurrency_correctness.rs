@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Benchmark: Multi-Writer Concurrency Correctness (§7.7 in Benchmarking Plan).
 //!
@@ -586,7 +586,7 @@ async fn main() -> Result<()> {
     let mut md_lines = vec![
         "# Multi-Writer Concurrency Correctness Benchmark (§7.7)".to_string(),
         "".to_string(),
-        "- **Engine**: BenoStreamDB (OCC Distributed Locking & Multi-Writer Table Engine)".to_string(),
+        "- **Engine**: BenoDB (OCC Distributed Locking & Multi-Writer Table Engine)".to_string(),
         "- **Workload**: Multi-writer concurrent commits, simultaneous background compaction, and position deletes on shared object storage".to_string(),
         "- **Invariants Enforced**: Zero lost updates, zero duplicate rows, zero torn snapshots, exact mathematical row counts, full key content integrity".to_string(),
         "".to_string(),

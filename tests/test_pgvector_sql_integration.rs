@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 // Integration tests for pgvector-compatible SQL support
 // Feature: pgvector-sql-support
@@ -6,13 +6,13 @@
 use arrow::array::{FixedSizeListArray, Float32Array, Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 use benodb::core::table::Table;
 use std::sync::Arc;
 use tempfile::TempDir;
 
 // Helper function to create a test table with vector data
-async fn create_test_table_with_vectors() -> (BenoStreamSession, Arc<Table>, TempDir) {
+async fn create_test_table_with_vectors() -> (BenoDbSession, Arc<Table>, TempDir) {
     // Create temporary directory for table
     let temp_dir = TempDir::new().unwrap();
     let uri = format!("file://{}", temp_dir.path().to_str().unwrap());
@@ -63,7 +63,7 @@ async fn create_test_table_with_vectors() -> (BenoStreamSession, Arc<Table>, Tem
     table.write_async(vec![batch]).await.unwrap();
 
     // Create session and register table AFTER data is written
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.register_table("documents", table.clone()).unwrap();
 
     (session, table, temp_dir)
@@ -270,7 +270,7 @@ async fn test_knn_results_ordered_by_distance() {
 
 #[tokio::test]
 async fn test_vector_literal_in_select() {
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
 
     // Test vector literal parsing in SELECT
     let result = session.sql("SELECT ARRAY[1.0, 2.0, 3.0] as vec").await;
@@ -295,7 +295,7 @@ async fn test_vector_literal_in_where_clause() {
 
 #[tokio::test]
 async fn test_vector_literal_various_formats() {
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
 
     // Test integer format
     let result = session.sql("SELECT ARRAY[1, 2, 3] as vec").await;
@@ -420,7 +420,7 @@ async fn test_vector_avg_aggregation() {
 
 #[tokio::test]
 async fn test_vector_aggregation_with_group_by() {
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
 
     // Create temporary directory for table
     let temp_dir = TempDir::new().unwrap();
@@ -550,7 +550,7 @@ async fn test_error_dimension_mismatch() {
 
 #[tokio::test]
 async fn test_error_invalid_vector_literal() {
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
 
     // This should be caught by DataFusion's parser
     let result = session.sql("SELECT ARRAY[1, abc, 3] as vec").await;

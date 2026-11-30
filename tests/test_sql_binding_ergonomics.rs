@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Integration test verifying SQL binding ergonomics and type coercion without arrow_cast.
 //! Tests the 6 priorities from the Python Binding Ergonomics proposal:
@@ -12,7 +12,7 @@
 use arrow::array::{Float32Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 use benodb::core::table::Table;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -38,7 +38,7 @@ async fn test_sql_binding_ergonomics_no_arrow_cast() -> anyhow::Result<()> {
     table.write_async(vec![batch]).await?;
     table.commit_async().await?;
 
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.register_table("edges", Arc::new(table))?;
 
     // 1. Priority 1: UDF boundary coercion without arrow_cast(...)
@@ -178,7 +178,7 @@ async fn test_vector_ergonomics_without_casts() -> anyhow::Result<()> {
     table.write_async(vec![batch]).await?;
     table.commit_async().await?;
 
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.register_table("items", Arc::new(table))?;
 
     // Priority 5: Distance operators with bare list literals without '::vector'

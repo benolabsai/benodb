@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::compaction::CompactionOptions;
 use crate::core::table::{PreloadOptions, Table, VectorSearchParams};
@@ -2115,7 +2115,7 @@ impl PyTable {
                 let ctx = SessionContext::new();
 
                 // Register table as 't'
-                let provider = std::sync::Arc::new(crate::core::sql::BenoStreamTableProvider::new(
+                let provider = std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
                     std::sync::Arc::new(self.table.clone()),
                 ));
                 ctx.register_table("t", provider)
@@ -2158,7 +2158,7 @@ impl PyTable {
                 use datafusion::prelude::SessionContext;
                 let ctx = SessionContext::new();
 
-                let provider = std::sync::Arc::new(crate::core::sql::BenoStreamTableProvider::new(
+                let provider = std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
                     std::sync::Arc::new(self.table.clone()),
                 ));
                 ctx.register_table("t", provider)
@@ -2233,7 +2233,7 @@ impl PyTable {
                     use datafusion::prelude::SessionContext;
                     let ctx = SessionContext::new();
                     let provider =
-                        std::sync::Arc::new(crate::core::sql::BenoStreamTableProvider::new(
+                        std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
                             std::sync::Arc::new(self.table.clone()),
                         ));
                     ctx.register_table("t", provider)
@@ -2309,7 +2309,7 @@ impl PyTable {
             .block_on(async move {
                 use datafusion::prelude::SessionContext;
                 let ctx = SessionContext::new();
-                let provider = std::sync::Arc::new(crate::core::sql::BenoStreamTableProvider::new(
+                let provider = std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
                     std::sync::Arc::new(self.table.clone()),
                 ));
                 ctx.register_table("t", provider)
@@ -2537,7 +2537,7 @@ impl PyTable {
                 use datafusion::prelude::SessionContext;
 
                 let ctx = SessionContext::new();
-                let provider = std::sync::Arc::new(crate::core::sql::BenoStreamTableProvider::new(
+                let provider = std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
                     std::sync::Arc::new(table),
                 ));
                 ctx.register_table("t", provider).map_err(|e| e.to_string())?;
@@ -2618,7 +2618,7 @@ impl PyTable {
                 let ctx = SessionContext::new();
 
                 // Register table as 't'
-                let provider = std::sync::Arc::new(crate::core::sql::BenoStreamTableProvider::new(
+                let provider = std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
                     std::sync::Arc::new(self.table.clone()),
                 ));
                 ctx.register_table("t", provider)
@@ -2797,7 +2797,7 @@ impl PyTable {
                 use datafusion::prelude::SessionContext;
 
                 let ctx = SessionContext::new();
-                let provider = std::sync::Arc::new(crate::core::sql::BenoStreamTableProvider::new(
+                let provider = std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
                     std::sync::Arc::new(self.table.clone()),
                 ));
                 ctx.register_table("t", provider)
@@ -3521,7 +3521,7 @@ impl PyTable {
         self.table.runtime().block_on(async move {
             use datafusion::prelude::SessionContext;
             let ctx = SessionContext::new();
-            let provider = std::sync::Arc::new(crate::core::sql::BenoStreamTableProvider::new(
+            let provider = std::sync::Arc::new(crate::core::sql::BenoDbTableProvider::new(
                 std::sync::Arc::new(self.table.clone()),
             ));
             ctx.register_table("t", provider)
@@ -3714,7 +3714,7 @@ impl PyTable {
             let _ = crate::core::sql::vector_operators::register_vector_operators(&mut ctx);
 
             // Register table as 't' (short alias, safe from keywords)
-            let provider = Arc::new(crate::core::sql::BenoStreamTableProvider::new(Arc::new(
+            let provider = Arc::new(crate::core::sql::BenoDbTableProvider::new(Arc::new(
                 self.table.clone(),
             )));
             ctx.register_table("t", provider)

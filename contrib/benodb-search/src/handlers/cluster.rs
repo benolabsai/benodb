@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Cluster-level endpoints: `GET /`, `GET /_health`, `GET /_cluster/health`,
 //! `GET /_cluster/stats`, and `GET /_cat/indices`.
@@ -260,8 +260,8 @@ pub async fn license_info() -> Response {
             "expiry_date": "2099-12-31T23:59:59.999Z",
             "expiry_date_in_millis": 4102444799999u64,
             "max_nodes": 1000,
-            "issued_to": "BenoStreamDB",
-            "issuer": "BenoStreamDB"
+            "issued_to": "BenoDB",
+            "issuer": "BenoDB"
         }
     })))
 }

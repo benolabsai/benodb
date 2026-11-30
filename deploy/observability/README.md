@@ -1,6 +1,6 @@
 # Observability stack
 
-OTLP collector + Prometheus + Grafana for BenoStreamDB. Two ways to get metrics
+OTLP collector + Prometheus + Grafana for BenoDB. Two ways to get metrics
 in, both supported simultaneously:
 
 1. **OTLP push** — the engine converts its Prometheus registry to OTLP/HTTP JSON
@@ -17,7 +17,7 @@ docker compose -f deploy/observability/docker-compose.observability.yml up -d
 
 | Service | URL | Notes |
 |---|---|---|
-| Grafana | http://localhost:3000 | `admin` / `admin`; dashboard "BenoStreamDB" provisioned |
+| Grafana | http://localhost:3000 | `admin` / `admin`; dashboard "BenoDB" provisioned |
 | Prometheus | http://localhost:9091 | scrapes the collector (`:8889`) and the host `:9090` |
 | OTLP/HTTP | http://localhost:4318 | set `BDB_OTLP_ENDPOINT` to this |
 | OTLP/gRPC | localhost:4317 | |

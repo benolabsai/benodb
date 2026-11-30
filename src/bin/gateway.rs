@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 // No-panic policy for production binaries (see NO_PANIC_POLICY.md).
 #![cfg_attr(
@@ -43,7 +43,28 @@ async fn main() {
         .route("/ingest", post(ingest_handler))
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
+    // Development-only PoC (mock ingest, hardcoded segment). Refuse to start
+    // without an explicit opt-in so a packaged build cannot expose it, and keep
+    // it on loopback: this binary has no authentication layer.
+    let opted_in = matches!(
+        std::env::var("BDB_GATEWAY_ALLOW_DEV").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
+    if !opted_in {
+        eprintln!(
+            "gateway is a development PoC; set BDB_GATEWAY_ALLOW_DEV=1 to run it \
+             (loopback only; use benodb-search / benodb-flight for production surfaces)"
+        );
+        std::process::exit(2);
+    }
+    let addr: SocketAddr = std::env::var("BDB_GATEWAY_BIND")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 3000)));
+    if !addr.ip().is_loopback() {
+        eprintln!("gateway is unauthenticated; refusing non-loopback bind {addr}");
+        std::process::exit(2);
+    }
     tracing::info!(%addr, "listening");
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,

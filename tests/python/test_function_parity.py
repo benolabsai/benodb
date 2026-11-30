@@ -9,11 +9,11 @@ Surfaces:
   * core   — `src/core/sql/udf/mod.rs::registered_function_names()`
   * python — the embedded session (every function must resolve in SQL)
   * dbt    — `dbt-benodb/dbt/include/benodb/macros/*.sql`
-  * spark  — `BenoStreamCatalogFunctions` (DSv2 `FunctionCatalog`)
+  * spark  — `BenoDBCatalogFunctions` (DSv2 `FunctionCatalog`)
   * trino  — the connector forwards SQL to the engine session (`openQuery`);
              Trino has no connector function SPI, so its user-facing function
              surface is empty by design (tracked in TRINO_KNOWN_GAPS)
-  * flight — the Arrow Flight SQL server is built on `BenoStreamSession`, so it
+  * flight — the Arrow Flight SQL server is built on `BenoDbSession`, so it
              inherits the full function surface (and the graph table functions)
              with no per-surface wiring
 """
@@ -195,7 +195,7 @@ def dbt_macros():
 
 
 def spark_functions():
-    """Names listed in `BenoStreamCatalogFunctions.names`."""
+    """Names listed in `BenoDBCatalogFunctions.names`."""
     text = SPARK_FUNCTIONS_SCALA.read_text()
     # Match the Seq(...) up to the line that closes it (a bare `)`), then drop
     # `//` comments: they contain parentheses that would otherwise truncate the
@@ -341,10 +341,10 @@ def test_graph_table_functions_resolve_in_the_session():
 
 
 def test_flight_surface_inherits_the_engine_session():
-    """The Flight SQL server is built on `BenoStreamSession`, so it exposes the
+    """The Flight SQL server is built on `BenoDbSession`, so it exposes the
     full function surface (and the graph table functions) with no extra wiring."""
     text = FLIGHT_SERVER.read_text()
-    assert "BenoStreamSession" in text, (
-        "the Flight SQL server no longer uses BenoStreamSession; the function "
+    assert "BenoDbSession" in text, (
+        "the Flight SQL server no longer uses BenoDbSession; the function "
         "parity assumptions in this test need revisiting"
     )

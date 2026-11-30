@@ -230,7 +230,7 @@ src/core/sql/
 
 - Unit tests per module: parse → dispatch → assert core state (index columns,
   primary key, schema, snapshot count).
-- Integration: a `BenoStreamSession` with a `memory://` catalog; run the full
+- Integration: a `BenoDbSession` with a `memory://` catalog; run the full
   DDL sequence and assert `information_schema` + `GetTables` reflect it.
 - Flight SQL end-to-end: extend `server/flight_sql/tests/test_flight_client.py`
   with `CREATE DATABASE/SCHEMA/TABLE`, `CREATE INDEX`, `ALTER TABLE ADD PRIMARY
@@ -281,7 +281,7 @@ SHOW benostream.warehouse;
 ```
 
 - Keys are namespaced (`benostream.*`) and validated against an allowlist.
-- Values live on the `BenoStreamSession`, not in `std::env`.
+- Values live on the `BenoDbSession`, not in `std::env`.
 - Process env / config file remain the only way to set process-wide defaults, and
   are read-only from SQL.
 

@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+# Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 """CPU saturation: gated index builds must not starve concurrent reads.
 

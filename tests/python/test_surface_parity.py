@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+# Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 """Surface parity beyond functions: **index types**, **DDL statements**, and
 **stored procedures / table actions** must be consistent across the engine and
@@ -206,7 +206,7 @@ def test_ddl_reachable_from_each_sql_surface():
     # Trino: the page source forwards SQL via openQuery.
     assert "openQuery(" in TRINO_PAGE_SOURCE.read_text()
     # Flight: built on the engine session.
-    assert "BenoStreamSession" in FLIGHT_SERVER.read_text()
+    assert "BenoDbSession" in FLIGHT_SERVER.read_text()
     # dbt: the adapter executes through the embedded session.
     connections = (
         ROOT / "dbt-benodb" / "dbt" / "adapters" / "benodb" / "connections.py"
@@ -235,7 +235,7 @@ def test_table_actions_reachable_via_execute(tmp_path):
     session.sql("ALTER TABLE t EXECUTE checkpoint")
 
 
-# Spark 4.x stored procedures (BenoStreamProcedureCatalog.loadProcedure).
+# Spark 4.x stored procedures (BenoDbProcedureCatalog.loadProcedure).
 SPARK_PROCEDURES = {
     "add_index",
     "drop_index",

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -14,7 +14,7 @@ use super::common::{
 };
 use super::rest::RestCatalogClient;
 use super::{Catalog, TableMetadata};
-use crate::core::error::BenoStreamError;
+use crate::core::error::BenoDbError;
 use arrow::datatypes::SchemaRef;
 
 /// Unity Catalog client (Databricks).
@@ -79,7 +79,7 @@ struct ListUnityTablesResponse {
 }
 
 fn unity_http_error(status: reqwest::StatusCode, operation: &str, body: String) -> anyhow::Error {
-    anyhow::Error::new(BenoStreamError::CatalogRequest {
+    anyhow::Error::new(BenoDbError::CatalogRequest {
         catalog: "unity".to_string(),
         status: Some(status.as_u16()),
         reason: format!("Failed Unity {operation} ({status}): {body}"),

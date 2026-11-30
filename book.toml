@@ -1,9 +1,9 @@
 [book]
-authors = ["BenoStream Team"]
+authors = ["BenoDB Team"]
 language = "en"
 multilingual = false
 src = "docs"
-title = "BenoStreamDB Documentation"
+title = "BenoDB Documentation"
 
 [output.html]
 git-repository-url = "https://github.com/benolabsai/benodb"

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jdouble, jint, jlong, jstring};
@@ -42,7 +42,7 @@ pub extern "system" fn JNI_OnLoad(
     jni::sys::JNI_VERSION_1_8
 }
 
-pub struct BenoStreamSession {
+pub struct BenoDbSession {
     reader: Option<HybridReader>, // Used if no filter
     path: String,
     filter_str: Option<String>,
@@ -50,7 +50,7 @@ pub struct BenoStreamSession {
     current_idx: usize,
 }
 
-impl BenoStreamSession {
+impl BenoDbSession {
     pub fn new(path: &str, row_selection: Option<String>) -> anyhow::Result<Self> {
         let filter_str = row_selection.filter(|s| !s.trim().is_empty());
         if filter_str.is_some() {
@@ -171,7 +171,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBPageSource_openSession(
         row_selection_str
     );
 
-    match BenoStreamSession::new(&path_str, row_selection_str) {
+    match BenoDbSession::new(&path_str, row_selection_str) {
         Ok(session) => Box::into_raw(Box::new(session)) as jlong,
         Err(e) => {
             tracing::error!("FFI Error opening session: {}", e);
@@ -184,7 +184,7 @@ use arrow::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 
 use arrow::array::Array; // Fix E0599
 
-/// Native method implementation for `com.benodb.trino.BenoStreamDBPageSource.readBatch`
+/// Native method implementation for `com.benodb.trino.BenoDbPageSource.readBatch`
 ///
 /// Expected Java Signature:
 /// long readBatch(long handle, long outArrayPtr, long outSchemaPtr)
@@ -202,7 +202,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBPageSource_readBatch(
         return 0;
     }
 
-    let session = unsafe { &mut *(handle as *mut BenoStreamSession) };
+    let session = unsafe { &mut *(handle as *mut BenoDbSession) };
 
     match session.next_batch() {
         Some(batch) => {
@@ -239,7 +239,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBPageSource_readBatch(
 ///
 /// Multi-split reads give each Trino split its own file, so the page source
 /// pulls batches from a file-scoped session instead of re-running the whole
-/// table query per split. The handle is a `BenoStreamSession`, NOT a
+/// table query per split. The handle is a `BenoDbSession`, NOT a
 /// `QuerySession`: use `readFileSessionBatch`/`closeFileSession` with it.
 #[no_mangle]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_openFileSession(
@@ -263,7 +263,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_readFileSessionBatc
         tracing::warn!("FFI(Trino): readFileSessionBatch called with null handle or pointers");
         return 0;
     }
-    let session = unsafe { &mut *(handle as *mut BenoStreamSession) };
+    let session = unsafe { &mut *(handle as *mut BenoDbSession) };
     match session.next_batch() {
         Some(batch) => {
             let struct_array: arrow::array::StructArray = batch.into();
@@ -293,7 +293,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_closeFileSession(
 ) {
     if handle != 0 {
         unsafe {
-            drop(Box::from_raw(handle as *mut BenoStreamSession));
+            drop(Box::from_raw(handle as *mut BenoDbSession));
         }
     }
 }
@@ -513,7 +513,7 @@ fn open_session_helper(mut env: JNIEnv, path: JString) -> jlong {
         return 0;
     }
     tracing::info!("FFI(Spark): Opening Session to {}", path_str);
-    match BenoStreamSession::new(&path_str, None) {
+    match BenoDbSession::new(&path_str, None) {
         Ok(session) => Box::into_raw(Box::new(session)) as jlong,
         Err(e) => {
             tracing::error!("FFI Error opening session: {}", e);
@@ -549,7 +549,7 @@ pub extern "system" fn Java_com_benodb_spark_BenoDBPartitionReader_readBatch(
         tracing::warn!("FFI(Spark): readBatch called with null handle or output pointers");
         return 0;
     }
-    let session = unsafe { &mut *(handle as *mut BenoStreamSession) };
+    let session = unsafe { &mut *(handle as *mut BenoDbSession) };
 
     match session.next_batch() {
         Some(batch) => {
@@ -1741,7 +1741,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_createTable(
 
 /// A materialized SQL query result, streamed batch-by-batch to the JNI caller.
 ///
-/// Unlike [`BenoStreamSession`] (a low-level file-range reader), this runs the
+/// Unlike [`BenoDbSession`] (a low-level file-range reader), this runs the
 /// query through the engine's DataFusion session, so the planner applies the
 /// full pushdown surface — scalar/inverted indexes and vector search — before
 /// any Parquet is decoded.
@@ -2574,13 +2574,13 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_gatherMetrics(
 //
 // The Spark connector is native-backed (like the Trino connector) instead of
 // wrapping Iceberg's Java `SparkTable`, so it needs the same JNI entry points
-// under the `com.benodb.spark.jni.BenoStreamJNIBridge` class name. JNI
+// under the `com.benodb.spark.jni.BenoDbJNIBridge` class name. JNI
 // resolves a native method to a symbol derived from its *declaring class*, so
 // these thin wrappers forward to the shared Trino implementations (identical
 // bodies, no duplication).
 // ---------------------------------------------------------------------------
 
-/// Spark: free a partition-reader session handle (the per-file `BenoStreamSession`).
+/// Spark: free a partition-reader session handle (the per-file `BenoDbSession`).
 #[no_mangle]
 pub extern "system" fn Java_com_benodb_spark_BenoDBPartitionReader_closeSession(
     _env: JNIEnv,
@@ -2589,7 +2589,7 @@ pub extern "system" fn Java_com_benodb_spark_BenoDBPartitionReader_closeSession(
 ) {
     if handle != 0 {
         unsafe {
-            drop(Box::from_raw(handle as *mut BenoStreamSession));
+            drop(Box::from_raw(handle as *mut BenoDbSession));
         }
     }
 }

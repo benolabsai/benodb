@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use super::table::PyTable;
 
 #[pyclass(name = "Session")]
 pub struct PySession {
-    inner: Arc<crate::core::sql::session::BenoStreamSession>,
+    inner: Arc<crate::core::sql::session::BenoDbSession>,
 }
 
 #[pymethods]
@@ -17,7 +17,7 @@ impl PySession {
     #[pyo3(signature = (memory_mb=None, warehouse=None))]
     pub fn new(memory_mb: Option<usize>, warehouse: Option<String>) -> PyResult<Self> {
         let limit_bytes = memory_mb.map(|mb| mb * 1024 * 1024);
-        let mut session = crate::core::sql::session::BenoStreamSession::new(limit_bytes);
+        let mut session = crate::core::sql::session::BenoDbSession::new(limit_bytes);
         // A warehouse base location lets CREATE TABLE / CREATE TABLE AS SELECT
         // derive table URIs (`<warehouse>/<schema>/<table>`), as the Flight
         // server does via BDB_WAREHOUSE.

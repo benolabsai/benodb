@@ -1,8 +1,8 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Resource admission limits for long-lived processes.
 //!
-//! BenoStreamDB is designed to run serverless: the same binary must be safe in
+//! BenoDB is designed to run serverless: the same binary must be safe in
 //! a 4 GB container and scale up to a large host. Every limit therefore has an
 //! **active default derived from the memory actually available to the process**
 //! — the container's cgroup limit when one is set, otherwise the host's physical

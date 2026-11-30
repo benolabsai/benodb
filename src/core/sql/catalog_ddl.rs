@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! SQL DDL / maintenance interception.
 //!
@@ -30,8 +30,8 @@ use futures::StreamExt;
 use std::sync::Arc;
 
 use crate::core::manifest::IndexAlgorithm;
-use crate::core::sql::session::BenoStreamSession;
-use crate::core::sql::BenoStreamTableProvider;
+use crate::core::sql::session::BenoDbSession;
+use crate::core::sql::BenoDbTableProvider;
 use crate::core::table::Table;
 
 /// Collapse runs of whitespace outside quoted strings into single spaces, so
@@ -209,7 +209,7 @@ pub fn result_schema(sql: &str) -> Option<SchemaRef> {
 /// the result batch. Returns `Ok(None)` for anything else so the normal
 /// DataFusion pipeline runs.
 pub async fn try_parse_and_execute(
-    session: &BenoStreamSession,
+    session: &BenoDbSession,
     sql: &str,
 ) -> Result<Option<RecordBatch>> {
     // 1. Statements sqlparser does not model.
@@ -309,7 +309,7 @@ pub async fn try_parse_and_execute(
 // Hand-rolled statements
 // ---------------------------------------------------------------------------
 
-async fn try_hand_rolled(session: &BenoStreamSession, sql: &str) -> Result<Option<RecordBatch>> {
+async fn try_hand_rolled(session: &BenoDbSession, sql: &str) -> Result<Option<RecordBatch>> {
     let trimmed = collapse_ws(sql.trim().trim_end_matches(';'));
     let upper = trimmed.to_ascii_uppercase();
 
@@ -369,7 +369,7 @@ async fn try_hand_rolled(session: &BenoStreamSession, sql: &str) -> Result<Optio
     Ok(None)
 }
 
-async fn set_session_setting(session: &BenoStreamSession, rest: &str) -> Result<RecordBatch> {
+async fn set_session_setting(session: &BenoDbSession, rest: &str) -> Result<RecordBatch> {
     let (key, value) = rest
         .split_once('=')
         .ok_or_else(|| anyhow::anyhow!("SET requires '<key> = <value>'"))?;
@@ -379,7 +379,7 @@ async fn set_session_setting(session: &BenoStreamSession, rest: &str) -> Result<
     Ok(empty_batch())
 }
 
-async fn show_session_setting(session: &BenoStreamSession, rest: &str) -> Result<RecordBatch> {
+async fn show_session_setting(session: &BenoDbSession, rest: &str) -> Result<RecordBatch> {
     let key = rest.trim();
     let value = session.get_setting(key).await.unwrap_or_default();
     let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
@@ -387,7 +387,7 @@ async fn show_session_setting(session: &BenoStreamSession, rest: &str) -> Result
     Ok(RecordBatch::try_new(schema, vec![array])?)
 }
 
-async fn delete_from(session: &BenoStreamSession, sql: &str) -> Result<RecordBatch> {
+async fn delete_from(session: &BenoDbSession, sql: &str) -> Result<RecordBatch> {
     let rest = sql[12..].trim();
     let (table_name, filter) = match rest.to_ascii_uppercase().find(" WHERE ") {
         Some(idx) => (&rest[..idx], rest[idx + 7..].trim()),
@@ -400,7 +400,7 @@ async fn delete_from(session: &BenoStreamSession, sql: &str) -> Result<RecordBat
 
 /// Dispatch `ALTER TABLE <t> EXECUTE <action> [args]`.
 async fn execute_action(
-    session: &BenoStreamSession,
+    session: &BenoDbSession,
     table_name: &str,
     action: &str,
 ) -> Result<RecordBatch> {
@@ -550,7 +550,7 @@ fn parse_named_f64(args: &str, key: &str) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 async fn create_database(
-    session: &BenoStreamSession,
+    session: &BenoDbSession,
     name: &str,
     if_not_exists: bool,
 ) -> Result<()> {
@@ -568,7 +568,7 @@ async fn create_database(
     Ok(())
 }
 
-async fn create_schema(session: &BenoStreamSession, name: &str, if_not_exists: bool) -> Result<()> {
+async fn create_schema(session: &BenoDbSession, name: &str, if_not_exists: bool) -> Result<()> {
     let (db, schema) = split_db_schema(session, name);
     let ctx = session.get_ctx();
     let catalog = ctx
@@ -592,7 +592,7 @@ async fn create_schema(session: &BenoStreamSession, name: &str, if_not_exists: b
 }
 
 async fn drop_objects(
-    session: &BenoStreamSession,
+    session: &BenoDbSession,
     object_type: &ObjectType,
     names: &[datafusion::sql::sqlparser::ast::ObjectName],
     if_exists: bool,
@@ -689,7 +689,7 @@ async fn drop_objects(
 // Table
 // ---------------------------------------------------------------------------
 
-async fn create_table(session: &BenoStreamSession, ct: &CreateTable, raw_sql: &str) -> Result<()> {
+async fn create_table(session: &BenoDbSession, ct: &CreateTable, raw_sql: &str) -> Result<()> {
     let full = ct.name.to_string();
     let (db, schema, table) = split_three(session, &full);
 
@@ -784,7 +784,7 @@ async fn create_table(session: &BenoStreamSession, ct: &CreateTable, raw_sql: &s
     // Apply WITH options.
     apply_table_options(&created, ct)?;
 
-    let provider = Arc::new(BenoStreamTableProvider::new(Arc::new(created)));
+    let provider = Arc::new(BenoDbTableProvider::new(Arc::new(created)));
     session
         .get_ctx()
         .register_table(TableReference::full(db, schema, table), provider)?;
@@ -925,7 +925,7 @@ fn apply_table_options(table: &Table, ct: &CreateTable) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 async fn create_index(
-    session: &BenoStreamSession,
+    session: &BenoDbSession,
     ci: &CreateIndex,
     alg: IndexAlgorithm,
 ) -> Result<()> {
@@ -1055,7 +1055,7 @@ fn index_algorithm_from_sql(sql: &str) -> IndexAlgorithm {
 // ---------------------------------------------------------------------------
 
 async fn alter_table(
-    session: &BenoStreamSession,
+    session: &BenoDbSession,
     name: &str,
     operations: &[AlterTableOperation],
 ) -> Result<()> {
@@ -1190,8 +1190,8 @@ fn schema_name_to_string(name: &SchemaName) -> Result<String> {
     }
 }
 
-/// Resolve a registered BenoStreamDB table by (possibly qualified) name.
-async fn resolve_table(session: &BenoStreamSession, name: &str) -> Result<Arc<Table>> {
+/// Resolve a registered BenoDB table by (possibly qualified) name.
+async fn resolve_table(session: &BenoDbSession, name: &str) -> Result<Arc<Table>> {
     let reference = TableReference::from(name.trim());
     let provider = session
         .get_ctx()
@@ -1200,13 +1200,13 @@ async fn resolve_table(session: &BenoStreamSession, name: &str) -> Result<Arc<Ta
         .with_context(|| format!("table '{}' is not registered", name))?;
     let provider = provider
         .as_any()
-        .downcast_ref::<BenoStreamTableProvider>()
-        .context("table is not a BenoStreamDB table")?;
+        .downcast_ref::<BenoDbTableProvider>()
+        .context("table is not a BenoDB table")?;
     Ok(provider.table.clone())
 }
 
 /// Ensure a DataFusion catalog + schema exist so a table can be registered.
-async fn ensure_catalog_schema(session: &BenoStreamSession, db: &str, schema: &str) -> Result<()> {
+async fn ensure_catalog_schema(session: &BenoDbSession, db: &str, schema: &str) -> Result<()> {
     let ctx = session.get_ctx();
     if ctx.catalog(db).is_none() {
         ctx.register_catalog(
@@ -1227,7 +1227,7 @@ async fn ensure_catalog_schema(session: &BenoStreamSession, db: &str, schema: &s
 }
 
 /// The session's configured default catalog name.
-fn default_catalog(session: &BenoStreamSession) -> String {
+fn default_catalog(session: &BenoDbSession) -> String {
     session
         .get_ctx()
         .state()
@@ -1251,7 +1251,7 @@ pub const DEFAULT_SCHEMA: &str = "default";
 
 /// Split `db.schema.table` into its parts, defaulting to the session's default
 /// catalog/schema when fewer parts are given.
-fn split_three(session: &BenoStreamSession, name: &str) -> (String, String, String) {
+fn split_three(session: &BenoDbSession, name: &str) -> (String, String, String) {
     let parts: Vec<String> = name.split('.').map(unquote).collect();
     let default_catalog = default_catalog(session);
     match parts.as_slice() {
@@ -1267,7 +1267,7 @@ fn split_three(session: &BenoStreamSession, name: &str) -> (String, String, Stri
 }
 
 /// Split `db.schema` (or just `schema`) into (database, schema).
-fn split_db_schema(session: &BenoStreamSession, name: &str) -> (String, String) {
+fn split_db_schema(session: &BenoDbSession, name: &str) -> (String, String) {
     let parts: Vec<String> = name.split('.').map(unquote).collect();
     let default_catalog = default_catalog(session);
     match parts.as_slice() {

@@ -1,4 +1,4 @@
-# Clippy configuration for BenoStreamDB
+# Clippy configuration for BenoDB
 # Database systems require complex types and logic; thresholds are tuned accordingly.
 
 # Maximum type complexity before clippy warns (default: 250).

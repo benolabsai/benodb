@@ -1,14 +1,14 @@
-# BenoStreamDB Arrow Flight & Flight SQL Gateway
+# BenoDB Arrow Flight & Flight SQL Gateway
 
-`benodb-flight` provides a high-performance native Apache Arrow Flight and Flight SQL interface over BenoStreamDB.
+`benodb-flight` provides a high-performance native Apache Arrow Flight and Flight SQL interface over BenoDB.
 
-> **Architecture Note:** BenoStreamDB is **serverless-first**. Arrow Flight SQL is an optional server interface for network-accessible database access. Flight SQL currently provides **single-process server access**; distributed or clustered execution across multiple nodes is not currently supported or implied.
+> **Architecture Note:** BenoDB is **serverless-first**. Arrow Flight SQL is an optional server interface for network-accessible database access. Flight SQL currently provides **single-process server access**; distributed or clustered execution across multiple nodes is not currently supported or implied.
 >
 > **⚠️ Security:** This server ships **stateless authentication** (API key and/or JWT — see [Authentication](#authentication)) but **no TLS**. Bind to `127.0.0.1` or an internal interface and terminate TLS at a reverse proxy. Do **not** expose it directly to the public internet. See [SECURITY.md](../../SECURITY.md).
 
 ## Overview
 
-Arrow Flight SQL is the standard, language-agnostic data transport and database protocol for analytical engines. It enables zero-copy, highly parallelized stream transfers of Arrow RecordBatches between clients and BenoStreamDB over gRPC/HTTP/2.
+Arrow Flight SQL is the standard, language-agnostic data transport and database protocol for analytical engines. It enables zero-copy, highly parallelized stream transfers of Arrow RecordBatches between clients and BenoDB over gRPC/HTTP/2.
 
 ### Architecture
 
@@ -19,13 +19,13 @@ Client Application (JDBC / ODBC / ADBC / Go / C++ / BI tools)
          Arrow Flight SQL (gRPC / HTTP2)
                     │
                     ▼
-         BenoStreamFlightSqlService
+         BenoDbFlightSqlService
                     │
                     ▼
-           BenoStreamSession
+           BenoDbSession
                     │
                     ▼
-       DataFusion Query Engine + BenoStreamDB Core
+       DataFusion Query Engine + BenoDB Core
 ```
 
 > Applications with a native path — Rust (the `benodb` crate), Python (the
@@ -123,7 +123,7 @@ with flight_sql.connect(uri="grpc://localhost:50051") as conn:
 
 # SQL Language Guide
 
-BenoStreamDB speaks a PostgreSQL-flavoured SQL dialect (DataFusion's parser with
+BenoDB speaks a PostgreSQL-flavoured SQL dialect (DataFusion's parser with
 `datafusion.sql_parser.dialect = PostgreSQL`), extended with Iceberg-style DDL
 and maintenance. This section is the reference for everything the gateway
 accepts.
@@ -174,7 +174,7 @@ DROP TABLE IF EXISTS mydb.myschema.t;
 TRUNCATE TABLE mydb.myschema.t;
 ```
 
-- The table is created as a real BenoStreamDB/Iceberg table (genesis manifest +
+- The table is created as a real BenoDB/Iceberg table (genesis manifest +
   metadata), not a DataFusion in-memory table.
 - Location resolution order: explicit `LOCATION` → `BDB_WAREHOUSE`-derived
   (`<warehouse>/<schema>/<table>`) → error.

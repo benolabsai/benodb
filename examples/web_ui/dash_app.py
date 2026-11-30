@@ -1,4 +1,4 @@
-"""BenoStreamDB — Plotly Dash demo (side-by-side with the Streamlit app).
+"""BenoDB — Plotly Dash demo (side-by-side with the Streamlit app).
 
 Same engine, same data, same panels as ``examples/web_ui/app.py`` — but built
 with Dash's native live-update model:
@@ -33,7 +33,7 @@ NODES_URI = f"file://{os.path.join(DB, 'nodes')}"
 EMBED_MODEL = os.environ.get("BDB_DEMO_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
 
 # ── Tables (opened once) ────────────────────────────────────────────────────
-# Activate GPU for BenoStreamDB's vector search (HNSW distance computation,
+# Activate GPU for BenoDB's vector search (HNSW distance computation,
 # TurboQuant decode). The embedder above uses SentenceTransformer on GPU;
 # this makes the engine itself use CUDA kernels too.
 _gpu = benodb.Device.auto_detect()
@@ -329,9 +329,9 @@ _summary_text = (
     f"indexes {_fmt_bytes(_sum['index_bytes'])} · on disk {_fmt_bytes(_sum['disk_bytes'])}"
 )
 
-app = Dash(__name__, title="BenoStreamDB — Dash demo")
+app = Dash(__name__, title="BenoDB — Dash demo")
 app.layout = html.Div([
-    html.H2("BenoStreamDB — Wikipedia Graph RAG (Dash)"),
+    html.H2("BenoDB — Wikipedia Graph RAG (Dash)"),
     html.Div(
         "Work in progress: this full-site Wikipedia demo is under active "
         "development; the data, SQL surface, and UI may change.",

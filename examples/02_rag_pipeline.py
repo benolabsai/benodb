@@ -13,7 +13,7 @@ pd.set_option('display.max_colwidth', 90)
 pd.set_option('display.width', 1000)
 
 def run_rag_demo():
-    print("=== BenoStreamDB RAG Pipeline Demo (SciFact Dataset) ===")
+    print("=== BenoDB RAG Pipeline Demo (SciFact Dataset) ===")
     
     db_path = "scifact_rag_db"
     if os.path.exists(db_path):
@@ -47,8 +47,8 @@ def run_rag_demo():
     embeddings = model.encode(df["text"].tolist(), show_progress_bar=False)
     df["embedding"] = [list(e) for e in embeddings]
 
-    # 4. Ingest into BenoStreamDB
-    print(f"Ingesting {len(df)} entries into BenoStreamDB...")
+    # 4. Ingest into BenoDB
+    print(f"Ingesting {len(df)} entries into BenoDB...")
     table = bdb.Table(db_path, explain=True, device=ctx)
     table.add_index_columns(["embedding", "doc_id", "title"])
     table.write_pandas(df)
@@ -64,7 +64,7 @@ def run_rag_demo():
     )
 
     def retrieve(query: str, k: int = 3, max_distance: float = 1.3):
-        """Retrieve most relevant scientific papers from BenoStreamDB."""
+        """Retrieve most relevant scientific papers from BenoDB."""
         query_vec = list(model.encode(query))
         res = table.filter(vector_filter=query_vec, k=k).to_pandas()
         dist_col = "distance" if "distance" in res.columns else "_distance"

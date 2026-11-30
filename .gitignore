@@ -44,7 +44,7 @@ AGENTS.md
 *.dll
 *.exe
 
-# ── BenoStream data artifacts ───────────────────────────────────────────────
+# ── BenoDB data artifacts ───────────────────────────────────────────────
 *.parquet
 *.idx
 *.hnsw.graph

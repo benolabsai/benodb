@@ -1,11 +1,11 @@
-# BenoStreamDB — full-site Wikipedia Graph RAG demo
+# BenoDB — full-site Wikipedia Graph RAG demo
 
 > ⚠️ **Work in progress.** This full-site Wikipedia demo is under active
 > development. The data-prep stages, SQL surface, and UI are still changing, and
 > the published demo may lag the current engine. Treat measured timings as
 > indicative rather than final.
 
-A Streamlit UI that puts BenoStreamDB's hybrid engine through its paces on the
+A Streamlit UI that puts BenoDB's hybrid engine through its paces on the
 **entire English-Wikipedia link graph** (~51.8M live pages, ~383M edges):
 
 | Tab | Capability exercised |
@@ -60,7 +60,7 @@ are skipped. Stages:
    (`BDB_EMBED_SHARD_ROWS`; 51.8M pages → 11 shards ≈ 36 GB). The skip check is
    all-or-nothing: if an interrupted run left shards behind, delete
    `data/embeddings/` and rerun. `--embed-dims 256/128` MRL-truncates.
-5. **load** — builds the two persistent BenoStreamDB tables under
+5. **load** — builds the two persistent BenoDB tables under
    `data/wiki_graph_db/` (nodes in fresh-process 10M-row chunks, see above):
    - `edges` — `(source, target) int64` + CSR graph index
    - `nodes` — `(id, title, summary, embedding)` + `hnsw_tq8` vector index

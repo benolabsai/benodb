@@ -50,7 +50,7 @@ def test_recall_vs_sklearn_l2(test_data, tmpdir):
     X = np.vstack(df["embedding"].values)
     nn.fit(X)
     
-    # sklearn returns distances (euclidean), BenoStreamDB returns distances (L2 squared for Euclidean sometimes, let's check)
+    # sklearn returns distances (euclidean), BenoDB returns distances (L2 squared for Euclidean sometimes, let's check)
     sk_distances, sk_indices = nn.kneighbors([query])
     sk_indices = sk_indices[0].tolist()
     # sklearn euclidean is sqrt(sum((x-y)^2))
@@ -58,7 +58,7 @@ def test_recall_vs_sklearn_l2(test_data, tmpdir):
     # L2 distance squared
     sk_sq_distances = (sk_distances[0] ** 2).tolist()
     
-    # 2. BenoStreamDB vector search
+    # 2. BenoDB vector search
     # Assuming Table.search() or Table.vector_search() exists in python API.
     # From __init__.py we know Table.search() exists: `table.search(query).top_k(10).to_pandas()`
     # Let's assume the syntax is `table.search(query, vector_column_name="embedding").top_k(k)`? Or maybe it auto-detects.
@@ -80,7 +80,7 @@ def test_recall_vs_sklearn_l2(test_data, tmpdir):
     assert recall == 1.0, f"Recall was {recall}, expected 1.0"
     
     # 4. Check distance metric correctness
-    # BenoStreamDB might return L2 squared distances. Let's compare to sk_sq_distances
+    # BenoDB might return L2 squared distances. Let's compare to sk_sq_distances
     # We will use np.isclose to compare
     for sk_dist, hdb_dist in zip(sk_sq_distances, hdb_distances):
         # Allow small floating point differences
@@ -110,7 +110,7 @@ def test_recall_vs_sklearn_cosine(test_data, tmpdir):
     sk_distances, sk_indices = nn.kneighbors([query])
     sk_indices = sk_indices[0].tolist()
     
-    # 2. BenoStreamDB vector search
+    # 2. BenoDB vector search
     res_df = table.search("embedding", query.tolist(), k=k, metric="cosine")
     
     assert "id" in res_df.columns
@@ -126,7 +126,7 @@ def test_recall_vs_sklearn_cosine(test_data, tmpdir):
     assert recall == 1.0, f"Recall was {recall}, expected 1.0"
     
     # 4. Distance metric correctness
-    # sklearn cosine distance is 1 - cosine_similarity. BenoStreamDB might return the same, or just cosine similarity.
+    # sklearn cosine distance is 1 - cosine_similarity. BenoDB might return the same, or just cosine similarity.
     # We check if it's 1 - cos_sim or cos_sim.
     for sk_dist, hdb_dist in zip(sk_distances[0], hdb_distances):
         sk_sim = 1.0 - sk_dist

@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use arrow::array::{Date32Array, StringArray, TimestampMicrosecondArray};
 use benodb::core::iceberg::{murmur3_32_x86, IcebergTransform};

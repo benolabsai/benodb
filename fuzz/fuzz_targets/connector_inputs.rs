@@ -1,10 +1,10 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Fuzz the untrusted inputs the SQL connectors (Trino, Spark, Flight SQL) hand
 //! to the engine:
 //!
 //! * the `filter` argument of `system.vector_search` / `system.hybrid_search`
-//!   (`BenoStreamDBMergeSink`, `show_indexes`, …), which is parsed as a SQL
+//!   (`BenoDbMergeSink`, `show_indexes`, …), which is parsed as a SQL
 //!   WHERE clause, and
 //! * the JSON query vector, which arrives as a string from the JVM.
 //!

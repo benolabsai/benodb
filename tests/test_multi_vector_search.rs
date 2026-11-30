@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
 use arrow::array::{FixedSizeListArray, Float32Array, Int32Array, StringArray};
@@ -103,8 +103,8 @@ async fn test_multi_vector_search_rrf_scoring() -> Result<()> {
     assert_eq!(id_col.value(last_idx), 4);
     assert_eq!(name_col.value(last_idx), "match_neither");
 
-    // Also test via BenoStreamSession SQL execution
-    let session = benodb::core::sql::session::BenoStreamSession::new(None);
+    // Also test via BenoDbSession SQL execution
+    let session = benodb::core::sql::session::BenoDbSession::new(None);
     session.register_table("documents", Arc::new(table.clone()))?;
 
     let sql_results = session

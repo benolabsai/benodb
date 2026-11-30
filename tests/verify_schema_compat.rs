@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
 use arrow::array::{
@@ -137,7 +137,7 @@ async fn test_uuid_and_fixed() -> Result<()> {
     let uri = format!("file://{}", temp_dir.path().to_str().unwrap());
 
     // UUID is often mapped to Fixed(16) or String in Arrow.
-    // BenoStream currently treats it as String/Utf8 for compatibility.
+    // BenoDB currently treats it as String/Utf8 for compatibility.
     let schema = Arc::new(Schema::new(vec![
         Field::new("f_uuid", DataType::Utf8, false),
         Field::new("f_fixed", DataType::FixedSizeBinary(3), false),

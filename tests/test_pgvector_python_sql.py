@@ -25,7 +25,7 @@ class TestPgVectorCompatibility(unittest.TestCase):
             [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         ]
         table = pa.Table.from_arrays(data, schema=schema)
-        # In 0.1.9, we register tables by wrapping them in BenoStreamTable
+        # In 0.1.9, we register tables by wrapping them in BenoDBTable
         # For this test, we rewrite the test setup to use a REAL local table
         # instead of an in-memory arrow table to stay compatible with the registration logic.
         hdb_table = bdb.Table(self.db_path)

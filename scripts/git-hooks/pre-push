@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# BenoStreamDB Pre-Push Git Hook
+# BenoDB Pre-Push Git Hook
 # Blocks pushes of main (and release tags) when pre-release checks fail.
 # Working branches bypass the suite: the full gate runs when the work lands
 # on main, not on every intermediate push.

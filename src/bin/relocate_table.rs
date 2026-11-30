@@ -1,6 +1,6 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-//! Relocate a BenoStreamDB / Iceberg table to a new on-disk location.
+//! Relocate a BenoDB / Iceberg table to a new on-disk location.
 //!
 //! Iceberg stores **absolute** paths in three places, so moving a table on disk
 //! without rewriting all of them leaves both the engine and external readers
@@ -8,7 +8,7 @@
 //!
 //! 1. the table metadata JSON — `location`, `snapshots[].manifest-list`,
 //!    `metadata-log[].metadata-file`;
-//! 2. the BenoStream manifest JSON — `entries[].file_path` (and delete files);
+//! 2. the BenoDB manifest JSON — `entries[].file_path` (and delete files);
 //! 3. the Avro manifest list (`snap-*.avro`) and manifest files (`*-m*.avro`) —
 //!    `manifest_path` and `data_file.file_path`.
 //!
@@ -212,7 +212,7 @@ async fn main() -> Result<()> {
         .await?;
     println!("wrote {new_meta_path} (version-hint -> {new_meta_ver})");
 
-    // ---- 2. BenoStream manifest ----------------------------------------
+    // ---- 2. BenoDB manifest ----------------------------------------
     // Iceberg requires absolute paths in the manifest, so rewrite to the new
     // absolute location. The engine relativizes entries against the table URI
     // on load (see `ManifestManager::load_all_entries`), so the writer still

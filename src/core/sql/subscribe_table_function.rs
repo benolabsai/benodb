@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! The `subscribe_events` SQL table function — a batch-friendly projection of
 //! [`Table::subscribe`](crate::core::table::Table::subscribe).

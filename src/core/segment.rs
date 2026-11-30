@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use std::fs::File;
 
@@ -753,7 +753,7 @@ impl HybridSegmentWriter {
         }
     }
 
-    /// Compute vector statistics (BenoStream exclusive) while delegating
+    /// Compute vector statistics (BenoDB exclusive) while delegating
     /// scalar statistics to the Parquet writer metadata (Zero-Copy).
     fn compute_vector_stats(&self, _batch: &RecordBatch) -> Result<HashMap<String, VectorStats>> {
         // Bypassing vector stats computation (dim_min, dim_max) to maximize bulk ingestion throughput.
@@ -814,7 +814,7 @@ impl HybridSegmentWriter {
                     }
                 }
 
-                // Merge in BenoStream-specific vector stats if applicable
+                // Merge in BenoDB-specific vector stats if applicable
                 if let Some(v_stats) = vector_stats_map.get(&col_name) {
                     col_stats.vector_stats = Some(v_stats.clone());
                 }

@@ -1,15 +1,15 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-//! Structured error types for BenoStreamDB.
+//! Structured error types for BenoDB.
 //!
-//! All public APIs return `Result<T, BenoStreamError>`. Internal implementation
+//! All public APIs return `Result<T, BenoDbError>`. Internal implementation
 //! details may still use `anyhow::Error` for convenience, converting at module
-//! boundaries via `?` or `.map_err(BenoStreamError::from_anyhow)`.
+//! boundaries via `?` or `.map_err(BenoDbError::from_anyhow)`.
 
 use std::fmt;
 
 #[derive(Debug)]
-pub enum BenoStreamError {
+pub enum BenoDbError {
     /// I/O or object-store failure (S3, Azure, GCS, local fs).
     Io { source: std::io::Error },
 
@@ -172,11 +172,11 @@ pub enum BenoStreamError {
 
 // ─── Result type alias ────────────────────────────────────────────────────────
 
-pub type Result<T> = std::result::Result<T, BenoStreamError>;
+pub type Result<T> = std::result::Result<T, BenoDbError>;
 
 // ─── Display ───────────────────────────────────────────────────────────────────
 
-impl fmt::Display for BenoStreamError {
+impl fmt::Display for BenoDbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { source } => write!(f, "I/O error: {source}"),
@@ -319,7 +319,7 @@ impl fmt::Display for BenoStreamError {
     }
 }
 
-impl std::error::Error for BenoStreamError {
+impl std::error::Error for BenoDbError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source } => Some(source),
@@ -335,31 +335,31 @@ impl std::error::Error for BenoStreamError {
 
 // ─── From conversions for common upstream types ────────────────────────────────
 
-impl From<std::io::Error> for BenoStreamError {
+impl From<std::io::Error> for BenoDbError {
     fn from(source: std::io::Error) -> Self {
         Self::Io { source }
     }
 }
 
-impl From<object_store::Error> for BenoStreamError {
+impl From<object_store::Error> for BenoDbError {
     fn from(source: object_store::Error) -> Self {
         Self::ObjectStore { source }
     }
 }
 
-impl From<arrow::error::ArrowError> for BenoStreamError {
+impl From<arrow::error::ArrowError> for BenoDbError {
     fn from(source: arrow::error::ArrowError) -> Self {
         Self::Arrow { source }
     }
 }
 
-impl From<datafusion::error::DataFusionError> for BenoStreamError {
+impl From<datafusion::error::DataFusionError> for BenoDbError {
     fn from(source: datafusion::error::DataFusionError) -> Self {
         Self::DataFusion { source }
     }
 }
 
-impl From<anyhow::Error> for BenoStreamError {
+impl From<anyhow::Error> for BenoDbError {
     fn from(source: anyhow::Error) -> Self {
         // Note: we can't downcast and re-wrap here because the upstream error
         // types (io::Error, object_store::Error, etc.) do not implement Clone.
@@ -372,7 +372,7 @@ impl From<anyhow::Error> for BenoStreamError {
 
 // ─── Convenience constructors ─────────────────────────────────────────────────
 
-impl BenoStreamError {
+impl BenoDbError {
     /// Wrap a generic message into an `Internal` anyhow error.
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal {

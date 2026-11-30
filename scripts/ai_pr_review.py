@@ -120,7 +120,7 @@ def _review(diff: str, api_base: str, model: str, api_key: str) -> dict:
         headers["HTTP-Referer"] = os.environ.get(
             "OPENAI_SITE_URL", "https://github.com/benodb"
         )
-        headers["X-Title"] = os.environ.get("OPENAI_APP_NAME", "BenoStreamDB PR Review")
+        headers["X-Title"] = os.environ.get("OPENAI_APP_NAME", "BenoDB PR Review")
     raw = _request(
         "POST",
         f"{api_base}/chat/completions",

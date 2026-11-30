@@ -501,7 +501,7 @@
   is the spec identifier `deletion-vector-v1`; `encode_deletion_vector_v1` /
   `decode_deletion_vector_v1` implement the exact envelope (4B BE length, magic
   `D1 D3 39 64`, portable 64-bit roaring bitmap, 4B BE CRC-32) with length/magic/CRC
-  validation surfacing `BenoStreamError::DeletionVectorDeserialize`. `IcebergWriter`
+  validation surfacing `BenoDbError::DeletionVectorDeserialize`. `IcebergWriter`
   carries the table format version and stamps the Avro `format-version` metadata
   (previously hardcoded `"2"`); the manifest entry schema declares fields `143`
   (`referenced_data_file`), `144` (`content_offset`), `145`
@@ -555,7 +555,7 @@
   vector routing (`TableVectorRouter::route_allowed` / `route_with_policy_allowed`),
   cache-root/`segment_id` parity between `Table` and `HybridReader`, Hive-aware
   data-file discovery (`is_data_parquet_path`), per-plan `FilterExpr` parsing in
-  `BenoStreamExec` / `VectorScanExec`, partition-aware and index-preserving
+  `BenoDbExec` / `VectorScanExec`, partition-aware and index-preserving
   `MergePlanner`, and `is_local_uri` guards so non-local writes stop creating
   `s3:/bucket/...` directories in the process CWD. New
   `tests/test_partitioned_indexing.rs` (6/6). (This work has no ADR: it is a
@@ -564,7 +564,7 @@
   as a table function, the lexical counterpart of `system.hybrid_search`. It
   returns every table column plus `score`, validated against the engine's BM25
   index path (an equality predicate on a BM25-indexed column).
-- **Spark TopN pushdown** (`spark-benostreamdb`): `BenoStreamScanBuilder` now
+- **Spark TopN pushdown** (`spark-benostreamdb`): `BenoDbScanBuilder` now
   implements `SupportsPushDownTopN`. Unlike Trino's `SortItem`, a Spark
   `SortOrder` carries a full expression, so `ORDER BY cosine_distance(embedding,
   …) LIMIT k` is rendered back into the scan SQL and reaches the engine's KNN
@@ -635,7 +635,7 @@
   writes the spec spelling and still accepts the old one through `alias`, so
   tables written by earlier releases keep loading; a unit test pins both
   directions. Verified end to end: Spark 4.0.1 with
-  `iceberg-spark-runtime-4.0_2.13:1.11.0` reads a 1000-row BenoStreamDB table with
+  `iceberg-spark-runtime-4.0_2.13:1.11.0` reads a 1000-row BenoDB table with
   a two-field sort order.
 - **Index builds were not reproducible** (`benostream-gpu-ann/src/lib.rs`,
   `src/core/index/hnsw_rs/hnsw.rs`, `src/core/index/ivf.rs`): `LayerGenerator`
@@ -881,7 +881,7 @@ Major release consolidating vector search, out-of-core indexing, and performance
 - **Connector Surface Parity: Cluster Indexing & Cache Warming** —
   Exposed `rebuild_cluster_index` and `warmup` across the entire connector ecosystem:
   - **Trino Connector (`trino-benostreamdb`)**: Added `CALL system.rebuild_cluster_index(...)`
-    and `CALL system.warmup(...)` procedures with JNI bridging (`BenoStreamDBJNIBridge`),
+    and `CALL system.warmup(...)` procedures with JNI bridging (`BenoDbJNIBridge`),
     enabling administrative index management and cold-start page-cache priming from SQL.
   - **dbt Adapter (`dbt-benostreamdb`)**: Added `{{ rebuild_cluster_index(...) }}` and
     `{{ warmup(...) }}` macros in `macros/ddl.sql` for automated post-hook execution in ELT models.
@@ -1174,7 +1174,7 @@ needed to publish the resulting numbers honestly.
   report whose sections were measured in different sessions** (exit 2;
   `--allow-mixed-sessions` produces a labelled historical report instead).
   Reason: every number in the comparison is measured on one host, so RAM timings,
-  a CPU undervolt or a frequency-limit change move BenoStreamDB *and* every
+  a CPU undervolt or a frequency-limit change move BenoDB *and* every
   competitor at once — and the discrete-GPU section not at all — which makes a
   partial re-run unreadable. `docs/BENCHMARKING.md` gains the rule (compare only
   within a session; re-run the whole sweep or leave it alone; compare versions by
@@ -1191,7 +1191,7 @@ needed to publish the resulting numbers honestly.
   snapshot. `Table::write_mode()` reports which protocol a table supports. The
   Spark connector now uses this for every non-`format_version = 3` table: tasks
   write data files (`stageDataFiles`) and return the entries in
-  `BenoStreamFileCommitMessage`, the driver commits them (`commitStagedEntries`,
+  `BenoDBFileCommitMessage`, the driver commits them (`commitStagedEntries`,
   idempotent per token). Rows never cross the driver, so the commit is O(files)
   instead of O(bytes) and one job is one snapshot. `format_version = 3` tables
   keep the buffered path because `_row_id` is assigned from the manifest head and
@@ -1231,7 +1231,7 @@ needed to publish the resulting numbers honestly.
 - **Zero-copy reads through Apache Iceberg** — table metadata, manifests,
   manifest lists, and data/delete files are now spec-compliant, so Trino's
   Iceberg connector (`iceberg.system.register_table`), PyIceberg, and Spark read
-  BenoStreamDB tables in place with no export or copy. This covers vector
+  BenoDB tables in place with no export or copy. This covers vector
   columns, position deletes, and the Parquet field ids external readers require.
   See `docs/integrations/ICEBERG.md`.
 - **Trino 484 support** alongside 482–483 through a two-band build
@@ -1267,7 +1267,7 @@ needed to publish the resulting numbers honestly.
   `regional_drift_search` yields `node_id` on Spark 4.x too (previously the JNI
   result was discarded and an empty iterator returned).
 - **Spark procedure table arguments keep their namespace** — a shared
-  `BenoStreamTableResolver` maps `users` → `<warehouse>/default/users`,
+  `BenoDbTableResolver` maps `users` → `<warehouse>/default/users`,
   `schema.table` → `<warehouse>/schema/table`, and passes explicit URIs through,
   replacing `table.split(".").last`.
 - **dbt `datetime` columns map to `timestamp`** instead of raising
@@ -1642,7 +1642,7 @@ needed to publish the resulting numbers honestly.
   installs a round-robin pool of devices; each engine worker thread is assigned
   one the first time it asks for a context, so a single query spreads across
   GPUs. Wired into the Trino connector (`benostream.gpu-device` may be a
-  comma-separated list; `BenoStreamDBJNIBridge.setGpuDevicePool`) and the Spark
+  comma-separated list; `BenoDbJNIBridge.setGpuDevicePool`) and the Spark
   JNI bridge. A single device keeps the previous process-wide behaviour.
 - **Reactive subscriptions (`Table::subscribe()`)** — a per-table
   `tokio::sync::broadcast` change feed that publishes committed `RecordBatch`es
@@ -1708,7 +1708,7 @@ needed to publish the resulting numbers honestly.
   DDL/CTAS can derive table URIs; the dbt adapter passes the profile `path`
   through (`:memory:` maps to the engine's in-memory store).
 - **Native Spark connector (v0.12.0)** — the Spark DataSource V2 connector is
-  now fully native: catalog/DDL (`BenoStreamCatalog` via JNI
+  now fully native: catalog/DDL (`BenoDBCatalog` via JNI
   `listSchemas`/`listTables`/`createTable`/`dropTable`), reads (engine SQL via
   `openQuery` + Arrow C Data Interface with filter/projection pushdown), writes
   (`appendBatch`), and **row-level operations** — `DELETE` / `UPDATE` / full
@@ -1720,20 +1720,20 @@ needed to publish the resulting numbers honestly.
   only for `CALL` support (Spark 3.5 lacks the native DSv2 procedure API). One
   Scala 2.12 artifact serves Spark 3.5.x and one Scala 2.13 artifact serves
   Spark 4.0/4.1/4.2 (`DeltaWriter`/`SupportsDelta` APIs are identical). On
-  Spark 4.x, `BenoStreamProcedureCatalog` extends the native catalog so tables,
+  Spark 4.x, `BenoDbProcedureCatalog` extends the native catalog so tables,
   namespaces, and `system.*` procedures share a single catalog.
 - **Spark catalog functions (`FunctionCatalog`)** —
   `benostream.system.cosine_distance` / `l2_distance` / `dot_product` /
   `vector_distance` / `sparse_dot_product` / `hybrid_score` /
   `reciprocal_rank_fusion` resolve natively from SQL, DataFrames, and PySpark
   with zero session registration (works on Spark 3.4+ including 3.5 and 4.x).
-  `SHOW FUNCTIONS IN benostream.system` lists them; `BenoStreamFunctions.register`
+  `SHOW FUNCTIONS IN benostream.system` lists them; `BenoDBFunctions.register`
   remains for unqualified session names. pgvector operators are intentionally
   not exposed in Spark SQL (grammar rejects them; use the function spelling,
   which matches the Trino/DataFusion names).
 - **Search gateway (`contrib/benostreamdb-search`)** — a standalone,
   embeddable HTTP service exposing Elasticsearch/OpenSearch-compatible and
-  Qdrant-compatible REST APIs over BenoStreamDB tables. Covers document
+  Qdrant-compatible REST APIs over BenoDB tables. Covers document
   get/delete, bulk ingest, phrase/multi-match search, custom sort, index
   aliases, nested queries, `search_after` pagination, highlighting, regexp
   queries, snapshots, payload indexing, `best_score` recommendation, and
@@ -1780,7 +1780,7 @@ needed to publish the resulting numbers honestly.
   checksum lineage contract: stale indexes are rejected in favour of a Parquet
   scan. Implemented in `src/core/table/detached.rs` with Python bindings and
   integration tests.
-- **BenoStreamDB Native DRIFT Search (Global & Regional)** — Ported Microsoft
+- **BenoDB Native DRIFT Search (Global & Regional)** — Ported Microsoft
   GraphRAG's DRIFT (Dynamic Reasoning and Inference with Flexible Traversal)
   algorithm onto native graph primitives. Exposes `Table.drift_search(...)` and
   `Table.regional_drift_search(...)` in Python, corresponding Rust core methods,
@@ -1850,7 +1850,7 @@ needed to publish the resulting numbers honestly.
 - **`relocate_table` binary** — rewrites a moved table's absolute paths to its
   new location across all three places Iceberg stores them: the table metadata
   JSON (`location`, `snapshots[].manifest-list`, `metadata-log`), the
-  BenoStream manifest entries, and the Avro manifest list / manifest files. An
+  BenoDB manifest entries, and the Avro manifest list / manifest files. An
   optional `--catalog-type` step repoints a catalog's metadata-location via a
   `set-metadata-location` commit.
 - **Trino connector: real metadata + SQL pushdown over JNI** — the connector no
@@ -1871,7 +1871,7 @@ needed to publish the resulting numbers honestly.
   `FunctionCatalog` now exposes 30 functions (distances incl. `l1`/`hamming`/
   `jaccard` and the `inner_product` alias, transforms, `bm25_score`/`tf_idf`,
   and the seven `json_*` functions) under `benostream.system.*`, and a new
-  pass-through reader (`BenoStreamQueryTable`, `option("query", "<engine SQL>")`)
+  pass-through reader (`BenoDbQueryTable`, `option("query", "<engine SQL>")`)
   makes the vector aggregates and graph UDAFs — which have no DSv2 scalar
   equivalent — reachable from Spark. The engine's ad-hoc `Table::sql()` context
   now registers the full custom function surface (vector scalar UDFs, JSON,
@@ -1933,7 +1933,7 @@ needed to publish the resulting numbers honestly.
   - **Extensible MCP Architecture (`McpExtension`)** — Refactored `benostreamdb-mcp` into an
     embeddable core library engine (`benostreamdb_mcp`) with pluggable `CustomFileExtractor`,
     `CustomSchemaResolver`, and dynamic tool extensions, enabling specialized vertical MCP servers
-    (Finance, Healthcare, Legal) to cleanly build on top of BenoStreamDB without protocol duplication.
+    (Finance, Healthcare, Legal) to cleanly build on top of BenoDB without protocol duplication.
   - **Tool surface consolidation** — Consolidated record insertion into `ingest_records`
     (schema inference, auto table creation, and optional vector embeddings) and removed
     redundant `insert_scratch_records`, standardizing the MCP surface to 11 unified tools.
@@ -1988,7 +1988,7 @@ needed to publish the resulting numbers honestly.
   benchmarks.
 - **Flight SQL executes DDL and DML inside `GetFlightInfo`** — ADBC cancels the
   follow-up `DoGet` for DML, so the statement would otherwise never run.
-- **`BenoStreamTableProvider::insert_into`** — `INSERT INTO` now writes and
+- **`BenoDbTableProvider::insert_into`** — `INSERT INTO` now writes and
   commits the rows, so they are immediately visible to subsequent scans.
 - **Flight SQL startup loads `CatalogConfig` and `BDB_WAREHOUSE`** so
   `CREATE TABLE` lands in the instance's catalog.
@@ -2016,7 +2016,7 @@ needed to publish the resulting numbers honestly.
   the flat scan use `-dot` (smaller = more similar). A query was therefore routed
   to the *least* similar clusters. Fixed in `compute_cpu` and in the CUDA, Metal,
   and WGSL `inner_product_kernel`s (all now negate). On `lastfm-64-dot`
-  BenoStreamDB's recall@10 went from **0.065 → 0.712**.
+  BenoDB's recall@10 went from **0.065 → 0.712**.
 - **`DistDot` did not normalize** — the HNSW inner-product distance was
   `(1 - dot).max(0)`, which is not a metric, so the hnswlib-style
   neighbour-selection heuristic built a graph dominated by high-norm hubs and
@@ -2066,7 +2066,7 @@ needed to publish the resulting numbers honestly.
   plain new method on 4.0/4.1) makes one source root build against every 4.x
   minor. Verified with the offline `mvn test` matrix on 3.5/4.0/4.2.
 - **Spark connector did not compile on Spark 3.5 (Scala 2.12)** —
-  `BenoStreamCatalogFunctions` used `view.mapValues`, which does not exist on
+  `BenoDBCatalogFunctions` used `view.mapValues`, which does not exist on
   Scala 2.12's `IterableView`; replaced with a plain `map`.
 - **Dead Spark JNI stubs removed** — `queryIndexIn` (always returned `{}`) and
   `commitPositionDeletes` (a no-op) had no callers: the connector prunes with the
@@ -2294,9 +2294,9 @@ needed to publish the resulting numbers honestly.
   `--sql-parquet-host`/`--sql-query`/`--sql-dataset` (real Parquet + query).
 - **BEIR lexical/hybrid comparisons now run under the same Docker envelope.**
   The BEIR harness (`benchmarks/beir/run.py`, `run_hybrid.py`) is wired into the
-  shared-envelope matrix as `docker_bench.sh --workload beir`: BenoStreamDB,
+  shared-envelope matrix as `docker_bench.sh --workload beir`: BenoDB,
   Tantivy, and the server-backed OpenSearch all run in containers under one
-  `--cpus`/`--memory` profile (previously BenoStreamDB/Tantivy ran in-process on
+  `--cpus`/`--memory` profile (previously BenoDB/Tantivy ran in-process on
   the host while OpenSearch ran in a separately-sized container, so the
   comparison was not resource-matched). BEIR is CPU-bound (Okapi BM25 has no
   GPU path; the hybrid dense half is an HNSW query), so there is no GPU pass and
@@ -2324,21 +2324,21 @@ needed to publish the resulting numbers honestly.
 - **Docker competitor matrix runs end-to-end.** The shared-envelope runner
   (`benchmarks/competitors/docker_bench.sh`) now builds and runs every
   participant — FAISS, hnswlib, LanceDB, pgvector, OpenSearch, and
-  BenoStreamDB — under one `--cpus`/`--memory` profile. Fixes: `.dockerignore`
+  BenoDB — under one `--cpus`/`--memory` profile. Fixes: `.dockerignore`
   no longer excludes the harness; the runner image installs `build-essential`
   (hnswlib builds from source) and `opensearch-py`; the runner logic moved to
   `run_bench.sh` (YAML folding mangled the inline compose `command:`);
   pgvector's `CREATE INDEX` inlines its integers (DDL cannot take bind
   parameters); the OpenSearch adapter uses `knn_vector` mappings and the
   `query.knn` search shape; and the rollup only includes results written during
-  the current run. The BenoStreamDB harness now emits the same JSON record as
+  the current run. The BenoDB harness now emits the same JSON record as
   the competitors (previously it wrote markdown into a `.json` path, so the
-  rollup silently dropped our engine), so BenoStreamDB appears in the rollup
+  rollup silently dropped our engine), so BenoDB appears in the rollup
   with its index size.
 - **Like-for-like vector comparison.** The competitor adapters return ids only
-  (no payload fetch), so the rollup now reports BenoStreamDB's *pure-index*
+  (no payload fetch), so the rollup now reports BenoDB's *pure-index*
   number rather than its full search+row-fetch number, and LanceDB projects
-  only `id` in its search. Previously the rollup compared BenoStreamDB's
+  only `id` in its search. Previously the rollup compared BenoDB's
   full-search QPS against the competitors' search-only QPS.
 - **cuGraph on Blackwell.** The `cugraph-cu12` wheels have no sm_120 kernels;
   the GPU runner now installs `cugraph-cu13`, and the adapter sets
@@ -2364,7 +2364,7 @@ needed to publish the resulting numbers honestly.
   external table `t`, so the shared SQL runs unchanged. Config in
   `benchmarks/competitors/trino/etc/`.
 - **Iceberg / Delta round-trip harness.** `benchmarks/iceberg_roundtrip/run.py`
-  writes a table with BenoStreamDB (Iceberg) and reads it back through Spark or
+  writes a table with BenoDB (Iceberg) and reads it back through Spark or
   Trino (Iceberg), or compares against Delta Lake — the Tier-2 table-format
   interop baseline.
 
@@ -2457,7 +2457,7 @@ needed to publish the resulting numbers honestly.
   `merge`, `tier`, `embed`, `load`): fetch the enwiki XML chunks, run
   `ingest_wikipedia --sections --full-text` in parallel, merge the per-worker
   parquets, build the articles / sections / section_texts tiers, compute GPU
-  SentenceTransformer embeddings over section text, then load into BenoStreamDB
+  SentenceTransformer embeddings over section text, then load into BenoDB
   with an edge table (CSR) + HNSW and preload the index caches. It replaces the
   earlier separate `embed_sections.py` and `load_three_tier.py` helpers.
 - **CSR-backed `subgraph()` / `graph_neighbors()` fast path.** `Table.subgraph`
@@ -2518,7 +2518,7 @@ needed to publish the resulting numbers honestly.
   `source`) plus an optional claims table (`subject`, `object`, `claim`,
   `source_doc`, `confidence`). Entity names map to stable uint64 node IDs via
   SHA-256, so the graph is reproducible across runs.
-- **Bounded, configurable DataFusion memory.** `BenoStreamSession::new(None)`
+- **Bounded, configurable DataFusion memory.** `BenoDbSession::new(None)`
   and `Table.execute_sql` (the path the graph UDFs run on) now apply a query
   memory limit instead of leaving it unbounded, so SQL sorts/joins/aggregations
   spill to disk rather than OOMing. The limit is derived from the effective
@@ -3161,7 +3161,7 @@ needed to publish the resulting numbers honestly.
   the full dump parquets, resolves mixed curid/title edge endpoints to int64
   curids (parallel, memory-bounded), prunes to the largest connected component
   and
-  a dense hub-centered subgraph **inside BenoStreamDB** (`connected_components`,
+  a dense hub-centered subgraph **inside BenoDB** (`connected_components`,
   `degree_centrality`, `subgraph`), and emits `data/demo_nodes.parquet` /
   `data/demo_edges.parquet` with integer node ids the CSR index requires.
   Optional `sentence-transformers` embeddings (default `BAAI/bge-large-en-v1.5`,
@@ -3388,7 +3388,7 @@ needed to publish the resulting numbers honestly.
 - **Multi-Protocol Gateway Ecosystem**:
   - **`benostreamdb-search` Service (`bsdb-search` binary)**: Dual Elasticsearch
     7.10 (Port 9200) and Qdrant (Port 6333) compatible REST APIs over
-    BenoStreamDB tables.
+    BenoDB tables.
     - Elasticsearch 7.10 API: Full document CRUD (`POST /{index}/_doc`), hybrid
       search (`POST /{index}/_search` with BM25 + HNSW kNN + Reciprocal Rank
       Fusion), index management (`PUT /{index}`, `POST /{index}/_refresh`), and
@@ -3425,7 +3425,7 @@ needed to publish the resulting numbers honestly.
   - `benostreamdb/flight:latest`: Standalone production Arrow Flight SQL
     microservice.
   - `docker/docker-compose.quickstart.yml`: Single-command full stack with
-    RustFS (S3), Project Nessie catalog, and BenoStreamDB.
+    RustFS (S3), Project Nessie catalog, and BenoDB.
   - `docker-compose.production.yml`: Production multi-container configuration
     with health checks and resource limits.
 - Okapi BM25 keyword scoring (tunable `k1`/`b`) with an English analyzer in the
@@ -3759,7 +3759,7 @@ needed to publish the resulting numbers honestly.
 ## [0.1.0] - 2026-03-30
 
 ### Added
-- Initial release of BenoStreamDB
+- Initial release of BenoDB
 - Serverless index-streaming database with overlay indexing
 - Apache Iceberg V2/V3 compliance
 - Persistent scalar (RoaringBitmap) and vector (HNSW) indexes

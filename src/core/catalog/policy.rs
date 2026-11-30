@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::storage::create_object_store;
 use anyhow::Result;
@@ -370,10 +370,32 @@ pub fn lock_catalog_read_only(warehouse_path: &str) -> Result<CatalogPolicy> {
     ))?
 }
 
+/// The authoritative policy's state in a warehouse.
+///
+/// `Corrupt` is deliberately distinct from `Absent`: a missing policy gets the
+/// documented conservative floor (reads allowed, only `scratch` writable), while
+/// an unreadable or malformed policy must fail **closed** (no data-schema reads
+/// and no writes) rather than silently degrade to the no-policy floor.
+#[derive(Debug, Clone)]
+pub(crate) enum PolicyState {
+    Absent,
+    Present(CatalogPolicy),
+    Corrupt,
+}
+
+/// Classify the warehouse policy for fail-closed permission resolution.
+pub(crate) fn catalog_policy_state(warehouse_path: &str) -> PolicyState {
+    match get_catalog_policy(warehouse_path) {
+        Ok(Some(policy)) => PolicyState::Present(policy),
+        Ok(None) => PolicyState::Absent,
+        Err(_) => PolicyState::Corrupt,
+    }
+}
+
 /// Resolves schema write permissions for an untrusted connector (MCP, Search, untrusted LLM tools).
 ///
 /// Security Boundary:
-/// - Trusted engines (Core BenoStreamDB kernel, Arrow Flight SQL, Spark, Trino, dbt) bypass this
+/// - Trusted engines (Core BenoDB kernel, Arrow Flight SQL, Spark, Trino, dbt) bypass this
 ///   connector-level lockdown and operate with full standard catalog authority.
 /// - Untrusted connectors (MCP, Search REST API, external agents) are subject to zero-trust rules:
 ///   1. If an authoritative `.benodb-policy.json` exists in the warehouse, its rules are strictly enforced.
@@ -434,12 +456,27 @@ pub fn resolve_permissions_for_untrusted_connector(
                 vec![SCRATCH_SCHEMA.to_string()]
             };
 
+            // Explicitly denied schemas are neither readable nor writable, and
+            // that includes the `scratch` fallback: a policy that names
+            // `scratch` as no-access must not get it back below.
+            let no_access_set: BTreeSet<String> = policy
+                .no_access_schemas
+                .as_ref()
+                .map(|v| v.iter().map(|s| s.to_ascii_lowercase()).collect())
+                .unwrap_or_default();
+            for s in &no_access_set {
+                readonly_set.insert(s.clone());
+            }
+
             let final_rw: Vec<String> = allowed_rw
                 .into_iter()
                 .filter(|s| !readonly_set.contains(&s.to_ascii_lowercase()))
+                .filter(|s| !no_access_set.contains(&s.to_ascii_lowercase()))
                 .collect();
 
-            let final_rw = if final_rw.is_empty() {
+            let final_rw = if final_rw.is_empty()
+                && !no_access_set.contains(&SCRATCH_SCHEMA.to_ascii_lowercase())
+            {
                 vec![SCRATCH_SCHEMA.to_string()]
             } else {
                 final_rw
@@ -657,17 +694,29 @@ impl SchemaPermissions {
             }
         }
 
-        let policy = get_catalog_policy(warehouse_path).ok().flatten();
         let mut perms = SchemaPermissions::new(rw, ro, dw);
-        // Explicit no-access schemas (deny read AND write), if the policy names any.
-        perms.no_access_schemas = policy
-            .as_ref()
-            .and_then(|p| p.no_access_schemas.clone())
-            .unwrap_or_default();
-        // No usable policy (missing, malformed, or unreachable) → the documented
-        // conservative default: every schema is READ-ONLY (readable), only
-        // `scratch` is writable. A present policy narrows reads to its lists.
-        perms.read_schemas_all = policy.is_none();
+        match catalog_policy_state(warehouse_path) {
+            PolicyState::Present(policy) => {
+                // Explicit no-access schemas (deny read AND write), if named.
+                perms.no_access_schemas = policy.no_access_schemas.unwrap_or_default();
+                // A present policy is a read allowlist.
+                perms.read_schemas_all = false;
+            }
+            PolicyState::Absent => {
+                // No policy → documented conservative floor: every schema is
+                // readable, only `scratch` is writable.
+                perms.no_access_schemas = Vec::new();
+                perms.read_schemas_all = true;
+            }
+            PolicyState::Corrupt => {
+                // Fail closed: no writes, no data-schema reads. `scratch` and the
+                // immutable system schemas remain readable by the read-only
+                // floor but are not writable here.
+                perms.no_access_schemas = Vec::new();
+                perms.readwrite_schemas = Vec::new();
+                perms.read_schemas_all = false;
+            }
+        }
         perms
     }
 
@@ -691,7 +740,11 @@ impl SchemaPermissions {
             }
         }
 
-        let policy = get_catalog_policy(warehouse_path).ok().flatten();
+        let state = catalog_policy_state(warehouse_path);
+        let policy = match &state {
+            PolicyState::Present(p) => Some(p.clone()),
+            _ => None,
+        };
         let policy_present = policy.is_some();
 
         // Writes require an explicit policy grant, and never fall back to the
@@ -706,8 +759,23 @@ impl SchemaPermissions {
         };
 
         let mut perms = SchemaPermissions::new(readwrite, ro, SCRATCH_SCHEMA.to_string());
-        perms.read_schemas_all = !policy_present;
-        perms.no_access_schemas = policy.and_then(|p| p.no_access_schemas).unwrap_or_default();
+        match state {
+            PolicyState::Present(_) => {
+                perms.read_schemas_all = false;
+                perms.no_access_schemas = policy
+                    .and_then(|p| p.no_access_schemas)
+                    .unwrap_or_default();
+            }
+            PolicyState::Absent => {
+                perms.read_schemas_all = true;
+                perms.no_access_schemas = Vec::new();
+            }
+            PolicyState::Corrupt => {
+                perms.readwrite_schemas = Vec::new();
+                perms.read_schemas_all = false;
+                perms.no_access_schemas = Vec::new();
+            }
+        }
         perms
     }
 }
@@ -1013,11 +1081,18 @@ mod tests {
 
         let perms = SchemaPermissions::for_untrusted_connector(&uri);
         assert_eq!(perms.default_write_schema, SCRATCH_SCHEMA);
-        assert!(perms.is_schema_writable(SCRATCH_SCHEMA));
+        // Fail closed: a policy that exists but cannot be parsed must not grant
+        // writes anywhere (not even the `scratch` floor) and must not open reads.
+        assert!(
+            !perms.is_schema_writable(SCRATCH_SCHEMA),
+            "a malformed policy must not grant writes, not even to scratch"
+        );
         assert!(
             !perms.is_schema_writable("analytics"),
             "a malformed policy must not grant writes to a persistent schema"
         );
+        assert!(!perms.read_schemas_all);
+        assert!(!perms.is_schema_readable("analytics"));
     }
 
     /// §1.5: the read-modify-write helpers now retry under CAS, so distinct
@@ -1072,4 +1147,54 @@ mod tests {
         let loaded = get_catalog_policy(&uri).unwrap().unwrap();
         assert!(loaded.is_schema_writable("analytics"));
     }
+    #[test]
+    fn no_access_schemas_override_the_scratch_fallback() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wh = temp_dir.path().to_str().unwrap();
+
+        let mut policy = CatalogPolicy::new();
+        policy.readwrite_schemas = Some(vec!["*".to_string()]);
+        policy.no_access_schemas = Some(vec![SCRATCH_SCHEMA.to_string(), "secret".to_string()]);
+        set_catalog_policy(wh, &policy).unwrap();
+
+        let (rw, _ro, _dw) = resolve_permissions_for_untrusted_connector(wh, None, None, None);
+        assert!(
+            !rw.iter().any(|s| s.eq_ignore_ascii_case(SCRATCH_SCHEMA)),
+            "no-access scratch must not be re-added by the fallback: {rw:?}"
+        );
+        assert!(!rw.iter().any(|s| s.eq_ignore_ascii_case("secret")));
+
+        let perms = SchemaPermissions::for_untrusted_connector(wh);
+        assert!(!perms.is_schema_readable(SCRATCH_SCHEMA));
+        assert!(!perms.is_schema_writable(SCRATCH_SCHEMA));
+        assert!(!perms.is_schema_readable("secret"));
+        assert!(!perms.is_schema_writable("secret"));
+    }
+
+    #[test]
+    fn corrupt_policy_fails_closed_for_both_connectors() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wh = temp_dir.path().to_str().unwrap();
+        // Malformed JSON at the authoritative policy path.
+        std::fs::write(
+            temp_dir.path().join(CATALOG_POLICY_FILE),
+            b"{ this is not valid json",
+        )
+        .unwrap();
+        assert!(get_catalog_policy(wh).is_err());
+
+        let untrusted = SchemaPermissions::for_untrusted_connector(wh);
+        assert!(
+            !untrusted.read_schemas_all,
+            "a corrupt policy must not open reads"
+        );
+        assert!(!untrusted.is_schema_readable("analytics"));
+        assert!(!untrusted.is_schema_writable(SCRATCH_SCHEMA));
+
+        let server = SchemaPermissions::for_server_connector(wh);
+        assert!(!server.read_schemas_all);
+        assert!(!server.is_schema_readable("analytics"));
+        assert!(!server.is_schema_writable(SCRATCH_SCHEMA));
+    }
+
 }

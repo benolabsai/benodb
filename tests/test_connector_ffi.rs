@@ -1,10 +1,10 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 #![cfg(feature = "java")]
 
 use arrow::array::{Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::ffi::BenoStreamSession;
+use benodb::core::ffi::BenoDbSession;
 use benodb::Table;
 use std::path::Path;
 use std::sync::Arc;
@@ -78,10 +78,10 @@ async fn test_connector_simulation() -> Result<(), Box<dyn std::error::Error>> {
                 let path = &split.file_path;
 
                 // Note: In real Spark/Trino, this happens in a thread that is NOT a Tokio async runtime thread.
-                // Hence why BenoStreamSession uses its own RUNTIME.block_on internally.
+                // Hence why BenoDbSession uses its own RUNTIME.block_on internally.
                 // spawn_blocking moves us to a thread where blocking is allowed.
                 let mut session =
-                    BenoStreamSession::new(path, None).expect("Failed to create session");
+                    BenoDbSession::new(path, None).expect("Failed to create session");
 
                 while let Some(batch) = session.next_batch() {
                     println!("Read batch with {} rows", batch.num_rows());

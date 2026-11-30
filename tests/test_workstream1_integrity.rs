@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 //
 // Integration & adversarial verification suite for Workstream 1:
 // - Table::merge: pinned handle enforcement, equality deletes, V3 row lineage

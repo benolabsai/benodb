@@ -1,11 +1,11 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! ES-style JSON types shared across handlers.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use benodb::BenoStreamError;
+use benodb::BenoDbError;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -23,45 +23,45 @@ pub struct EsErrorBody {
     pub reason: String,
 }
 
-impl From<BenoStreamError> for EsError {
-    fn from(err: BenoStreamError) -> Self {
+impl From<BenoDbError> for EsError {
+    fn from(err: BenoDbError) -> Self {
         match &err {
-            BenoStreamError::PrimaryKeyViolation { key } => EsError {
+            BenoDbError::PrimaryKeyViolation { key } => EsError {
                 error: EsErrorBody {
                     error_type: "resource_already_exists_exception".into(),
                     reason: format!("ID conflict: document with id '{key}' already exists"),
                 },
                 status: 400,
             },
-            BenoStreamError::TableNotFound { .. } => EsError {
+            BenoDbError::TableNotFound { .. } => EsError {
                 error: EsErrorBody {
                     error_type: "index_not_found_exception".into(),
                     reason: err.to_string(),
                 },
                 status: 404,
             },
-            BenoStreamError::InvalidUri { .. } => EsError {
+            BenoDbError::InvalidUri { .. } => EsError {
                 error: EsErrorBody {
                     error_type: "illegal_argument_exception".into(),
                     reason: err.to_string(),
                 },
                 status: 400,
             },
-            BenoStreamError::NullConstraintViolation { .. } => EsError {
+            BenoDbError::NullConstraintViolation { .. } => EsError {
                 error: EsErrorBody {
                     error_type: "illegal_argument_exception".into(),
                     reason: err.to_string(),
                 },
                 status: 400,
             },
-            BenoStreamError::ColumnNotFound { .. } => EsError {
+            BenoDbError::ColumnNotFound { .. } => EsError {
                 error: EsErrorBody {
                     error_type: "illegal_argument_exception".into(),
                     reason: err.to_string(),
                 },
                 status: 400,
             },
-            BenoStreamError::SchemaIncompatible { reason }
+            BenoDbError::SchemaIncompatible { reason }
                 if reason.contains("search_context_missing_exception") =>
             {
                 EsError {
@@ -72,7 +72,7 @@ impl From<BenoStreamError> for EsError {
                     status: 404,
                 }
             }
-            BenoStreamError::SchemaIncompatible { reason }
+            BenoDbError::SchemaIncompatible { reason }
                 if reason.contains("repository_missing_exception") =>
             {
                 EsError {
@@ -83,7 +83,7 @@ impl From<BenoStreamError> for EsError {
                     status: 404,
                 }
             }
-            BenoStreamError::SchemaIncompatible { reason }
+            BenoDbError::SchemaIncompatible { reason }
                 if reason.contains("snapshot_missing_exception") =>
             {
                 EsError {
@@ -94,14 +94,14 @@ impl From<BenoStreamError> for EsError {
                     status: 404,
                 }
             }
-            BenoStreamError::SchemaIncompatible { .. } => EsError {
+            BenoDbError::SchemaIncompatible { .. } => EsError {
                 error: EsErrorBody {
                     error_type: "illegal_argument_exception".into(),
                     reason: err.to_string(),
                 },
                 status: 400,
             },
-            BenoStreamError::PermissionDenied { schema, .. } => EsError {
+            BenoDbError::PermissionDenied { schema, .. } => EsError {
                 error: EsErrorBody {
                     error_type: "security_exception".into(),
                     reason: format!(

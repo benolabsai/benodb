@@ -1,4 +1,4 @@
-# BigANN 100M — BenoStreamDB v0.17.0 Benchmark Report
+# BigANN 100M — BenoDB v0.17.0 Benchmark Report
 
 Generated: `2026-11-17T02:01:31Z`  ·  engine `benodb 0.17.0` (`94771684`, dirty=false)
 

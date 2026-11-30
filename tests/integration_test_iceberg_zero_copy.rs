@@ -1,10 +1,10 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-//! Verifies that a table written by BenoStreamDB is a valid *Iceberg* table.
+//! Verifies that a table written by BenoDB is a valid *Iceberg* table.
 //!
 //! Zero-copy means an Iceberg reader (Trino's `iceberg` connector via
 //! `system.register_table`, PyIceberg, Spark, ...) reads the same Parquet files
-//! BenoStreamDB wrote, without exporting or rewriting anything. That only works
+//! BenoDB wrote, without exporting or rewriting anything. That only works
 //! when three things are true, and this test pins all three:
 //!
 //! 1. `metadata/vN.metadata.json` satisfies `TableMetadataParser`
@@ -506,7 +506,7 @@ async fn deletes_live_in_their_own_content_one_manifest() -> Result<()> {
         );
     }
 
-    // BenoStreamDB's own manifest keeps the authoritative delete list, which is
+    // BenoDB's own manifest keeps the authoritative delete list, which is
     // how the engine still applies them internally.
     let engine_manifest = latest_engine_manifest(&table_dir)?;
     assert_eq!(

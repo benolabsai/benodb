@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! ES `_mapping` endpoints: `GET /{index}/_mapping` and `PUT /{index}/_mapping`.
 //!
@@ -16,15 +16,15 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::Json;
 use benodb::core::manifest::IndexAlgorithm;
-use benodb::{BenoStreamError, Table};
+use benodb::{BenoDbError, Table};
 use serde_json::{Map, Value};
 
 use crate::state::AppState;
 
 use super::es_response;
 
-fn bad_request(reason: impl Into<String>) -> BenoStreamError {
-    BenoStreamError::SchemaIncompatible {
+fn bad_request(reason: impl Into<String>) -> BenoDbError {
+    BenoDbError::SchemaIncompatible {
         reason: reason.into(),
     }
 }
@@ -113,14 +113,14 @@ fn field_to_property(dt: &DataType) -> Value {
 
 /// Build the ES `properties` object for a table, annotating text fields that
 /// carry a BM25 index with their analyzer and vector fields with `index: true`.
-async fn table_properties(table: &Table) -> Result<Value, BenoStreamError> {
+async fn table_properties(table: &Table) -> Result<Value, BenoDbError> {
     let schema = table.arrow_schema();
 
     // Per-column index algorithms from the current manifest schema.
     let manifest = table
         .manifest()
         .await
-        .map_err(|e| BenoStreamError::internal(format!("failed to read manifest: {e}")))?;
+        .map_err(|e| BenoDbError::internal(format!("failed to read manifest: {e}")))?;
     let index_by_col: std::collections::HashMap<String, Vec<IndexAlgorithm>> = manifest
         .schemas
         .iter()
@@ -181,11 +181,11 @@ pub async fn get_mapping(
 pub(crate) async fn get_mapping_core(
     state: &AppState,
     index: &str,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     // Mapping is a schema-revealing read: it is subject to the catalog policy.
     state.ensure_index_readable(index)?;
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -203,7 +203,7 @@ pub(crate) async fn get_mapping_core(
 }
 
 /// Map an ES mapping property spec to an Arrow data type.
-pub(crate) fn es_to_arrow_type(spec: &Value) -> Result<DataType, BenoStreamError> {
+pub(crate) fn es_to_arrow_type(spec: &Value) -> Result<DataType, BenoDbError> {
     let ty = spec
         .get("type")
         .and_then(Value::as_str)
@@ -253,7 +253,7 @@ pub(crate) fn es_to_arrow_type(spec: &Value) -> Result<DataType, BenoStreamError
 /// empty schema when no properties are supplied.
 pub(crate) fn schema_from_mapping(
     properties: Option<&Map<String, Value>>,
-) -> Result<arrow::datatypes::SchemaRef, BenoStreamError> {
+) -> Result<arrow::datatypes::SchemaRef, BenoDbError> {
     use arrow::datatypes::{Field, Schema};
     use std::sync::Arc;
     let mut fields = Vec::new();
@@ -281,11 +281,11 @@ pub(crate) async fn put_mapping_core(
     state: &AppState,
     index: &str,
     body: &Value,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     state.ensure_index_writable(index)?;
 
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -313,7 +313,7 @@ pub(crate) async fn put_mapping_core(
             }
             Err(_) => {
                 table.add_column(name, dt).await.map_err(|e| {
-                    BenoStreamError::SchemaIncompatible {
+                    BenoDbError::SchemaIncompatible {
                         reason: format!("failed to add column '{name}': {e}"),
                     }
                 })?;
@@ -351,7 +351,7 @@ pub(crate) async fn put_mapping_core(
                 }
             };
             table.add_index(col.clone(), algorithm).await.map_err(|e| {
-                BenoStreamError::SchemaIncompatible {
+                BenoDbError::SchemaIncompatible {
                     reason: format!("failed to add index on '{col}': {e}"),
                 }
             })?;
@@ -507,7 +507,7 @@ pub(crate) async fn field_caps_core(
     state: &AppState,
     index_param: Option<&str>,
     requested_fields: &[String],
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let target_indices = match index_param {
         Some(idx_str) if idx_str != "_all" && idx_str != "*" => {
             let mut resolved_indices = Vec::new();
@@ -518,7 +518,7 @@ pub(crate) async fn field_caps_core(
                 }
                 let resolved = state.resolve_alias(name).await;
                 if !state.index_exists(&resolved).await {
-                    return Err(BenoStreamError::TableNotFound {
+                    return Err(BenoDbError::TableNotFound {
                         namespace: String::new(),
                         name: name.to_string(),
                     });
@@ -704,6 +704,6 @@ mod tests {
 
         // 5. Non-existent index -> 404 TableNotFound
         let err = field_caps_core(&state, Some("missing_idx"), &[]).await;
-        assert!(matches!(err, Err(BenoStreamError::TableNotFound { .. })));
+        assert!(matches!(err, Err(BenoDbError::TableNotFound { .. })));
     }
 }

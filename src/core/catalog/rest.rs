@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use super::common::table_root_from_metadata_location;
 use super::{Catalog, TableMetadata};
-use crate::core::error::BenoStreamError;
+use crate::core::error::BenoDbError;
 use arrow::datatypes::SchemaRef;
 
 /// Authentication method for REST Catalog
@@ -224,7 +224,7 @@ async fn error_from_response(resp: reqwest::Response, operation: &str) -> anyhow
                 body
             }
         });
-    anyhow::Error::new(BenoStreamError::CatalogRequest {
+    anyhow::Error::new(BenoDbError::CatalogRequest {
         catalog: "rest".to_string(),
         status: Some(status),
         reason: format!("{operation}: {msg}"),

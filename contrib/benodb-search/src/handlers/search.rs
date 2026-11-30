@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! ES-compatible search endpoint: `POST /{index}/_search`.
 //!
@@ -24,7 +24,7 @@ use axum::Json;
 use benodb::core::index::VectorValue;
 use benodb::core::planner::{FilterExpr, QueryPlanner};
 use benodb::core::search::{HybridSearchCoordinator, KeywordSearchParams, ScoredResult};
-use benodb::{BenoStreamError, GraphNeighborhoodOptions, Table, VectorSearchParams};
+use benodb::{BenoDbError, GraphNeighborhoodOptions, Table, VectorSearchParams};
 use chrono::{DateTime, NaiveDate, SecondsFormat};
 use serde_json::{Map, Value};
 
@@ -163,10 +163,10 @@ pub(crate) async fn count_core(
     state: &AppState,
     index: &str,
     body: Option<&Value>,
-) -> Result<CountResponse, BenoStreamError> {
+) -> Result<CountResponse, BenoDbError> {
     state.ensure_index_readable(index)?;
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -328,43 +328,43 @@ impl Default for SearchRequest {
     }
 }
 
-fn bad_request(reason: impl Into<String>) -> BenoStreamError {
-    BenoStreamError::SchemaIncompatible {
+fn bad_request(reason: impl Into<String>) -> BenoDbError {
+    BenoDbError::SchemaIncompatible {
         reason: reason.into(),
     }
 }
 
 /// Translate a core `anyhow::Error` from search dispatch into a typed
-/// [`BenoStreamError`] so the ES error mapping returns the right status
+/// [`BenoDbError`] so the ES error mapping returns the right status
 /// (e.g. a missing filter column is a 400 `illegal_argument_exception`,
 /// not a 500). Mirrors `translate_write_error` in `docs.rs`: typed variants
-/// are recovered by downcast (reconstructed — `BenoStreamError` is not
+/// are recovered by downcast (reconstructed — `BenoDbError` is not
 /// `Clone`), DataFusion "No field named" schema errors become
 /// `ColumnNotFound`, everything else stays `internal`.
-fn translate_search_error(err: anyhow::Error) -> BenoStreamError {
-    if let Some(he) = err.downcast_ref::<BenoStreamError>() {
+fn translate_search_error(err: anyhow::Error) -> BenoDbError {
+    if let Some(he) = err.downcast_ref::<BenoDbError>() {
         return match he {
-            BenoStreamError::TableNotFound { namespace, name } => BenoStreamError::TableNotFound {
+            BenoDbError::TableNotFound { namespace, name } => BenoDbError::TableNotFound {
                 namespace: namespace.clone(),
                 name: name.clone(),
             },
-            BenoStreamError::ColumnNotFound { column, table } => BenoStreamError::ColumnNotFound {
+            BenoDbError::ColumnNotFound { column, table } => BenoDbError::ColumnNotFound {
                 column: column.clone(),
                 table: table.clone(),
             },
-            BenoStreamError::InvalidUri { uri, reason } => BenoStreamError::InvalidUri {
+            BenoDbError::InvalidUri { uri, reason } => BenoDbError::InvalidUri {
                 uri: uri.clone(),
                 reason: reason.clone(),
             },
-            BenoStreamError::NullConstraintViolation { column } => {
-                BenoStreamError::NullConstraintViolation {
+            BenoDbError::NullConstraintViolation { column } => {
+                BenoDbError::NullConstraintViolation {
                     column: column.clone(),
                 }
             }
-            BenoStreamError::SchemaIncompatible { reason } => BenoStreamError::SchemaIncompatible {
+            BenoDbError::SchemaIncompatible { reason } => BenoDbError::SchemaIncompatible {
                 reason: reason.clone(),
             },
-            _ => BenoStreamError::internal(he.to_string()),
+            _ => BenoDbError::internal(he.to_string()),
         };
     }
 
@@ -376,13 +376,13 @@ fn translate_search_error(err: anyhow::Error) -> BenoStreamError {
     if let Some(pos) = msg.find("No field named ") {
         let rest = &msg[pos + "No field named ".len()..];
         if let Some((col, _)) = rest.split_once('.') {
-            return BenoStreamError::ColumnNotFound {
+            return BenoDbError::ColumnNotFound {
                 column: col.trim().to_string(),
                 table: None,
             };
         }
     }
-    BenoStreamError::internal(msg)
+    BenoDbError::internal(msg)
 }
 
 fn json_type_name(v: &Value) -> &'static str {
@@ -396,7 +396,7 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
-fn parse_request(body: &Value) -> Result<SearchRequest, BenoStreamError> {
+fn parse_request(body: &Value) -> Result<SearchRequest, BenoDbError> {
     let obj = body
         .as_object()
         .ok_or_else(|| bad_request("request body must be a JSON object"))?;
@@ -554,7 +554,7 @@ fn parse_request(body: &Value) -> Result<SearchRequest, BenoStreamError> {
     Ok(req)
 }
 
-fn parse_match(spec: &Value) -> Result<Vec<KeywordSearchParams>, BenoStreamError> {
+fn parse_match(spec: &Value) -> Result<Vec<KeywordSearchParams>, BenoDbError> {
     let m = spec.as_object().ok_or_else(|| {
         bad_request("match: expected {\"field\": \"text\"} or {\"field\": {\"query\": \"text\"}}")
     })?;
@@ -590,7 +590,7 @@ fn parse_match(spec: &Value) -> Result<Vec<KeywordSearchParams>, BenoStreamError
     Ok(out)
 }
 
-fn parse_multi_match(spec: &Value) -> Result<Vec<KeywordSearchParams>, BenoStreamError> {
+fn parse_multi_match(spec: &Value) -> Result<Vec<KeywordSearchParams>, BenoDbError> {
     let m = spec
         .as_object()
         .ok_or_else(|| bad_request("multi_match: expected an object with query and fields"))?;
@@ -613,7 +613,7 @@ fn parse_multi_match(spec: &Value) -> Result<Vec<KeywordSearchParams>, BenoStrea
     Ok(out)
 }
 
-fn parse_match_phrase(spec: &Value) -> Result<PhraseSearchParams, BenoStreamError> {
+fn parse_match_phrase(spec: &Value) -> Result<PhraseSearchParams, BenoDbError> {
     let m = spec.as_object().ok_or_else(|| {
         bad_request(
             "match_phrase: expected {\"field\": \"phrase\"} or {\"field\": {\"query\": \"phrase\"}}",
@@ -648,7 +648,7 @@ fn parse_match_phrase(spec: &Value) -> Result<PhraseSearchParams, BenoStreamErro
     })
 }
 
-fn parse_sort(v: &Value) -> Result<Vec<SortClause>, BenoStreamError> {
+fn parse_sort(v: &Value) -> Result<Vec<SortClause>, BenoDbError> {
     let mut clauses = Vec::new();
     let arr = match v {
         Value::Array(a) => a.clone(),
@@ -833,7 +833,7 @@ fn extract_highlights(
 }
 
 /// Parse `_source` / `source` into a [`SourceFilter`].
-fn parse_source(v: &Value) -> Result<SourceFilter, BenoStreamError> {
+fn parse_source(v: &Value) -> Result<SourceFilter, BenoDbError> {
     let mut f = SourceFilter::default();
     match v {
         Value::Object(m) => {
@@ -858,7 +858,7 @@ fn parse_source(v: &Value) -> Result<SourceFilter, BenoStreamError> {
     Ok(f)
 }
 
-fn string_list(v: &Value, ctx: &str) -> Result<Vec<String>, BenoStreamError> {
+fn string_list(v: &Value, ctx: &str) -> Result<Vec<String>, BenoDbError> {
     let arr = v
         .as_array()
         .ok_or_else(|| bad_request(format!("{ctx}: expected an array of field names")))?;
@@ -872,7 +872,7 @@ fn string_list(v: &Value, ctx: &str) -> Result<Vec<String>, BenoStreamError> {
     Ok(out)
 }
 
-fn parse_knn(spec: &Value) -> Result<VectorSearchParams, BenoStreamError> {
+fn parse_knn(spec: &Value) -> Result<VectorSearchParams, BenoDbError> {
     let m = spec
         .as_object()
         .ok_or_else(|| bad_request("knn: expected an object"))?;
@@ -910,7 +910,7 @@ fn as_f32_list(v: &Value) -> Option<Vec<f32>> {
 
 /// Field names are inlined into SQL predicates, so validate them strictly.
 /// Supports standard identifiers and nested dot notation (e.g. "user.name" -> "user['name']").
-fn valid_field(field: &str) -> Result<String, BenoStreamError> {
+fn valid_field(field: &str) -> Result<String, BenoDbError> {
     if field.is_empty() {
         return Err(bad_request(format!("invalid field name '{field}'")));
     }
@@ -939,7 +939,7 @@ fn valid_field(field: &str) -> Result<String, BenoStreamError> {
     }
 }
 
-pub(crate) fn clause_to_sql(clause: &Value, ctx: &str) -> Result<String, BenoStreamError> {
+pub(crate) fn clause_to_sql(clause: &Value, ctx: &str) -> Result<String, BenoDbError> {
     match clause {
         Value::Array(items) => {
             if items.is_empty() {
@@ -1052,7 +1052,7 @@ fn unqualify_nested_paths(val: &Value, path: &str) -> Value {
     }
 }
 
-fn nested_to_sql(value: &Value, ctx: &str) -> Result<String, BenoStreamError> {
+fn nested_to_sql(value: &Value, ctx: &str) -> Result<String, BenoDbError> {
     let obj = value
         .as_object()
         .ok_or_else(|| bad_request("nested: expected an object with 'path' and 'query'"))?;
@@ -1068,7 +1068,7 @@ fn nested_to_sql(value: &Value, ctx: &str) -> Result<String, BenoStreamError> {
     clause_to_sql(&qualified, ctx)
 }
 
-fn match_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn match_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let m = value
         .as_object()
         .ok_or_else(|| bad_request("match: expected {\"field\": \"text\"}"))?;
@@ -1103,7 +1103,7 @@ fn match_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
     Ok(parts.join(" AND "))
 }
 
-fn match_phrase_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn match_phrase_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let m = value
         .as_object()
         .ok_or_else(|| bad_request("match_phrase: expected {\"field\": \"phrase\"}"))?;
@@ -1128,7 +1128,7 @@ fn match_phrase_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamEr
     Ok(parts.join(" AND "))
 }
 
-fn multi_match_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn multi_match_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let obj = value
         .as_object()
         .ok_or_else(|| bad_request("multi_match: expected an object"))?;
@@ -1168,7 +1168,7 @@ fn multi_match_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamErr
     }
 }
 
-fn term_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn term_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let m = value
         .as_object()
         .ok_or_else(|| bad_request("term: expected {\"field\": value}"))?;
@@ -1190,7 +1190,7 @@ fn term_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
     Ok(format!("{field} = {lit}"))
 }
 
-fn terms_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn terms_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let m = value
         .as_object()
         .ok_or_else(|| bad_request("terms: expected {\"field\": [v1, v2, ...]}"))?;
@@ -1212,7 +1212,7 @@ fn terms_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
     Ok(format!("{field} IN ({})", lits.join(", ")))
 }
 
-fn range_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn range_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let m = value
         .as_object()
         .ok_or_else(|| bad_request("range: expected {\"field\": {\"gte\": ...}}"))?;
@@ -1252,7 +1252,7 @@ fn range_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
     Ok(parts.join(" AND "))
 }
 
-fn exists_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn exists_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     // ES wire format: {"exists": {"field": "<name>"}} — unlike term/range the
     // key is the literal "field" and the value is the field name.
     let m = value
@@ -1271,7 +1271,7 @@ fn exists_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
     Ok(format!("{field} IS NOT NULL"))
 }
 
-fn prefix_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn prefix_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let m = value
         .as_object()
         .ok_or_else(|| bad_request("prefix: expected {\"field\": \"value\"}"))?;
@@ -1298,7 +1298,7 @@ fn prefix_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
     Ok(format!("{field} LIKE '{safe_prefix}%'"))
 }
 
-fn wildcard_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn wildcard_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let m = value
         .as_object()
         .ok_or_else(|| bad_request("wildcard: expected {\"field\": \"value\"}"))?;
@@ -1332,7 +1332,7 @@ fn wildcard_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError>
     Ok(format!("{field} LIKE '{sql_pattern}'"))
 }
 
-fn regexp_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn regexp_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let m = value
         .as_object()
         .ok_or_else(|| bad_request("regexp: expected {\"field\": \"pattern\"}"))?;
@@ -1356,7 +1356,7 @@ fn regexp_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
     Ok(format!("regexp_like({field}, '{safe_pattern}')"))
 }
 
-fn fuzzy_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn fuzzy_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let m = value.as_object().ok_or_else(|| {
         bad_request("fuzzy: expected {\"field\": \"term\"} or {\"field\": {\"value\": \"term\"}}")
     })?;
@@ -1432,7 +1432,7 @@ fn fuzzy_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
     Ok(parts.join(" AND "))
 }
 
-fn ids_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
+fn ids_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoDbError> {
     let values_arr = match value {
         Value::Object(m) => m.get("values").and_then(Value::as_array),
         Value::Array(a) => Some(a),
@@ -1455,7 +1455,7 @@ fn ids_to_sql(value: &Value, _ctx: &str) -> Result<String, BenoStreamError> {
     Ok(format!("{ID_COLUMN} IN ({})", id_lits.join(", ")))
 }
 
-fn bool_to_sql(value: &Value, ctx: &str) -> Result<String, BenoStreamError> {
+fn bool_to_sql(value: &Value, ctx: &str) -> Result<String, BenoDbError> {
     let m = value
         .as_object()
         .ok_or_else(|| bad_request("bool: expected an object"))?;
@@ -1489,7 +1489,7 @@ fn bool_to_sql(value: &Value, ctx: &str) -> Result<String, BenoStreamError> {
     Ok(parts.join(" AND "))
 }
 
-fn sql_literal(v: &Value) -> Result<String, BenoStreamError> {
+fn sql_literal(v: &Value) -> Result<String, BenoDbError> {
     match v {
         Value::String(s) => Ok(format!("'{}'", s.replace('\'', "''"))),
         Value::Number(n) => Ok(n.to_string()),
@@ -1514,7 +1514,7 @@ async fn resolve_nested_array_query(
     target_index: &str,
     path: &str,
     inner_query: &Value,
-) -> Result<Option<Value>, BenoStreamError> {
+) -> Result<Option<Value>, BenoDbError> {
     let resolved_index = state.resolve_alias(target_index).await;
     if path.is_empty() || !state.index_exists(&resolved_index).await {
         return Ok(None);
@@ -1540,7 +1540,7 @@ async fn resolve_nested_array_query(
     let struct_schema = Arc::new(arrow::datatypes::Schema::new(inner_struct_fields.to_vec()));
     let filter_expr = FilterExpr::parse_sql(&sql, struct_schema.clone())
         .await
-        .map_err(|e| BenoStreamError::SchemaIncompatible {
+        .map_err(|e| BenoDbError::SchemaIncompatible {
             reason: format!("nested query parsing failed: {e}"),
         })?;
     let planner = QueryPlanner::new();
@@ -1549,7 +1549,7 @@ async fn resolve_nested_array_query(
         .read_async(None, None, Some(&[ID_COLUMN, path]))
         .await
         .map_err(|e| {
-            BenoStreamError::internal(format!("failed to read table for nested query: {e}"))
+            BenoDbError::internal(format!("failed to read table for nested query: {e}"))
         })?;
 
     let mut matching_ids = Vec::new();
@@ -1604,7 +1604,7 @@ pub(crate) fn resolve_relation_queries<'a>(
     state: &'a AppState,
     target_index: &'a str,
     val: &'a Value,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, BenoStreamError>> + Send + 'a>>
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, BenoDbError>> + Send + 'a>>
 {
     Box::pin(resolve_relation_queries_inner(state, target_index, val))
 }
@@ -1613,7 +1613,7 @@ async fn resolve_relation_queries_inner(
     state: &AppState,
     target_index: &str,
     val: &Value,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     match val {
         Value::Object(map) => {
             if let Some(spec) = map.get("query_string") {
@@ -1635,14 +1635,14 @@ async fn resolve_relation_queries_inner(
             if let Some(spec) = map.get("nested") {
                 let spec_obj =
                     spec.as_object()
-                        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+                        .ok_or_else(|| BenoDbError::SchemaIncompatible {
                             reason: "nested: expected an object with 'path' and 'query'".into(),
                         })?;
                 let path = spec_obj.get("path").and_then(Value::as_str).unwrap_or("");
                 let inner_query =
                     spec_obj
                         .get("query")
-                        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+                        .ok_or_else(|| BenoDbError::SchemaIncompatible {
                             reason: "nested: missing 'query'".into(),
                         })?;
 
@@ -1656,19 +1656,19 @@ async fn resolve_relation_queries_inner(
             if let Some(spec) = map.get("has_child") {
                 let spec_obj =
                     spec.as_object()
-                        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+                        .ok_or_else(|| BenoDbError::SchemaIncompatible {
                             reason: "has_child: expected an object".into(),
                         })?;
                 let child_type = spec_obj
                     .get("type")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+                    .ok_or_else(|| BenoDbError::SchemaIncompatible {
                         reason: "has_child: 'type' (string) is required".into(),
                     })?;
                 let subquery =
                     spec_obj
                         .get("query")
-                        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+                        .ok_or_else(|| BenoDbError::SchemaIncompatible {
                             reason: "has_child: 'query' (object) is required".into(),
                         })?;
 
@@ -1766,19 +1766,19 @@ async fn resolve_relation_queries_inner(
             if let Some(spec) = map.get("has_parent") {
                 let spec_obj =
                     spec.as_object()
-                        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+                        .ok_or_else(|| BenoDbError::SchemaIncompatible {
                             reason: "has_parent: expected an object".into(),
                         })?;
                 let parent_type = spec_obj
                     .get("parent_type")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+                    .ok_or_else(|| BenoDbError::SchemaIncompatible {
                         reason: "has_parent: 'parent_type' (string) is required".into(),
                     })?;
                 let subquery =
                     spec_obj
                         .get("query")
-                        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+                        .ok_or_else(|| BenoDbError::SchemaIncompatible {
                             reason: "has_parent: 'query' (object) is required".into(),
                         })?;
 
@@ -1895,7 +1895,7 @@ pub async fn search_core(
     state: &AppState,
     index: &str,
     body: &Value,
-) -> Result<SearchResponse, BenoStreamError> {
+) -> Result<SearchResponse, BenoDbError> {
     let start = Instant::now();
 
     // Reads are governed by the same catalog policy (RW/RO/immutable lists) as
@@ -1904,7 +1904,7 @@ pub async fn search_core(
     state.ensure_index_readable(index)?;
 
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -2013,7 +2013,7 @@ pub async fn search_core(
             Some(sql) => {
                 let expr = FilterExpr::parse_sql(sql, table.arrow_schema())
                     .await
-                    .map_err(|e| BenoStreamError::SchemaIncompatible {
+                    .map_err(|e| BenoDbError::SchemaIncompatible {
                         reason: format!("invalid filter: {e}"),
                     })?;
                 let planner = QueryPlanner::new();
@@ -2021,7 +2021,7 @@ pub async fn search_core(
                     .into_iter()
                     .map(|b| planner.filter_expr(&b, &expr))
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|e| BenoStreamError::SchemaIncompatible {
+                    .map_err(|e| BenoDbError::SchemaIncompatible {
                         reason: format!("filter evaluation failed: {e}"),
                     })?
                     .into_iter()
@@ -2226,22 +2226,22 @@ fn parse_scroll_ttl_secs(s: &str) -> u64 {
     }
 }
 
-pub fn encode_scroll_token(token: &ScrollToken) -> Result<String, BenoStreamError> {
+pub fn encode_scroll_token(token: &ScrollToken) -> Result<String, BenoDbError> {
     let json_bytes =
-        serde_json::to_vec(token).map_err(|e| BenoStreamError::internal(e.to_string()))?;
+        serde_json::to_vec(token).map_err(|e| BenoDbError::internal(e.to_string()))?;
     Ok(URL_SAFE_NO_PAD.encode(json_bytes))
 }
 
-pub fn decode_scroll_token(s: &str) -> Result<ScrollToken, BenoStreamError> {
+pub fn decode_scroll_token(s: &str) -> Result<ScrollToken, BenoDbError> {
     let s = s.trim();
     let json_bytes = URL_SAFE_NO_PAD
         .decode(s)
         .or_else(|_| URL_SAFE.decode(s))
         .or_else(|_| STANDARD.decode(s))
-        .map_err(|_| BenoStreamError::SchemaIncompatible {
+        .map_err(|_| BenoDbError::SchemaIncompatible {
             reason: "search_context_missing_exception: Invalid scroll_id base64".into(),
         })?;
-    serde_json::from_slice(&json_bytes).map_err(|_| BenoStreamError::SchemaIncompatible {
+    serde_json::from_slice(&json_bytes).map_err(|_| BenoDbError::SchemaIncompatible {
         reason: "search_context_missing_exception: Malformed scroll token payload".into(),
     })
 }
@@ -2250,9 +2250,9 @@ pub async fn execute_scroll(
     state: &AppState,
     scroll_id: &str,
     scroll_override: Option<&str>,
-) -> Result<SearchResponse, BenoStreamError> {
+) -> Result<SearchResponse, BenoDbError> {
     if scroll_id.is_empty() {
-        return Err(BenoStreamError::SchemaIncompatible {
+        return Err(BenoDbError::SchemaIncompatible {
             reason: "scroll_id is required".into(),
         });
     }
@@ -2264,7 +2264,7 @@ pub async fn execute_scroll(
         .as_secs();
 
     if now > token.expires_at {
-        return Err(BenoStreamError::SchemaIncompatible {
+        return Err(BenoDbError::SchemaIncompatible {
             reason: "search_context_missing_exception: Cannot execute scroll, context has expired"
                 .into(),
         });
@@ -2285,7 +2285,7 @@ pub async fn execute_scroll(
 async fn merge_keyword_results(
     table: &Table,
     params: &[KeywordSearchParams],
-) -> Result<Vec<ScoredResult>, BenoStreamError> {
+) -> Result<Vec<ScoredResult>, BenoDbError> {
     let mut merged: HashMap<(String, u32), f32> = HashMap::new();
     for kp in params {
         let scored = table
@@ -2526,7 +2526,7 @@ pub(crate) fn value_to_json(col: &dyn Array, i: usize) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use benodb::BenoStreamError;
+    use benodb::BenoDbError;
     use serde_json::json;
 
     use crate::es_types::EsError;
@@ -2553,7 +2553,7 @@ mod tests {
             Ok(_) => panic!("ungoverned schema read must be denied"),
         };
         assert!(
-            matches!(err, BenoStreamError::PermissionDenied { .. }),
+            matches!(err, BenoDbError::PermissionDenied { .. }),
             "expected PermissionDenied, got {err}"
         );
 
@@ -2564,7 +2564,7 @@ mod tests {
             Ok(_) => panic!("missing index must error"),
         };
         assert!(
-            !matches!(err2, BenoStreamError::PermissionDenied { .. }),
+            !matches!(err2, BenoDbError::PermissionDenied { .. }),
             "read-only schema must be readable, got {err2}"
         );
     }
@@ -2836,7 +2836,7 @@ mod tests {
         let err = search_core(&state, "missing", &json!({"query": {"match_all": {}}}))
             .await
             .unwrap_err();
-        assert!(matches!(err, BenoStreamError::TableNotFound { .. }));
+        assert!(matches!(err, BenoDbError::TableNotFound { .. }));
         let es: EsError = err.into();
         assert_eq!(es.status, 404);
     }
@@ -2864,7 +2864,7 @@ mod tests {
                 .await
                 .expect_err("expected parse error");
             assert!(
-                matches!(err, BenoStreamError::SchemaIncompatible { .. }),
+                matches!(err, BenoDbError::SchemaIncompatible { .. }),
                 "expected SchemaIncompatible, got {err:?}"
             );
             let es: EsError = err.into();
@@ -2913,7 +2913,7 @@ mod tests {
         for body in cases {
             let err = clause_to_sql(&body["filter"], "filter").unwrap_err();
             assert!(
-                matches!(err, BenoStreamError::SchemaIncompatible { .. }),
+                matches!(err, BenoDbError::SchemaIncompatible { .. }),
                 "expected SchemaIncompatible, got {err:?}"
             );
             let es: EsError = err.into();
@@ -2938,7 +2938,7 @@ mod tests {
         .await
         .expect_err("expected column error");
         match &err {
-            BenoStreamError::ColumnNotFound { column, .. } => assert_eq!(column, "nope"),
+            BenoDbError::ColumnNotFound { column, .. } => assert_eq!(column, "nope"),
             other => panic!("expected ColumnNotFound, got {other:?}"),
         }
         let es: EsError = err.into();

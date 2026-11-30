@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! ES-compatible aggregations for `POST /{index}/_search`.
 //!
@@ -20,17 +20,17 @@ use arrow::array::{
 };
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
-use benodb::{BenoStreamError, Table};
+use benodb::{BenoDbError, Table};
 use serde_json::{json, Map, Value};
 
-fn bad(reason: impl Into<String>) -> BenoStreamError {
-    BenoStreamError::SchemaIncompatible {
+fn bad(reason: impl Into<String>) -> BenoDbError {
+    BenoDbError::SchemaIncompatible {
         reason: reason.into(),
     }
 }
 
 /// Field names are inlined into SQL, so validate them strictly.
-fn valid_field(field: &str) -> Result<String, BenoStreamError> {
+fn valid_field(field: &str) -> Result<String, BenoDbError> {
     let valid = !field.is_empty()
         && field.chars().enumerate().all(|(i, c)| {
             if i == 0 {
@@ -155,12 +155,12 @@ fn batch_rows(batch: &RecordBatch) -> Vec<Map<String, Value>> {
     out
 }
 
-async fn run_sql(table: &Table, sql: &str) -> Result<Vec<RecordBatch>, BenoStreamError> {
+async fn run_sql(table: &Table, sql: &str) -> Result<Vec<RecordBatch>, BenoDbError> {
     table.sql(sql).await.map_err(|e| bad(e.to_string()))
 }
 
 /// Run a single-row, single-column scalar query.
-async fn scalar(table: &Table, sql: &str) -> Result<Value, BenoStreamError> {
+async fn scalar(table: &Table, sql: &str) -> Result<Value, BenoDbError> {
     let batches = run_sql(table, sql).await?;
     for b in &batches {
         if b.num_rows() > 0 && b.num_columns() > 0 {
@@ -179,7 +179,7 @@ pub fn compute_aggregations<'a>(
     table: &'a Table,
     filter: Option<&'a str>,
     aggs: &'a Value,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, BenoStreamError>> + Send + 'a>>
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, BenoDbError>> + Send + 'a>>
 {
     // Boxed so the recursive bucket → nested-aggs cycle has a bounded future
     // size.
@@ -190,7 +190,7 @@ async fn compute_aggregations_inner(
     table: &Table,
     filter: Option<&str>,
     aggs: &Value,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let obj = aggs
         .as_object()
         .ok_or_else(|| bad("aggregations: expected an object"))?;
@@ -205,7 +205,7 @@ async fn compute_one(
     table: &Table,
     filter: Option<&str>,
     spec: &Value,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let obj = spec
         .as_object()
         .ok_or_else(|| bad("aggregation: expected an object"))?;
@@ -235,7 +235,7 @@ async fn compute_one(
     }
 }
 
-fn field_of(body: &Value) -> Result<String, BenoStreamError> {
+fn field_of(body: &Value) -> Result<String, BenoDbError> {
     let f = body
         .get("field")
         .and_then(Value::as_str)
@@ -248,7 +248,7 @@ async fn terms(
     filter: Option<&str>,
     body: &Value,
     nested: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let size = body.get("size").and_then(Value::as_u64).unwrap_or(10) as usize;
     let sql = format!(
@@ -296,7 +296,7 @@ async fn histogram(
     filter: Option<&str>,
     body: &Value,
     nested: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let interval = body
         .get("interval")
@@ -343,7 +343,7 @@ async fn date_histogram(
     filter: Option<&str>,
     body: &Value,
     nested: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let unit = body
         .get("calendar_interval")
@@ -394,7 +394,7 @@ async fn range_agg(
     filter: Option<&str>,
     body: &Value,
     nested: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let ranges = body
         .get("ranges")
@@ -457,7 +457,7 @@ async fn filter_agg(
     filter: Option<&str>,
     body: &Value,
     nested: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     // `filter` agg body is itself a filter clause; translate it to SQL.
     let sub = crate::handlers::search::clause_to_sql(body, "filter")?;
     let sub_filter = and_filter(filter, &sub);
@@ -482,7 +482,7 @@ async fn missing(
     filter: Option<&str>,
     body: &Value,
     nested: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let sub_filter = and_filter(filter, &format!("{field} IS NULL"));
     let count = scalar(
@@ -506,7 +506,7 @@ async fn metric(
     filter: Option<&str>,
     kind: &str,
     body: &Value,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let expr = match kind {
         "avg" => format!("AVG({field})"),
@@ -529,7 +529,7 @@ async fn stats(
     table: &Table,
     filter: Option<&str>,
     body: &Value,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let sql = format!(
         "SELECT COUNT({field}) AS count, MIN({field}) AS min, MAX({field}) AS max, AVG({field}) AS avg, SUM({field}) AS sum, SUM({field} * {field}) AS sum_sq FROM t{}",
@@ -565,7 +565,7 @@ async fn percentiles(
     table: &Table,
     filter: Option<&str>,
     body: &Value,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let keyed = body.get("keyed").and_then(Value::as_bool).unwrap_or(true);
 
@@ -652,7 +652,7 @@ async fn composite(
     filter: Option<&str>,
     body: &Value,
     nested: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let sources_array = body
         .get("sources")
         .and_then(Value::as_array)
@@ -886,7 +886,7 @@ async fn significant_terms(
     filter: Option<&str>,
     body: &Value,
     nested: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let field = field_of(body)?;
     let size = body.get("size").and_then(Value::as_u64).unwrap_or(10) as usize;
     let min_doc_count = body

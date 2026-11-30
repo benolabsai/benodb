@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 #![deny(warnings)]
 // No-panic policy for production paths (see NO_PANIC_POLICY.md). Staged behind
@@ -9,8 +9,8 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-//! BenoStreamDB Search — an OpenSearch / Elasticsearch 7.10-compatible REST
-//! API served on top of the BenoStreamDB core engine.
+//! BenoDB Search — an OpenSearch / Elasticsearch 7.10-compatible REST
+//! API served on top of the BenoDB core engine.
 //!
 //! The server binds to `127.0.0.1:9200` by default (override with
 //! `BDB_SEARCH_BIND` / `BDB_SEARCH_PORT`) and stores index data under

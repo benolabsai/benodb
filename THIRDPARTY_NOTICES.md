@@ -1,35 +1,35 @@
 # Third-Party Notices
 
-BenoStreamDB incorporates concepts and logic from the following open-source projects. We are grateful to the authors for their contributions to the ecosystem.
+BenoDB incorporates concepts and logic from the following open-source projects. We are grateful to the authors for their contributions to the ecosystem.
 
 ## Lance / LanceDB
-BenoStreamDB's "Vector Shuffling" and ingestion pipeline optimizations (e.g., IVF-based row reordering) are inspired by the [Lance project](https://github.com/lance-format/lance).
+BenoDB's "Vector Shuffling" and ingestion pipeline optimizations (e.g., IVF-based row reordering) are inspired by the [Lance project](https://github.com/lance-format/lance).
 
 - **License**: Apache License 2.0
 - **Project URL**: [https://github.com/lancedb/lancedb](https://github.com/lancedb/lancedb)
 - **Copyright**: Copyright The Lance Authors
 
-The logic for partitioning and shuffling vectors during ingestion has been adapted for use in BenoStreamDB's Parquet-based storage engine. In accordance with the Apache 2.0 license:
+The logic for partitioning and shuffling vectors during ingestion has been adapted for use in BenoDB's Parquet-based storage engine. In accordance with the Apache 2.0 license:
 - Any adapted source files in `src/core/` will contain appropriate attribution comments.
-- BenoStreamDB is licensed under its own terms, while respecting the original copyright of adapted components.
+- BenoDB is licensed under its own terms, while respecting the original copyright of adapted components.
 
 ## hnsw_rs
-BenoStreamDB relies on the open-source `hnsw_rs` library for core Hierarchical Navigable Small World (HNSW) graph traversal, which we have locally vendored and patched to support exact pre-filtering.
+BenoDB relies on the open-source `hnsw_rs` library for core Hierarchical Navigable Small World (HNSW) graph traversal, which we have locally vendored and patched to support exact pre-filtering.
 
 - **License**: MIT / Apache License 2.0
 - **Project URL**: [https://github.com/jean-pierreBoth/hnswlib-rs](https://github.com/jean-pierreBoth/hnswlib-rs)
 - **Copyright**: Copyright Jean-Pierre Both and the hnsw_rs authors
 
-The source code is internalized under `src/core/index/hnsw_rs/` and integrated into BenoStreamDB's graph partitioning strategies in `src/core/index/hnsw_ivf.rs`.
+The source code is internalized under `src/core/index/hnsw_rs/` and integrated into BenoDB's graph partitioning strategies in `src/core/index/hnsw_ivf.rs`.
 
 ## Microsoft GraphRAG
-BenoStreamDB's DRIFT Search algorithm (`mode='drift'` in `graph_rag_search()`) is adapted from the [Microsoft GraphRAG](https://github.com/microsoft/graphrag) project's DRIFT (Dynamic Reasoning and Inference with Flexible Traversal) search implementation.
+BenoDB's DRIFT Search algorithm (`mode='drift'` in `graph_rag_search()`) is adapted from the [Microsoft GraphRAG](https://github.com/microsoft/graphrag) project's DRIFT (Dynamic Reasoning and Inference with Flexible Traversal) search implementation.
 
 - **License**: MIT License
 - **Project URL**: [https://github.com/microsoft/graphrag](https://github.com/microsoft/graphrag)
 - **Copyright**: Copyright (c) Microsoft Corporation.
 
-The DRIFT search algorithm — including the multi-phase primer/follow-up/reduction architecture, the `DriftAction` search tree, and the `DriftQueryState` traversal state management — has been adapted for use in BenoStreamDB's Python Graph RAG API. The implementation in `python/benodb/__init__.py` contains the adapted algorithm with BenoStreamDB-native graph primitives (Louvain communities, Personalized PageRank, HNSW vector search) replacing the original's LLM-centric context builders.
+The DRIFT search algorithm — including the multi-phase primer/follow-up/reduction architecture, the `DriftAction` search tree, and the `DriftQueryState` traversal state management — has been adapted for use in BenoDB's Python Graph RAG API. The implementation in `python/benodb/__init__.py` contains the adapted algorithm with BenoDB-native graph primitives (Louvain communities, Personalized PageRank, HNSW vector search) replacing the original's LLM-centric context builders.
 
 In accordance with the MIT License, the full license text is reproduced below:
 
@@ -58,7 +58,7 @@ SOFTWARE.
 ```
 
 ## secsgml / secsgml2
-BenoStreamDB includes a native Rust port of the [secsgml / secsgml2](https://github.com/john-friedman/secsgml) parser by John Friedman (`contrib/secsgml`), used for high-performance SEC EDGAR SGML filings ingestion.
+BenoDB includes a native Rust port of the [secsgml / secsgml2](https://github.com/john-friedman/secsgml) parser by John Friedman (`contrib/secsgml`), used for high-performance SEC EDGAR SGML filings ingestion.
 
 - **License**: MIT License
 - **Project URLs**: [https://github.com/john-friedman/secsgml](https://github.com/john-friedman/secsgml), [https://github.com/john-friedman/secsgml2](https://github.com/john-friedman/secsgml2)

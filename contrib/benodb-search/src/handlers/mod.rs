@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Axum handlers for the ES-compatible API.
 
@@ -18,14 +18,14 @@ pub mod snapshots;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use benodb::BenoStreamError;
+use benodb::BenoDbError;
 use serde::Serialize;
 
 use crate::es_types::EsError;
 
-/// Convert a `Result<T, BenoStreamError>` into an HTTP response, mapping
+/// Convert a `Result<T, BenoDbError>` into an HTTP response, mapping
 /// errors to the ES-style JSON envelope (`{"error": {...}, "status": N}`).
-pub(crate) fn es_response<T: Serialize>(result: Result<T, BenoStreamError>) -> Response {
+pub(crate) fn es_response<T: Serialize>(result: Result<T, BenoDbError>) -> Response {
     es_response_with_status(StatusCode::OK, result)
 }
 
@@ -33,7 +33,7 @@ pub(crate) fn es_response<T: Serialize>(result: Result<T, BenoStreamError>) -> R
 /// (e.g. 201 for document creation). Errors always use their own status.
 pub(crate) fn es_response_with_status<T: Serialize>(
     status: StatusCode,
-    result: Result<T, BenoStreamError>,
+    result: Result<T, BenoDbError>,
 ) -> Response {
     let mut resp = match result {
         Ok(value) => (status, Json(value)).into_response(),

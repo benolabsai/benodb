@@ -1,8 +1,8 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! WS4: Iceberg V2/V3 conformance.
 //!
-//! Validates the on-disk artifacts BenoStreamDB writes against the Iceberg spec
+//! Validates the on-disk artifacts BenoDB writes against the Iceberg spec
 //! — the metadata JSON, the manifest list Avro, and the data manifest Avro — so
 //! the "100% of core V2/V3" claim is checked structurally rather than only by
 //! internal round-trips. External engines (Spark/Trino/PyIceberg) are not

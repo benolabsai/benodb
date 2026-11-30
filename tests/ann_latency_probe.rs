@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 //
 //! Diagnostic probe for the ANN-Benchmarks per-query latency. Times each stage
 //! of the read path independently so the fixed overhead is separated from the

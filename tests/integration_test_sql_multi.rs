@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Covers `Table::sql_multi`, the primitive behind multi-table table functions
 //! such as `graph_rag_search`.

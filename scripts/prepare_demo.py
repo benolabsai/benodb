@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the FULL English-Wikipedia Graph-RAG demo dataset for BenoStreamDB.
+"""Prepare the FULL English-Wikipedia Graph-RAG demo dataset for BenoDB.
 
 No pruning: the whole site goes in. Every stage is idempotent and resumable —
 rerun the script any time and it skips finished work.
@@ -11,7 +11,7 @@ Stages:
                  pages dropped -> data/wiki_{nodes,edges}.parquet (chunked, low RAM)
   4. embed     - sentence-transformers on GPU (RTX 3090) or CPU, streaming per
                  row-group, sharded + resumable -> data/embeddings/part-*.parquet
-  5. load      - persistent BenoStreamDB tables under data/wiki_graph_db/:
+  5. load      - persistent BenoDB tables under data/wiki_graph_db/:
                  edges (source,target int64 + CSR graph index)
                  nodes (id,title,summary,embedding + HNSW-TQ vector index + BM25)
 
@@ -48,7 +48,7 @@ DATA = os.environ.get(
     os.path.join(os.path.expanduser("~"), "data", "benodb"),
 )
 EMB = os.path.join(DATA, "embeddings")
-# BenoStreamDB tables stay on the SSD in the repo's original location.
+# BenoDB tables stay on the SSD in the repo's original location.
 DB = os.path.join(REPO, "data", "wiki_graph_db")
 
 log = lambda m: print(f"[prepare] {m}", flush=True)
@@ -318,7 +318,7 @@ def stage_embed(model: str, dims: int, batch: int, lead_chars: int = 256):
     log(f"embed: peak RSS {_proc_gb('VmHWM'):.1f} GB")
 
 
-# ── 5. load into persistent BenoStreamDB tables ────────────────────────────
+# ── 5. load into persistent BenoDB tables ────────────────────────────
 def _table_loaded(d: str) -> bool:
     """Existence is not enough: a crashed run can leave an empty table shell
     (metadata/_wal/_manifest only) that would otherwise be 'skipped'."""

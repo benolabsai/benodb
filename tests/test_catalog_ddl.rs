@@ -1,21 +1,21 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Extensive end-to-end tests for the SQL DDL / maintenance surface
 //! (`src/core/sql/catalog_ddl.rs`).
 
-use benodb::core::sql::session::BenoStreamSession;
-use benodb::core::sql::BenoStreamTableProvider;
+use benodb::core::sql::session::BenoDbSession;
+use benodb::core::sql::BenoDbTableProvider;
 use datafusion::sql::TableReference;
 use tempfile::tempdir;
 
-fn session_with_warehouse(warehouse: &str) -> BenoStreamSession {
-    let mut session = BenoStreamSession::new(None);
+fn session_with_warehouse(warehouse: &str) -> BenoDbSession {
+    let mut session = BenoDbSession::new(None);
     session.set_warehouse(Some(warehouse.to_string()));
     session
 }
 
 async fn table_of(
-    session: &BenoStreamSession,
+    session: &BenoDbSession,
     db: &str,
     schema: &str,
     table: &str,
@@ -26,18 +26,18 @@ async fn table_of(
         .await?;
     let provider = provider
         .as_any()
-        .downcast_ref::<BenoStreamTableProvider>()
-        .expect("BenoStreamTableProvider");
+        .downcast_ref::<BenoDbTableProvider>()
+        .expect("BenoDbTableProvider");
     Ok(provider.table.clone())
 }
 
-async fn row_count(session: &BenoStreamSession, table: &str) -> anyhow::Result<usize> {
+async fn row_count(session: &BenoDbSession, table: &str) -> anyhow::Result<usize> {
     let (batches, _) = session.sql(&format!("SELECT * FROM {};", table)).await?;
     Ok(batches.iter().map(|b| b.num_rows()).sum())
 }
 
 /// Create a fresh `mydb.myschema.t (id INT, name VARCHAR)` and return the session.
-async fn setup(dir: &tempfile::TempDir) -> anyhow::Result<BenoStreamSession> {
+async fn setup(dir: &tempfile::TempDir) -> anyhow::Result<BenoDbSession> {
     let session = session_with_warehouse(dir.path().to_str().unwrap());
     session.sql("CREATE DATABASE mydb;").await?;
     session.sql("CREATE SCHEMA mydb.myschema;").await?;
@@ -121,7 +121,7 @@ async fn create_table_registers_at_db_schema_table() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn create_table_without_warehouse_errors() -> anyhow::Result<()> {
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.sql("CREATE DATABASE mydb;").await?;
     session.sql("CREATE SCHEMA mydb.myschema;").await?;
     assert!(
@@ -137,7 +137,7 @@ async fn create_table_without_warehouse_errors() -> anyhow::Result<()> {
 #[tokio::test]
 async fn create_table_with_explicit_location() -> anyhow::Result<()> {
     let dir = tempdir()?;
-    let session = BenoStreamSession::new(None);
+    let session = BenoDbSession::new(None);
     session.sql("CREATE DATABASE mydb;").await?;
     session.sql("CREATE SCHEMA mydb.myschema;").await?;
     let loc = dir.path().join("explicit");

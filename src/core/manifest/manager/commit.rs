@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Manifest commit operations: optimistic concurrency, rollback, vacuum, and import.
 
@@ -281,7 +281,7 @@ impl ManifestManager {
             if let Some(expected) = metadata.expected_version {
                 if current_ver != expected {
                     return Err(anyhow::Error::new(
-                        crate::core::error::BenoStreamError::ManifestVersionMismatch {
+                        crate::core::error::BenoDbError::ManifestVersionMismatch {
                             expected,
                             actual: current_ver,
                         },
@@ -393,7 +393,7 @@ impl ManifestManager {
 
             // Add new entries to state (overwrites if path exists, but preserves indexes if we are adding unindexed version)
             for entry in add_entries {
-                // BenoStream Optimization: If the existing entry already has indexes,
+                // BenoDB Optimization: If the existing entry already has indexes,
                 // and the new one doesn't (or has fewer), PRESERVE the indexes!
                 // This prevents 'flush_async' main thread from overwriting background indexing results.
                 if let Some(existing) = active_map.get(&entry.file_path) {
@@ -447,7 +447,7 @@ impl ManifestManager {
                 .collect();
 
             // 2. Decide if we need a ManifestList (Scalability)
-            // BenoStreamDB v0.4: Always use Tiered Manifests (ManifestList -> ManifestFile)
+            // BenoDB v0.4: Always use Tiered Manifests (ManifestList -> ManifestFile)
             // chunked by 8MB to ensure 100% Iceberg Spec compatibility.
             if let Some(fence) = &metadata.publication_fence {
                 fence().await?;
@@ -1632,7 +1632,7 @@ mod tests {
             ManifestEntry {
                 file_path: "file_a.parquet".to_string(),
                 file_size_bytes: 100,
-                // Note: external engine does not know about BenoStreamDB's local hnsw index
+                // Note: external engine does not know about BenoDB's local hnsw index
                 ..Default::default()
             },
             ManifestEntry {

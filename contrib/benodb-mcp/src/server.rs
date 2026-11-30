@@ -9,7 +9,7 @@ use tracing::{debug, error, info};
 
 use crate::embedding::{EmbeddingConfig, EmbeddingProvider, LocalEmbedder};
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 
 /// The default schema the MCP server creates objects in if unqualified.
 pub const SCRATCH_SCHEMA: &str = "scratch";
@@ -1040,7 +1040,7 @@ pub struct McpExtension {
 }
 
 pub struct McpServer {
-    session: RwLock<BenoStreamSession>,
+    session: RwLock<BenoDbSession>,
     extension: McpExtension,
     permissions: RwLock<SchemaPermissions>,
     warehouse: RwLock<String>,
@@ -1112,7 +1112,7 @@ impl McpServer {
             default_write_schema: default_w,
         };
 
-        let mut session = BenoStreamSession::default();
+        let mut session = BenoDbSession::default();
         session.set_warehouse(Some(warehouse.clone()));
         let _ = benodb::core::index::gpu::apply_gpu_context_from_env();
         let embedding_config = config.embedding.clone().unwrap_or_default();
@@ -1126,7 +1126,7 @@ impl McpServer {
         }
     }
 
-    fn session(&self) -> BenoStreamSession {
+    fn session(&self) -> BenoDbSession {
         self.session.read().map(|s| s.clone()).unwrap_or_default()
     }
 
@@ -1299,6 +1299,17 @@ impl McpServer {
         use axum::routing::{get, post};
         use axum::Router;
 
+        // Security: the SSE transport is an HTTP service. Loopback is the
+        // default; a routable bind requires configured credentials so an MCP
+        // agent is never published unauthenticated.
+        let auth = std::sync::Arc::new(benodb::core::auth::AuthConfig::from_env());
+        if !crate::server::bind_is_loopback(bind) && !auth.enabled() {
+            anyhow::bail!(
+                "refusing to serve MCP SSE on non-loopback bind '{bind}' without credentials; \
+                 set BDB_API_KEY or BDB_JWT_SECRET, or bind 127.0.0.1"
+            );
+        }
+
         self.load_warehouse_tables().await;
 
         let state = SseState {
@@ -1308,10 +1319,17 @@ impl McpServer {
         let app = Router::new()
             .route("/sse", get(sse_events))
             .route("/message", post(sse_message))
+            .layer(axum::middleware::from_fn_with_state(
+                auth.clone(),
+                sse_auth_middleware,
+            ))
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind(bind).await?;
-        info!("MCP SSE transport listening on http://{bind}/sse");
+        info!(
+            authenticated = auth.enabled(),
+            "MCP SSE transport listening on http://{bind}/sse"
+        );
         axum::serve(listener, app).await?;
         Ok(())
     }
@@ -5526,7 +5544,7 @@ id,title,author,comment
             let options = zip::write::SimpleFileOptions::default();
 
             zip.start_file("notes/readme.txt", options).unwrap();
-            zip.write_all(b"Welcome to the BenoStream archive bundle.\n")
+            zip.write_all(b"Welcome to the BenoDB archive bundle.\n")
                 .unwrap();
 
             zip.start_file("config/manifest.json", options).unwrap();
@@ -6402,5 +6420,86 @@ id,title,author,comment
             res.get("isError").is_none(),
             "legacy read should not be refused: {res}"
         );
+    }
+}
+
+
+/// True when an SSE bind address targets the loopback interface.
+pub(crate) fn bind_is_loopback(bind: &str) -> bool {
+    let host = if let Some(rest) = bind.strip_prefix('[') {
+        // `[::1]:port`
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        bind.rsplit_once(':').map(|(h, _)| h).unwrap_or(bind)
+    };
+    let host = host.trim();
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || host.ends_with(".localhost")
+        || host.starts_with("127.")
+}
+
+/// Bearer / `api-key` / `?api_key=` authentication for the SSE transport.
+///
+/// EventSource clients cannot set headers, so the query parameter is accepted;
+/// every other caller may use `Authorization: Bearer <token>` or `api-key`.
+async fn sse_auth_middleware(
+    axum::extract::State(cfg): axum::extract::State<Arc<benodb::core::auth::AuthConfig>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    if !cfg.enabled() {
+        if cfg.required() {
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        }
+        return next.run(req).await;
+    }
+
+    let header_token = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| benodb::core::auth::extract_auth_token(v, &["Bearer", "ApiKey", "Api-Key"]))
+        .map(|s| s.trim().to_string())
+        .or_else(|| {
+            req.headers()
+                .get("api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+        });
+    let query_token = req.uri().query().and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            if k == "api_key" || k == "apiKey" || k == "token" {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        })
+    });
+
+    match header_token.or(query_token) {
+        Some(token) if cfg.verify(&token).is_ok() => next.run(req).await,
+        _ => (
+            axum::http::StatusCode::UNAUTHORIZED,
+            "invalid or missing credentials",
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod sse_security_tests {
+    use super::bind_is_loopback;
+
+    #[test]
+    fn loopback_bind_detection() {
+        assert!(bind_is_loopback("127.0.0.1:8811"));
+        assert!(bind_is_loopback("localhost:8811"));
+        assert!(bind_is_loopback("[::1]:8811"));
+        assert!(bind_is_loopback("127.0.1.5:8811"));
+        assert!(!bind_is_loopback("0.0.0.0:8811"));
+        assert!(!bind_is_loopback("[::]:8811"));
+        assert!(!bind_is_loopback("10.0.0.5:8811"));
     }
 }

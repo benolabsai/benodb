@@ -8,7 +8,7 @@ from datasets import load_dataset
 from sentence_transformers import SentenceTransformer
 from openai import OpenAI
 
-# RAG Demo: BenoStreamDB + Hugging Face SciFact Benchmark
+# RAG Demo: BenoDB + Hugging Face SciFact Benchmark
 # -------------------------------------------------------
 
 print("=== BENOSTREAMDB RAG DEMO (SciFact Benchmark) ===")
@@ -61,7 +61,7 @@ print(f"Generating embeddings for {len(df)} peer-reviewed abstracts...")
 embeddings = get_embeddings(df["text"].tolist())
 df["embedding"] = [list(e) for e in embeddings]
 
-# 3. Setup BenoStreamDB Table
+# 3. Setup BenoDB Table
 table_uri = "./scifact_hf_db"
 shutil.rmtree(table_uri, ignore_errors=True)
 table = bdb.Table(table_uri)
@@ -80,7 +80,7 @@ def run_query(claim):
     results = table.filter(vector_filter=q_emb, k=3).to_pandas()
     
     contexts = results["text"].tolist()
-    print(f"Retrieved {len(contexts)} contexts from BenoStreamDB.")
+    print(f"Retrieved {len(contexts)} contexts from BenoDB.")
     
     # Generation
     print("Generating answer via OpenCode Go (deepseek-v4.1-flash)...")

@@ -1,7 +1,7 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Pattern detection for vector search optimization.
-//! Detects `Limit -> Sort -> Filter -> BenoStreamExec` patterns
+//! Detects `Limit -> Sort -> Filter -> BenoDbExec` patterns
 //! in the physical plan tree.
 
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 
 use crate::core::manifest::ManifestEntry;
-use crate::core::sql::physical_plan::BenoStreamExec;
+use crate::core::sql::physical_plan::BenoDbExec;
 
 /// Detected KNN pattern from the plan tree.
 #[derive(Debug)]
@@ -27,16 +27,16 @@ pub struct DetectedKnnPattern {
         std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>,
         bool,
     )>,
-    /// Optional filter predicate found between Sort and BenoStreamExec
+    /// Optional filter predicate found between Sort and BenoDbExec
     pub filter: Option<std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
-    /// The BenoStreamExec node at the base of the pattern
-    pub benodb_exec: BenoStreamExecRef,
+    /// The BenoDbExec node at the base of the pattern
+    pub benodb_exec: BenoDbExecRef,
 }
 
-/// A reference wrapper to hold the BenoStreamExec without consuming the Arc.
+/// A reference wrapper to hold the BenoDbExec without consuming the Arc.
 /// Used to pass the detected node to the plan rewriter.
 #[derive(Debug, Clone)]
-pub struct BenoStreamExecRef {
+pub struct BenoDbExecRef {
     /// Cloned reference to the table
     pub table: std::sync::Arc<crate::core::table::Table>,
     /// Cloned partitions
@@ -51,8 +51,8 @@ pub struct BenoStreamExecRef {
     pub schema: arrow::datatypes::SchemaRef,
 }
 
-impl BenoStreamExecRef {
-    fn from_exec(hs: &BenoStreamExec) -> Self {
+impl BenoDbExecRef {
+    fn from_exec(hs: &BenoDbExec) -> Self {
         Self {
             table: hs.table.clone(),
             partitions: hs.partitions.clone(),
@@ -66,7 +66,7 @@ impl BenoStreamExecRef {
 
 /// Try to detect a KNN pattern in the plan tree.
 ///
-/// Looks for: `GlobalLimitExec -> SortExec -> FilterExec? -> BenoStreamExec`
+/// Looks for: `GlobalLimitExec -> SortExec -> FilterExec? -> BenoDbExec`
 ///
 /// Returns `Some(DetectedKnnPattern)` if the pattern is found, `None` otherwise.
 pub fn detect_knn_pattern(plan: &dyn ExecutionPlan) -> Option<DetectedKnnPattern> {
@@ -87,7 +87,7 @@ pub fn detect_knn_pattern(plan: &dyn ExecutionPlan) -> Option<DetectedKnnPattern
         return None;
     }
 
-    // Step 3: Drill down through optional FilterExec to find BenoStreamExec
+    // Step 3: Drill down through optional FilterExec to find BenoDbExec
     let mut current = sort_exec.input().clone();
     let mut filter = None;
 
@@ -96,14 +96,14 @@ pub fn detect_knn_pattern(plan: &dyn ExecutionPlan) -> Option<DetectedKnnPattern
         current = filter_child.input().clone();
     }
 
-    // Step 4: Check for BenoStreamExec
-    let hs_exec = current.as_any().downcast_ref::<BenoStreamExec>()?;
+    // Step 4: Check for BenoDbExec
+    let hs_exec = current.as_any().downcast_ref::<BenoDbExec>()?;
 
     Some(DetectedKnnPattern {
         limit,
         offset,
         sort_exprs,
         filter,
-        benodb_exec: BenoStreamExecRef::from_exec(hs_exec),
+        benodb_exec: BenoDbExecRef::from_exec(hs_exec),
     })
 }

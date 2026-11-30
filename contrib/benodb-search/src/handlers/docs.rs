@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! ES-style document handlers: `POST /{index}/_doc[/{id}]` and
 //! `POST /{index}/_refresh`.
@@ -11,7 +11,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use benodb::BenoStreamError;
+use benodb::BenoDbError;
 use serde_json::Value;
 
 use crate::es_types::{
@@ -28,33 +28,33 @@ pub const ID_COLUMN: &str = "_id";
 
 /// Insert or overwrite the reserved `_id` field from the supplied id.
 ///
-/// A non-object body is rejected: BenoStreamDB tables are columnar and
+/// A non-object body is rejected: BenoDB tables are columnar and
 /// every row must carry the same reserved id column.
-pub(crate) fn with_id(doc: &mut Value, id: &str) -> Result<(), BenoStreamError> {
+pub(crate) fn with_id(doc: &mut Value, id: &str) -> Result<(), BenoDbError> {
     let obj = doc
         .as_object_mut()
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "document body must be a JSON object".into(),
         })?;
     obj.insert(ID_COLUMN.to_string(), Value::String(id.to_string()));
     Ok(())
 }
 
-/// Map a core write failure to a typed [`BenoStreamError`].
+/// Map a core write failure to a typed [`BenoDbError`].
 ///
 /// M2 core raises typed variants (`PrimaryKeyViolation`,
 /// `NullConstraintViolation`) as `anyhow::Error`; a direct downcast is
 /// preferred. Errors wrapped in an anyhow context chain (or older
 /// string-only failures) fall back to matching the exact Display
 /// message, which is preserved by the core's Display impls.
-pub(crate) fn translate_write_error(err: anyhow::Error) -> BenoStreamError {
-    if let Some(he) = err.downcast_ref::<BenoStreamError>() {
+pub(crate) fn translate_write_error(err: anyhow::Error) -> BenoDbError {
+    if let Some(he) = err.downcast_ref::<BenoDbError>() {
         match he {
-            BenoStreamError::PrimaryKeyViolation { key } => {
-                return BenoStreamError::PrimaryKeyViolation { key: key.clone() };
+            BenoDbError::PrimaryKeyViolation { key } => {
+                return BenoDbError::PrimaryKeyViolation { key: key.clone() };
             }
-            BenoStreamError::NullConstraintViolation { column } => {
-                return BenoStreamError::NullConstraintViolation {
+            BenoDbError::NullConstraintViolation { column } => {
+                return BenoDbError::NullConstraintViolation {
                     column: column.clone(),
                 };
             }
@@ -66,7 +66,7 @@ pub(crate) fn translate_write_error(err: anyhow::Error) -> BenoStreamError {
     const DUP_PREFIX: &str = "Duplicate primary key error: id = ";
     if let Some(pos) = msg.find(DUP_PREFIX) {
         let key = msg[pos + DUP_PREFIX.len()..].trim();
-        return BenoStreamError::PrimaryKeyViolation {
+        return BenoDbError::PrimaryKeyViolation {
             key: key.to_string(),
         };
     }
@@ -76,11 +76,11 @@ pub(crate) fn translate_write_error(err: anyhow::Error) -> BenoStreamError {
             .split('\'')
             .next()
             .unwrap_or_default();
-        return BenoStreamError::NullConstraintViolation {
+        return BenoDbError::NullConstraintViolation {
             column: col.to_string(),
         };
     }
-    BenoStreamError::from(err)
+    BenoDbError::from(err)
 }
 
 /// Materialize one document as a single-row batch against `target_schema`.
@@ -92,24 +92,24 @@ pub(crate) fn translate_write_error(err: anyhow::Error) -> BenoStreamError {
 pub(crate) fn build_row_batch(
     target_schema: &Schema,
     doc: &Value,
-) -> Result<RecordBatch, BenoStreamError> {
+) -> Result<RecordBatch, BenoDbError> {
     let obj = doc
         .as_object()
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "document body must be a JSON object".into(),
         })?;
     let mut cols = Vec::with_capacity(target_schema.fields().len());
     for field in target_schema.fields() {
         let values = vec![obj.get(field.name()).filter(|v| !v.is_null()).cloned()];
         let col = infer::value_to_array(field.name(), field.data_type(), &values).map_err(
-            |e: InferError| BenoStreamError::SchemaIncompatible {
+            |e: InferError| BenoDbError::SchemaIncompatible {
                 reason: e.to_string(),
             },
         )?;
         cols.push(col);
     }
     RecordBatch::try_new(Arc::new(target_schema.clone()), cols).map_err(|e| {
-        BenoStreamError::SchemaIncompatible {
+        BenoDbError::SchemaIncompatible {
             reason: format!("failed to build row batch: {e}"),
         }
     })
@@ -118,7 +118,7 @@ pub(crate) fn build_row_batch(
 pub(crate) fn build_multi_row_batch(
     target_schema: &Schema,
     docs: &[Value],
-) -> Result<RecordBatch, BenoStreamError> {
+) -> Result<RecordBatch, BenoDbError> {
     let mut cols = Vec::with_capacity(target_schema.fields().len());
     for field in target_schema.fields() {
         let values: Vec<Option<Value>> = docs
@@ -131,14 +131,14 @@ pub(crate) fn build_multi_row_batch(
             })
             .collect();
         let col = infer::value_to_array(field.name(), field.data_type(), &values).map_err(
-            |e: InferError| BenoStreamError::SchemaIncompatible {
+            |e: InferError| BenoDbError::SchemaIncompatible {
                 reason: e.to_string(),
             },
         )?;
         cols.push(col);
     }
     RecordBatch::try_new(Arc::new(target_schema.clone()), cols).map_err(|e| {
-        BenoStreamError::SchemaIncompatible {
+        BenoDbError::SchemaIncompatible {
             reason: format!("failed to build multi-row batch: {e}"),
         }
     })
@@ -156,7 +156,7 @@ pub(crate) async fn index_document_core(
     index: &str,
     path_id: Option<&str>,
     mut doc: Value,
-) -> Result<DocWriteResponse, BenoStreamError> {
+) -> Result<DocWriteResponse, BenoDbError> {
     state.ensure_index_writable(index)?;
 
     let id = match path_id {
@@ -170,7 +170,7 @@ pub(crate) async fn index_document_core(
     let existed_before = state.index_exists(index).await;
 
     let doc_schema =
-        infer::infer_schema(&doc).map_err(|e: InferError| BenoStreamError::SchemaIncompatible {
+        infer::infer_schema(&doc).map_err(|e: InferError| BenoDbError::SchemaIncompatible {
             reason: e.to_string(),
         })?;
 
@@ -187,14 +187,14 @@ pub(crate) async fn index_document_core(
         table
             .set_primary_key_async(vec![ID_COLUMN.to_string()])
             .await
-            .map_err(BenoStreamError::from)?;
+            .map_err(BenoDbError::from)?;
     }
 
     // Pre-merge the doc schema against the table's current schema so
     // numeric promotion (e.g. Int64 + Float64 -> Float64) happens once,
     // into a single coherent Arrow type.
     let target = infer::merge_schemas(table.arrow_schema().as_ref(), &doc_schema).map_err(
-        |e: InferError| BenoStreamError::SchemaIncompatible {
+        |e: InferError| BenoDbError::SchemaIncompatible {
             reason: e.to_string(),
         },
     )?;
@@ -219,7 +219,7 @@ pub(crate) async fn index_document_core(
 }
 
 /// Record one doc-write outcome in the ingestion counter (plan 5.2.2).
-fn record_ingest(state: &AppState, result: &Result<DocWriteResponse, BenoStreamError>) {
+fn record_ingest(state: &AppState, result: &Result<DocWriteResponse, BenoDbError>) {
     let outcome = match result {
         Ok(resp) => resp.result.as_str(),
         Err(_) => "error",
@@ -296,7 +296,7 @@ pub async fn get_document(
     match result {
         Ok(resp) if resp.found => (StatusCode::OK, axum::Json(resp)).into_response(),
         Ok(resp) => (StatusCode::NOT_FOUND, axum::Json(resp)).into_response(),
-        Err(BenoStreamError::TableNotFound { .. }) => {
+        Err(BenoDbError::TableNotFound { .. }) => {
             let es = DocGetResponse {
                 index,
                 id,
@@ -318,10 +318,10 @@ pub async fn get_document_core(
     state: &AppState,
     index: &str,
     id: &str,
-) -> Result<DocGetResponse, BenoStreamError> {
+) -> Result<DocGetResponse, BenoDbError> {
     state.ensure_index_readable(index)?;
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -333,7 +333,7 @@ pub async fn get_document_core(
     let batches = table
         .read_async(Some(&filter), None, None)
         .await
-        .map_err(BenoStreamError::from)?;
+        .map_err(BenoDbError::from)?;
 
     if batches.is_empty() || batches[0].num_rows() == 0 {
         return Ok(DocGetResponse {
@@ -396,11 +396,11 @@ pub async fn delete_document_core(
     state: &AppState,
     index: &str,
     id: &str,
-) -> Result<DocWriteResponse, BenoStreamError> {
+) -> Result<DocWriteResponse, BenoDbError> {
     state.ensure_index_writable(index)?;
 
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -414,14 +414,14 @@ pub async fn delete_document_core(
     let existing = table
         .read_async(Some(&filter), None, None)
         .await
-        .map_err(BenoStreamError::from)?;
+        .map_err(BenoDbError::from)?;
     let found = !existing.is_empty() && existing[0].num_rows() > 0;
 
     if found {
         table
             .delete_async(&filter)
             .await
-            .map_err(BenoStreamError::from)?;
+            .map_err(BenoDbError::from)?;
     }
 
     Ok(DocWriteResponse {
@@ -457,7 +457,7 @@ pub async fn update_document(
             };
             (status, axum::Json(resp)).into_response()
         }
-        Err(BenoStreamError::TableNotFound { .. }) => {
+        Err(BenoDbError::TableNotFound { .. }) => {
             let es = crate::es_types::EsError {
                 error: crate::es_types::EsErrorBody {
                     error_type: "document_missing_exception".into(),
@@ -486,11 +486,11 @@ pub async fn update_document_core(
     index: &str,
     id: &str,
     body: Value,
-) -> Result<DocWriteResponse, BenoStreamError> {
+) -> Result<DocWriteResponse, BenoDbError> {
     state.ensure_index_writable(index)?;
 
     let doc_patch = body.get("doc").and_then(Value::as_object).ok_or_else(|| {
-        BenoStreamError::SchemaIncompatible {
+        BenoDbError::SchemaIncompatible {
             reason: "update: missing or invalid 'doc' object (scripts not supported)".into(),
         }
     })?;
@@ -505,7 +505,7 @@ pub async fn update_document_core(
             let new_doc = Value::Object(doc_patch.clone());
             return index_document_core(state, &resolved, Some(id), new_doc).await;
         } else {
-            return Err(BenoStreamError::TableNotFound {
+            return Err(BenoDbError::TableNotFound {
                 namespace: String::new(),
                 name: index.to_string(),
             });
@@ -518,7 +518,7 @@ pub async fn update_document_core(
             let new_doc = Value::Object(doc_patch.clone());
             return index_document_core(state, &resolved, Some(id), new_doc).await;
         } else {
-            return Err(BenoStreamError::internal(format!(
+            return Err(BenoDbError::internal(format!(
                 "document missing: [_doc][{id}]"
             )));
         }
@@ -526,12 +526,12 @@ pub async fn update_document_core(
 
     let mut source = existing
         .source
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "corrupted document: missing _source".into(),
         })?;
     let source_obj = source
         .as_object_mut()
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "corrupted document source".into(),
         })?;
 
@@ -545,7 +545,7 @@ pub async fn update_document_core(
     table
         .delete_async(&filter)
         .await
-        .map_err(BenoStreamError::from)?;
+        .map_err(BenoDbError::from)?;
 
     let write_res = index_document_core(state, &resolved, Some(id), source).await?;
 
@@ -572,12 +572,12 @@ pub async fn delete_by_query_core(
     state: &AppState,
     index: &str,
     body: Value,
-) -> Result<DeleteByQueryResponse, BenoStreamError> {
+) -> Result<DeleteByQueryResponse, BenoDbError> {
     state.ensure_index_writable(index)?;
 
     let started = std::time::Instant::now();
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -585,7 +585,7 @@ pub async fn delete_by_query_core(
 
     let query_clause = body
         .get("query")
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "missing 'query' in _delete_by_query request body".into(),
         })?;
 
@@ -595,14 +595,14 @@ pub async fn delete_by_query_core(
     let batches = table
         .read_async(Some(&filter_sql), None, None)
         .await
-        .map_err(BenoStreamError::from)?;
+        .map_err(BenoDbError::from)?;
     let count: usize = batches.iter().map(|b| b.num_rows()).sum();
 
     if count > 0 {
         table
             .delete_async(&filter_sql)
             .await
-            .map_err(BenoStreamError::from)?;
+            .map_err(BenoDbError::from)?;
     }
 
     Ok(DeleteByQueryResponse {
@@ -628,28 +628,28 @@ pub async fn reindex(State(state): State<Arc<AppState>>, Json(body): Json<Value>
 pub async fn reindex_core(
     state: &AppState,
     body: &Value,
-) -> Result<ReindexResponse, BenoStreamError> {
+) -> Result<ReindexResponse, BenoDbError> {
     let start = std::time::Instant::now();
 
     let source = body
         .get("source")
         .and_then(Value::as_object)
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "reindex: missing 'source' object".into(),
         })?;
     let source_index = source.get("index").and_then(Value::as_str).ok_or_else(|| {
-        BenoStreamError::SchemaIncompatible {
+        BenoDbError::SchemaIncompatible {
             reason: "reindex: 'source.index' must be a string".into(),
         }
     })?;
 
     let dest = body.get("dest").and_then(Value::as_object).ok_or_else(|| {
-        BenoStreamError::SchemaIncompatible {
+        BenoDbError::SchemaIncompatible {
             reason: "reindex: missing 'dest' object".into(),
         }
     })?;
     let dest_index = dest.get("index").and_then(Value::as_str).ok_or_else(|| {
-        BenoStreamError::SchemaIncompatible {
+        BenoDbError::SchemaIncompatible {
             reason: "reindex: 'dest.index' must be a string".into(),
         }
     })?;
@@ -664,7 +664,7 @@ pub async fn reindex_core(
 
     let resolved_source = state.resolve_alias(source_index).await;
     if !state.index_exists(&resolved_source).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: source_index.to_string(),
         });
@@ -759,7 +759,7 @@ pub async fn reindex_core(
                         created_count += 1;
                     }
                 }
-                Err(BenoStreamError::PrimaryKeyViolation { key }) => {
+                Err(BenoDbError::PrimaryKeyViolation { key }) => {
                     version_conflicts += 1;
                     if op_type == "create" {
                         failures.push(serde_json::json!({
@@ -815,11 +815,11 @@ pub async fn reindex_core(
 pub async fn refresh_core(
     state: &AppState,
     index: &str,
-) -> Result<RefreshResponse, BenoStreamError> {
+) -> Result<RefreshResponse, BenoDbError> {
     state.ensure_index_writable(index)?;
 
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -867,7 +867,7 @@ mod tests {
         let mut bad = serde_json::json!([1, 2]);
         assert!(matches!(
             with_id(&mut bad, "1"),
-            Err(BenoStreamError::SchemaIncompatible { .. })
+            Err(BenoDbError::SchemaIncompatible { .. })
         ));
     }
 
@@ -877,7 +877,7 @@ mod tests {
         let err = anyhow::anyhow!("write failed: Duplicate primary key error: id = doc-42");
         assert!(matches!(
             translate_write_error(err),
-            BenoStreamError::PrimaryKeyViolation { ref key } if key == "doc-42"
+            BenoDbError::PrimaryKeyViolation { ref key } if key == "doc-42"
         ));
 
         let err = anyhow::anyhow!(
@@ -885,32 +885,32 @@ mod tests {
         );
         assert!(matches!(
             translate_write_error(err),
-            BenoStreamError::NullConstraintViolation { ref column } if column == "_id"
+            BenoDbError::NullConstraintViolation { ref column } if column == "_id"
         ));
 
         let err = anyhow::anyhow!("something exploded");
         assert!(matches!(
             translate_write_error(err),
-            BenoStreamError::Internal { .. }
+            BenoDbError::Internal { .. }
         ));
     }
 
     #[test]
     fn translate_write_error_maps_typed_core_errors() {
-        let err = anyhow::Error::from(BenoStreamError::PrimaryKeyViolation {
+        let err = anyhow::Error::from(BenoDbError::PrimaryKeyViolation {
             key: "doc-42".into(),
         });
         assert!(matches!(
             translate_write_error(err),
-            BenoStreamError::PrimaryKeyViolation { ref key } if key == "doc-42"
+            BenoDbError::PrimaryKeyViolation { ref key } if key == "doc-42"
         ));
 
-        let err = anyhow::Error::from(BenoStreamError::NullConstraintViolation {
+        let err = anyhow::Error::from(BenoDbError::NullConstraintViolation {
             column: "_id".into(),
         });
         assert!(matches!(
             translate_write_error(err),
-            BenoStreamError::NullConstraintViolation { ref column } if column == "_id"
+            BenoDbError::NullConstraintViolation { ref column } if column == "_id"
         ));
     }
 
@@ -1005,7 +1005,7 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                BenoStreamError::PrimaryKeyViolation { key } if key == "bob-1"
+                BenoDbError::PrimaryKeyViolation { key } if key == "bob-1"
             ),
             "{err}"
         );
@@ -1022,7 +1022,7 @@ mod tests {
         // Refreshing an unknown index is a 404-shaped error.
         let err = refresh_core(&state, "ghost").await.unwrap_err();
         assert!(
-            matches!(&err, BenoStreamError::TableNotFound { .. }),
+            matches!(&err, BenoDbError::TableNotFound { .. }),
             "{err}"
         );
     }
@@ -1305,6 +1305,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, BenoStreamError::TableNotFound { .. }));
+        assert!(matches!(err, BenoDbError::TableNotFound { .. }));
     }
 }

@@ -35,6 +35,14 @@
   - Puffin centroids are column-scoped: writers record `column` on header blobs, readers select by column (legacy untyped blobs still load), and `load_centroids_from_puffin` takes the column so multi-vector tables route correctly.
   - `invalidate_table_caches` scope-evicts byte, Parquet-bytes/metadata, block, bloom, analyzer, position-delete, full-delete, and equality-delete caches alongside the index caches.
   - Verified: `cargo test --lib` (535 passed), `cargo clippy --lib --tests` clean, detached-overlay/multi-vector/pgvector/sql-multi suites pass, and a live Spark→RustFS→BenoDB read of an 18,404-row table (detached overlay, append/delete/compaction lifecycle) completed end-to-end.
+- **Workstream 3 (Security, Policy Enforcement & Server Surface Hardening):**
+  - SSRF guard now rejects IPv4-mapped IPv6, IPv6 unique-local (`fc00::/7`), IPv6 link-local (`fe80::/10`), CGNAT (`100.64.0.0/10`), `0.0.0.0/8`, `localhost.` and `*.localhost`, and resolves domains to reject any that land on internal space; regression tests cover each range.
+  - Untrusted/server connector permissions enforce `no_access_schemas` over the write allowlist **and** the `scratch` fallback, and a corrupt/unreadable policy now fails closed (`read_schemas_all = false`, no writes) instead of degrading to the no-policy floor; the existing malformed-policy test was updated to the stricter contract.
+  - `iceberg_rest` binds `127.0.0.1` by default, refuses a non-loopback bind without credentials, and enforces bearer/`ApiKey`/`api-key` auth on catalog routes (health and metrics stay public).
+  - MCP SSE enforces the same credentials (`Authorization`, `api-key`, or `?api_key=` for EventSource) and refuses non-loopback binds without credentials; `bind_is_loopback` is unit-tested.
+  - The `gateway` PoC requires `BDB_GATEWAY_ALLOW_DEV=1`, is loopback-only, and refuses to start otherwise.
+  - Flight SQL transaction state is keyed per session (`x-benodb-session-id`, else peer address) instead of one global `TransactionState`, so one client's COMMIT can no longer publish another client's staged statements; concurrency isolation test added.
+  - Completed the `BenoStream*` → `BenoDb*`/`BenoDB` rename across Rust sources, docs, examples, configs, and packaging (lowercase storage/serde keys such as `benostream:tx_id` are unchanged for wire compatibility).
 - **Documentation & Feature Comment Alignment:**
   - Standardized `benodb.committed_wal_tx` and `benodb:tx_id` / `benodb:seq` across `docs/CONCURRENCY.md`, `docs/PRODUCTION_READINESS_ASSESSMENT.md`, `docs/RECOVERY_RUNBOOK.md`, and `docs/architecture/ADR_008_PENDING_COMMIT_STATE_MACHINE.md`.
   - Updated the stale `no-panic` feature comment in `Cargo.toml` to reflect the active CI zero-site baseline and hard gate.
@@ -92,7 +100,7 @@ The core architectural separation (`benodb-iceberg`, OCC `ManifestManager`, segm
    - `resolve_permissions_for_untrusted_connector` does not strip `policy.no_access_schemas` from `final_rw` (and unconditionally falls back to `["scratch"]`); `for_untrusted_connector` and `for_server_connector` re-read policy with `.ok().flatten()` and set `read_schemas_all = true` on unreadable/corrupt policies.
 3. **Unauthenticated Endpoints & Shared Server State:**
    - `contrib/benodb-mcp/src/server.rs:1298-1317` (`run_sse`) and `src/bin/iceberg_rest.rs:48-72` (binding `0.0.0.0:8181`) lack auth middleware; `src/bin/gateway.rs:163-245` is an unauthenticated PoC hardcoding `segment_001` and mock ingest.
-   - `BenoStreamFlightSqlService` (`server/flight_sql/src/server.rs:24-45`) shares a single global `TransactionState` and `BenoStreamSession` across all concurrent clients.
+   - `BenoDbFlightSqlService` (`server/flight_sql/src/server.rs:24-45`) shares a single global `TransactionState` and `BenoDbSession` across all concurrent clients.
 
 ---
 
@@ -150,7 +158,7 @@ Ensure Iceberg catalog traits, V2/V3 delete files, detached overlays, SQL optimi
 
 ---
 
-## Workstream 3 (High): Security, Policy Enforcement & Server Surface Hardening
+## Workstream 3 (High): Security, Policy Enforcement & Server Surface Hardening — COMPLETED (v0.17.3)
 
 **Targets:** `src/core/storage.rs`, `src/core/catalog/policy.rs`, `contrib/benodb-mcp/src/server.rs`, `server/flight_sql/src/server.rs`, `src/bin/{iceberg_rest,gateway}.rs`
 
@@ -163,7 +171,7 @@ Close SSRF bypasses, fail-open catalog policies, unauthenticated HTTP endpoints,
    - Fix `resolve_permissions_for_untrusted_connector` and `SchemaPermissions::{for_untrusted_connector, for_server_connector}` (`policy.rs`) to enforce `no_access_schemas` unconditionally (including over `scratch`) and **fail closed** (`read_schemas_all = false`) on corrupt/unreadable policy files.
 2. **Server Auth & Per-Session Isolation:**
    - Add `AuthConfig` middleware and loopback bind checks to `benodb-mcp` (`run_sse`) and `iceberg_rest` (default loopback bind rather than `0.0.0.0:8181`); gate or isolate `gateway.rs` behind dev-only feature/docs if kept as a PoC.
-   - Scope `TransactionState` and session state per connection/session ID in `BenoStreamFlightSqlService` (`flight_sql/src/server.rs`) instead of sharing one global `Arc<Mutex<TransactionState>>` across all clients.
+   - Scope `TransactionState` and session state per connection/session ID in `BenoDbFlightSqlService` (`flight_sql/src/server.rs`) instead of sharing one global `Arc<Mutex<TransactionState>>` across all clients.
 
 ### Exit Criteria
 - Policy corrupt-file and `no_access_schemas` tests fail closed; SSRF unit tests reject IPv4-mapped IPv6/ULA/CGNAT; Flight SQL concurrent client transaction isolation test passes.
@@ -223,7 +231,7 @@ Improve ownership boundaries incrementally **only when touching a subsystem** (a
 3. `src/core/table/read.rs` (~98 KB) -> linearizable snapshot/buffer resolution, scan planning, ANN/hybrid execution.
 4. `src/core/index/cluster_index.rs` (~204 KB) -> build & assignment, artifact serialization, graph construction, query execution, reranking, validation (deduplicating `MmapOwner` and graph builders shared with `hnsw_ivf.rs`).
 5. `src/core/index/gpu.rs` (~86 KB) -> consolidate into `benodb-gpu-ann`.
-   *(Secondary backlog as touched: `hnsw_ivf.rs` ~154 KB, `python/table.rs` ~154 KB using `BenoStreamSession` + `py.detach`, `planner.rs` ~96 KB, `benoquant.rs` ~85 KB, `wal.rs` ~67 KB.)*
+   *(Secondary backlog as touched: `hnsw_ivf.rs` ~154 KB, `python/table.rs` ~154 KB using `BenoDbSession` + `py.detach`, `planner.rs` ~96 KB, `benoquant.rs` ~85 KB, `wal.rs` ~67 KB.)*
 
 ### No-Panic Policy Remainder
 - Add `clippy::panic` to `server/flight_sql` and `contrib/benodb-mcp` (`unwrap_used`/`expect_used` already denied), remove `Table::runtime().expect(...)` panic hazard on async `Table` handles (`table/state.rs:182-186`), and extend lint coverage to non-daemon binaries in `src/bin/`.

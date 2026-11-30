@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use arrow::array::{
     BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, Int32Array, Int8Array,
@@ -105,7 +105,7 @@ fn test_all_types_indexing() -> anyhow::Result<()> {
 
         // B. Time Index: time > 2500 (should be 3, 4, 5)
         // Note: Filter parser needs to support time literals or we pass explicit integer?
-        // BenoStream filter currently takes just simple string. Planner parses it.
+        // BenoDB filter currently takes just simple string. Planner parses it.
         // If we say "time > 2500" (integer), it should work against Time32 keys (which are i32).
         // Update: DataFusion is strict about Int32 > Int64. We cast time to bigint.
         let res = table

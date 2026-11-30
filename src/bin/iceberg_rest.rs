@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 // No-panic policy for production binaries (see NO_PANIC_POLICY.md).
 #![cfg_attr(
@@ -16,14 +16,55 @@ use benodb::core::manifest::ManifestManager;
 use benodb::core::metadata::TableMetadata;
 use futures::StreamExt;
 use object_store::ObjectStore;
+use benodb::core::auth::{extract_auth_token, AuthConfig};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CatalogConfig {
     pub overrides: std::collections::HashMap<String, String>,
     pub defaults: std::collections::HashMap<String, String>,
+}
+
+/// Bearer / `ApiKey` / `api-key` authentication for the catalog API.
+///
+/// `/v1/health` and `/v1/metrics` stay public (liveness and Prometheus
+/// scraping); every catalog operation requires a valid credential when auth is
+/// configured. With no credential configured the server only binds loopback
+/// (enforced in `main`), so the open mode cannot be network-reachable.
+async fn auth_middleware(
+    ax_lib::extract::State(cfg): ax_lib::extract::State<Arc<AuthConfig>>,
+    req: ax_lib::extract::Request,
+    next: ax_lib::middleware::Next,
+) -> ax_lib::response::Response {
+    let path = req.uri().path();
+    if path == "/v1/health" || path == "/v1/metrics" {
+        return next.run(req).await;
+    }
+    if !cfg.enabled() {
+        if cfg.required() {
+            return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+        }
+        return next.run(req).await;
+    }
+    let token = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| extract_auth_token(v, &["Bearer", "ApiKey", "Api-Key"]))
+        .map(|s| s.trim().to_string())
+        .or_else(|| {
+            req.headers()
+                .get("api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+        });
+    match token {
+        Some(token) if cfg.verify(&token).is_ok() => next.run(req).await,
+        _ => (StatusCode::UNAUTHORIZED, "invalid or missing credentials").into_response(),
+    }
 }
 
 #[tokio::main]
@@ -45,6 +86,28 @@ async fn main() {
     // Task 6: Track start time for uptime
     let start_time = SystemTime::now();
 
+    // Security: loopback by default. Exposing the catalog on a routable
+    // interface requires an explicit bind override *and* configured
+    // credentials, so a forgotten default cannot publish an open REST catalog.
+    let port = std::env::var("PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8181u16);
+    let bind_addr = std::env::var("BDB_ICEBERG_REST_BIND")
+        .ok()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], port)));
+    let auth_config = Arc::new(AuthConfig::from_env());
+    if !bind_addr.ip().is_loopback() && !auth_config.enabled() {
+        tracing::error!(
+            %bind_addr,
+            "refusing to bind the Iceberg REST catalog to a non-loopback address \
+             without credentials; set BDB_API_KEY or BDB_JWT_SECRET, or bind 127.0.0.1"
+        );
+        std::process::exit(2);
+    }
+    let auth_flag = auth_config.clone();
+
     let app = Router::new()
         .route("/v1/health", get(health_check))
         .route("/v1/metrics", get(metrics_handler))
@@ -62,23 +125,24 @@ async fn main() {
             "/v1/:prefix/namespaces/:namespace/tables/:table/register",
             post(register_table),
         )
+        .layer(ax_lib::middleware::from_fn_with_state(
+            auth_flag.clone(),
+            auth_middleware,
+        ))
         .layer(tower_http::trace::TraceLayer::new_for_http());
 
-    let port = std::env::var("PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8181);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    tracing::info!(%addr, "Iceberg REST Server listening");
-    let listener = match tokio::net::TcpListener::bind(addr).await {
+    tracing::info!(%bind_addr, "Iceberg REST Server listening");
+    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
         Ok(l) => l,
         Err(e) => {
-            tracing::error!(%addr, error = %e, "failed to bind Iceberg REST listener");
+            tracing::error!(%bind_addr, error = %e, "failed to bind Iceberg REST listener");
             std::process::exit(1);
         }
     };
 
-    let app_with_state = app.with_state(StartState { start_time });
+    let app_with_state = app
+        .with_state(StartState { start_time })
+        .layer(ax_lib::Extension(auth_config));
     let server = ax_lib::serve(listener, app_with_state);
 
     // Task 4: Graceful shutdown on SIGINT/SIGTERM
@@ -1054,8 +1118,8 @@ async fn update_table(
         }
         Err(e) => {
             let is_conflict = matches!(
-                e.downcast_ref::<benodb::core::error::BenoStreamError>(),
-                Some(benodb::core::error::BenoStreamError::ManifestVersionMismatch { .. })
+                e.downcast_ref::<benodb::core::error::BenoDbError>(),
+                Some(benodb::core::error::BenoDbError::ManifestVersionMismatch { .. })
             );
             let (status, code) = if is_conflict {
                 (StatusCode::CONFLICT, 409)

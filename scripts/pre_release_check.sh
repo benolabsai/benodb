@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
 echo "================================================================="
-echo " BenoStreamDB Pre-Release Steering Gate"
+echo " BenoDB Pre-Release Steering Gate"
 echo "================================================================="
 echo "Repo root: ${REPO_ROOT}"
 

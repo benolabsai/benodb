@@ -1,8 +1,8 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Benchmark: Object-Store Throttling & Fault Resilience (§7.4 in Benchmarking Plan).
 //!
-//! Evaluates BenoStreamDB's performance and correctness under cloud object store
+//! Evaluates BenoDB's performance and correctness under cloud object store
 //! throttling, simulated high-latency networks, and transient HTTP 503 SlowDown errors.
 //!
 //! Validates:
@@ -517,7 +517,7 @@ async fn main() -> Result<()> {
     let mut md_lines = vec![
         "# Object-Store Throttling & Fault Resilience Benchmark (§7.4)".to_string(),
         "".to_string(),
-        "- **Engine**: BenoStreamDB (Apache Iceberg transactional object store)".to_string(),
+        "- **Engine**: BenoDB (Apache Iceberg transactional object store)".to_string(),
         "- **Failure Model**: Injected object-store latency (10–25ms across all APIs including `list()`) and transient HTTP 503 SlowDown errors".to_string(),
         "- **Invariants Enforced**: Deep row content verification (100% exact primary key preservation), bounded tail latency deltas, zero data corruption".to_string(),
         "".to_string(),

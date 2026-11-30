@@ -14,7 +14,7 @@ sys.stderr.reconfigure(line_buffering=True)
 URI = "file:///tmp/hdb_test_delete/default/test_delete_table"
 
 def verify_iceberg_read():
-    print(f"Connecting to BenoStreamDB Table at {URI}...")
+    print(f"Connecting to BenoDB Table at {URI}...")
     try:
         # Create Table instance
         table = benodb.Table(URI)

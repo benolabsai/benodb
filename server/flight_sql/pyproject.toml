@@ -6,12 +6,12 @@ build-backend = "maturin"
 name = "benodb-flight"
 # Inherits the engine version from Cargo.toml [workspace.package].version.
 dynamic = ["version"]
-description = "BenoStreamDB Flight SQL - Arrow Flight SQL gateway over BenoStreamDB"
+description = "BenoDB Flight SQL - Arrow Flight SQL gateway over BenoDB"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT AND Apache-2.0" }
 authors = [
-    { name = "Richard Albright and BenoStreamDB Contributors" }
+    { name = "Richard Albright and BenoDB Contributors" }
 ]
 keywords = ["database", "arrow", "flight-sql", "vector-search", "iceberg"]
 classifiers = [

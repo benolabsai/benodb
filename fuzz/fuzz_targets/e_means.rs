@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Fuzz the e-means coarse centroid quantizer against degenerate, singular,
 //! or adversarial vector inputs (NaNs, Infs, extreme norms, all zeros, identical vectors).

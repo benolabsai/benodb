@@ -27,7 +27,7 @@ BenoDB's portability claim rests on writing ordinary Apache Iceberg metadata: `v
 
 *Rejected:* asserting against PyIceberg, or against our own reader. Both already passed while all three of the defects listed in §3 were live. Code sharing is what made them invisible.
 
-**D4 — Reject rather than repair.** A deletion vector with a bad length, magic, or CRC is a typed error (`BenoStreamError::DeletionVectorDeserialize`), not a warning with a best-effort bitmap.
+**D4 — Reject rather than repair.** A deletion vector with a bad length, magic, or CRC is a typed error (`BenoDbError::DeletionVectorDeserialize`), not a warning with a best-effort bitmap.
 
 *Rejected:* tolerating malformed vectors. A silently-short delete list resurrects deleted rows; a failed query is the better failure.
 

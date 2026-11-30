@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 // Licensed under MIT OR Apache-2.0.
 
 use crate::backend::{ComputeContext, GpuBackend};
@@ -8,7 +8,7 @@ use rand::{Rng, SeedableRng};
 
 pub use crate::e_means::*;
 
-/// Canonical deterministic seed used throughout BenoStreamDB.
+/// Canonical deterministic seed used throughout BenoDB.
 pub const DEFAULT_KMEANS_SEED: u64 = 0x00C0_FFEE_1337;
 
 /// Compute L2 squared distance between two vectors.

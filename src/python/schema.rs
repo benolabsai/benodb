@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use pyo3::prelude::*;

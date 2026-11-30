@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# BenoStreamDB Production Deployment
+# BenoDB Production Deployment
 # Separate containers for each service (microservice architecture)
 #
 # Usage:

@@ -2,4 +2,4 @@
 
 pub mod server;
 
-pub use server::BenoStreamFlightSqlService;
+pub use server::BenoDbFlightSqlService;

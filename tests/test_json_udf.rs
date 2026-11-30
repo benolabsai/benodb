@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Integration tests for the PostgreSQL `json` UDFs (`json_extract_path`,
 //! `json_extract_path_text`, `json_contains`, `json_exists`, `json_typeof`,
@@ -6,10 +6,10 @@
 
 use arrow::array::{Array, BooleanArray, ListArray, StringArray};
 use arrow::record_batch::RecordBatch;
-use benodb::core::sql::session::BenoStreamSession;
+use benodb::core::sql::session::BenoDbSession;
 
-fn session() -> BenoStreamSession {
-    BenoStreamSession::new(None)
+fn session() -> BenoDbSession {
+    BenoDbSession::new(None)
 }
 
 fn first_string(batches: &[RecordBatch]) -> Option<String> {

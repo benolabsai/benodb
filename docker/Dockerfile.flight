@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# BenoStreamDB Flight SQL Service
+# BenoDB Flight SQL Service
 # Arrow Flight SQL gateway (Port 50051) — ADBC, JDBC, ODBC, BI tools
 # ---------------------------------------------------------------------------
 FROM rust:1.100-slim AS builder

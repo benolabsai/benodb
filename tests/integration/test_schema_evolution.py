@@ -1,5 +1,5 @@
 """
-Schema evolution tests for BenoStreamDB.
+Schema evolution tests for BenoDB.
 
 Tests various schema change scenarios including:
 - Adding/removing columns

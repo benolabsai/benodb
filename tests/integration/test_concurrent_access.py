@@ -1,5 +1,5 @@
 """
-Concurrency and thread-safety tests for BenoStreamDB.
+Concurrency and thread-safety tests for BenoDB.
 
 Tests concurrent readers, writers, and read-write scenarios.
 """

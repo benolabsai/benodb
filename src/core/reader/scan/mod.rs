@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::cache::CacheExt;
 use crate::core::index::bm25::Bm25Params;
@@ -2650,7 +2650,7 @@ impl HybridReader {
 
         let mut rescored = Vec::with_capacity(sorted_row_ids.len());
 
-        // Fast zero-copy SIMD path for FixedSizeListArray (standard BenoStreamDB vector column)
+        // Fast zero-copy SIMD path for FixedSizeListArray (standard BenoDB vector column)
         if let Some(list) = col
             .as_any()
             .downcast_ref::<arrow::array::FixedSizeListArray>()

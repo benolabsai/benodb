@@ -3,7 +3,7 @@ import tempfile
 """Consume the full Wikipedia dump parquets and prune them into a compact,
 interactive demo dataset for the Streamlit web UI.
 
-All expensive graph work runs INSIDE BenoStreamDB so the build doubles as a
+All expensive graph work runs INSIDE BenoDB so the build doubles as a
 scale test of the engine:
 
   1. Stream data/nodes.parquet to identify redirect stubs (no real content)
@@ -11,7 +11,7 @@ scale test of the engine:
   2. Stream data/edges.parquet, resolving mixed curid/title endpoints to
      int64 curids (the CSR graph index and graph UDFs require integer ids),
      dropping self-loops and edges touching redirects.
-  3. Load the edges into a temporary BenoStreamDB table and run
+  3. Load the edges into a temporary BenoDB table and run
      connected_components() (pointer jumping + edge contraction).
   4. Rank nodes with degree_centrality(), then extract a dense interactive
      subgraph with the subgraph() UDF (multi-hop induced subgraph from the
@@ -184,7 +184,7 @@ def stream_int64_edges(edges_path: str, out_path: str, drop: np.ndarray,
 
 
 def load_into_hdb(tmp_uri: str, edges_int: str):
-    """Load the int64 edge table into a temporary BenoStreamDB instance."""
+    """Load the int64 edge table into a temporary BenoDB instance."""
     import benodb
 
     tmp_dir = tmp_uri.removeprefix("file://")
@@ -206,7 +206,7 @@ def load_into_hdb(tmp_uri: str, edges_int: str):
 
 def largest_component(table) -> np.ndarray:
     """Node ids of the largest weakly connected component (computed in bdb)."""
-    log("  running connected_components() in BenoStreamDB...")
+    log("  running connected_components() in BenoDB...")
     t0 = time.time()
     cc = table.connected_components()
     log(f"  connected_components() finished in {time.time() - t0:.1f}s")
@@ -219,7 +219,7 @@ def largest_component(table) -> np.ndarray:
 
 
 def hub_subgraph(table, cc_nodes: np.ndarray, max_nodes: int):
-    """Extract the demo subgraph INSIDE BenoStreamDB: rank nodes by degree
+    """Extract the demo subgraph INSIDE BenoDB: rank nodes by degree
     (degree_centrality), then expand a multi-hop induced subgraph (subgraph
     UDF) from the highest-degree hubs of the largest component.
 
@@ -321,11 +321,11 @@ def main() -> None:
     n, unresolved = stream_int64_edges(args.edges, edges_int, bad, title_map, args.workers)
     log(f"  {n:,} clean int64 edges ({unresolved:,} endpoints unresolved and dropped)")
 
-    log("step 3/5: connected components in BenoStreamDB")
+    log("step 3/5: connected components in BenoDB")
     table = load_into_hdb(args.tmp_uri, edges_int)
     cc_nodes = largest_component(table)
 
-    log("step 4/5: hub degree + induced subgraph extraction in BenoStreamDB")
+    log("step 4/5: hub degree + induced subgraph extraction in BenoDB")
     if args.max_nodes and len(cc_nodes) > args.max_nodes:
         keep, edges_demo = hub_subgraph(table, cc_nodes, args.max_nodes)
     else:

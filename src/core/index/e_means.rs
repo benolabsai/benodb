@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 //
 // Portions of this algorithm, lifecycle orchestration, and empirical scaling law parameters
 // are adapted from:
@@ -31,7 +31,7 @@ pub use benodb_gpu_ann::e_means::{
     NO_REVIVAL_MAX_D, SPLIT_EPSILON, UNUSED_THRESHOLD,
 };
 
-/// Canonical deterministic seed used throughout BenoStreamDB.
+/// Canonical deterministic seed used throughout BenoDB.
 pub const DEFAULT_EMEANS_SEED: u64 = 0x00C0_FFEE_1337;
 
 /// Whether builds may route centroid training to e-means.

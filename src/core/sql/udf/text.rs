@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Text-scoring scalar UDFs: `bm25_score(text, query)` and `tf_idf(text)`.
 //!

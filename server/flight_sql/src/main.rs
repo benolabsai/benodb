@@ -5,11 +5,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tonic::transport::Server;
 
-use benodb_flight::BenoStreamFlightSqlService;
+use benodb_flight::BenoDbFlightSqlService;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("Starting BenoStreamDB Arrow Flight SQL Server...");
+    println!("Starting BenoDB Arrow Flight SQL Server...");
 
     // Structured tracing (OTLP when JAEGER_ENABLED=true) and the metrics
     // recorder, so the engine's `metrics`-facade metrics are captured.
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // HTTP observability surface: /metrics, /health, /readyz.
     spawn_observability_server();
 
-    let mut session = benodb::core::sql::session::BenoStreamSession::new(None);
+    let mut session = benodb::core::sql::session::BenoDbSession::new(None);
 
     // Base location used to derive `CREATE TABLE` URIs when the catalog does
     // not assign one.
@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Create our Flight SQL service
-    let flight_sql_service = BenoStreamFlightSqlService::new(session);
+    let flight_sql_service = BenoDbFlightSqlService::new(session);
 
     // In arrow-flight, FlightSqlService might be a trait.
     // We can try to use it directly with FlightServiceServer if it auto-implements FlightService

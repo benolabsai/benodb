@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Verify that HNSW-IVF search returns the global nearest neighbour when the
 //! index is split across multiple IVF clusters.

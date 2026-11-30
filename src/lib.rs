@@ -25,7 +25,7 @@
     all(not(test), feature = "no-panic"),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -52,7 +52,7 @@ pub mod python_distance;
 
 // Re-export main types for convenience
 pub use crate::core::catalog::{create_catalog, create_catalog_async, Catalog, CatalogType};
-pub use crate::core::error::{BenoStreamError, Result};
+pub use crate::core::error::{BenoDbError, Result};
 pub use crate::core::index::VectorMetric;
 pub use crate::core::table::{GraphNeighborhoodOptions, Table, VectorSearchParams};
 
@@ -261,7 +261,7 @@ fn benodb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// A BenoStream Segment is a self-contained unit of data and aligned indexes.
+/// A BenoDB Segment is a self-contained unit of data and aligned indexes.
 #[derive(Clone)]
 pub struct SegmentConfig {
     pub base_path: String,

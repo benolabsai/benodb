@@ -1,8 +1,8 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! ES-compatible snapshot management endpoints: `/_snapshot/*`.
 //!
-//! Provides a lightweight shim over BenoStreamDB's native Iceberg snapshot metadata
+//! Provides a lightweight shim over BenoDB's native Iceberg snapshot metadata
 //! so backup tools (e.g. Curator, snapshot-restore utilities) can inspect, register,
 //! and trigger snapshot checkpoints.
 
@@ -13,7 +13,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use benodb::BenoStreamError;
+use benodb::BenoDbError;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 
@@ -41,7 +41,7 @@ pub async fn get_repository(
         map.insert(repository, repo.clone());
         (StatusCode::OK, Json(Value::Object(map))).into_response()
     } else {
-        es_response::<Value>(Err(BenoStreamError::SchemaIncompatible {
+        es_response::<Value>(Err(BenoDbError::SchemaIncompatible {
             reason: format!("repository_missing_exception: [{repository}] missing"),
         }))
     }
@@ -96,7 +96,7 @@ pub async fn verify_repository(
 ) -> Response {
     let repos = state.snapshot_repositories.read().await;
     if !repos.contains_key(&repository) && repository != "default" {
-        return es_response::<Value>(Err(BenoStreamError::SchemaIncompatible {
+        return es_response::<Value>(Err(BenoDbError::SchemaIncompatible {
             reason: format!("repository_missing_exception: [{repository}] missing"),
         }));
     }
@@ -139,10 +139,10 @@ pub async fn create_snapshot_core(
     snapshot: &str,
     params: &HashMap<String, String>,
     body: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let repos = state.snapshot_repositories.read().await;
     if !repos.contains_key(repository) && repository != "default" {
-        return Err(BenoStreamError::SchemaIncompatible {
+        return Err(BenoDbError::SchemaIncompatible {
             reason: format!("repository_missing_exception: [{repository}] missing"),
         });
     }
@@ -248,10 +248,10 @@ pub async fn get_snapshot_core(
     state: &AppState,
     repository: &str,
     snapshot: &str,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let repos = state.snapshot_repositories.read().await;
     if !repos.contains_key(repository) && repository != "default" {
-        return Err(BenoStreamError::SchemaIncompatible {
+        return Err(BenoDbError::SchemaIncompatible {
             reason: format!("repository_missing_exception: [{repository}] missing"),
         });
     }
@@ -273,7 +273,7 @@ pub async fn get_snapshot_core(
             "snapshots": [record]
         }))
     } else {
-        Err(BenoStreamError::SchemaIncompatible {
+        Err(BenoDbError::SchemaIncompatible {
             reason: format!("snapshot_missing_exception: [{repository}:{snapshot}] is missing"),
         })
     }
@@ -319,7 +319,7 @@ pub async fn get_snapshot_status(
         });
         (StatusCode::OK, Json(status)).into_response()
     } else {
-        es_response::<Value>(Err(BenoStreamError::SchemaIncompatible {
+        es_response::<Value>(Err(BenoDbError::SchemaIncompatible {
             reason: format!("snapshot_missing_exception: [{repository}:{snapshot}] is missing"),
         }))
     }
@@ -336,7 +336,7 @@ pub async fn restore_snapshot(
         .map(|m| m.contains_key(&snapshot))
         .unwrap_or(false);
     if !exists {
-        es_response::<Value>(Err(BenoStreamError::SchemaIncompatible {
+        es_response::<Value>(Err(BenoDbError::SchemaIncompatible {
             reason: format!("snapshot_missing_exception: [{repository}:{snapshot}] is missing"),
         }))
     } else {

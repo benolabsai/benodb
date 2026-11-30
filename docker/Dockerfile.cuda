@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# BenoStreamDB Multi-Flavor GPU Accelerated Services
+# BenoDB Multi-Flavor GPU Accelerated Services
 # Supports NVIDIA CUDA, AMD ROCm, and Intel XPU / Vulkan backends
 # ---------------------------------------------------------------------------
 FROM rust:1.100-slim AS builder

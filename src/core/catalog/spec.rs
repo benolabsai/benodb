@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! The spec catalog adapter: wraps the engine's catalog trait object and
 //! implements the `benodb-iceberg` crate's `Catalog` trait over it.

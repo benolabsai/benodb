@@ -1,6 +1,6 @@
-# BenoStreamDB Search (`benodb-search`)
+# BenoDB Search (`benodb-search`)
 
-OpenSearch / Elasticsearch 7.10 and Qdrant REST compatibility gateway for BenoStreamDB.
+OpenSearch / Elasticsearch 7.10 and Qdrant REST compatibility gateway for BenoDB.
 
 > **⚠️ Security:** This gateway ships **stateless authentication** (API key and/or JWT — see [Authentication](#authentication)) but **no TLS**. Bind to `127.0.0.1` or an internal interface and terminate TLS at a reverse proxy. Do **not** expose it directly to the public internet. See [SECURITY.md](../../SECURITY.md).
 
@@ -10,7 +10,7 @@ OpenSearch / Elasticsearch 7.10 and Qdrant REST compatibility gateway for BenoSt
 1. **OpenSearch / Elasticsearch 7.10 REST API** (`/_bulk`, `/{index}/_doc`, `/{index}/_search`, aggregations, index templates).
 2. **Qdrant REST API** (`/collections`, `/collections/{name}/points`, search, scroll).
 
-It runs as a standalone daemon (`bdb-search`) backed directly by BenoStreamDB tables on local or cloud object storage.
+It runs as a standalone daemon (`bdb-search`) backed directly by BenoDB tables on local or cloud object storage.
 
 ## Installation
 

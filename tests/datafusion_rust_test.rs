@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use benodb::Table;
 use std::sync::Arc;
@@ -64,8 +64,8 @@ async fn test_datafusion_integration() -> Result<(), Box<dyn std::error::Error>>
     assert_eq!(ids.value(1), 3);
 
     // Test Joins via Session
-    use benodb::core::sql::session::BenoStreamSession;
-    let session = BenoStreamSession::new(None);
+    use benodb::core::sql::session::BenoDbSession;
+    let session = BenoDbSession::new(None);
     session.register_table("t1", Arc::new(table.clone()))?;
 
     // Create second table

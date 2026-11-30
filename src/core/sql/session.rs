@@ -1,10 +1,10 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
 use arrow::record_batch::RecordBatch;
 use std::sync::Arc;
 
-use crate::core::sql::BenoStreamTableProvider;
+use crate::core::sql::BenoDbTableProvider;
 use crate::core::table::Table;
 
 /// DataFusion catalog name -> external (Iceberg) catalog.
@@ -27,7 +27,7 @@ fn strip_setting_prefix(key: &str) -> &str {
 }
 
 #[derive(Clone)]
-pub struct BenoStreamSession {
+pub struct BenoDbSession {
     ctx: SessionContext,
     /// External catalogs keyed by their DataFusion catalog name, so SQL DDL can
     /// mirror `CREATE DATABASE` / `CREATE SCHEMA` / `CREATE TABLE` into the
@@ -59,12 +59,12 @@ use crate::core::sql::udf;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
 
-impl BenoStreamSession {
+impl BenoDbSession {
     pub fn get_ctx(&self) -> SessionContext {
         self.ctx.clone()
     }
 
-    /// Resolve a registered BenoStreamDB table by its (possibly qualified) name.
+    /// Resolve a registered BenoDB table by its (possibly qualified) name.
     ///
     /// This is the supported way for connectors/MCP servers to inspect table
     /// metadata (for example embedding-model provenance) without reaching into
@@ -78,8 +78,8 @@ impl BenoStreamSession {
             .map_err(|e| anyhow::anyhow!("table '{}' is not registered: {e}", name))?;
         let provider = provider
             .as_any()
-            .downcast_ref::<BenoStreamTableProvider>()
-            .ok_or_else(|| anyhow::anyhow!("table '{}' is not a BenoStreamDB table", name))?;
+            .downcast_ref::<BenoDbTableProvider>()
+            .ok_or_else(|| anyhow::anyhow!("table '{}' is not a BenoDB table", name))?;
         Ok(provider.table.clone())
     }
 
@@ -264,7 +264,7 @@ impl BenoStreamSession {
     }
 
     pub fn register_table(&self, name: &str, table: Arc<Table>) -> Result<()> {
-        let provider = Arc::new(BenoStreamTableProvider::new(table));
+        let provider = Arc::new(BenoDbTableProvider::new(table));
         self.ctx.register_table(name, provider)?;
         Ok(())
     }
@@ -329,7 +329,7 @@ impl BenoStreamSession {
                     let Ok(Some(provider)) = sch.table(&tbl_name).await else {
                         continue;
                     };
-                    let Some(bs) = provider.as_any().downcast_ref::<BenoStreamTableProvider>()
+                    let Some(bs) = provider.as_any().downcast_ref::<BenoDbTableProvider>()
                     else {
                         continue;
                     };
@@ -365,7 +365,7 @@ impl BenoStreamSession {
         };
         provider
             .as_any()
-            .downcast_ref::<BenoStreamTableProvider>()
+            .downcast_ref::<BenoDbTableProvider>()
             .map(|p| p.table.get_primary_key())
             .unwrap_or_default()
     }
@@ -489,7 +489,7 @@ pub fn sanitize_sql_query(query: &str) -> Result<String> {
     Ok(final_query.to_string())
 }
 
-impl Default for BenoStreamSession {
+impl Default for BenoDbSession {
     fn default() -> Self {
         Self::new(None)
     }

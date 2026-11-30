@@ -1,4 +1,4 @@
-# BenoStreamDB — Production-Readiness Plan
+# BenoDB — Production-Readiness Plan
 
 **Status (2026-11-11, targeting `v0.16.0`): Developer Preview, M2, catalog parity, and CI/soak gates passed; Iceberg V3 Deletion Vectors, the `iceberg-rust` oracle, and the post-Preview scale/enterprise tracks remain open.**
 
@@ -151,7 +151,7 @@ scan when the index is tokenized.
 registered") was a **false alarm caused by reading the wrong accessor**, but the
 investigation uncovered two *real* bugs of the same class.
 
-**What actually happens.** BenoStreamDB commits through **tiered manifests**
+**What actually happens.** BenoDB commits through **tiered manifests**
 (`ManifestList` → `*.avro` manifest files). The top-level `Manifest.entries`
 vector is therefore **empty by design** — the real entries live in the manifest
 list and are resolved by
@@ -268,10 +268,10 @@ model the harness needs.
 ### 2.5 WS4 findings — four Iceberg conformance bugs (found by PyIceberg)
 
 The strongest WS4 check is an **independent** reader. Loading a
-BenoStreamDB-written table with **PyIceberg 0.12.0** (see
+BenoDB-written table with **PyIceberg 0.12.0** (see
 [`tests/integration/test_bdb_to_pyiceberg.py`](https://github.com/benolabsai/benodb/blob/main/tests/integration/test_bdb_to_pyiceberg.py#L1))
 surfaced four spec-conformance bugs that the internal round-trip tests missed
-(BenoStreamDB's own reader was tolerant of each):
+(BenoDB's own reader was tolerant of each):
 
 1. **Relative `manifest-list` path.** The snapshot's `manifest-list` was written
    as `_manifest/snap-…avro`. PyIceberg resolves a relative path against the
@@ -296,7 +296,7 @@ surfaced four spec-conformance bugs that the internal round-trip tests missed
 (structural: metadata JSON fields, manifest-list/schema conformance, manifest
 round-trip, nanosecond timestamps, delete reflection, V3 row lineage) and
 [`tests/integration/test_bdb_to_pyiceberg.py`](https://github.com/benolabsai/benodb/blob/main/tests/integration/test_bdb_to_pyiceberg.py#L1)
-(PyIceberg reads a BenoStreamDB table end-to-end).
+(PyIceberg reads a BenoDB table end-to-end).
 
 **Published matrix:** [`docs/ICEBERG_COMPATIBILITY.md`](https://www.benostreamdb.org/guides/iceberg_compatibility.html)
 — the feature matrix and known deviations.
@@ -501,8 +501,8 @@ reader oracle integration, bi-directional Spark/Trino mutation tests, and
 catalog CAS/S3Tables/Memory parity are recorded in **[ADR-009](https://github.com/benolabsai/benodb/blob/main/docs/architecture/ADR_009_CATALOG_PARITY_AND_CAS_HARDENING.md)**.
 
 **Deliverables**
-- Round-trip matrix: BenoStreamDB → {Spark, Trino, PyIceberg} → read/update/delete
-  → back to BenoStreamDB, and the reverse.
+- Round-trip matrix: BenoDB → {Spark, Trino, PyIceberg} → read/update/delete
+  → back to BenoDB, and the reverse.
 - Conformance checks for the features the README claims: sort orders, partition
   evolution, NDV stats, row lineage, defaults, deletion vectors, delete files,
   nanosecond timestamps.

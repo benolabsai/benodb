@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Shared server state: storage root, the open table cache, and the
 //! Prometheus collectors behind plan-5.2.2 telemetry.
@@ -6,7 +6,7 @@
 use arrow::datatypes::SchemaRef;
 use benodb::core::catalog::SchemaPermissions;
 use benodb::core::table::{PreloadOptions, WalDurability};
-use benodb::{BenoStreamError, Table};
+use benodb::{BenoDbError, Table};
 use futures::TryStreamExt;
 use object_store::ObjectStore;
 use prometheus::core::Collector;
@@ -22,7 +22,7 @@ use crate::index_cache::{IndexFileCache, IndexFileKey};
 
 /// Root storage URI for all search indexes.
 ///
-/// Each index `<name>` is a BenoStreamDB table at `{storage_root}/{name}`.
+/// Each index `<name>` is a BenoDB table at `{storage_root}/{name}`.
 #[derive(Clone)]
 pub struct AppState {
     pub storage_root: String,
@@ -201,7 +201,7 @@ impl AppState {
 
     /// Validate that an index name contains only safe alphanumeric/underscore characters
     /// and cannot be used for directory traversal (e.g. `..`, `/`).
-    pub fn validate_index_name(index: &str) -> Result<(), BenoStreamError> {
+    pub fn validate_index_name(index: &str) -> Result<(), BenoDbError> {
         if index.is_empty()
             || index.len() > 255
             || !index
@@ -210,7 +210,7 @@ impl AppState {
             || index.starts_with('.')
             || index.contains("..")
         {
-            return Err(BenoStreamError::InvalidUri {
+            return Err(BenoDbError::InvalidUri {
                 uri: index.to_string(),
                 reason: "must be 1-255 characters, alphanumeric or '_', '-', '.', and cannot start with '.' or contain '..'".to_string(),
             });
@@ -253,10 +253,10 @@ impl AppState {
 
     /// Enforce the catalog storage policy for a write targeting `index`.
     ///
-    /// Returns [`BenoStreamError::PermissionDenied`] (mapped to HTTP 403 by the
+    /// Returns [`BenoDbError::PermissionDenied`] (mapped to HTTP 403 by the
     /// ES layer) when the index's schema is not writable. The reason names the
     /// schema and the writable schemas allowed by the policy.
-    pub fn ensure_index_writable(&self, index: &str) -> Result<(), BenoStreamError> {
+    pub fn ensure_index_writable(&self, index: &str) -> Result<(), BenoDbError> {
         let schema = self.write_schema_for_index(index);
         if self.permissions.is_schema_writable(&schema) {
             return Ok(());
@@ -266,7 +266,7 @@ impl AppState {
         } else {
             self.permissions.readwrite_schemas.join(", ")
         };
-        Err(BenoStreamError::permission_denied(
+        Err(BenoDbError::permission_denied(
             schema.clone(),
             format!(
                 "write to schema '{schema}' is not permitted by the catalog storage policy; \
@@ -282,9 +282,9 @@ impl AppState {
     /// When an explicit policy is present it is an allowlist for reads too — a
     /// schema named read-write, read-only, or immutable is readable, as is
     /// `scratch`; an unlisted schema is not. Returns
-    /// [`BenoStreamError::PermissionDenied`] (HTTP 403) when the index's schema
+    /// [`BenoDbError::PermissionDenied`] (HTTP 403) when the index's schema
     /// is not readable.
-    pub fn ensure_index_readable(&self, index: &str) -> Result<(), BenoStreamError> {
+    pub fn ensure_index_readable(&self, index: &str) -> Result<(), BenoDbError> {
         let schema = self.write_schema_for_index(index);
         if self.permissions.is_schema_readable(&schema) {
             return Ok(());
@@ -296,7 +296,7 @@ impl AppState {
         } else {
             readable.join(", ")
         };
-        Err(BenoStreamError::permission_denied(
+        Err(BenoDbError::permission_denied(
             schema.clone(),
             format!(
                 "read from schema '{schema}' is not permitted by the catalog storage policy; \
@@ -365,7 +365,7 @@ impl AppState {
         &self,
         index: &str,
         schema: &Option<SchemaRef>,
-    ) -> Result<Arc<Table>, BenoStreamError> {
+    ) -> Result<Arc<Table>, BenoDbError> {
         let resolved = self.resolve_alias(index).await;
         self.open_or_create_with_indexing(&resolved, schema, true)
             .await
@@ -382,7 +382,7 @@ impl AppState {
         &self,
         index: &str,
         schema: &Option<SchemaRef>,
-    ) -> Result<Arc<Table>, BenoStreamError> {
+    ) -> Result<Arc<Table>, BenoDbError> {
         let resolved = self.resolve_alias(index).await;
         self.open_or_create_with_indexing(&resolved, schema, false)
             .await
@@ -393,7 +393,7 @@ impl AppState {
         index: &str,
         schema: &Option<SchemaRef>,
         index_all: bool,
-    ) -> Result<Arc<Table>, BenoStreamError> {
+    ) -> Result<Arc<Table>, BenoDbError> {
         let resolved = self.resolve_alias(index).await;
         let index = resolved.as_str();
         Self::validate_index_name(index)?;
@@ -437,7 +437,7 @@ impl AppState {
 
         let mut table = if exists_in_storage || exists_in_catalog {
             builder.build_async().await.map_err(|e| {
-                BenoStreamError::internal(format!("failed to open index '{index}': {e}"))
+                BenoDbError::internal(format!("failed to open index '{index}': {e}"))
             })?
         } else {
             let schema = schema.clone().unwrap_or_else(empty_schema);
@@ -446,7 +446,7 @@ impl AppState {
                 // Lost a create race with another request: re-open instead.
                 Err(e) if e.to_string().contains("already exists") => {}
                 Err(e) => {
-                    return Err(BenoStreamError::internal(format!(
+                    return Err(BenoDbError::internal(format!(
                         "failed to create index '{index}': {e}"
                     )))
                 }
@@ -487,7 +487,7 @@ impl AppState {
             }
 
             builder.build_async().await.map_err(|e| {
-                BenoStreamError::internal(format!("failed to open index '{index}': {e}"))
+                BenoDbError::internal(format!("failed to open index '{index}': {e}"))
             })?
         };
 
@@ -497,7 +497,7 @@ impl AppState {
         // building the indexes in the background.
         if index_all {
             table.index_all_columns_async().await.map_err(|e| {
-                BenoStreamError::internal(format!(
+                BenoDbError::internal(format!(
                     "failed to build search indexes for '{index}': {e}"
                 ))
             })?;
@@ -506,7 +506,7 @@ impl AppState {
                 .add_index_columns_async(vec!["vector".to_string()], None)
                 .await
                 .map_err(|e| {
-                    BenoStreamError::internal(format!(
+                    BenoDbError::internal(format!(
                         "failed to build vector index for '{index}': {e}"
                     ))
                 })?;
@@ -546,10 +546,10 @@ impl AppState {
     }
 
     /// Enumerate all index names under the storage root and the external catalog if configured.
-    pub async fn list_indexes(&self) -> Result<Vec<String>, BenoStreamError> {
+    pub async fn list_indexes(&self) -> Result<Vec<String>, BenoDbError> {
         let store =
             benodb::core::storage::create_object_store(&self.storage_root).map_err(|e| {
-                BenoStreamError::InvalidUri {
+                BenoDbError::InvalidUri {
                     uri: self.storage_root.clone(),
                     reason: e.to_string(),
                 }
@@ -559,7 +559,7 @@ impl AppState {
         while let Some(obj) = stream
             .try_next()
             .await
-            .map_err(|e| BenoStreamError::internal(format!("failed to list indexes: {e}")))?
+            .map_err(|e| BenoDbError::internal(format!("failed to list indexes: {e}")))?
         {
             let parts: Vec<&str> = obj.location.as_ref().split('/').collect();
             // A table marker lives at `<index>/metadata/version-hint.text`.
@@ -583,7 +583,7 @@ impl AppState {
     /// Open a table for read-only stats without enabling index building.
     /// Used by `_cat/indices` / `_cluster/stats` so listing indexes does not
     /// trigger background index backfills.
-    pub async fn open_light(&self, index: &str) -> Result<Table, BenoStreamError> {
+    pub async fn open_light(&self, index: &str) -> Result<Table, BenoDbError> {
         let uri = self.resolve_table_uri(index).await;
         let mut builder = Table::builder(uri);
         if let Some(catalog) = &self.catalog {
@@ -592,12 +592,12 @@ impl AppState {
         builder
             .build_async()
             .await
-            .map_err(|e| BenoStreamError::internal(format!("failed to open index '{index}': {e}")))
+            .map_err(|e| BenoDbError::internal(format!("failed to open index '{index}': {e}")))
     }
 
     /// Remove the index from the in-process table cache, drop it from the external
     /// catalog if configured, and delete every object under its URI from the object store.
-    pub async fn delete_index(&self, index: &str) -> Result<(), BenoStreamError> {
+    pub async fn delete_index(&self, index: &str) -> Result<(), BenoDbError> {
         let resolved = self.resolve_alias(index).await;
         let index = resolved.as_str();
 
@@ -628,7 +628,7 @@ impl AppState {
 
         let uri = self.resolve_table_uri(index).await;
         let store = benodb::core::storage::create_object_store(&uri).map_err(|e| {
-            BenoStreamError::InvalidUri {
+            BenoDbError::InvalidUri {
                 uri: uri.clone(),
                 reason: e.to_string(),
             }
@@ -637,10 +637,10 @@ impl AppState {
         while let Some(obj) = stream
             .try_next()
             .await
-            .map_err(|e| BenoStreamError::internal(format!("failed to list '{index}': {e}")))?
+            .map_err(|e| BenoDbError::internal(format!("failed to list '{index}': {e}")))?
         {
             store.delete(&obj.location).await.map_err(|e| {
-                BenoStreamError::internal(format!(
+                BenoDbError::internal(format!(
                     "failed to delete {} from '{index}': {e}",
                     obj.location
                 ))
@@ -663,7 +663,7 @@ impl AppState {
         file: &str,
         manifest_version: u64,
         object_path: &str,
-    ) -> Result<crate::index_cache::CachedIndex, BenoStreamError> {
+    ) -> Result<crate::index_cache::CachedIndex, BenoDbError> {
         let key = IndexFileKey::new(index, segment_id, column, file, manifest_version);
         if let Some(cached) = self.index_cache.get(&key) {
             return Ok(cached);
@@ -671,16 +671,16 @@ impl AppState {
 
         let uri = self.index_uri(index);
         let store: Arc<dyn ObjectStore> = benodb::core::storage::create_object_store(&uri)
-            .map_err(|e| BenoStreamError::InvalidUri {
+            .map_err(|e| BenoDbError::InvalidUri {
                 uri: uri.clone(),
                 reason: e.to_string(),
             })?;
         let location = object_store::path::Path::from(object_path);
         let get = store.get(&location).await.map_err(|e| {
-            BenoStreamError::internal(format!("failed to fetch index file '{object_path}': {e}"))
+            BenoDbError::internal(format!("failed to fetch index file '{object_path}': {e}"))
         })?;
         let bytes = get.bytes().await.map_err(|e| {
-            BenoStreamError::internal(format!("failed to read index file '{object_path}': {e}"))
+            BenoDbError::internal(format!("failed to read index file '{object_path}': {e}"))
         })?;
 
         self.metrics
@@ -1257,7 +1257,7 @@ mod tests {
             .expect_err("analytics must be denied");
         assert!(matches!(
             err,
-            BenoStreamError::PermissionDenied { ref schema, .. } if schema == "analytics"
+            BenoDbError::PermissionDenied { ref schema, .. } if schema == "analytics"
         ));
 
         // Immutable system schemas are denied too.

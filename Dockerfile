@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# BenoStreamDB Quickstart (All-in-One)
+# BenoDB Quickstart (All-in-One)
 # Runs Search (ES 7.10 + Qdrant) and Flight SQL in a single container
 #
 # Usage:

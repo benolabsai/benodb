@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Richard Albright and BenoStreamDB Contributors.
+// Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 //! Index CRUD endpoints: `PUT /{index}`, `GET /{index}`, `DELETE /{index}`.
 
@@ -8,7 +8,7 @@ use arrow::datatypes::SchemaRef;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::Json;
-use benodb::{BenoStreamError, Table};
+use benodb::{BenoDbError, Table};
 use serde_json::{Map, Value};
 
 use crate::handlers::mapping::{get_mapping_core, schema_from_mapping};
@@ -30,12 +30,12 @@ pub(crate) async fn create_index_core(
     state: &AppState,
     index: &str,
     body: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     AppState::validate_index_name(index)?;
     state.ensure_index_writable(index)?;
 
     if state.index_exists(index).await {
-        return Err(BenoStreamError::PrimaryKeyViolation {
+        return Err(BenoDbError::PrimaryKeyViolation {
             key: format!("index '{index}' already exists"),
         });
     }
@@ -53,11 +53,11 @@ pub(crate) async fn create_index_core(
         .map_err(|e| {
             // Lost a create race with a concurrent request.
             if e.to_string().contains("already exists") {
-                return BenoStreamError::PrimaryKeyViolation {
+                return BenoDbError::PrimaryKeyViolation {
                     key: format!("index '{index}' already exists"),
                 };
             }
-            BenoStreamError::internal(format!("failed to create index '{index}': {e}"))
+            BenoDbError::internal(format!("failed to create index '{index}': {e}"))
         })?;
 
     // Register in the external catalog if configured
@@ -104,9 +104,9 @@ pub async fn get_index(State(state): State<Arc<AppState>>, Path(index): Path<Str
 pub(crate) async fn get_index_core(
     state: &AppState,
     index: &str,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -116,7 +116,7 @@ pub(crate) async fn get_index_core(
     let idx_meta = mapping_root
         .get(index)
         .cloned()
-        .ok_or_else(|| BenoStreamError::internal("missing index metadata"))?;
+        .ok_or_else(|| BenoDbError::internal("missing index metadata"))?;
 
     let mut idx_meta = idx_meta.as_object().cloned().unwrap_or_default();
     let resolved = state.resolve_alias(index).await;
@@ -152,12 +152,12 @@ pub async fn delete_index(
 pub(crate) async fn delete_index_core(
     state: &AppState,
     index: &str,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     AppState::validate_index_name(index)?;
     state.ensure_index_writable(index)?;
 
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -181,11 +181,11 @@ pub async fn post_aliases(
 pub(crate) async fn post_aliases_core(
     state: &AppState,
     body: Value,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let actions = body
         .get("actions")
         .and_then(Value::as_array)
-        .ok_or_else(|| BenoStreamError::SchemaIncompatible {
+        .ok_or_else(|| BenoDbError::SchemaIncompatible {
             reason: "missing 'actions' array in _aliases request".into(),
         })?;
 
@@ -193,12 +193,12 @@ pub(crate) async fn post_aliases_core(
     for act in actions {
         if let Some(add) = act.get("add") {
             let index = add.get("index").and_then(Value::as_str).ok_or_else(|| {
-                BenoStreamError::SchemaIncompatible {
+                BenoDbError::SchemaIncompatible {
                     reason: "add action missing 'index'".into(),
                 }
             })?;
             let alias = add.get("alias").and_then(Value::as_str).ok_or_else(|| {
-                BenoStreamError::SchemaIncompatible {
+                BenoDbError::SchemaIncompatible {
                     reason: "add action missing 'alias'".into(),
                 }
             })?;
@@ -207,7 +207,7 @@ pub(crate) async fn post_aliases_core(
             aliases.insert(alias.to_string(), index.to_string());
         } else if let Some(remove) = act.get("remove") {
             let alias = remove.get("alias").and_then(Value::as_str).ok_or_else(|| {
-                BenoStreamError::SchemaIncompatible {
+                BenoDbError::SchemaIncompatible {
                     reason: "remove action missing 'alias'".into(),
                 }
             })?;
@@ -223,7 +223,7 @@ pub async fn get_all_aliases(State(state): State<Arc<AppState>>) -> Response {
     es_response(get_all_aliases_core(&state).await)
 }
 
-pub(crate) async fn get_all_aliases_core(state: &AppState) -> Result<Value, BenoStreamError> {
+pub(crate) async fn get_all_aliases_core(state: &AppState) -> Result<Value, BenoDbError> {
     let aliases = state.aliases.read().await;
     let mut out = Map::new();
     for (alias, index) in aliases.iter() {
@@ -248,10 +248,10 @@ pub async fn get_index_aliases(
 pub(crate) async fn get_index_aliases_core(
     state: &AppState,
     index: &str,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     let resolved = state.resolve_alias(index).await;
     if !state.index_exists(&resolved).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -285,12 +285,12 @@ pub(crate) async fn put_single_alias_core(
     state: &AppState,
     index: &str,
     alias: &str,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     AppState::validate_index_name(alias)?;
     state.ensure_index_writable(index)?;
 
     if !state.index_exists(index).await {
-        return Err(BenoStreamError::TableNotFound {
+        return Err(BenoDbError::TableNotFound {
             namespace: String::new(),
             name: index.to_string(),
         });
@@ -328,7 +328,7 @@ pub(crate) async fn rebuild_cluster_core(
     state: &AppState,
     index: &str,
     body: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     AppState::validate_index_name(index)?;
     state.ensure_index_writable(index)?;
 
@@ -359,7 +359,7 @@ pub(crate) async fn rebuild_cluster_core(
         .rebuild_cluster_index_with_target(col.to_string(), k, m, ef_c, shard_bytes)
         .await
         .map_err(|e| {
-            BenoStreamError::internal(format!("rebuild_cluster failed for '{index}': {e}"))
+            BenoDbError::internal(format!("rebuild_cluster failed for '{index}': {e}"))
         })?;
 
     Ok(serde_json::json!({
@@ -385,7 +385,7 @@ pub(crate) async fn warmup_core(
     state: &AppState,
     index: &str,
     body: Option<&Value>,
-) -> Result<Value, BenoStreamError> {
+) -> Result<Value, BenoDbError> {
     AppState::validate_index_name(index)?;
 
     let table = state.open_or_create(index, &None).await?;
@@ -401,7 +401,7 @@ pub(crate) async fn warmup_core(
     let stats = table
         .warmup(Some(n_probes), Some(max_mem))
         .await
-        .map_err(|e| BenoStreamError::internal(format!("warmup failed for '{index}': {e}")))?;
+        .map_err(|e| BenoDbError::internal(format!("warmup failed for '{index}': {e}")))?;
 
     Ok(serde_json::json!({
         "acknowledged": true,
@@ -577,7 +577,7 @@ mod tests {
         assert!(get_res.get("catalog_idx").is_some());
 
         // 5. Index and retrieve a doc (POST / GET)
-        let doc = json!({ "title": "BenoStreamDB search with Iceberg Catalog" });
+        let doc = json!({ "title": "BenoDB search with Iceberg Catalog" });
         let write_res =
             crate::handlers::docs::index_document_core(&state, "catalog_idx", Some("doc-1"), doc)
                 .await
@@ -624,7 +624,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                BenoStreamError::PermissionDenied { ref schema, .. } if schema == "analytics"
+                BenoDbError::PermissionDenied { ref schema, .. } if schema == "analytics"
             ),
             "{err}"
         );
@@ -634,7 +634,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, BenoStreamError::PermissionDenied { .. }),
+            matches!(err, BenoDbError::PermissionDenied { .. }),
             "{err}"
         );
     }
@@ -650,7 +650,7 @@ mod tests {
         for name in ["scratch.logs", "logs", "analytics.events"] {
             let err = create_index_core(&state, name, None).await.unwrap_err();
             assert!(
-                matches!(err, BenoStreamError::PermissionDenied { .. }),
+                matches!(err, BenoDbError::PermissionDenied { .. }),
                 "{name}: {err}"
             );
         }
@@ -679,7 +679,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, BenoStreamError::PermissionDenied { .. }),
+            matches!(err, BenoDbError::PermissionDenied { .. }),
             "{err}"
         );
 
@@ -688,7 +688,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, BenoStreamError::PermissionDenied { .. }),
+            matches!(err, BenoDbError::PermissionDenied { .. }),
             "{err}"
         );
     }
