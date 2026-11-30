@@ -274,6 +274,6 @@ Improve ownership boundaries incrementally **only when touching a subsystem** (a
 - Keep `WalDurability::Sync` vs. remote object-store `BDB_WAL_DIR` requirements prominent in deployment guides (`docs/RECOVERY_RUNBOOK.md`, `docs/CONCURRENCY.md`).
 
 ### Delivered (v0.17.4)
-- Added [`docs/RELEASING.md`](../docs/RELEASING.md): the `0.17.x` stabilization-line deferral policy, the pre-tag gate list (lib tests, clippy, `scripts/no_panic_check.sh`, subsystem integration suites, short soak, changelog + version bump), tag rules, and the remote-table durability prerequisite.
+- Added [`docs/RELEASING.md`](https://github.com/benolabsai/benodb/blob/main/docs/RELEASING.md): the `0.17.x` stabilization-line deferral policy, the pre-tag gate list (lib tests, clippy, `scripts/no_panic_check.sh`, subsystem integration suites, short soak, changelog + version bump), tag rules, and the remote-table durability prerequisite.
 - Added a prominent durability callout to the top of `docs/RECOVERY_RUNBOOK.md` and the WAL section of `docs/CONCURRENCY.md`: remote tables must set `BDB_WAL_DIR` to persistent local storage and keep `WalDurability::Sync`, otherwise the RPO = 0 guarantee does not hold.
 - Linked the policy from `docs/INDEX.md` and recorded the v0.17.4 changes in `CHANGELOG.md` (with 0.17.3 marked released).

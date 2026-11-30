@@ -57,24 +57,26 @@ async fn test_index_lifecycle_add_drop_readd() -> anyhow::Result<()> {
     table.wait_for_background_tasks_async().await?;
 
     // DEBUG: Inspect manifest
+    // A commit may carry its entries inline or shard them into the AVRO
+    // manifest list: the tiered writer consolidates as soon as the commit goes
+    // through it, and `manifest.entries` is then only the inline tier. Ask the
+    // table for the index files it has registered instead of reading a
+    // particular tier's slice of the manifest.
     let manifest = table.manifest().await?;
-    let entry = manifest
-        .entries
-        .first()
-        .expect("Should have at least one entry");
-    println!("Manifest Entry Index Files: {:?}", entry.index_files);
-    assert_eq!(
+    println!(
+        "Manifest v{}: {} inline entries, manifest_list={:?}",
+        manifest.version,
         manifest.entries.len(),
-        1,
-        "Should only have ONE segment in manifest"
+        manifest.manifest_list_path
+    );
+    let index_files = table.list_index_files().await?;
+    println!("Registered index files: {index_files:?}");
+    assert!(
+        !index_files.is_empty(),
+        "Index files should be registered after add_index"
     );
     assert!(
-        !entry.index_files.is_empty(),
-        "Index files should be registered in manifest"
-    );
-    assert!(
-        entry
-            .index_files
+        index_files
             .iter()
             .any(|idx| idx.is_lexical() && idx.column_name == "text"),
         "Should have a lexical (inverted) index for 'text'"
