@@ -965,7 +965,11 @@ mod tests {
         table.wait_for_background_tasks_async().await.unwrap();
 
         let manifest = table.manifest().await.unwrap();
-        let entries = table.manifest_manager().load_all_entries(&manifest).await.unwrap();
+        let entries = table
+            .manifest_manager()
+            .load_all_entries(&manifest)
+            .await
+            .unwrap();
         assert_eq!(entries.len(), 1);
         assert!(
             entries[0].file_path.starts_with("file:///"),

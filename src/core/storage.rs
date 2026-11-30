@@ -1,12 +1,12 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::{Context, Result};
-use std::net::ToSocketAddrs;
 use object_store::{
     aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder,
     http::HttpBuilder, local::LocalFileSystem, memory::InMemory, ObjectStore,
 };
 use std::collections::HashMap;
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use url::Url;
 
@@ -297,17 +297,30 @@ pub fn validate_external_uri(uri: &str) -> Result<()> {
                     );
                 }
             }
-            // Resolve the name: a public-looking domain can still point at
-            // loopback, RFC 1918, CGNAT, ULA, or link-local space. Bucket
-            // names in object-store schemes never resolve; that is fine.
-            if let Ok(addrs) = (d, 0u16).to_socket_addrs() {
-                for addr in addrs {
-                    if is_internal_ip(addr.ip()) {
-                        anyhow::bail!(
-                            "SSRF guard: host '{}' resolves to internal address {}",
-                            d,
-                            addr.ip()
-                        );
+            // Resolve the name only for the schemes that fetch over HTTP. A
+            // bucket name in `s3://`, `gs://`, or `az://` is not a DNS name:
+            // resolving it was a blocking resolver call on every
+            // `create_object_store` (this function is synchronous and runs on
+            // the caller's thread) and a source of false rejections when a
+            // bucket happened to share a hostname. For `http` and `https` the
+            // lookup stays, because a public-looking name can still point at
+            // loopback, RFC 1918, CGNAT, ULA, or link-local space.
+            //
+            // Residual risk, stated rather than implied: this validates the
+            // name at registration and does not pin the addresses it resolves
+            // to, so a rebinding attack that answers differently between this
+            // check and the connect is not caught here. Pinning belongs in the
+            // HTTP connector, not in a URI validator.
+            if matches!(url.scheme(), "http" | "https") {
+                if let Ok(addrs) = (d, 0u16).to_socket_addrs() {
+                    for addr in addrs {
+                        if is_internal_ip(addr.ip()) {
+                            anyhow::bail!(
+                                "SSRF guard: host '{}' resolves to internal address {}",
+                                d,
+                                addr.ip()
+                            );
+                        }
                     }
                 }
             }

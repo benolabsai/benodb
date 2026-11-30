@@ -302,6 +302,15 @@ pub struct VectorSearchRequest {
     pub probes: Option<usize>,
     /// Table-level Iceberg schema for evolved column resolution & equality deletes.
     pub iceberg_schema: Option<crate::core::manifest::Schema>,
+    /// Whether per-segment rescoring should adopt the metric recorded in each
+    /// segment's own index metadata.
+    ///
+    /// True for a plain segment search: the segment graph was built in its own
+    /// metric, so rescoring must stay in that space. False when the results are
+    /// going to be merged with scores from a table-level `ClusterIndex`, whose
+    /// distances are all in `metric`; mixing the two puts incomparable distance
+    /// scales into one top-k heap.
+    pub resolve_segment_metric: bool,
 }
 
 impl VectorSearchRequest {
@@ -326,7 +335,15 @@ impl VectorSearchRequest {
             refine_factor: None,
             probes: None,
             iceberg_schema: None,
+            resolve_segment_metric: true,
         }
+    }
+
+    /// Score every candidate in `metric` instead of each segment's own metric.
+    /// Use this when the scores are merged with table-level index scores.
+    pub fn with_segment_metric_resolution(mut self, resolve: bool) -> Self {
+        self.resolve_segment_metric = resolve;
+        self
     }
 
     pub fn with_iceberg_schema(mut self, schema: Option<crate::core::manifest::Schema>) -> Self {
@@ -722,10 +739,17 @@ pub async fn execute_vector_search_with_config(
                     let col = request.column.clone();
                     let q = request.query.clone();
                     let metric = request.metric;
+                    let resolve_segment_metric = request.resolve_segment_metric;
                     async move {
-                        let rescored = reader
-                            .rescore_candidates(&col, seg_matches, &q, metric)
-                            .await?;
+                        let rescored = if resolve_segment_metric {
+                            reader
+                                .rescore_candidates(&col, seg_matches, &q, metric)
+                                .await?
+                        } else {
+                            reader
+                                .rescore_candidates_in_metric(&col, seg_matches, &q, metric)
+                                .await?
+                        };
                         let mut items = Vec::with_capacity(rescored.len());
                         for (row_id, exact_dist) in rescored {
                             items.push((entry_idx, segment_id.clone(), row_id, exact_dist));

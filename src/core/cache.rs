@@ -552,6 +552,7 @@ fn apply_mmap_prefetch_policy(mmap: &memmap2::Mmap, prefetch: bool) {
 
 pub static MANIFEST_CACHE: Lazy<Cache<String, Arc<Manifest>>> = Lazy::new(|| {
     Cache::builder()
+        .support_invalidation_closures()
         .max_capacity(1000)
         // Versioned manifest files (`v{N}.json`) are immutable once committed;
         // `invalidate_caches()` / `invalidate_table_caches()` clear them on drop.
@@ -571,6 +572,7 @@ pub type CachedFullManifest = Arc<(
 /// thousands of `ManifestEntry` / `IndexFile` structs on high-segment tables.
 pub static MANIFEST_FULL_CACHE: Lazy<Cache<String, CachedFullManifest>> = Lazy::new(|| {
     Cache::builder()
+        .support_invalidation_closures()
         .max_capacity(256)
         .time_to_live(Duration::from_secs(60 * 60))
         .build()
@@ -578,6 +580,7 @@ pub static MANIFEST_FULL_CACHE: Lazy<Cache<String, CachedFullManifest>> = Lazy::
 
 pub static MANIFEST_LIST_CACHE: Lazy<Cache<String, Arc<ManifestList>>> = Lazy::new(|| {
     Cache::builder()
+        .support_invalidation_closures()
         .max_capacity(1000)
         .time_to_live(Duration::from_secs(60 * 60))
         .build()
@@ -585,6 +588,7 @@ pub static MANIFEST_LIST_CACHE: Lazy<Cache<String, Arc<ManifestList>>> = Lazy::n
 
 pub static LATEST_VERSION_CACHE: Lazy<Cache<String, u64>> = Lazy::new(|| {
     Cache::builder()
+        .support_invalidation_closures()
         .max_capacity(500)
         .time_to_live(Duration::from_secs(2)) // Short TTL; commit() explicitly invalidates
         .build()
@@ -592,6 +596,7 @@ pub static LATEST_VERSION_CACHE: Lazy<Cache<String, u64>> = Lazy::new(|| {
 
 pub static INDEX_CACHE: Lazy<Cache<String, Arc<RoaringBitmap>>> = Lazy::new(|| {
     Cache::builder()
+        .support_invalidation_closures()
         .max_capacity(10_000) // Objects - bitmaps are tiny (~KB each)
         .time_to_idle(Duration::from_secs(60 * 5)) // 5 mins idle
         .build()
@@ -613,6 +618,7 @@ pub static BYTE_CACHE: Lazy<Cache<String, Arc<Vec<u8>>>> = Lazy::new(|| {
     );
 
     Cache::builder()
+        .support_invalidation_closures()
         // moka's weigher is u32 and the value is in KB, so clamp to avoid a
         // wrap for a value above 4 TiB (u32::MAX KB).
         .weigher(|_key, value: &Arc<Vec<u8>>| -> u32 {
@@ -642,6 +648,7 @@ pub static PARQUET_BYTES_CACHE: Lazy<Cache<String, bytes::Bytes>> = Lazy::new(||
     let max_kb = limit_bytes / 1024;
 
     Cache::builder()
+        .support_invalidation_closures()
         // moka's weigher is u32 and the value is in KB, so clamp to avoid a
         // wrap for a value above 4 TiB (u32::MAX KB).
         .weigher(|_key, value: &bytes::Bytes| -> u32 {
@@ -654,6 +661,7 @@ pub static PARQUET_BYTES_CACHE: Lazy<Cache<String, bytes::Bytes>> = Lazy::new(||
 
 pub static HNSW_CACHE: Lazy<Cache<String, Arc<Hnsw<f32, DistL2>>>> = Lazy::new(|| {
     Cache::builder()
+        .support_invalidation_closures()
         .max_capacity(500) // Cache up to 500 HNSW graphs
         .time_to_idle(Duration::from_secs(60 * 10)) // 10 mins idle
         .build()
@@ -675,6 +683,7 @@ pub static HNSW_IVF_CACHE: Lazy<Cache<String, Arc<HnswIvfIndex>>> = Lazy::new(||
     tracing::info!("Initializing HNSW-IVF Cache with {} GB limit", cache_gb);
 
     Cache::builder()
+        .support_invalidation_closures()
         .weigher(|_key, value: &Arc<HnswIvfIndex>| -> u32 {
             (value.size_in_bytes() / 1024).min(u32::MAX as usize) as u32
         })
@@ -706,6 +715,7 @@ pub static CSR_GRAPH_CACHE: Lazy<Cache<String, Arc<MmapCsrGraph>>> = Lazy::new(|
     );
 
     Cache::builder()
+        .support_invalidation_closures()
         .weigher(|_key, value: &Arc<MmapCsrGraph>| -> u32 {
             (value.size_in_bytes() / 1024).min(u32::MAX as usize) as u32
         })
@@ -730,6 +740,7 @@ pub static INVERTED_INDEX_CACHE: Lazy<Cache<String, Arc<Vec<RecordBatch>>>> = La
     );
 
     Cache::builder()
+        .support_invalidation_closures()
         .weigher(|_key, value: &Arc<Vec<RecordBatch>>| -> u32 {
             let bytes: usize = value.iter().map(|b| b.get_array_memory_size()).sum();
             (bytes / 1024).min(u32::MAX as usize) as u32
@@ -744,6 +755,7 @@ pub static INVERTED_INDEX_CACHE: Lazy<Cache<String, Arc<Vec<RecordBatch>>>> = La
 /// repeated queries re-tokenize identically without re-reading the footer.
 pub static ANALYZER_META_CACHE: Lazy<Cache<String, String>> = Lazy::new(|| {
     Cache::builder()
+        .support_invalidation_closures()
         .max_capacity(10_000)
         .time_to_idle(Duration::from_secs(60 * 15))
         .build()
@@ -757,6 +769,7 @@ pub static ANALYZER_META_CACHE: Lazy<Cache<String, String>> = Lazy::new(|| {
 pub static PARQUET_META_CACHE: Lazy<Cache<String, (Arc<ArrowReaderMetadata>, usize)>> =
     Lazy::new(|| {
         Cache::builder()
+            .support_invalidation_closures()
             .max_capacity(1000) // 1000 file footers (schema, row groups)
             .time_to_idle(Duration::from_secs(60 * 30))
             .build()
@@ -764,6 +777,7 @@ pub static PARQUET_META_CACHE: Lazy<Cache<String, (Arc<ArrowReaderMetadata>, usi
 
 pub static BLOOM_FILTER_CACHE: Lazy<Cache<String, Arc<Sbbf>>> = Lazy::new(|| {
     Cache::builder()
+        .support_invalidation_closures()
         .max_capacity(2048) // Roughly 250MB if each is 128KB
         .time_to_idle(Duration::from_secs(60 * 30))
         .build()
@@ -778,6 +792,7 @@ pub static BLOOM_FILTER_CACHE: Lazy<Cache<String, Arc<Sbbf>>> = Lazy::new(|| {
 pub static POSITION_DELETE_CACHE: Lazy<Cache<String, Arc<std::collections::HashSet<i64>>>> =
     Lazy::new(|| {
         Cache::builder()
+            .support_invalidation_closures()
             .max_capacity(50_000)
             .time_to_idle(Duration::from_secs(60 * 10)) // 10 mins idle
             .build()
@@ -794,6 +809,7 @@ pub static EQUALITY_DELETE_CACHE: Lazy<
     Cache<String, Arc<Vec<crate::core::reader::EqualityDelete>>>,
 > = Lazy::new(|| {
     Cache::builder()
+        .support_invalidation_closures()
         .max_capacity(50_000)
         .time_to_idle(Duration::from_secs(60 * 10)) // 10 mins idle
         .build()
@@ -813,6 +829,7 @@ pub static BLOCK_CACHE: Lazy<Cache<String, Arc<RecordBatch>>> = Lazy::new(|| {
     tracing::info!("Initializing Block Cache with {} GB limit", cache_gb);
 
     Cache::builder()
+        .support_invalidation_closures()
         // moka's weigher is u32 and the value is in KB; clamp so a batch larger
         // than 4 TiB cannot wrap the weight to a tiny value.
         .weigher(|_key, value: &Arc<RecordBatch>| -> u32 {
@@ -899,28 +916,46 @@ pub async fn invalidate_column_caches_async(
 /// artifact). Cache keys are prefixed with the table URI, so scope the
 /// invalidation to that prefix.
 pub async fn invalidate_table_caches(uri: &str) {
-    let uri = uri.to_string();
+    let uri = uri.trim_end_matches('/').to_string();
     // A table's own manager uses the normalized `file://` URI, but callers that
     // construct a `ManifestManager` from the raw path (tests, CLI helpers) key
     // the same caches without the scheme. Match both so neither view goes stale.
     let bare = uri.strip_prefix("file://").unwrap_or(&uri).to_string();
-    // Data-plane caches (bytes, Parquet metadata, blocks, blooms, delete maps)
-    // are keyed by object paths that embed the table directory but not always
-    // the full URI, so match the final path segment as well.
-    let table_dir = bare
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .to_string();
+    // Every cache key in the list below embeds the full table path:
+    // `format!("{}/{}", cache_root(), object_path)` for the data-plane caches
+    // (see `reader/filter.rs`, `reader/delete.rs`, `reader/scan/`) and
+    // `cache_key_for`/`puffin_vector_cache_key` for the index caches. The full
+    // path is therefore the discriminator, and matching the final path segment
+    // as well — as this used to — evicted entries belonging to any other table
+    // whose path merely contained a directory of that name. `data`, `table`,
+    // and `events` are common enough that the old match reached across
+    // unrelated tables and namespaces.
+    // The boundary matters: a bare `contains` also matches a sibling path that
+    // merely extends the same name (`.../target` against `.../target_archive`),
+    // which is the same class of over-invalidation as the final-segment match.
+    // Every key is `{root}/{object_path}`, so requiring the trailing separator is
+    // enough to make the match a path prefix rather than a substring.
+    let uri_prefix = format!("{uri}/");
+    let bare_prefix = format!("{bare}/");
     macro_rules! invalidate_scoped {
         ($cache:expr) => {{
             let u = uri.clone();
             let b = bare.clone();
-            let d = table_dir.clone();
-            let _ = $cache.invalidate_entries_if(move |k: &String, _| {
-                k.contains(&u) || k.contains(&b) || (!d.is_empty() && k.contains(&d))
-            });
+            let up = uri_prefix.clone();
+            let bp = bare_prefix.clone();
+            // This used to be `let _ =`, which hid the fact that every cache
+            // below was built without `support_invalidation_closures` and so
+            // rejected the predicate: the whole function was a silent no-op.
+            // Failures are loud now.
+            if let Err(e) = $cache.invalidate_entries_if(move |k: &String, _| {
+                k == &u || k == &b || k.contains(&up) || k.contains(&bp)
+            }) {
+                tracing::warn!(
+                    cache = stringify!($cache),
+                    error = %e,
+                    "invalidate_entries_if rejected the scoped predicate; entries may be stale"
+                );
+            }
             // `invalidate_entries_if` is applied lazily; flush it so a caller
             // that reads the index immediately after a rebuild sees the new
             // bytes rather than the cached ones.
@@ -1100,7 +1135,10 @@ mod tests {
     #[tokio::test]
     async fn test_cache_eviction_lru() {
         // Create a small cache for testing eviction
-        let test_cache: Cache<String, Arc<Vec<u8>>> = Cache::builder().max_capacity(3).build();
+        let test_cache: Cache<String, Arc<Vec<u8>>> = Cache::builder()
+            .support_invalidation_closures()
+            .max_capacity(3)
+            .build();
 
         // Insert 3 items (at capacity)
         test_cache
@@ -1193,6 +1231,49 @@ mod tests {
 
         // Should be gone
         assert!(BYTE_CACHE.get(&key).await.is_none());
+    }
+
+    /// Invalidation must follow the table path, not the final path segment.
+    ///
+    /// The old matcher also evicted any key containing the last segment as a
+    /// substring, so invalidating `.../target` also dropped `.../target_archive`,
+    /// and invalidating any table under a `data` directory dropped most of the
+    /// process's cache entries.
+    #[tokio::test]
+    async fn invalidate_table_caches_leaves_a_sibling_path_alone() {
+        let scoped = "file:///tmp/cache_scope_test/target";
+        let sibling = "file:///tmp/cache_scope_test/target_archive";
+        let scoped_key = format!("{scoped}/segments/seg_a:puffin");
+        let sibling_key = format!("{sibling}/segments/seg_b:puffin");
+        let unrelated_key = "file:///tmp/cache_scope_test/data/segments/seg_c:puffin".to_string();
+
+        BYTE_CACHE
+            .insert(scoped_key.clone(), Arc::new(vec![1u8]))
+            .await;
+        BYTE_CACHE
+            .insert(sibling_key.clone(), Arc::new(vec![2u8]))
+            .await;
+        BYTE_CACHE
+            .insert(unrelated_key.clone(), Arc::new(vec![3u8]))
+            .await;
+
+        invalidate_table_caches(scoped).await;
+
+        assert!(
+            BYTE_CACHE.get(&scoped_key).await.is_none(),
+            "the invalidated table's own entry must be evicted"
+        );
+        assert!(
+            BYTE_CACHE.get(&sibling_key).await.is_some(),
+            "a path that merely starts with the same segment must survive"
+        );
+        assert!(
+            BYTE_CACHE.get(&unrelated_key).await.is_some(),
+            "an entry under an unrelated `data` directory must survive"
+        );
+
+        BYTE_CACHE.invalidate(&sibling_key).await;
+        BYTE_CACHE.invalidate(&unrelated_key).await;
     }
 
     #[tokio::test]

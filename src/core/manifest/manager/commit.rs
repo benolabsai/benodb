@@ -290,7 +290,10 @@ impl ManifestManager {
             }
 
             if let Some(ref unit_id) = metadata.work_unit_id {
-                if self.is_work_unit_committed(&current_manifest, unit_id).await {
+                if self
+                    .is_work_unit_committed(&current_manifest, unit_id)
+                    .await
+                {
                     tracing::info!(
                         work_unit = %unit_id,
                         version = current_ver,
@@ -1335,8 +1338,12 @@ impl ManifestManager {
                 };
                 crate::telemetry::metrics::WAL_TX_ARCHIVE_DEPTH_GAUGE.set(i64::from(depth));
                 let archive_bytes = serde_json::to_vec(&archive)?;
-                let archive_filename =
-                    format!("{}_v{}_{}.json", archive_prefix, new_ver, uuid::Uuid::new_v4());
+                let archive_filename = format!(
+                    "{}_v{}_{}.json",
+                    archive_prefix,
+                    new_ver,
+                    uuid::Uuid::new_v4()
+                );
                 let archive_obj_path = self.manifest_dir.child(archive_filename.as_str());
                 self.store
                     .put(&archive_obj_path, archive_bytes.into())
@@ -1525,8 +1532,11 @@ impl ManifestManager {
                 || path_str.ends_with(".tmp");
 
             if is_data_file {
-                let modified = chrono::DateTime::from_timestamp(meta.last_modified.timestamp(), 0)
-                    .unwrap_or_else(Utc::now);
+                // Keep the sub-second component. Rebuilding the time from
+                // `timestamp()` (whole seconds) floors a file written at t=0.99
+                // to t=0.00, which inflates its apparent age by up to a second
+                // and can clear a 1s grace margin that was meant to protect it.
+                let modified = meta.last_modified;
                 data_candidates.push((meta.location, path_str, modified));
             }
         }
@@ -1595,9 +1605,11 @@ impl ManifestManager {
             }
             // Grace period: never reap a file younger than the safety margin, so
             // an artifact uploaded by a concurrent writer (or a just-committed
-            // file) is never deleted out from under a live snapshot.
-            let age = Utc::now() - modified;
-            if age.num_seconds() < vacuum_min_file_age_secs() {
+            // file) is never deleted out from under a live snapshot. Compared as
+            // durations rather than `num_seconds()`, which truncates and would
+            // treat an age of 1.9s as 1s.
+            let grace = chrono::Duration::seconds(vacuum_min_file_age_secs());
+            if Utc::now() - modified < grace {
                 continue;
             }
             tracing::info!("Vacuum: Deleting unreferenced file {}", path_str);
@@ -1671,10 +1683,7 @@ mod tests {
         let synced_entries = manager.load_all_entries(&synced_manifest).await?;
         assert_eq!(synced_entries.len(), 2);
 
-        let files: Vec<String> = synced_entries
-            .iter()
-            .map(|e| e.file_path.clone())
-            .collect();
+        let files: Vec<String> = synced_entries.iter().map(|e| e.file_path.clone()).collect();
         assert!(files.contains(&"file_a.parquet".to_string()));
         assert!(files.contains(&"file_c.parquet".to_string()));
         assert!(
@@ -1874,7 +1883,11 @@ mod tests {
             ..Default::default()
         };
         let mut seed_manifest = manager
-            .commit(std::slice::from_ref(&seed_entry), &[], CommitMetadata::default())
+            .commit(
+                std::slice::from_ref(&seed_entry),
+                &[],
+                CommitMetadata::default(),
+            )
             .await?;
         seed_manifest.version = 2;
         seed_manifest.prev_version = Some(1);
@@ -1901,15 +1914,17 @@ mod tests {
         manager.commit_manifest(seed_manifest).await?;
 
         let mut updated_seed = seed_entry.clone();
-        updated_seed.index_files.push(crate::core::manifest::IndexFile {
-            file_path: "seed.hnsw".to_string(),
-            index_category: "vector".to_string(),
-            column_name: "vec".to_string(),
-            blob_type: None,
-            blob_offset: None,
-            blob_length: None,
-            ..Default::default()
-        });
+        updated_seed
+            .index_files
+            .push(crate::core::manifest::IndexFile {
+                file_path: "seed.hnsw".to_string(),
+                index_category: "vector".to_string(),
+                column_name: "vec".to_string(),
+                blob_type: None,
+                blob_offset: None,
+                blob_length: None,
+                ..Default::default()
+            });
         let after_import = manager.commit_imported_entries(vec![updated_seed]).await?;
         assert!(after_import.manifest_list_path.is_some());
         assert!(
@@ -1939,9 +1954,7 @@ mod tests {
             .map(|e| (e.file_path.clone(), e))
             .collect();
         assert_eq!(
-            entry_map
-                .get("seed.parquet")
-                .map(|e| e.index_files.len()),
+            entry_map.get("seed.parquet").map(|e| e.index_files.len()),
             Some(1),
             "subsequent append commit must preserve seed.parquet's imported index_files"
         );
@@ -2037,7 +2050,10 @@ mod tests {
         assert_eq!(latest.sort_orders.len(), 1);
         assert_eq!(latest.last_column_id, 15);
         assert_eq!(latest.table_indexes.len(), 1);
-        assert_eq!(latest.properties.get("custom.key").map(String::as_str), Some("custom.val"));
+        assert_eq!(
+            latest.properties.get("custom.key").map(String::as_str),
+            Some("custom.val")
+        );
         assert!(latest
             .properties
             .get("benodb.committed_wal_tx")
@@ -2058,13 +2074,15 @@ mod tests {
             file_size_bytes: 64,
             ..Default::default()
         };
-        del_entry.delete_files.push(crate::core::manifest::DeleteFile {
-            file_path: "memory:///vac_gap/del_v4.parquet".to_string(),
-            content: crate::core::manifest::DeleteContent::Position,
-            file_size_bytes: 16,
-            record_count: 1,
-            partition_values: HashMap::new(),
-        });
+        del_entry
+            .delete_files
+            .push(crate::core::manifest::DeleteFile {
+                file_path: "memory:///vac_gap/del_v4.parquet".to_string(),
+                content: crate::core::manifest::DeleteContent::Position,
+                file_size_bytes: 16,
+                record_count: 1,
+                partition_values: HashMap::new(),
+            });
 
         let mut active = HashSet::new();
         let dummy_m = Manifest::default();
@@ -2077,20 +2095,24 @@ mod tests {
             let mut m = Manifest::new(ver, vec![del_entry.clone()], None);
             m.timestamp_ms = 1_000_000 + ver as i64;
             let path = manager.manifest_path(&format!("v{}.json", ver));
-            store
-                .put(&path, serde_json::to_vec(&m)?.into())
-                .await?;
+            store.put(&path, serde_json::to_vec(&m)?.into()).await?;
         }
         manager.invalidate_caches().await;
 
         let deleted = manager.vacuum(2).await?;
-        assert_eq!(deleted, 2, "v1 and v2 manifests should be deleted while skipping gap v3");
+        assert_eq!(
+            deleted, 2,
+            "v1 and v2 manifests should be deleted while skipping gap v3"
+        );
         assert!(store.head(&manager.manifest_path("v4.json")).await.is_ok());
         assert!(store.head(&manager.manifest_path("v2.json")).await.is_err());
 
         // Write corrupt v3 inside retention window -> vacuum must still fail closed.
         store
-            .put(&manager.manifest_path("v3.json"), b"{corrupt".to_vec().into())
+            .put(
+                &manager.manifest_path("v3.json"),
+                b"{corrupt".to_vec().into(),
+            )
             .await?;
         manager.invalidate_caches().await;
         let err = manager.vacuum(2).await.unwrap_err();

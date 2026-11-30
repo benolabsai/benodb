@@ -633,26 +633,27 @@ mod tests {
     /// downloads the model into the private cache directory.
     #[test]
     #[ignore = "downloads the default Hugging Face model on first run"]
-    fn local_embedder_loads_default_model_and_embeds() {
+    fn local_embedder_loads_default_model_and_embeds() -> Result<(), Box<dyn std::error::Error>> {
+        // Returning `Result` rather than unwrapping keeps this compiled under the
+        // crate-level `deny(clippy::panic, clippy::unwrap_used)`: a failing
+        // assertion is still a panic, but a model load failure is a test error
+        // with the boxed cause attached.
         let config = EmbeddingConfig {
             cache_dir: std::env::temp_dir().join("benodb-candle-test-models"),
             ..Default::default()
         };
-        let mut embedder =
-            LocalEmbedder::load(&config).unwrap_or_else(|e| panic!("load local embedder: {e}"));
+        let mut embedder = LocalEmbedder::load(&config)?;
         assert_eq!(embedder.dim, 384);
 
-        let docs = embedder
-            .embed_documents(&["BenoDB indexes Parquet files in place.".to_string()])
-            .unwrap_or_else(|e| panic!("embed document: {e}"));
+        let docs =
+            embedder.embed_documents(&["BenoDB indexes Parquet files in place.".to_string()])?;
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].len(), 384);
         let norm = docs[0].iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-3);
 
-        let query = embedder
-            .embed_query("vector search")
-            .unwrap_or_else(|e| panic!("embed query: {e}"));
+        let query = embedder.embed_query("vector search")?;
         assert_eq!(query.len(), 384);
+        Ok(())
     }
 }

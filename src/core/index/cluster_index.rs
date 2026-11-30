@@ -1061,12 +1061,47 @@ impl ClusterIndex {
         .await
     }
 
-    /// Build the artifact from a table's data files with an optional target shard size override.
+    /// Build the artifact from a table's data files with an optional target shard
+    /// size override, inferring the metric from the algorithm.
+    ///
+    /// Prefer [`Self::build_from_table_with_metric`]: the algorithm carries no
+    /// metric, so this path can only guess L2.
     pub async fn build_from_table_with_target(
         store: Arc<dyn ObjectStore>,
         entries: &[ManifestEntry],
         column: &str,
         algo: &IndexAlgorithm,
+        k: usize,
+        m: usize,
+        ef_construction: usize,
+        target_shard_bytes_override: Option<usize>,
+    ) -> Result<Self> {
+        Self::build_from_table_with_metric(
+            store,
+            entries,
+            column,
+            algo,
+            metric_for_algo(algo),
+            k,
+            m,
+            ef_construction,
+            target_shard_bytes_override,
+        )
+        .await
+    }
+
+    /// Build the artifact from a table's data files in an explicit metric.
+    ///
+    /// The metric must be the one the column's per-segment indexes use. It is
+    /// not a search-time preference: centroids, quantizer training, and cluster
+    /// assignment all happen in this space, so an artifact built in a different
+    /// metric describes different neighbourhoods than the data it summarizes.
+    pub async fn build_from_table_with_metric(
+        store: Arc<dyn ObjectStore>,
+        entries: &[ManifestEntry],
+        column: &str,
+        algo: &IndexAlgorithm,
+        metric: VectorMetric,
         k: usize,
         m: usize,
         ef_construction: usize,
@@ -1115,8 +1150,7 @@ impl ClusterIndex {
 
         let mut centroids = global_centroids::train_global(&sample, k, None)?;
         order_centroids_by_locality(&mut centroids);
-        let quantizer = train_quantizer(algo, &sample, dim, metric_for_algo(algo))?;
-        let metric = metric_for_algo(algo);
+        let quantizer = train_quantizer(algo, &sample, dim, metric)?;
 
         // ---- Pass 2: assign every row, range-bucket to disk ----
         let buckets = build_bucket_count(total_rows.saturating_mul(dim).saturating_mul(4));
@@ -1779,18 +1813,24 @@ impl ClusterIndex {
             .ok_or_else(|| anyhow::anyhow!("cluster index has no shard files"))?;
 
         let (footer0, size0) = read_remote_footer(&store, first).await?;
-        let slices0 = cluster_slices_from_footer(&footer0, size0 as usize)?;
+        let slices0 = decode_or_err("cluster index shard footer", || {
+            cluster_slices_from_footer(&footer0, size0 as usize)
+        })?;
 
         let object = object_store::path::Path::from(first.as_str());
         let (off, len) = blob_range_in_footer(&footer0, PUFFIN_BLOB_HNSW_IVF_CENTROIDS)
             .ok_or_else(|| anyhow::anyhow!("shard 0 '{first}' has no centroids blob"))?;
         let bytes = store.get_range(&object, off..off + len).await?;
-        let (centroids, metric, quantizer) = read_centroids_from_bytes(bytes)?;
+        let (centroids, metric, quantizer) = decode_or_err("cluster index centroids", || {
+            read_centroids_from_bytes(bytes)
+        })?;
 
         let (soff, slen) = blob_range_in_footer(&footer0, PUFFIN_BLOB_VECTOR_CLUSTER_SEGMENTS)
             .ok_or_else(|| anyhow::anyhow!("shard 0 '{first}' has no segments blob"))?;
         let sbytes = store.get_range(&object, soff..soff + slen).await?;
-        let segment_table = read_segments_from_bytes(sbytes)?;
+        let segment_table = decode_or_err("cluster index segment table", || {
+            read_segments_from_bytes(sbytes)
+        })?;
 
         let descriptors = read_shard_descriptors(&store, first, &footer0).await?;
 
@@ -1826,7 +1866,9 @@ impl ClusterIndex {
             }
 
             let (footer, size) = read_remote_footer(&store, path).await?;
-            let slices = cluster_slices_from_footer(&footer, size as usize)?;
+            let slices = decode_or_err(&format!("cluster index shard {i} footer"), || {
+                cluster_slices_from_footer(&footer, size as usize)
+            })?;
             let min = slices.keys().copied().min().unwrap_or(0);
             let max = slices.keys().copied().max().unwrap_or(0);
             shards.push(ClusterShard {
@@ -1903,10 +1945,19 @@ impl ClusterIndex {
             .await
             .with_context(|| format!("reading cluster index artifact '{path}'"))?;
 
-        // If this container is Shard 0 with a multi-shard descriptor blob, load all shards
-        if let Ok(Some((offset, len))) = find_blob(&container, PUFFIN_BLOB_VECTOR_CLUSTER_SHARDS) {
-            let shard_meta_bytes = container.slice(offset..offset + len);
-            let shard_paths = shard_paths_from_descriptor(&shard_meta_bytes);
+        // If this container is shard 0 with a multi-shard descriptor blob, load
+        // all shards. Both the footer walk and the descriptor decode run under
+        // `decode_or_err`: a corrupt descriptor must not be mistaken for "this
+        // is a single-shard artifact", because that loads shard 0 as if it were
+        // the whole index and silently returns partial results.
+        let shard_meta = decode_or_err("cluster index shard descriptor", || {
+            Ok(find_blob(&container, PUFFIN_BLOB_VECTOR_CLUSTER_SHARDS)?
+                .map(|(offset, len)| container.slice(offset..offset + len)))
+        })?;
+        if let Some(shard_meta_bytes) = shard_meta {
+            let shard_paths = decode_or_err("cluster index shard descriptor", || {
+                Ok(shard_paths_from_descriptor(&shard_meta_bytes))
+            })?;
             if let Some(shard_paths) = shard_paths.filter(|paths| paths.len() > 1) {
                 return Self::load_sharded(store, &shard_paths, column, manifest_version).await;
             }
@@ -1970,12 +2021,18 @@ impl ClusterIndex {
             .await
             .with_context(|| format!("opening shard 0 '{shard0_path}'"))?;
 
-        let (centroids, metric, quantizer) = read_centroids_blob(&shard0_container)?;
-        let segment_table = read_segments_blob(&shard0_container)?;
+        let (centroids, metric, quantizer, segment_table) =
+            decode_or_err("cluster index shard 0", || {
+                let (centroids, metric, quantizer) = read_centroids_blob(&shard0_container)?;
+                let segment_table = read_segments_blob(&shard0_container)?;
+                Ok((centroids, metric, quantizer, segment_table))
+            })?;
         let dim = centroids.first().map(|c| c.len()).unwrap_or(0);
 
         let mut shards: Vec<ClusterShard> = Vec::with_capacity(shard_paths.len());
-        let s0_slices = cluster_slices_from_container(&shard0_container)?;
+        let s0_slices = decode_or_err("cluster index shard 0", || {
+            cluster_slices_from_container(&shard0_container)
+        })?;
         let s0_min = s0_slices.keys().copied().min().unwrap_or(0);
         let s0_max = s0_slices.keys().copied().max().unwrap_or(0);
         shards.push(ClusterShard {
@@ -1990,7 +2047,9 @@ impl ClusterIndex {
             let container = open_shard_container(store.clone(), path)
                 .await
                 .with_context(|| format!("opening shard {i} '{path}'"))?;
-            let slices = cluster_slices_from_container(&container)?;
+            let slices = decode_or_err(&format!("cluster index shard {i}"), || {
+                cluster_slices_from_container(&container)
+            })?;
             let s_min = slices.keys().copied().min().unwrap_or(0);
             let s_max = slices.keys().copied().max().unwrap_or(0);
             shards.push(ClusterShard {
@@ -3605,11 +3664,13 @@ fn segment_id_of(entry: &ManifestEntry) -> String {
     name.strip_suffix(".parquet").unwrap_or(name).to_string()
 }
 
-/// Metric implied by the index algorithm.
+/// Fallback metric for callers that have no configured metric to pass.
 ///
-/// The algorithm does not carry a metric, so the artifact defaults to L2 — the
-/// same default the per-segment builder uses. Callers that need another metric
-/// should build with [`ClusterIndex::build_from_records`] or extend this.
+/// An `IndexAlgorithm` does not carry a metric. This returns L2, which is the
+/// per-segment builder's default, and it is only correct for an L2 column.
+/// Everything that can read the column's configured metric must pass it to
+/// [`ClusterIndex::build_from_table_with_metric`] instead, because a cluster
+/// artifact built in the wrong metric routes and scores in the wrong space.
 fn metric_for_algo(_algo: &IndexAlgorithm) -> VectorMetric {
     VectorMetric::L2
 }
@@ -4430,6 +4491,25 @@ fn read_segments_from_bytes(bytes: Bytes) -> Result<Vec<String>> {
 }
 
 /// Find a blob's `(offset, length)` by type.
+/// Run a byte decoder, turning a panic into an `Err`.
+///
+/// The Puffin readers index into raw bytes, so a truncated or corrupt artifact
+/// can panic instead of returning an error. Every entry point that parses an
+/// artifact from storage runs its decoding through here, so a corrupt index
+/// degrades to "unavailable" and the read path falls back to an exact Parquet
+/// scan rather than aborting the query. `AssertUnwindSafe` is deliberate: these
+/// closures only borrow immutable bytes, and the alternative is an aborted
+/// process.
+fn decode_or_err<T>(what: &str, decode: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)) {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "{what} is corrupt (decoder panicked); treating the index as unavailable \
+             so the query can fall back to an exact scan"
+        ),
+    }
+}
+
 fn find_blob(container: &Bytes, blob_type: &str) -> Result<Option<(usize, usize)>> {
     let reader = PuffinReader::new(Cursor::new(container.as_ref()))?;
     for blob in reader.footer().blobs.iter() {

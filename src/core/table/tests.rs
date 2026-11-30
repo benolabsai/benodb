@@ -27,21 +27,21 @@ fn index_build_gate_is_bounded_and_releases_permits() {
 }
 
 #[test]
-fn index_build_gate_is_shared_per_table_root() {
-    // Multiple handles on the same table must share one gate, otherwise each
-    // handle multiplies the intended build concurrency. Different tables keep
-    // independent gates so they can still build in parallel.
+fn index_build_gate_is_process_wide() {
+    // The bound is derived from process memory, so it cannot be handed out per
+    // table: N open tables would then admit N times the intended working set.
+    // Every caller gets the same semaphore, which also makes the key
+    // normalization question moot (`file:///x/` and `/x` cannot diverge).
     let a = new_index_build_gate("file:///gate-test-shared/");
     let b = new_index_build_gate("file:///gate-test-shared");
+    let c = new_index_build_gate("file:///gate-test-other");
     assert!(
         Arc::ptr_eq(&a, &b),
         "trailing-slash variants of one table root must share a gate"
     );
-
-    let c = new_index_build_gate("file:///gate-test-other");
     assert!(
-        !Arc::ptr_eq(&a, &c),
-        "independent tables must not share a gate"
+        Arc::ptr_eq(&a, &c),
+        "independent tables share the process-wide budget"
     );
 }
 

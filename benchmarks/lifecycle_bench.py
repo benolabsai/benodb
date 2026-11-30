@@ -24,6 +24,9 @@ import glob
 import json
 import os
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -112,6 +115,19 @@ def _eval_queries(
         "p99_ms": round(float(np.percentile(latencies_ms, 99)), 2),
         "leaked_deleted_rows": leaked,
     }
+
+
+def _compact_with_retry(table: Any, column: str = "embedding", attempts: int = 3) -> Dict[str, Any]:
+    for attempt in range(attempts):
+        table.wait_for_background_tasks()
+        try:
+            return table.compact_indexes(column)
+        except RuntimeError as exc:
+            if "advanced from version" in str(exc) and attempt + 1 < attempts:
+                time.sleep(0.5)
+                continue
+            raise
+    raise RuntimeError("compact_indexes exhausted retries")
 
 
 def _write_chunk(
@@ -376,7 +392,7 @@ def run_suite(
         cycle2_append_s = round(time.perf_counter() - t0, 3)
 
         t0 = time.perf_counter()
-        cycle2_compact_stats = table.compact_indexes("embedding")
+        cycle2_compact_stats = _compact_with_retry(table, "embedding")
         cycle2_compact_s = round(time.perf_counter() - t0, 3)
 
         concurrent_summary = stress.stop()
@@ -408,6 +424,11 @@ def run_suite(
         t0 = time.perf_counter()
         vacuum_removed = table.vacuum(1)
         vacuum_s = round(time.perf_counter() - t0, 3)
+        # Captured here, immediately after the vacuum. Evaluating this at the end
+        # of the suite (minutes later) asked whether a file that was fresh during
+        # vacuum still exists long after its grace period expired, which would
+        # pass even if vacuum had deleted it.
+        fresh_inflight_preserved = os.path.exists(fresh_inflight_path)
 
         reopened = benodb.Table(uri)
         post_vacuum = _eval_queries(
@@ -422,6 +443,131 @@ def run_suite(
         )
 
         puffin_count = len(glob.glob(os.path.join(tmpdir, "**", "*.puffin"), recursive=True))
+
+        def _max_manifest_version() -> int:
+            vers = []
+            for mp in glob.glob(os.path.join(tmpdir, "_manifest", "v*.json")):
+                base_name = os.path.basename(mp)
+                if base_name.startswith("v") and base_name.endswith(".json"):
+                    try:
+                        vers.append(int(base_name[1:-5]))
+                    except ValueError:
+                        pass
+            return max(vers) if vers else 0
+
+        def _cluster_puffins() -> set[str]:
+            return set(glob.glob(os.path.join(tmpdir, "indexes", "cluster_*.puffin")))
+
+        # 6. Real SIGKILL interrupted publication between Puffin shard write and catalog commit
+        ver_before_kill = _max_manifest_version()
+        shards_before_kill = _cluster_puffins()
+        worker_cmd = [
+            sys.executable,
+            os.path.abspath(__file__),
+            "--compact-worker",
+            uri,
+            "--compact-column",
+            "embedding",
+        ]
+        proc = subprocess.Popen(worker_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        killed_mid_publication = False
+        kill_observed_shards: List[str] = []
+        t_wait0 = time.perf_counter()
+        while time.perf_counter() - t_wait0 < 180.0:
+            new_shards = sorted(_cluster_puffins() - shards_before_kill)
+            non_empty = [p for p in new_shards if os.path.exists(p) and os.path.getsize(p) > 0]
+            if non_empty and not os.path.exists(
+                os.path.join(tmpdir, "_manifest", f"v{ver_before_kill + 1}.json")
+            ):
+                os.kill(proc.pid, signal.SIGKILL)
+                proc.wait()
+                killed_mid_publication = True
+                kill_observed_shards = non_empty
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.005)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+        ver_after_kill = _max_manifest_version()
+        reopened_after_kill = benodb.Table(uri)
+        post_sigkill_metrics = _eval_queries(
+            reopened_after_kill,
+            queries,
+            gt_cycle2,
+            k,
+            deleted_ids=deleted_cycle2,
+            refine_factor=refine_factor,
+            probes=probes,
+            ef_search=ef_search,
+        )
+        for sp in kill_observed_shards:
+            if os.path.exists(sp):
+                os.utime(sp, (stale_ts, stale_ts))
+        sigkill_vacuum_removed = reopened_after_kill.vacuum(1)
+        sigkill_shards_purged = all(not os.path.exists(sp) for sp in kill_observed_shards)
+
+        # 7. Catalog commit failure after Puffin shard write + recovery + vacuum + clean recompact
+        ver_before_fail = _max_manifest_version()
+        shards_before_fail = _cluster_puffins()
+        blocker_path = os.path.join(tmpdir, "_manifest", f"v{ver_before_fail + 1}.json")
+        stop_blocker = threading.Event()
+        blocker_planted = threading.Event()
+
+        def _plant_manifest_blocker() -> None:
+            while not stop_blocker.is_set():
+                new_shards = _cluster_puffins() - shards_before_fail
+                if any(os.path.exists(p) and os.path.getsize(p) > 0 for p in new_shards):
+                    os.makedirs(os.path.join(blocker_path, "commit_blocker"), exist_ok=True)
+                    blocker_planted.set()
+                    return
+                time.sleep(0.005)
+
+        blocker_th = threading.Thread(target=_plant_manifest_blocker, daemon=True)
+        blocker_th.start()
+        commit_error_msg = ""
+        try:
+            reopened_after_kill.compact_indexes("embedding")
+        except Exception as exc:
+            commit_error_msg = str(exc)
+        finally:
+            stop_blocker.set()
+            blocker_th.join(timeout=2.0)
+
+        failed_commit_shards = sorted(_cluster_puffins() - shards_before_fail)
+        if os.path.isdir(blocker_path):
+            shutil.rmtree(blocker_path)
+
+        ver_after_fail = _max_manifest_version()
+        reopened_after_fail = benodb.Table(uri)
+        post_commit_fail_metrics = _eval_queries(
+            reopened_after_fail,
+            queries,
+            gt_cycle2,
+            k,
+            deleted_ids=deleted_cycle2,
+            refine_factor=refine_factor,
+            probes=probes,
+            ef_search=ef_search,
+        )
+        for sp in failed_commit_shards:
+            if os.path.exists(sp):
+                os.utime(sp, (stale_ts, stale_ts))
+        fail_vacuum_removed = reopened_after_fail.vacuum(1)
+        fail_shards_purged = all(not os.path.exists(sp) for sp in failed_commit_shards)
+        recovery_recompact_stats = reopened_after_fail.compact_indexes("embedding")
+        post_recovery_metrics = _eval_queries(
+            reopened_after_fail,
+            queries,
+            gt_cycle2,
+            k,
+            deleted_ids=deleted_cycle2,
+            refine_factor=refine_factor,
+            probes=probes,
+            ef_search=ef_search,
+        )
 
         return {
             "config": {
@@ -461,11 +607,33 @@ def run_suite(
             "concurrent_readers_by_phase": concurrent_summary,
             "orphan_recovery": {
                 "aged_orphan_purged": not os.path.exists(aged_orphan_path),
-                "fresh_inflight_preserved": os.path.exists(fresh_inflight_path),
+                "fresh_inflight_preserved": fresh_inflight_preserved,
                 "vacuum_removed_count": vacuum_removed,
                 "vacuum_s": vacuum_s,
                 "remaining_puffin_files": puffin_count,
                 "post_vacuum_metrics": post_vacuum,
+            },
+            "interrupted_publication_sigkill": {
+                "killed_mid_publication": killed_mid_publication,
+                "manifest_version_before": ver_before_kill,
+                "manifest_version_after": ver_after_kill,
+                "uncommitted_shards_observed": len(kill_observed_shards),
+                "vacuum_removed_count": sigkill_vacuum_removed,
+                "uncommitted_shards_purged": sigkill_shards_purged,
+                "post_sigkill_metrics": post_sigkill_metrics,
+            },
+            "catalog_commit_failure": {
+                "blocker_planted": blocker_planted.is_set(),
+                "commit_rejected": bool(commit_error_msg),
+                "error_excerpt": commit_error_msg[:180],
+                "manifest_version_before": ver_before_fail,
+                "manifest_version_after": ver_after_fail,
+                "orphaned_shards_observed": len(failed_commit_shards),
+                "vacuum_removed_count": fail_vacuum_removed,
+                "orphaned_shards_purged": fail_shards_purged,
+                "post_failure_metrics": post_commit_fail_metrics,
+                "recovery_recompact_shards": recovery_recompact_stats.get("output_shards"),
+                "post_recovery_metrics": post_recovery_metrics,
             },
         }
     finally:
@@ -486,7 +654,14 @@ def main() -> None:
     parser.add_argument("--ef-search", type=int, default=64)
     parser.add_argument("--scratch-dir", type=str, default="")
     parser.add_argument("--out", type=str, default="")
+    parser.add_argument("--compact-worker", type=str, default="", help="Internal worker URI")
+    parser.add_argument("--compact-column", type=str, default="embedding")
     args = parser.parse_args()
+
+    if args.compact_worker:
+        tbl = benodb.Table(args.compact_worker)
+        tbl.compact_indexes(args.compact_column)
+        return
 
     results = run_suite(
         args.rows,

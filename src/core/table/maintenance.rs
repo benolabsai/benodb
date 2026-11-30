@@ -1431,15 +1431,32 @@ impl Table {
             "rebuild_cluster_index: building table-level cluster artifact"
         );
 
+        // Build in the metric the column's segment indexes use. The algorithm
+        // cannot answer this (an `IndexAlgorithm` carries no metric), and the
+        // old L2 default built a cosine column's centroids, quantizer, and
+        // cluster assignment in a different space than the vectors themselves.
+        let metric = manifest
+            .table_indexes
+            .iter()
+            .find(|idx| idx.column_name == column && idx.index_category == "vector")
+            .and_then(|idx| idx.metric.parse::<crate::core::index::VectorMetric>().ok())
+            .unwrap_or(crate::core::index::VectorMetric::L2);
+        tracing::info!(
+            column = %column,
+            metric = %metric,
+            "rebuild_cluster_index: using the configured vector metric"
+        );
+
         let vector_store = self
             .data_store
             .clone()
             .unwrap_or_else(|| self.store.clone());
-        let index = crate::core::index::ClusterIndex::build_from_table_with_target(
+        let index = crate::core::index::ClusterIndex::build_from_table_with_metric(
             vector_store,
             &entries,
             &column,
             &algo,
+            metric,
             k,
             m,
             ef_construction,

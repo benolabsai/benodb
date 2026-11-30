@@ -28,7 +28,8 @@ pub struct BenoDbFlightSqlService {
     /// `x-benodb-session-id` header, else the peer address, else `default`.
     /// A single global state let one client's COMMIT publish another client's
     /// staged statements.
-    sessions: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, TransactionState>>>,
+    sessions:
+        std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, TransactionState>>>,
     prepared: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<Vec<u8>, String>>>,
 }
 
@@ -54,6 +55,41 @@ fn new_transaction_id() -> Vec<u8> {
 struct TransactionState {
     autocommit: bool,
     staged: Vec<String>,
+}
+
+/// Upper bound on resident session entries.
+///
+/// Entries are removed on COMMIT/ROLLBACK, but a client that disconnects
+/// mid-transaction never sends either, and the map had no other eviction path:
+/// every ephemeral port that opened a transaction left an entry behind.
+const MAX_SESSIONS: usize = 1024;
+
+/// Borrow (or create) a session entry, keeping the map bounded.
+///
+/// Reclaims an idle entry before refusing, so a long-running server with many
+/// short transactions does not hit the ceiling; a server with that many *open*
+/// transactions reports the condition rather than growing without limit.
+fn session_mut<'a>(
+    sessions: &'a mut std::collections::HashMap<String, TransactionState>,
+    key: String,
+) -> Result<&'a mut TransactionState, Status> {
+    if !sessions.contains_key(&key) && sessions.len() >= MAX_SESSIONS {
+        let idle = sessions
+            .iter()
+            .find(|(_, tx)| tx.staged.is_empty() && tx.autocommit)
+            .map(|(k, _)| k.clone());
+        match idle {
+            Some(idle_key) => {
+                sessions.remove(&idle_key);
+            }
+            None => {
+                return Err(Status::resource_exhausted(format!(
+                    "{MAX_SESSIONS} Flight SQL sessions are open; commit or roll back a transaction"
+                )))
+            }
+        }
+    }
+    Ok(sessions.entry(key).or_default())
 }
 
 /// Whether the Flight SQL server must refuse writes.
@@ -194,14 +230,27 @@ fn parse_autocommit_body(body: &[u8]) -> bool {
 /// it); otherwise the peer address separates connections; requests with no
 /// peer (in-process calls) share the `default` session.
 fn session_key<T>(request: &Request<T>) -> String {
+    let subject = request
+        .extensions()
+        .get::<benodb::core::auth::AuthClaims>()
+        .map(|c| c.subject.clone());
+    let peer = request.remote_addr().map(|a| a.to_string());
     if let Some(id) = request.metadata().get("x-benodb-session-id") {
         if let Ok(value) = id.to_str() {
             if !value.is_empty() {
-                return format!("hdr:{value}");
+                // Scope the pin to the caller. A bare `hdr:{value}` let any two
+                // clients that sent the same header share one
+                // `TransactionState`, so one could stage SQL into the other's
+                // transaction and commit it. Authenticated callers are separated
+                // by subject; unauthenticated ones by peer address.
+                return match subject {
+                    Some(subject) => format!("hdr:{subject}:{value}"),
+                    None => format!("hdr:{}:{value}", peer.as_deref().unwrap_or("-")),
+                };
             }
         }
     }
-    match request.remote_addr() {
+    match peer {
         Some(addr) => format!("peer:{addr}"),
         None => "default".to_string(),
     }
@@ -211,9 +260,9 @@ impl BenoDbFlightSqlService {
     pub fn new(session: benodb::core::sql::session::BenoDbSession) -> Self {
         Self {
             session,
-            sessions: std::sync::Arc::new(tokio::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            sessions: std::sync::Arc::new(
+                tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            ),
             prepared: std::sync::Arc::new(
                 tokio::sync::Mutex::new(std::collections::HashMap::new()),
             ),
@@ -411,10 +460,7 @@ impl FlightSqlService for BenoDbFlightSqlService {
         let key = session_key(&request);
         let can_stage = {
             let sessions = self.sessions.lock().await;
-            !sessions
-                .get(&key)
-                .map(|tx| tx.autocommit)
-                .unwrap_or(true)
+            !sessions.get(&key).map(|tx| tx.autocommit).unwrap_or(true)
         };
         if can_stage {
             if self.session.is_ddl(&sql).await.unwrap_or(true)
@@ -424,7 +470,7 @@ impl FlightSqlService for BenoDbFlightSqlService {
             }
             let staged = {
                 let mut sessions = self.sessions.lock().await;
-                let tx = sessions.entry(key).or_default();
+                let tx = session_mut(&mut sessions, key)?;
                 if !tx.autocommit {
                     tx.staged.push(sql.clone());
                     true
@@ -1014,7 +1060,7 @@ impl FlightSqlService for BenoDbFlightSqlService {
         let key = session_key(&request);
         {
             let mut sessions = self.sessions.lock().await;
-            let tx = sessions.entry(key).or_default();
+            let tx = session_mut(&mut sessions, key)?;
             if !tx.autocommit {
                 tx.staged.push(sql);
                 return Ok(0);
@@ -1115,7 +1161,7 @@ impl FlightSqlService for BenoDbFlightSqlService {
             }
             let staged = {
                 let mut sessions = self.sessions.lock().await;
-                let tx = sessions.entry(key).or_default();
+                let tx = session_mut(&mut sessions, key)?;
                 if enabled && !tx.autocommit {
                     let staged = std::mem::take(&mut tx.staged);
                     tx.autocommit = true;
@@ -1218,7 +1264,7 @@ impl FlightSqlService for BenoDbFlightSqlService {
         require_write_access(&request)?;
         let key = session_key(&request);
         let mut sessions = self.sessions.lock().await;
-        let tx = sessions.entry(key).or_default();
+        let tx = session_mut(&mut sessions, key)?;
         tx.autocommit = false;
         tx.staged.clear();
         Ok(ActionBeginTransactionResult {
@@ -1238,14 +1284,30 @@ impl FlightSqlService for BenoDbFlightSqlService {
         let key = session_key(&request);
         let staged = {
             let mut sessions = self.sessions.lock().await;
-            let tx = sessions.entry(key).or_default();
-            let staged = std::mem::take(&mut tx.staged);
-            tx.autocommit = true;
-            staged
+            // Remove the entry rather than resetting it. A reset left one entry
+            // behind for every client that ever opened a transaction; removal is
+            // the only eviction path this map has on the happy path.
+            sessions
+                .remove(&key)
+                .map(|tx| tx.staged)
+                .unwrap_or_default()
         };
         if commit {
-            for sql in staged {
-                self.execute_statement(&sql).await?;
+            let total = staged.len();
+            for (idx, sql) in staged.into_iter().enumerate() {
+                if let Err(e) = self.execute_statement(&sql).await {
+                    // BenoDB has no cross-statement rollback for Flight SQL, so a
+                    // failure here cannot undo the statements that already ran.
+                    // Saying so is the difference between a client retrying the
+                    // batch (and double-applying it) and knowing what landed.
+                    return Err(Status::internal(format!(
+                        "commit failed at statement {}/{}: {} statement(s) had already been applied and remain committed, and the remaining {} were discarded. Cross-statement rollback is not available: {e}",
+                        idx + 1,
+                        total,
+                        idx,
+                        total - idx - 1,
+                    )));
+                }
             }
         }
         Ok(())
@@ -1535,9 +1597,8 @@ mod stream_tests {
     async fn transaction_state_is_isolated_per_session() {
         use tonic::metadata::MetadataValue;
 
-        let service = BenoDbFlightSqlService::new(
-            benodb::core::sql::session::BenoDbSession::new(None),
-        );
+        let service =
+            BenoDbFlightSqlService::new(benodb::core::sql::session::BenoDbSession::new(None));
 
         let session_request = |id: &'static str| {
             let mut req = Request::new(Action {
@@ -1550,7 +1611,10 @@ mod stream_tests {
         };
 
         service
-            .do_action_begin_transaction(ActionBeginTransactionRequest {}, session_request("client-a"))
+            .do_action_begin_transaction(
+                ActionBeginTransactionRequest {},
+                session_request("client-a"),
+            )
             .await
             .expect("begin transaction for client A");
 
@@ -1572,9 +1636,10 @@ mod stream_tests {
             r#type: "end_transaction".to_string(),
             body: Vec::new().into(),
         });
-        end_req
-            .metadata_mut()
-            .insert("x-benodb-session-id", MetadataValue::from_static("client-a"));
+        end_req.metadata_mut().insert(
+            "x-benodb-session-id",
+            MetadataValue::from_static("client-a"),
+        );
         service
             .do_action_end_transaction(
                 ActionEndTransactionRequest {
@@ -1593,5 +1658,4 @@ mod stream_tests {
             "client B never entered a transaction"
         );
     }
-
 }

@@ -1767,6 +1767,11 @@ impl Table {
             return Ok(base_scored);
         }
 
+        // Score the delta segments in the cluster index's metric, not each
+        // segment's own. The scores below are merged into one top-k heap with
+        // `base_scored`, so every distance in that heap has to be measured in
+        // the same space; resolving per segment put L2 and cosine distances
+        // side by side and made the merge meaningless.
         let delta_request = VectorSearchRequest::new(
             column.to_string(),
             VectorValue::Float32(query.to_vec()),
@@ -1779,7 +1784,8 @@ impl Table {
         .with_probes(Some(probes))
         .with_refine_factor(refine_factor)
         .with_iceberg_schema(iceberg_schema)
-        .with_config(config);
+        .with_config(config)
+        .with_segment_metric_resolution(false);
 
         let delta_scored = crate::core::query::execute_vector_search_raw_with_config(
             delta_entries,
@@ -1823,7 +1829,19 @@ impl Table {
             .cloned();
 
         // Table-level cluster index fast path (see `read_expr_stream_async`).
-        let has_deletes = all_entries.iter().any(|e| !e.delete_files.is_empty());
+        //
+        // The artifact is delete-unaware, so any delete state must disable it.
+        // Position and equality deletes surface in the authoritative manifest
+        // list (`manifest.delete_files`) as well as in the read-time derived
+        // per-entry view; checking only the per-entry view let a delete that
+        // had not yet been linked to its segment entry route a scored query
+        // through the cluster index and return deleted rows.
+        //
+        // This path reads committed manifest entries only, so it has no
+        // staging or write-buffer rows that a fast path could omit; the
+        // staging clause in `read_expr_stream_async` has no counterpart here.
+        let has_deletes = !manifest.delete_files.is_empty()
+            || all_entries.iter().any(|e| !e.delete_files.is_empty());
         if filter.is_none() && !has_deletes {
             if let crate::core::index::VectorValue::Float32(q) = &params.query {
                 if let Ok(Some(index)) = self
