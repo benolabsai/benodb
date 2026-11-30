@@ -761,100 +761,46 @@ impl Table {
             if let Some(ref vps) = vector_filters {
                 if vps.len() == 1 {
                     let vp = &vps[0];
-                    // The cluster index answers from the coarse quantizer alone — a
-                    // flat scan of the probed clusters with no exact re-rank. Taking
-                    // it while the caller asked for refinement would silently drop
-                    // the refinement (and make the refined operating point look
-                    // identical to the unrefined one), so fall through instead.
-                    if vp.refine_factor.unwrap_or(1) <= 1 {
+                    if let crate::core::index::VectorValue::Float32(q) = &vp.query {
                         if let Ok(Some(index)) = self
                             .ensure_cluster_index_for(&vp.column, &manifest, &all_entries, version)
                             .await
                         {
-                            if let crate::core::index::VectorValue::Float32(q) = &vp.query {
-                                let probes = vp
-                                    .probes
-                                    .unwrap_or_else(|| default_probes(index.centroids.len()));
-                                // Run the pipelined codes-only + selective-metadata
-                                // path (local mmap prefetch on local stores,
-                                // singleflight coalesced range GETs on remote S3).
-                                let base_scored = index
-                                    .search_async(&self.store, q, vp.k, probes, vp.ef_search)
-                                    .await?;
+                            let probes = vp
+                                .probes
+                                .unwrap_or_else(|| default_probes(index.centroids.len()));
+                            let scored = self
+                                .search_cluster_index_with_rerank(
+                                    &index,
+                                    &vp.column,
+                                    q,
+                                    vp.k,
+                                    probes,
+                                    vp.ef_search,
+                                    vp.refine_factor,
+                                    vp.use_mmap,
+                                    &all_entries,
+                                    iceberg_schema.clone(),
+                                    config.clone(),
+                                )
+                                .await?;
 
-                                let base_seg_set: HashSet<&str> =
-                                    index.segment_table.iter().map(|s| s.as_str()).collect();
-                                let delta_entries: Vec<ManifestEntry> = all_entries
-                                    .iter()
-                                    .filter(|e| {
-                                        let name =
-                                            e.file_path.rsplit('/').next().unwrap_or(&e.file_path);
-                                        let name = name.strip_suffix(".puffin").unwrap_or(name);
-                                        let seg_id = name.strip_suffix(".parquet").unwrap_or(name);
-                                        !base_seg_set.contains(seg_id)
-                                    })
-                                    .cloned()
-                                    .collect();
-
-                                let scored = if delta_entries.is_empty() {
-                                    base_scored
-                                } else {
-                                    let delta_request =
-                                        crate::core::query::VectorSearchRequest::new(
-                                            vp.column.clone(),
-                                            vp.query.clone(),
-                                            vp.k,
-                                            vp.metric,
-                                            vp.use_mmap,
-                                        )
-                                        .with_filter(None)
-                                        .with_ef_search(vp.ef_search)
-                                        .with_probes(vp.probes)
-                                        .with_iceberg_schema(iceberg_schema.clone())
-                                        .with_config(config.clone());
-
-                                    let delta_scored =
-                                        crate::core::query::execute_vector_search_raw_with_config(
-                                            delta_entries,
-                                            self.store.clone(),
-                                            self.data_store.clone(),
-                                            &self.uri,
-                                            delta_request,
-                                        )
-                                        .await?;
-
-                                    let mut combined = base_scored;
-                                    combined.extend(delta_scored);
-                                    combined.sort_by(|a, b| {
-                                        a.score
-                                            .partial_cmp(&b.score)
-                                            .unwrap_or(std::cmp::Ordering::Equal)
-                                    });
-                                    combined.dedup_by(|a, b| {
-                                        a.segment_id == b.segment_id && a.row_id == b.row_id
-                                    });
-                                    combined.truncate(vp.k);
-                                    combined
-                                };
-
-                                tracing::info!(
-                                    column = %vp.column,
-                                    probes = probes,
-                                    hits = scored.len(),
-                                    "cluster_index: served query from the table-level artifact"
-                                );
-                                let results = self
-                                    .fetch_results_by_id_with_entries(
-                                        scored,
-                                        columns,
-                                        &manifest,
-                                        &all_entries,
-                                    )
-                                    .await?;
-                                return Ok(
-                                    futures::stream::iter(results.into_iter().map(Ok)).boxed()
-                                );
-                            }
+                            tracing::info!(
+                                column = %vp.column,
+                                probes = probes,
+                                refine_factor = vp.refine_factor.unwrap_or(1),
+                                hits = scored.len(),
+                                "cluster_index: served query from the table-level artifact"
+                            );
+                            let results = self
+                                .fetch_results_by_id_with_entries(
+                                    scored,
+                                    columns,
+                                    &manifest,
+                                    &all_entries,
+                                )
+                                .await?;
+                            return Ok(futures::stream::iter(results.into_iter().map(Ok)).boxed());
                         }
                     }
                 }
@@ -1702,6 +1648,160 @@ impl Table {
             .await
     }
 
+    /// Stage 2 exact Float32 rescoring for [`ClusterIndex`] candidates via
+    /// sparse row-selected Parquet vector column reads.
+    async fn rescore_cluster_candidates(
+        &self,
+        column: &str,
+        candidates: Vec<ScoredResult>,
+        query: &[f32],
+        metric: crate::core::index::VectorMetric,
+        all_entries: &[ManifestEntry],
+        iceberg_schema: Option<&crate::core::manifest::Schema>,
+    ) -> Result<Vec<ScoredResult>> {
+        let mut by_segment: HashMap<String, Vec<(usize, f32)>> = HashMap::new();
+        for c in candidates {
+            by_segment
+                .entry(c.segment_id)
+                .or_default()
+                .push((c.row_id as usize, c.score));
+        }
+
+        let query_val = VectorValue::Float32(query.to_vec());
+        let mut futures = Vec::with_capacity(by_segment.len());
+        for (seg_id, rows) in by_segment {
+            let entry = all_entries
+                .iter()
+                .find(|e| {
+                    crate::core::segment::segment_id_from_path(&e.file_path) == seg_id
+                        || e.file_path == seg_id
+                })
+                .ok_or_else(|| anyhow::anyhow!("Segment {} not found in manifest", seg_id))?;
+            let mut reader = self.segment_reader(entry)?;
+            if let Some(s) = iceberg_schema {
+                reader = reader.with_iceberg_schema(s.clone());
+            }
+            let q_ref = &query_val;
+            futures.push(async move {
+                let rescored = reader
+                    .rescore_candidates_in_metric(column, rows, q_ref, metric)
+                    .await?;
+                Ok::<Vec<ScoredResult>, anyhow::Error>(
+                    rescored
+                        .into_iter()
+                        .map(|(row_id, score)| ScoredResult {
+                            segment_id: seg_id.clone(),
+                            row_id: row_id as u32,
+                            score,
+                        })
+                        .collect(),
+                )
+            });
+        }
+
+        let per_seg = futures::future::try_join_all(futures).await?;
+        let mut rescored: Vec<ScoredResult> = per_seg.into_iter().flatten().collect();
+        rescored.sort_by(|a, b| a.score.total_cmp(&b.score));
+        Ok(rescored)
+    }
+
+    /// Run Stage 1 retrieval over the table-level [`ClusterIndex`] (and any
+    /// uncompacted delta segments) followed by Stage 2 sparse Float32 Parquet
+    /// rescoring when `refine_factor > 1`.
+    #[allow(clippy::too_many_arguments)]
+    async fn search_cluster_index_with_rerank(
+        &self,
+        index: &Arc<crate::core::index::cluster_index::ClusterIndex>,
+        column: &str,
+        query: &[f32],
+        k: usize,
+        probes: usize,
+        ef_search: Option<usize>,
+        refine_factor: Option<usize>,
+        use_mmap: bool,
+        all_entries: &[ManifestEntry],
+        iceberg_schema: Option<crate::core::manifest::Schema>,
+        config: QueryConfig,
+    ) -> Result<Vec<ScoredResult>> {
+        let refine = refine_factor.unwrap_or(1).max(1);
+        let k_fetch = if refine > 1 {
+            k.saturating_mul(refine)
+        } else {
+            k
+        };
+
+        // Stage 1: coarse quantized scan over the table-level ClusterIndex.
+        let mut base_scored = index
+            .search_async(&self.store, query, k_fetch, probes, ef_search)
+            .await?;
+
+        // Stage 2: sparse scatter-gather Float32 rescoring over Parquet pages.
+        if refine > 1 && !base_scored.is_empty() {
+            base_scored = self
+                .rescore_cluster_candidates(
+                    column,
+                    base_scored,
+                    query,
+                    index.metric,
+                    all_entries,
+                    iceberg_schema.as_ref(),
+                )
+                .await?;
+            base_scored.truncate(k);
+        }
+
+        // Check for uncompacted delta segments (LSM two-tier retrieval).
+        let base_seg_set: HashSet<&str> = index.segment_table.iter().map(|s| s.as_str()).collect();
+        let delta_entries: Vec<ManifestEntry> = all_entries
+            .iter()
+            .filter(|e| {
+                let name = e.file_path.rsplit('/').next().unwrap_or(&e.file_path);
+                let name = name.strip_suffix(".puffin").unwrap_or(name);
+                let seg_id = name.strip_suffix(".parquet").unwrap_or(name);
+                !base_seg_set.contains(seg_id)
+            })
+            .cloned()
+            .collect();
+
+        if delta_entries.is_empty() {
+            return Ok(base_scored);
+        }
+
+        let delta_request = VectorSearchRequest::new(
+            column.to_string(),
+            VectorValue::Float32(query.to_vec()),
+            k,
+            index.metric,
+            use_mmap,
+        )
+        .with_filter(None)
+        .with_ef_search(ef_search)
+        .with_probes(Some(probes))
+        .with_refine_factor(refine_factor)
+        .with_iceberg_schema(iceberg_schema)
+        .with_config(config);
+
+        let delta_scored = crate::core::query::execute_vector_search_raw_with_config(
+            delta_entries,
+            self.store.clone(),
+            self.data_store.clone(),
+            &self.uri,
+            delta_request,
+        )
+        .await?;
+
+        let mut combined = base_scored;
+        combined.extend(delta_scored);
+        combined.sort_by(|a, b| {
+            a.score
+                .partial_cmp(&b.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        combined.dedup_by(|a, b| a.segment_id == b.segment_id && a.row_id == b.row_id);
+        combined.truncate(k);
+        Ok(combined)
+    }
+
     /// Vector retrieval with an optional scalar pre-filter.
     ///
     /// The predicate is pushed into the reader, which resolves it to a row-id
@@ -1723,84 +1823,35 @@ impl Table {
             .cloned();
 
         // Table-level cluster index fast path (see `read_expr_stream_async`).
-        // Restricted to unfiltered queries with no delete files, and to unrefined
-        // queries: the artifact answers from the coarse quantizer with no exact
-        // re-rank, so taking it for a refined request would silently discard the
-        // refinement and report the refined operating point as identical to the
-        // unrefined one.
         let has_deletes = all_entries.iter().any(|e| !e.delete_files.is_empty());
-        if filter.is_none() && !has_deletes && params.refine_factor.unwrap_or(1) <= 1 {
-            if let Ok(Some(index)) = self
-                .ensure_cluster_index_for(&params.column, &manifest, &all_entries, version)
-                .await
-            {
-                if let crate::core::index::VectorValue::Float32(q) = &params.query {
+        if filter.is_none() && !has_deletes {
+            if let crate::core::index::VectorValue::Float32(q) = &params.query {
+                if let Ok(Some(index)) = self
+                    .ensure_cluster_index_for(&params.column, &manifest, &all_entries, version)
+                    .await
+                {
                     let probes = params
                         .probes
                         .unwrap_or_else(|| default_probes(index.centroids.len()));
-                    // Run the pipelined codes-only + selective-metadata path
-                    // (local mmap prefetch on local stores, singleflight
-                    // coalesced range GETs on remote S3).
-                    let base_scored = index
-                        .search_async(&self.store, q, params.k, probes, params.ef_search)
+                    let scored = self
+                        .search_cluster_index_with_rerank(
+                            &index,
+                            &params.column,
+                            q,
+                            params.k,
+                            probes,
+                            params.ef_search,
+                            params.refine_factor,
+                            params.use_mmap,
+                            &all_entries,
+                            iceberg_schema,
+                            self.query_config.clone(),
+                        )
                         .await?;
-
-                    // Check for uncompacted delta segments (LSM two-tier retrieval)
-                    let base_seg_set: HashSet<&str> =
-                        index.segment_table.iter().map(|s| s.as_str()).collect();
-                    let delta_entries: Vec<ManifestEntry> = all_entries
-                        .iter()
-                        .filter(|e| {
-                            let name = e.file_path.rsplit('/').next().unwrap_or(&e.file_path);
-                            let name = name.strip_suffix(".puffin").unwrap_or(name);
-                            let seg_id = name.strip_suffix(".parquet").unwrap_or(name);
-                            !base_seg_set.contains(seg_id)
-                        })
-                        .cloned()
-                        .collect();
-
-                    if delta_entries.is_empty() {
-                        crate::telemetry::metrics::SEARCH_LATENCY_SECONDS
-                            .observe(start_time.elapsed().as_secs_f64());
-                        return Ok(base_scored);
-                    }
-
-                    // Delta segments exist: search delta tier and merge results
-                    let delta_request = VectorSearchRequest::new(
-                        params.column.clone(),
-                        params.query.clone(),
-                        params.k,
-                        params.metric,
-                        params.use_mmap,
-                    )
-                    .with_filter(None)
-                    .with_ef_search(params.ef_search)
-                    .with_probes(params.probes)
-                    .with_iceberg_schema(iceberg_schema)
-                    .with_config(self.query_config.clone());
-
-                    let delta_scored = crate::core::query::execute_vector_search_raw_with_config(
-                        delta_entries,
-                        self.store.clone(),
-                        self.data_store.clone(),
-                        &self.uri,
-                        delta_request,
-                    )
-                    .await?;
-
-                    let mut combined = base_scored;
-                    combined.extend(delta_scored);
-                    combined.sort_by(|a, b| {
-                        a.score
-                            .partial_cmp(&b.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    combined.dedup_by(|a, b| a.segment_id == b.segment_id && a.row_id == b.row_id);
-                    combined.truncate(params.k);
 
                     crate::telemetry::metrics::SEARCH_LATENCY_SECONDS
                         .observe(start_time.elapsed().as_secs_f64());
-                    return Ok(combined);
+                    return Ok(scored);
                 }
             }
         }

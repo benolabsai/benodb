@@ -990,3 +990,150 @@ async fn test_true_lsm_cluster_index_preservation_and_two_tier_query() -> anyhow
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_cluster_index_stage2_parquet_reranking() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let uri = dir.path().to_str().unwrap().to_string();
+    let dim = 16;
+    let s = schema(dim);
+
+    let table = Table::create_async(uri.clone(), s.clone()).await?;
+    table.set_autocommit(false);
+    table
+        .add_index(
+            "embedding".to_string(),
+            IndexAlgorithm::hnsw()
+                .with_metric("l2".to_string())
+                .with_complexity(16)
+                .with_quality(100),
+        )
+        .await?;
+
+    // Span a wide dynamic range [0.0, 100.0] so SQ8 bin width (~0.39 per unit)
+    // leaves small perturbations near zero quantized into the same coarse bucket,
+    // forcing Stage 2 Parquet Float32 rescoring to recover exact ordering and scores.
+    let make_vec = |val: f32| -> Vec<Option<f32>> { vec![Some(val); dim] };
+    let build_batch = |rows: Vec<(i32, f32)>| -> anyhow::Result<RecordBatch> {
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+        let titles: Vec<String> = ids.iter().map(|id| format!("doc-{id}")).collect();
+        let vecs: Vec<Option<Vec<Option<f32>>>> =
+            rows.into_iter().map(|(_, v)| Some(make_vec(v))).collect();
+        Ok(RecordBatch::try_new(
+            s.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(titles)),
+                Arc::new(
+                    FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(vecs, dim as i32),
+                ),
+            ],
+        )?)
+    };
+
+    // Segment 1: 5 near-zero candidates inside SQ8 bucket 0 (< 0.39) plus 55 far rows (>= 50.0)
+    let mut seg1_rows: Vec<(i32, f32)> = vec![(0, 100.0)];
+    for i in 1..60 {
+        let v = match i {
+            1 => 0.25,
+            2 => 0.24,
+            3 => 0.22,
+            42 => 0.03,
+            55 => 0.01,
+            _ => 50.0 + (i as f32) * 0.1,
+        };
+        seg1_rows.push((i, v));
+    }
+    // Segment 2: 5 near-zero candidates inside SQ8 bucket 0 (< 0.39) plus 55 far rows (>= 50.0)
+    // Total bucket-0 candidates = 10 <= k * refine_factor (3 * 4 = 12), guaranteeing all 10
+    // enter Stage 2 Parquet Float32 rescoring while remaining tied in Stage 1 SQ8 codes.
+    let mut seg2_rows: Vec<(i32, f32)> = vec![(60, 100.0)];
+    for i in 61..120 {
+        let v = match i {
+            61 => 0.26,
+            62 => 0.27,
+            63 => 0.28,
+            64 => 0.29,
+            110 => 0.02,
+            _ => 50.0 + ((i - 60) as f32) * 0.1,
+        };
+        seg2_rows.push((i, v));
+    }
+
+    table
+        .write_async(vec![build_batch(seg1_rows.clone())?])
+        .await?;
+    table.commit_async().await?;
+    table
+        .write_async(vec![build_batch(seg2_rows.clone())?])
+        .await?;
+    table.commit_async().await?;
+    table.wait_for_background_tasks_async().await?;
+
+    table
+        .rebuild_cluster_index("embedding".to_string(), 2, 16, 100)
+        .await?;
+
+    let q = vec![0.0f32; dim];
+    let exact_dist = |v: f32| -> f32 { ((dim as f32) * v * v).sqrt() };
+    let mut val_by_id = std::collections::HashMap::new();
+    for (id, v) in seg1_rows.into_iter().chain(seg2_rows.into_iter()) {
+        val_by_id.insert(id, v);
+    }
+
+    // Exercise scored search path with refine_factor = 4
+    let mut params = VectorSearchParams::new("embedding", VectorValue::Float32(q.clone()), 3)
+        .with_metric(benodb::core::index::VectorMetric::L2)
+        .with_probes(2);
+    params.refine_factor = Some(4);
+
+    let rescored_hits = table
+        .execute_vector_search_as_scored(params.clone())
+        .await?;
+    assert_eq!(rescored_hits.len(), 3);
+
+    // Distances returned by Stage 2 must match exact Float32 L2 distances, and must
+    // be strictly sorted in ascending exact distance order.
+    let expected_top3_dists = [exact_dist(0.01), exact_dist(0.02), exact_dist(0.03)];
+    for (hit, &exp_dist) in rescored_hits.iter().zip(expected_top3_dists.iter()) {
+        assert!(
+            (hit.score - exp_dist).abs() < 1e-4,
+            "Stage 2 rescored hit {:?} has score {} != exact {}",
+            hit,
+            hit.score,
+            exp_dist
+        );
+    }
+
+    // Exercise SQL/stream read path (`read_expr_with_config_async`) with refine_factor = 4
+    // and verify it returns the exact top-3 ground-truth IDs [55, 110, 42].
+    let batches = table
+        .read_expr_with_config_async(
+            None,
+            Some(vec![params]),
+            Some(&["id"]),
+            table.query_config().clone(),
+            None,
+        )
+        .await?;
+    let mut returned_ids: Vec<i32> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    returned_ids.sort_unstable();
+    assert_eq!(
+        returned_ids,
+        vec![42, 55, 110],
+        "Stage 2 ClusterIndex reranking on stream path must recover exact top-3 IDs [42, 55, 110]"
+    );
+
+    Ok(())
+}

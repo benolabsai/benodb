@@ -2607,6 +2607,32 @@ impl HybridReader {
         query: &crate::core::index::VectorValue,
         metric: VectorMetric,
     ) -> Result<Vec<(usize, f32)>> {
+        self.rescore_candidates_impl(column, candidates, query, metric, true)
+            .await
+    }
+
+    /// Rescore candidates using the exact `metric` supplied by the caller
+    /// (e.g., `ClusterIndex.metric`) without consulting per-segment `.puffin`
+    /// metadata.
+    pub(crate) async fn rescore_candidates_in_metric(
+        &self,
+        column: &str,
+        candidates: Vec<(usize, f32)>,
+        query: &crate::core::index::VectorValue,
+        metric: VectorMetric,
+    ) -> Result<Vec<(usize, f32)>> {
+        self.rescore_candidates_impl(column, candidates, query, metric, false)
+            .await
+    }
+
+    async fn rescore_candidates_impl(
+        &self,
+        column: &str,
+        candidates: Vec<(usize, f32)>,
+        query: &crate::core::index::VectorValue,
+        metric: VectorMetric,
+        resolve_segment_metric: bool,
+    ) -> Result<Vec<(usize, f32)>> {
         if candidates.is_empty() {
             return Ok(candidates);
         }
@@ -2616,17 +2642,17 @@ impl HybridReader {
             _ => return Ok(candidates),
         };
 
-        // The candidates were produced by the HNSW-IVF index, which ranks with the
-        // metric it was built with — `search_hnsw_ivf` deliberately ignores the
-        // `_metric` its caller passes, because a graph stores no vectors, only the
-        // distances computed at build time. Rescoring with the caller's metric
-        // therefore re-ranked the candidates in a *different* space: the request
-        // default is L2, so on a cosine index the refine path returned rows worse
-        // than the graph already had. Measured on `glove-100-angular` (20k rows,
-        // ef=200), recall@10 fell 0.988 -> 0.637 at refine×2 and 0.511 at refine×4,
-        // degrading further as the candidate list grew. Use the index's metric so
-        // the exact re-rank orders the neighbours the graph intended to order.
-        let metric = self.index_metric_or(column, metric).await;
+        // For segment-level HNSW-IVF (`resolve_segment_metric == true`), candidates
+        // were ranked with the metric the segment graph was built with — `search_hnsw_ivf`
+        // ignores `_metric`. Resolve the segment index's metric so re-ranking stays
+        // in the same space. For table-level `ClusterIndex`, the caller passes
+        // `index.metric` directly so stale/differing segment Puffin metadata never
+        // overrides the cluster index metric.
+        let metric = if resolve_segment_metric {
+            self.index_metric_or(column, metric).await
+        } else {
+            metric
+        };
 
         // Reconstruct row IDs in order (sorted bitmap row IDs minus deletes)
         let deleted = self.load_merged_deletes().await?;

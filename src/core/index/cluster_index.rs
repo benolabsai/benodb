@@ -286,6 +286,50 @@ fn configured_search_mode() -> ClusterSearchMode {
         .get_or_init(|| parse_search_mode(std::env::var("BDB_CLUSTER_SEARCH_MODE").ok().as_deref()))
 }
 
+/// Parse an optional boolean ablation flag, falling back to `default` when unset or unrecognized.
+fn parse_bool_flag(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        _ => default,
+    }
+}
+
+/// Controls asynchronous `posix_fadvise` / `F_RDADVISE` page cache prefetching
+/// during cluster probing (`BDB_CLUSTER_PREFETCH=0` disables it for ablations).
+fn configured_prefetch_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        parse_bool_flag(std::env::var("BDB_CLUSTER_PREFETCH").ok().as_deref(), true)
+    })
+}
+
+/// Controls selective `node_meta` hydration in Phase 3 (`BDB_CLUSTER_SELECTIVE_META=0`
+/// forces eager `node_meta` hydration for every probed cluster in Phase 2).
+fn configured_selective_meta_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        parse_bool_flag(
+            std::env::var("BDB_CLUSTER_SELECTIVE_META").ok().as_deref(),
+            true,
+        )
+    })
+}
+
 /// Byte slices of one cluster's blobs inside a Puffin container.
 #[derive(Debug, Clone, Copy)]
 pub struct ClusterSlices {
@@ -2182,6 +2226,25 @@ impl ClusterIndex {
         ef_search: Option<usize>,
         mode: ClusterSearchMode,
     ) -> Result<Vec<ScoredResult>> {
+        self.search_with_options(
+            query,
+            k,
+            n_probe,
+            ef_search,
+            mode,
+            configured_selective_meta_enabled(),
+        )
+    }
+
+    fn search_with_options(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        mode: ClusterSearchMode,
+        selective_meta: bool,
+    ) -> Result<Vec<ScoredResult>> {
         if k == 0 || self.centroids.is_empty() || query.len() != self.dim {
             return Ok(Vec::new());
         }
@@ -2225,6 +2288,12 @@ impl ClusterIndex {
                     &mut graph_candidates,
                     &mut f32_scratch,
                 );
+                if prefer_codes
+                    && !selective_meta
+                    && !self.cache.contains_key(&ClusterCacheKey::Graph(cluster_id))
+                {
+                    let _ = self.get_node_meta(cluster_id);
+                }
             }
         }
 
@@ -2755,8 +2824,17 @@ impl ClusterIndex {
         }
 
         if !codes_ids.is_empty() {
-            self.hydrate_shard_codes(store, shard_idx, &path, &slices, codes_ids)
+            if !configured_selective_meta_enabled() {
+                let meta_ids = codes_ids.clone();
+                futures::future::join(
+                    self.hydrate_shard_codes(store, shard_idx, &path, &slices, codes_ids),
+                    self.hydrate_node_meta(store, &meta_ids),
+                )
                 .await;
+            } else {
+                self.hydrate_shard_codes(store, shard_idx, &path, &slices, codes_ids)
+                    .await;
+            }
         }
         if !graph_ids.is_empty() {
             self.hydrate_shard_graphs(store, shard_idx, &path, &slices, graph_ids)
@@ -3209,9 +3287,11 @@ impl ClusterIndex {
     fn prefetch_batch(&self, cluster_ids: &[usize], prefer_codes: bool) {
         #[cfg(unix)]
         {
-            if self.local_root.is_none() || cluster_ids.is_empty() {
+            if !configured_prefetch_enabled() || self.local_root.is_none() || cluster_ids.is_empty()
+            {
                 return;
             }
+            let selective_meta = configured_selective_meta_enabled();
             let mut per_shard: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
             for &cluster_id in cluster_ids {
                 let Some(&shard_idx) = self.cluster_to_shard.get(&cluster_id) else {
@@ -3225,10 +3305,19 @@ impl ClusterIndex {
                 };
                 if prefer_codes {
                     if let Some(codes_range) = slices.codes {
-                        if self.cache.contains_key(&ClusterCacheKey::Codes(cluster_id)) {
-                            continue;
+                        if !self.cache.contains_key(&ClusterCacheKey::Codes(cluster_id)) {
+                            per_shard.entry(shard_idx).or_default().push(codes_range);
                         }
-                        per_shard.entry(shard_idx).or_default().push(codes_range);
+                        if !selective_meta
+                            && !self
+                                .cache
+                                .contains_key(&ClusterCacheKey::NodeMeta(cluster_id))
+                        {
+                            per_shard
+                                .entry(shard_idx)
+                                .or_default()
+                                .push(slices.node_meta);
+                        }
                         continue;
                     }
                 }
@@ -3247,7 +3336,7 @@ impl ClusterIndex {
 
     /// Advise the page cache for winning clusters' `node_meta` blobs only.
     fn prefetch_node_meta(&self, cluster_ids: &[usize]) {
-        if self.local_root.is_none() || cluster_ids.is_empty() {
+        if !configured_prefetch_enabled() || self.local_root.is_none() || cluster_ids.is_empty() {
             return;
         }
         let mut per_shard: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
@@ -5243,6 +5332,84 @@ mod tests {
         assert!(
             concurrent_codes_gets <= max_expected_singleflight_gets,
             "singleflight must coalesce 8 concurrent queries: got {concurrent_codes_gets} GETs (max expected {max_expected_singleflight_gets})"
+        );
+    }
+
+    #[test]
+    fn ablation_bool_flag_parser_and_selective_meta_hydrates_fewer_clusters() {
+        assert!(parse_bool_flag(None, true));
+        assert!(!parse_bool_flag(None, false));
+        for truthy in ["1", "true", "ON", "yes", " True "] {
+            assert!(parse_bool_flag(Some(truthy), false));
+        }
+        for falsy in ["0", "false", "OFF", "no", " False "] {
+            assert!(!parse_bool_flag(Some(falsy), true));
+        }
+        assert!(parse_bool_flag(Some("unexpected"), true));
+
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..180usize)
+            .map(|i| {
+                let seg = (i % 3) as u32;
+                let row = i as u32;
+                let v: Vec<f32> = (0..16)
+                    .map(|d| (i as f32) * 0.5 + ((i * 7 + d * 13) % 11) as f32 * 0.05)
+                    .collect();
+                (seg, row, v)
+            })
+            .collect();
+        let query = records[175].2.clone();
+
+        let selective_idx = ClusterIndex::build_from_records(
+            records.clone(),
+            segments(),
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            8,
+            16,
+            64,
+        )
+        .unwrap();
+        let selective_res = selective_idx
+            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, true)
+            .unwrap();
+        assert_eq!(selective_res.len(), 2);
+        let selective_meta_count = (0..8usize)
+            .filter(|cid| {
+                selective_idx
+                    .cache
+                    .contains_key(&ClusterCacheKey::NodeMeta(*cid))
+            })
+            .count();
+
+        let eager_idx = ClusterIndex::build_from_records(
+            records,
+            segments(),
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            8,
+            16,
+            64,
+        )
+        .unwrap();
+        let eager_res = eager_idx
+            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, false)
+            .unwrap();
+        assert_eq!(eager_res.len(), 2);
+        let eager_meta_count = (0..8usize)
+            .filter(|cid| {
+                eager_idx
+                    .cache
+                    .contains_key(&ClusterCacheKey::NodeMeta(*cid))
+            })
+            .count();
+
+        assert_eq!(
+            eager_meta_count, 6,
+            "eager mode must load node_meta for all 6 probed clusters"
+        );
+        assert!(
+            selective_meta_count <= 2 && selective_meta_count < eager_meta_count,
+            "selective mode should hydrate at most winning clusters (got {selective_meta_count} vs eager {eager_meta_count})"
         );
     }
 
