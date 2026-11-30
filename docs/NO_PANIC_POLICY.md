@@ -77,8 +77,19 @@ Everything else in the core and search library crates — graph UDFs, the storag
 - **`hnswio` file I/O.** A truncated or corrupt index file can panic in
   `read_exact`/`write_all` inside the vendored dump/load path, which the
   `hnsw_rs` module-level exemption still covers. Converting those entry points to
-  `Result` changes upstream signatures; it remains a **user-reachable panic path**
-  when loading corrupt HNSW sidecars.
+  `Result` changes upstream signatures. **Mitigation in v0.17.4:** the table-level
+  `ClusterIndex::load` decode is wrapped in `catch_unwind`, so a corrupt
+  artifact becomes an `Err` and the query falls back to an exact Parquet scan
+  (regression test `corrupt_artifact_returns_error_instead_of_panicking`).
+  `HnswIvfIndex::load` (per-segment sidecars) still relies on the module
+  exemption and is the remaining Phase 2 conversion to `Result`.
+- **Dev/bench utilities.** The production-serving binaries (`bdb`, `bdb-admin`,
+  `gateway`, `iceberg_rest`) and the `benodb-flight` / `benodb-mcp` targets carry
+  `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)` in v0.17.4.
+  The one-off developer tools under `src/bin/` (`ingest_wikipedia`, `bench_*`,
+  `verify_*`, `setup_test_data`, `relocate_table`, `fix_table_paths`,
+  `check_table_paths`, `reindex_inverted`) are exempt: they are not shipped
+  serving paths and their `unwrap()`s assert local CLI/setup invariants.
 - **Root binary targets.** `scripts/no_panic_check.sh` ratchets `benodb-flight`
   and `benodb-mcp` binary targets, while root-crate binaries (`src/bin/*`) and
   `benodb-search/src/main.rs` are not yet compiled with `--features no-panic`
@@ -115,11 +126,13 @@ condition:
 - **`src/lib.rs` jemalloc ctl** — `tikv_jemalloc_ctl::epoch::mib()` is a
   process-lifetime singleton; failure indicates a broken allocator build.
 
-- **`src/core/table/state.rs` `Table::runtime()`** — `rt` is set by every public
-  constructor; the `expect` asserts a structural invariant. Returning
-  `Option`/`Result` would ripple through every synchronous caller just to
-  express "this cannot happen". Guarded by a function-level
-  `#[allow(clippy::expect_used)]`.
+- **`src/core/table/state.rs` `shared_fallback_runtime()`** — asynchronously
+  constructed tables have no owned runtime; `Table::runtime()` now returns a
+  shared process runtime instead of panicking, so the previous
+  "Runtime not available on async Table" panic is gone (v0.17.4). Building that
+  shared runtime has no infallible form and fails only if the OS refuses threads
+  or event sources, so the single `expect` is a documented startup invariant,
+  guarded by `#[allow(clippy::expect_used)]`.
 
 - **`src/python/helpers.rs` `TOKIO_RUNTIME`** — `Runtime::new()` has no
   infallible form and fails only if the OS cannot give the process a reactor and

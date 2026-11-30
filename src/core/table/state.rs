@@ -9,7 +9,7 @@ use crate::SegmentConfig;
 /// - `TableIndexState` / `TableCatalogState` structs
 /// - `ColumnIndexConfig` / `LabelPattern` types
 /// - State accessor/mutator methods on `Table`
-use anyhow::{Context, Result};
+use anyhow::Result;
 use arrow::datatypes::SchemaRef;
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,31 @@ pub(crate) struct TableCatalogState {
     pub catalog: Option<Arc<dyn crate::core::catalog::Catalog>>,
     pub namespace: Option<String>,
     pub table_name: Option<String>,
+}
+
+/// Shared Tokio runtime for tables constructed asynchronously.
+///
+/// Async construction ([`Table::new_async`]) deliberately does not create a
+/// runtime because it is already running inside one, but the synchronous
+/// compatibility APIs still need somewhere to drive their futures. They share
+/// this process-wide multi-thread runtime instead of panicking on a missing
+/// runtime. Construction can only fail when the OS refuses threads or event
+/// sources — an unrecoverable process-startup condition allowlisted in
+/// `docs/NO_PANIC_POLICY.md`, like `Metrics::new`.
+#[allow(clippy::expect_used)]
+fn shared_fallback_runtime() -> Arc<Runtime> {
+    static SHARED: std::sync::OnceLock<Arc<Runtime>> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_name("benodb-fallback-rt")
+                    .build()
+                    .expect("failed to build the process fallback Tokio runtime"),
+            )
+        })
+        .clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -212,14 +237,18 @@ impl Table {
     ///
     /// `rt` is set by every public constructor; the `expect` below is the one
     /// documented structural invariant kept in NO_PANIC_POLICY.md. Returning
-    /// `Option`/`Result` here would ripple through every synchronous caller to
-    /// express "this cannot happen", so the invariant is asserted instead.
-    #[allow(clippy::expect_used)]
+    /// The Tokio runtime backing synchronous compatibility APIs.
+    ///
+    /// Tables constructed with [`Table::new`] own a runtime. Tables constructed
+    /// asynchronously ([`Table::new_async`]) do not, and previously panicked
+    /// here — a user-reachable panic on a supported construction path. They now
+    /// fall back to a shared process runtime, so a synchronous call on an async
+    /// table works instead of aborting.
     pub fn runtime(&self) -> Arc<Runtime> {
-        self.rt
-            .as_ref()
-            .expect("Runtime not available on async Table")
-            .clone()
+        match &self.rt {
+            Some(rt) => rt.clone(),
+            None => shared_fallback_runtime(),
+        }
     }
 
     /// Run a future to completion for a synchronous table API.
@@ -229,16 +258,7 @@ impl Table {
     /// runtime is created. Callers must not already be inside a Tokio runtime —
     /// the synchronous merge/delete APIs are driven from `spawn_blocking`.
     pub(crate) fn block_on_io<F: std::future::Future>(&self, fut: F) -> Result<F::Output> {
-        match &self.rt {
-            Some(rt) => Ok(rt.block_on(fut)),
-            None => {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .context("failed to build a temporary runtime for a synchronous table API")?;
-                Ok(rt.block_on(fut))
-            }
-        }
+        Ok(self.runtime().block_on(fut))
     }
 
     pub fn arrow_schema(&self) -> SchemaRef {
@@ -331,5 +351,24 @@ impl Table {
         crate::core::manifest::ManifestManager::new(self.store.clone(), "", &self.uri)
             .load_version(version)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_runtime_is_shared_and_usable() {
+        // Async-constructed tables have no owned runtime. `runtime()` must hand
+        // them a working shared runtime instead of panicking, and must reuse one
+        // process-wide instance rather than leaking a runtime per call.
+        let a = shared_fallback_runtime();
+        let b = shared_fallback_runtime();
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "the fallback runtime must be created once per process"
+        );
+        assert_eq!(a.block_on(async { 7u8 }), 7);
     }
 }

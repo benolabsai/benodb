@@ -1912,22 +1912,36 @@ impl ClusterIndex {
             }
         }
 
-        let (centroids, metric, quantizer) = read_centroids_blob(&container)?;
-        let segment_table = read_segments_blob(&container)?;
-        let dim = centroids.first().map(|c| c.len()).unwrap_or(0);
-        let record_count = 0;
+        // Decode inside `catch_unwind`: the Puffin readers index into raw bytes,
+        // and a truncated or corrupt artifact can make them panic (a
+        // user-reachable panic path called out in NO_PANIC_POLICY.md). Catching
+        // it here turns a corrupt index into an `Err`, and the read path then
+        // falls back to an exact Parquet scan instead of aborting the query.
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (centroids, metric, quantizer) = read_centroids_blob(&container)?;
+            let segment_table = read_segments_blob(&container)?;
+            let dim = centroids.first().map(|c| c.len()).unwrap_or(0);
+            let record_count = 0;
+            Self::from_container(
+                container,
+                column.to_string(),
+                dim,
+                metric,
+                centroids,
+                quantizer,
+                segment_table,
+                manifest_version,
+                record_count,
+            )
+        }));
 
-        Self::from_container(
-            container,
-            column.to_string(),
-            dim,
-            metric,
-            centroids,
-            quantizer,
-            segment_table,
-            manifest_version,
-            record_count,
-        )
+        match decoded {
+            Ok(result) => result,
+            Err(_) => anyhow::bail!(
+                "cluster index artifact '{path}' is corrupt (decoder panicked); \
+                 treating the index as unavailable so the query can fall back to an exact scan"
+            ),
+        }
     }
 
     /// Load a sequential multi-shard index from the object store.
@@ -5410,6 +5424,27 @@ mod tests {
         assert!(
             selective_meta_count <= 2 && selective_meta_count < eager_meta_count,
             "selective mode should hydrate at most winning clusters (got {selective_meta_count} vs eager {eager_meta_count})"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_artifact_returns_error_instead_of_panicking() {
+        // A truncated/garbage Puffin file must surface as an `Err` from `load`
+        // so the read path can fall back to an exact scan. Before the decode
+        // boundary guard, the Puffin readers could panic on bad offsets.
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        store
+            .put(
+                &object_store::path::Path::from("corrupt.puffin"),
+                vec![0u8; 64].into(),
+            )
+            .await
+            .expect("put corrupt artifact");
+
+        let result = ClusterIndex::load(store, "corrupt.puffin", "embedding", 1).await;
+        assert!(
+            result.is_err(),
+            "a corrupt index artifact must degrade to an error, not unwind"
         );
     }
 

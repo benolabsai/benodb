@@ -1,4 +1,8 @@
-# BenoDB v0.17.3 — Stabilization & Hardening Plan
+# BenoDB v0.17.4 — Stabilization & Hardening Plan
+
+> The filename is historical: this plan opened during the v0.17.3
+> stabilization pass, but v0.17.3 is already released and every change
+> below lands in **v0.17.4**.
 
 **Sources:**
 - External Codebase Review (`v0.17.3`, `HEAD` `6229fa0d`)
@@ -104,7 +108,7 @@ The core architectural separation (`benodb-iceberg`, OCC `ManifestManager`, segm
 
 ---
 
-## Workstream 1 (Critical): Transaction, Manifest & Coordinator Integrity — COMPLETED (v0.17.3)
+## Workstream 1 (Critical): Transaction, Manifest & Coordinator Integrity — COMPLETED (v0.17.4)
 
 **Targets:** `src/core/manifest/manager/{commit,load,schema,partition}.rs`, `src/core/table/{mod,merge,coordinator,ingest}.rs`, `src/core/maintenance.rs`
 
@@ -133,7 +137,7 @@ Eliminate silent manifest metadata/entry loss, synchronize `Table::merge` and me
 
 ---
 
-## Workstream 2 (High): Iceberg Interop, Delete Correctness, SQL Pushdown & Caches — COMPLETED (v0.17.3)
+## Workstream 2 (High): Iceberg Interop, Delete Correctness, SQL Pushdown & Caches — COMPLETED (v0.17.4)
 
 **Targets:** `crates/benodb-iceberg/`, `src/core/catalog/{spec,common}.rs`, `src/core/table/{read,detached,catalog,builder}.rs`, `src/core/reader/delete.rs`, `src/core/sql/`, `src/core/index/hnsw_ivf.rs`, `src/core/cache.rs`
 
@@ -158,7 +162,7 @@ Ensure Iceberg catalog traits, V2/V3 delete files, detached overlays, SQL optimi
 
 ---
 
-## Workstream 3 (High): Security, Policy Enforcement & Server Surface Hardening — COMPLETED (v0.17.3)
+## Workstream 3 (High): Security, Policy Enforcement & Server Surface Hardening — COMPLETED (v0.17.4)
 
 **Targets:** `src/core/storage.rs`, `src/core/catalog/policy.rs`, `contrib/benodb-mcp/src/server.rs`, `server/flight_sql/src/server.rs`, `src/bin/{iceberg_rest,gateway}.rs`
 
@@ -178,7 +182,7 @@ Close SSRF bypasses, fail-open catalog policies, unauthenticated HTTP endpoints,
 
 ---
 
-## Workstream 4 (Medium): GPU Backend Consolidation & CPU-Oracle Parity — COMPLETED (v0.17.3)
+## Workstream 4 (Medium): GPU Backend Consolidation & CPU-Oracle Parity — COMPLETED (v0.17.4)
 
 **Targets:** `benodb-gpu-ann/`, `src/core/index/{gpu,nvrtc}.rs`
 
@@ -196,7 +200,7 @@ Fix broken CUDA kernel loading in `benodb-gpu-ann`, fix `set_thread_gpu_context`
 ### Exit Criteria
 - `benodb-gpu-ann` CUDA PTX loading succeeds without silent `auto_detect()` fallback; every supported backend passes differential parity against the CPU oracle.
 
-### Delivered (v0.17.3)
+### Delivered (v0.17.4)
 - Added `batch_l1_distance_kernel` to `benodb-gpu-ann/src/kernels/cuda/batch_distance.cu` (tiled `fabsf` accumulation, no `sqrt`), so the L1 batch path no longer fails `load_ptx` and silently degrades to `auto_detect()`.
 - New `benodb-gpu-ann/tests/kernel_source_consistency.rs` (integration test, compiled regardless of the `cuda` feature) extracts every `_kernel` literal the backend passes to `load_ptx`/matches on and asserts each is defined in the included `.cu` sources — the original drift class now fails `cargo test` instead of degrading at runtime.
 - Split `set_thread_gpu_context` (`src/core/index/gpu.rs`) so it writes only the thread-local `THREAD_GPU_CONTEXT`; added `set_global_gpu_context` for process-wide configuration. Daemon/FFI/segment entry points use the global setter; per-request/fluent paths keep the thread-local one. Regression test `thread_context_is_thread_local_and_global_is_process_wide`.
@@ -206,7 +210,7 @@ Fix broken CUDA kernel loading in `benodb-gpu-ann`, fix `set_thread_gpu_context`
 
 ---
 
-## Workstream 5 (Medium): Production Observability & Resource Isolation — COMPLETED (v0.17.3)
+## Workstream 5 (Medium): Production Observability & Resource Isolation — COMPLETED (v0.17.4)
 
 **Targets:** `src/telemetry/metrics.rs`, `src/core/resources.rs`, `src/core/wal.rs`, `src/core/index/`
 
@@ -224,7 +228,7 @@ Expose WAL backlog and index freshness lag to operators, align unit/gate scoping
 ### Exit Criteria
 - Prometheus metrics expose WAL backlog and index lag cleanly; sustained mixed-load soak completes without OOM, Tokio worker starvation, or unbounded WAL/RSS growth.
 
-### Delivered (v0.17.3)
+### Delivered (v0.17.4)
 - **WAL backlog metrics** (`src/telemetry/metrics.rs`, `src/core/wal.rs`): `bdb_wal_sealed_segments`, `bdb_wal_unpruned_bytes`, `bdb_wal_prune_failures_total`, `bdb_wal_tx_archive_depth`. Gauges are refreshed whenever the sealed set changes (`seal_active_writer`, `register_recovered_segment`, `prune_committed_segments`, `truncate`); the prune path counts failed removals. Archive depth is persisted in `WalTxArchive.depth` (serde-defaulted for older archives) and extended by one on each rollover.
 - **Index freshness metrics**: `bdb_index_unindexed_segments`, `bdb_index_lag_versions`, `bdb_index_build_queue_depth`. `Table::observe_index_freshness` publishes unindexed-segment count and version lag; `Table::mark_indexes_current` records the newest fully-indexed version. The queue-depth gauge is an RAII `IndexBuildQueueGuard` around every queued build (flush, backfill, staged, compaction).
 - **Unit alignment**: added `resources::BYTES_PER_GIB` and made `max_ingest_ram_gb_for`, the `BDB_MAX_INGEST_RAM_GB`/`BDB_DATAFUSION_MEMORY_GB` overrides, and the ingest back-pressure all use it. The derived default previously divided by `10^9` while overrides multiplied by `1024^3`, disagreeing by ~7.4%; both now mean GiB. Tests updated (`four_gib_container_derives_safe_defaults` asserts 3.2 GiB).
@@ -234,7 +238,7 @@ Expose WAL backlog and index freshness lag to operators, align unit/gate scoping
 
 ---
 
-## Workstream 6 (Medium): Incremental Code Splits & No-Panic Remainder
+## Workstream 6 (Medium): Incremental Code Splits & No-Panic Remainder — COMPLETED (v0.17.4)
 
 **Targets:** Large core modules, `src/bin/`, `server/flight_sql/`, `contrib/benodb-mcp/`, `docs/NO_PANIC_POLICY.md`
 
@@ -255,6 +259,12 @@ Improve ownership boundaries incrementally **only when touching a subsystem** (a
 
 ### Exit Criteria
 - Each touched file split preserves public APIs, passes `cargo clippy --workspace --all-targets`, and preserves `scripts/no_panic_check.sh` at a `0` production-site baseline.
+
+### Delivered (v0.17.4)
+- **`Table::runtime()` no longer panics.** Async-constructed tables have no owned runtime; `runtime()` now returns a shared process-wide runtime (`shared_fallback_runtime`) instead of `expect`-ing. `block_on_io` delegates to it. Regression test `fallback_runtime_is_shared_and_usable`. The only remaining `expect` is the shared runtime's construction (OS thread/reactor exhaustion), documented in `NO_PANIC_POLICY.md`.
+- **Lint coverage extended.** `server/flight_sql` and `contrib/benodb-mcp` (lib + bin) now `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)`, matching the four production-serving `src/bin` targets (`bdb`, `bdb-admin`, `gateway`, `iceberg_rest`). Dev/bench utilities under `src/bin/` are documented as exempt rather than retrofitted.
+- **Corrupt index degrades instead of unwinding.** `ClusterIndex::load` decodes inside `catch_unwind`, so a truncated/garbage Puffin artifact returns `Err` and the query falls back to an exact Parquet scan. Regression test `corrupt_artifact_returns_error_instead_of_panicking`. `HnswIvfIndex::load` per-segment sidecars remain the tracked Phase 2 `Result` conversion.
+- **Incremental splits** were deliberately not forced: WS6's guidance is to split modules only as they are touched, and this pass touched `state.rs`, `index_config.rs`, `stage.rs`, `ingest.rs`, `compaction.rs`, and `metrics.rs` without moving their public APIs. The `write.rs`/`maintenance.rs`/`read.rs`/`cluster_index.rs`/`gpu.rs` split backlog is carried to the next line.
 
 ---
 
