@@ -253,6 +253,44 @@ impl<R: Read + Seek> PuffinIndexReader<R> {
         self.reader.read_blob(blob_idx)
     }
 
+    /// Read a blob by type, scoped to an index column.
+    ///
+    /// A table may index several vector columns; each Puffin bundle then
+    /// carries one centroids blob per column under the same blob type. Reading
+    /// by type alone returns the first column's blob, so multi-vector tables
+    /// routed with the wrong centroids. Bundles written before the `column`
+    /// property existed fall back to the (only) untyped blob.
+    pub fn read_blob_by_type_for_column(
+        &mut self,
+        blob_type: &str,
+        column: Option<&str>,
+    ) -> Result<Option<Vec<u8>>> {
+        let footer = self.reader.footer();
+        let idx = match column {
+            Some(column) => footer
+                .blobs
+                .iter()
+                .position(|b| {
+                    b.r#type == blob_type
+                        && b.properties.get("column").map(String::as_str) == Some(column)
+                })
+                .or_else(|| {
+                    // Legacy bundles: no `column` property at all.
+                    footer
+                        .blobs
+                        .iter()
+                        .position(|b| {
+                            b.r#type == blob_type && !b.properties.contains_key("column")
+                        })
+                }),
+            None => footer.blobs.iter().position(|b| b.r#type == blob_type),
+        };
+        match idx {
+            Some(i) => self.reader.read_blob(i).map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub fn read_blob_by_type(&mut self, blob_type: &str) -> Result<Option<Vec<u8>>> {
         let idx = self
             .reader

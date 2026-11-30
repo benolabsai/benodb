@@ -408,7 +408,7 @@ impl TableBuilder {
         // before the WAL was truncated, so replaying the record would duplicate
         // the committed rows. The committed tx ids are recorded in the manifest
         // property `benodb.committed_wal_tx` at commit time.
-        let committed_tx: std::collections::HashSet<uuid::Uuid> = manifest
+        let mut committed_tx: std::collections::HashSet<uuid::Uuid> = manifest
             .properties
             .get("benodb.committed_wal_tx")
             .map(|s| {
@@ -417,6 +417,20 @@ impl TableBuilder {
                     .collect()
             })
             .unwrap_or_default();
+
+        let unmatched_wal_txs: std::collections::HashSet<uuid::Uuid> = recovered_segments
+            .iter()
+            .flat_map(|seg| seg.batches.iter())
+            .filter_map(|b| crate::core::wal::extract_wal_tx(b).map(|h| h.tx_id))
+            .filter(|tx_id| !committed_tx.contains(tx_id))
+            .collect();
+        if !unmatched_wal_txs.is_empty() {
+            committed_tx.extend(
+                manifest_manager
+                    .resolve_archived_wal_txs(&manifest, &unmatched_wal_txs)
+                    .await,
+            );
+        }
 
         // Assign or extract tx_ids per recovered segment so already-committed
         // and legacy untagged WAL files can be pruned safely by watermark after
@@ -555,6 +569,12 @@ impl TableBuilder {
                 recovered_wal_paths: Arc::new(parking_lot::Mutex::new(recovered_paths)),
             },
             background_tasks: Arc::new(Mutex::new(Vec::new())),
+            daemon_tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            daemon_shutdown_tx: {
+                let (tx, _rx) = tokio::sync::watch::channel(false);
+                Arc::new(tx)
+            },
+            daemon_shutdown_guard: None,
             resource_limits: crate::core::table::ResourceLimits {
                 max_ingest_ram_gb: self.max_ingest_ram_gb,
                 memory_reclaimed: Arc::new(tokio::sync::Notify::new()),
@@ -562,23 +582,83 @@ impl TableBuilder {
                 index_build_gate: super::new_index_build_gate(),
             },
             autocommit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            read_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             label_pattern: self.label_pattern,
             subscribers: crate::core::table::subscribe::new_subscriber_channel(),
         };
 
+        let mut table = table;
+        table.daemon_shutdown_guard = Some(Arc::new(crate::core::table::DaemonShutdownGuard {
+            tx: table.daemon_shutdown_tx.clone(),
+        }));
         crate::core::table::register_background_tasks(&table.background_tasks);
+        crate::core::table::register_daemon_tasks(&table.daemon_shutdown_tx, &table.daemon_tasks);
         table.sync_primary_key_from_schema_async().await.ok();
         let _ = table.infer_index_metadata_from_physical_async().await;
+
+        // Reopening a detached overlay rebuilds the handle from storage, which
+        // drops the upstream data store, the read-only marker, and the
+        // manifest's sort order. Restore all three so queries keep reading the
+        // external table and every write path stays blocked.
+        if let Ok(Some(catalog)) =
+            crate::core::table::detached::DetachedOverlayCatalog::load(&table.store).await
+        {
+            if let Ok(root) = crate::core::table::detached::upstream_data_store_uri(
+                &catalog.upstream_table_uri,
+            ) {
+                if let Ok(data_store) = crate::core::storage::create_object_store(&root) {
+                    table.data_store = Some(data_store);
+                }
+            }
+            table
+                .read_only
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        if let Some(order) = manifest
+            .sort_orders
+            .iter()
+            .find(|o| o.order_id == manifest.default_sort_order_id)
+        {
+            let names: Vec<String> = order
+                .fields
+                .iter()
+                .filter_map(|field| {
+                    manifest
+                        .schemas
+                        .iter()
+                        .find(|schema| schema.schema_id == manifest.current_schema_id)
+                        .and_then(|schema| {
+                            schema
+                                .fields
+                                .iter()
+                                .find(|schema_field| schema_field.id == field.source_id)
+                        })
+                        .map(|schema_field| schema_field.name.clone())
+                })
+                .collect();
+            *table.schema_state.sort_order.write() = Some(order.clone());
+            if !names.is_empty() {
+                *table.schema_state.sort_order_columns.write() = Some(names);
+            }
+        }
 
         if let Some(interval) = self.streaming_flush_interval {
             table.start_streaming_flush_task(interval);
         }
 
         if self.auto_warmup {
-            let bg_table = table.clone();
-            tokio::spawn(async move {
-                let _ = bg_table.warmup_from_centroids_async(100, None).await;
-            });
+            let bg_table = table.clone_for_background();
+            let handle = if let Some(rt) = &table.rt {
+                rt.spawn(async move {
+                    let _ = bg_table.warmup_from_centroids_async(100, None).await;
+                })
+            } else {
+                tokio::spawn(async move {
+                    let _ = bg_table.warmup_from_centroids_async(100, None).await;
+                })
+            };
+            table.background_tasks.lock().await.push(handle);
         }
 
         Ok(table)

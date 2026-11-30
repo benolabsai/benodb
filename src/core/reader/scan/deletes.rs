@@ -18,9 +18,28 @@ impl HybridReader {
         }
         let mut keep_mask = arrow::array::BooleanArray::from(vec![true; batch.num_rows()]);
         for delete in equality_deletes {
-            if let Some(col) = batch.column_by_name(&delete.column_name) {
-                let delete_mask = check_is_in(col, &delete.values)?;
-                let not_delete = arrow::compute::not(&delete_mask)?;
+            // A tuple matches only when *every* key column of the same delete
+            // record matches, so the per-column predicates AND together.
+            let mut tuple_match = arrow::array::BooleanArray::from(vec![true; batch.num_rows()]);
+            let mut evaluable = true;
+            for (column, values) in delete.columns.iter().zip(delete.values.iter()) {
+                match batch.column_by_name(column) {
+                    Some(col) => {
+                        let column_match = check_is_in(col, values)?;
+                        tuple_match = arrow::compute::and(&tuple_match, &column_match)?;
+                    }
+                    None => {
+                        // The segment lacks a key column: the delete cannot be
+                        // evaluated here, so keep the rows rather than guess.
+                        // (`required_cols` normally projects every key column,
+                        // so this is a defensive path only.)
+                        evaluable = false;
+                        break;
+                    }
+                }
+            }
+            if evaluable {
+                let not_delete = arrow::compute::not(&tuple_match)?;
                 keep_mask = arrow::compute::and(&keep_mask, &not_delete)?;
             }
         }
@@ -79,8 +98,10 @@ impl HybridReader {
 
         let mut required_cols: Vec<String> = Vec::new();
         for del in equality_deletes {
-            if !required_cols.contains(&del.column_name) {
-                required_cols.push(del.column_name.clone());
+            for column in &del.columns {
+                if !required_cols.contains(column) {
+                    required_cols.push(column.clone());
+                }
             }
         }
         let filter_cols = filter.map(|f| f.required_columns()).unwrap_or_default();
@@ -157,5 +178,59 @@ impl HybridReader {
         }
 
         Ok(surviving)
+    }
+}
+
+#[cfg(test)]
+mod equality_delete_mask_tests {
+    use super::*;
+    use arrow::array::{ArrayRef, Int32Array, StringArray};
+    use arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
+
+    fn batch() -> RecordBatch {
+        RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef),
+            (
+                "region",
+                Arc::new(StringArray::from(vec!["US", "US", "CA", "CA"])) as ArrayRef,
+            ),
+            (
+                "payload",
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef,
+            ),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn multi_column_equality_delete_requires_the_full_tuple() {
+        let delete = EqualityDelete {
+            columns: vec!["id".to_string(), "region".to_string()],
+            values: vec![
+                Arc::new(Int32Array::from(vec![2, 3])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["US", "CA"])) as ArrayRef,
+            ],
+        };
+        let mask = HybridReader::apply_eq_deletes_keep_mask(&batch(), &[delete]).unwrap();
+        // (2,US) and (3,CA) are deleted; (1,US) and (4,CA) survive even though
+        // each shares one key value with a deleted tuple.
+        assert_eq!(
+            mask.iter().flatten().collect::<Vec<_>>(),
+            vec![true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn single_column_equality_delete_is_unchanged() {
+        let delete = EqualityDelete::single(
+            "id".to_string(),
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+        );
+        let mask = HybridReader::apply_eq_deletes_keep_mask(&batch(), &[delete]).unwrap();
+        assert_eq!(
+            mask.iter().flatten().collect::<Vec<_>>(),
+            vec![false, true, true, true]
+        );
     }
 }

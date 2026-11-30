@@ -14,7 +14,7 @@ use super::ManifestManager;
 /// Convert an absolute data/delete-file URI (as Iceberg manifests store it) back
 /// to a store-relative path. A path that is already relative, or that is not
 /// under `root_uri`, is returned unchanged (minus a `file://` scheme).
-fn relativize_file_path(root_uri: &str, file_path: &str) -> String {
+pub(crate) fn relativize_file_path(root_uri: &str, file_path: &str) -> String {
     fn strip_scheme(s: &str) -> &str {
         s.strip_prefix("file://").unwrap_or(s)
     }
@@ -452,7 +452,7 @@ impl ManifestManager {
             for e in entry_map.values_mut() {
                 e.delete_files.clear();
                 for df in &manifest.delete_files {
-                    if e.partition_values == df.partition_values {
+                    if Self::delete_file_applies_to_entry(&self.root_uri, e, df) {
                         e.delete_files.push(df.clone());
                     }
                 }
@@ -542,11 +542,11 @@ impl ManifestManager {
             delete_files.retain(|d| seen.insert(d.file_path.clone()));
         }
 
-        // Resolve the per-entry derived view by partition. This is NOT
-        // persisted: the commit writes `manifest.delete_files` once.
+        // Resolve the per-entry derived view by partition & referenced data file.
+        // This is NOT persisted: the commit writes `manifest.delete_files` once.
         for data in &mut data_entries {
             for delete in &delete_files {
-                if data.partition_values == delete.partition_values {
+                if Self::delete_file_applies_to_entry(&root_uri, data, delete) {
                     data.delete_files.push(delete.clone());
                 }
             }
@@ -558,6 +558,26 @@ impl ManifestManager {
             .insert(cache_key, std::sync::Arc::new(manifest.clone()))
             .await;
         Ok(manifest)
+    }
+
+    fn delete_file_applies_to_entry(
+        root_uri: &str,
+        entry: &ManifestEntry,
+        df: &crate::core::manifest::DeleteFile,
+    ) -> bool {
+        if entry.partition_values != df.partition_values {
+            return false;
+        }
+        match &df.content {
+            crate::core::manifest::DeleteContent::DeletionVector {
+                referenced_data_file: Some(ref_file),
+                ..
+            } => {
+                relativize_file_path(root_uri, ref_file)
+                    == relativize_file_path(root_uri, &entry.file_path)
+            }
+            _ => true,
+        }
     }
 
     async fn load_manifest_static(
@@ -615,5 +635,115 @@ impl ManifestManager {
         }
 
         Ok(history)
+    }
+
+    /// Resolve archived comma-separated property tokens from the chained archive
+    /// objects referenced by `archive_prop_key`.
+    pub(crate) async fn resolve_archived_tokens(
+        &self,
+        manifest: &Manifest,
+        archive_prop_key: &str,
+        needed: &std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
+        let mut resolved = std::collections::HashSet::new();
+        if needed.is_empty() {
+            return resolved;
+        }
+        let Some(mut cursor) = manifest.properties.get(archive_prop_key).cloned() else {
+            return resolved;
+        };
+
+        for _ in 0..super::MAX_WAL_TX_ARCHIVE_DEPTH {
+            let path = if cursor.contains('/') {
+                Path::from(cursor.as_str())
+            } else {
+                self.manifest_dir.child(cursor.as_str())
+            };
+            let bytes = match self.store.get(&path).await {
+                Ok(res) => match res.bytes().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %path,
+                            error = %e,
+                            "Failed to read token archive bytes"
+                        );
+                        break;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path,
+                        error = %e,
+                        "Failed to load token archive"
+                    );
+                    break;
+                }
+            };
+            let archive: super::WalTxArchive = match serde_json::from_slice(&bytes) {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path,
+                        error = %e,
+                        "Failed to decode token archive JSON"
+                    );
+                    break;
+                }
+            };
+            for token in &archive.tx_ids {
+                let trimmed = token.trim();
+                if needed.contains(trimmed) {
+                    resolved.insert(trimmed.to_string());
+                }
+            }
+            if resolved.len() == needed.len() {
+                break;
+            }
+            match archive.prev {
+                Some(prev) => cursor = prev,
+                None => break,
+            }
+        }
+
+        resolved
+    }
+
+    pub(crate) async fn resolve_archived_wal_txs(
+        &self,
+        manifest: &Manifest,
+        needed: &std::collections::HashSet<uuid::Uuid>,
+    ) -> std::collections::HashSet<uuid::Uuid> {
+        if needed.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        let needed_strs: std::collections::HashSet<String> =
+            needed.iter().map(|u| u.to_string()).collect();
+        let resolved_strs = self
+            .resolve_archived_tokens(manifest, super::WAL_TX_ARCHIVE_KEY, &needed_strs)
+            .await;
+        resolved_strs
+            .into_iter()
+            .filter_map(|s| uuid::Uuid::parse_str(&s).ok())
+            .collect()
+    }
+
+    /// Return `true` if coordinated work unit `unit_id` is durably recorded in
+    /// `manifest`'s inline `benodb.committed_work_units` or rolled archives.
+    pub(crate) async fn is_work_unit_committed(&self, manifest: &Manifest, unit_id: &str) -> bool {
+        let target = unit_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        if let Some(inline) = manifest.properties.get(super::COMMITTED_WORK_UNITS_KEY) {
+            if inline.split(',').any(|t| t.trim() == target) {
+                return true;
+            }
+        }
+        let mut needed = std::collections::HashSet::new();
+        needed.insert(target.to_string());
+        self.resolve_archived_tokens(manifest, super::WORK_UNITS_ARCHIVE_KEY, &needed)
+            .await
+            .contains(target)
     }
 }

@@ -3181,6 +3181,7 @@ impl HnswIvfIndex {
     pub async fn load_centroids_from_puffin(
         store: Arc<dyn ObjectStore>,
         puffin_path: &str,
+        column: Option<&str>,
         use_mmap: bool,
     ) -> Result<(Vec<Vec<f32>>, VectorMetric)> {
         use crate::core::cache::DiskCache;
@@ -3212,10 +3213,16 @@ impl HnswIvfIndex {
         };
 
         let mut reader = PuffinIndexReader::new(Cursor::new(container))?;
+        // Scope by column: a multi-vector table carries one centroids blob per
+        // indexed column under the same blob type.
         let blob = reader
-            .read_blob_by_type(PUFFIN_BLOB_HNSW_IVF_CENTROIDS)?
+            .read_blob_by_type_for_column(PUFFIN_BLOB_HNSW_IVF_CENTROIDS, column)?
             .ok_or_else(|| {
-                anyhow::anyhow!("Puffin bundle '{}' has no centroids blob", puffin_path)
+                anyhow::anyhow!(
+                    "Puffin bundle '{}' has no centroids blob for column {:?}",
+                    puffin_path,
+                    column
+                )
             })?;
 
         let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(

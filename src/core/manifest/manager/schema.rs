@@ -36,25 +36,10 @@ impl ManifestManager {
             };
             let new_ver = current_ver + 1;
 
-            // Re-use entries from latest. The legacy inline list is empty by
-            // design (data entries live in the Avro manifest list), so this
-            // normally carries nothing; it is kept so an inline-entries manifest
-            // still survives a schema-version bump intact.
-            let entries = current_manifest.entries.clone();
-
-            let mut new_manifest = Manifest::new_with_spec(
-                new_ver,
-                entries,
-                Some(current_ver),
-                new_schemas.clone(),
-                new_schema_id,
-                current_manifest.partition_spec.clone(),
-            );
-            new_manifest.manifest_list_path = current_manifest.manifest_list_path.clone();
+            let mut new_manifest = current_manifest.next_version_from(new_ver);
+            new_manifest.schemas = new_schemas.clone();
+            new_manifest.current_schema_id = new_schema_id;
             new_manifest.last_column_id = last_column_id.unwrap_or(current_manifest.last_column_id);
-            new_manifest.format_version = current_manifest.format_version;
-            // Carry the authoritative, partition-scoped delete list forward.
-            new_manifest.delete_files = current_manifest.delete_files.clone();
 
             let filename = format!("v{}.json", new_ver);
             let path = self.manifest_dir.child(filename);
@@ -275,21 +260,9 @@ impl ManifestManager {
             new_schemas.push(new_schema.clone());
 
             let new_ver = current_ver + 1;
-            // As above: the inline `entries` list is legacy and empty; the new
-            // version carries it forward unchanged rather than dropping it.
-            let mut new_manifest = Manifest::new_with_spec(
-                new_ver,
-                current_manifest.entries.clone(),
-                Some(current_ver),
-                new_schemas,
-                new_schema.schema_id,
-                current_manifest.partition_spec.clone(),
-            );
-            new_manifest.manifest_list_path = current_manifest.manifest_list_path.clone();
-            new_manifest.properties = current_manifest.properties.clone();
-            new_manifest.format_version = current_manifest.format_version;
-            // Carry the authoritative, partition-scoped delete list forward.
-            new_manifest.delete_files = current_manifest.delete_files.clone();
+            let mut new_manifest = current_manifest.next_version_from(new_ver);
+            new_manifest.schemas = new_schemas;
+            new_manifest.current_schema_id = new_schema.schema_id;
 
             let filename = format!("v{}.json", new_ver);
             let path = self.manifest_dir.child(filename);

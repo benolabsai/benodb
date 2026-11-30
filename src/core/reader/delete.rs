@@ -287,11 +287,18 @@ impl HybridReader {
         for delete_file in unique.iter().copied() {
             if let crate::core::manifest::DeleteContent::DeletionVector {
                 puffin_file_path,
-                referenced_data_file: _,
+                referenced_data_file,
                 content_offset,
                 content_size_in_bytes,
             } = &delete_file.content
             {
+                if let Some(ref_file) = referenced_data_file {
+                    let ref_rel =
+                        crate::core::segment::relativize_against(&self.root_uri, ref_file);
+                    if ref_rel != target_rel {
+                        continue;
+                    }
+                }
                 crate::telemetry::metrics::MERGED_DELETES_FILES_TOTAL
                     .with_label_values(&["deletion_vector"])
                     .inc();
@@ -427,36 +434,53 @@ impl HybridReader {
                     .await
                 {
                     Ok(batches) => {
-                        if equality_ids.len() == 1 {
-                            let field_id = equality_ids[0];
-                            if let Some(field) = schema.fields.iter().find(|f| f.id == field_id) {
-                                let col_name = field.name.clone();
-
-                                // Collect all values for this column from all batches
-                                let mut arrays = Vec::new();
-                                for batch in batches {
-                                    arrays.push(batch.column(0).clone());
+                        // Iceberg equality deletes may declare multiple field
+                        // ids; the delete file's columns follow `equality_ids`
+                        // order. Collect one concatenated array per key column
+                        // so the mask applies the tuple match (all columns AND).
+                        let mut key_columns: Vec<(String, arrow::array::ArrayRef)> = Vec::new();
+                        let mut resolved_all = true;
+                        for (position, field_id) in equality_ids.iter().enumerate() {
+                            let Some(field) =
+                                schema.fields.iter().find(|f| f.id == *field_id)
+                            else {
+                                tracing::warn!(
+                                    "Equality delete references unknown field id {}; skipping file",
+                                    field_id
+                                );
+                                resolved_all = false;
+                                break;
+                            };
+                            let mut arrays = Vec::new();
+                            for batch in &batches {
+                                if position >= batch.num_columns() {
+                                    resolved_all = false;
+                                    break;
                                 }
-
-                                if !arrays.is_empty() {
-                                    let array_refs: Vec<&dyn arrow::array::Array> =
-                                        arrays.iter().map(|a| a.as_ref()).collect();
-                                    match arrow::compute::concat(&array_refs) {
-                                        Ok(combined_values) => {
-                                            results.push(EqualityDelete {
-                                                column_name: col_name,
-                                                values: combined_values,
-                                            });
-                                        }
-                                        Err(e) => tracing::warn!(
-                                            "Failed to concat equality delete values: {}",
-                                            e
-                                        ),
-                                    }
+                                arrays.push(batch.column(position).clone());
+                            }
+                            if !resolved_all || arrays.is_empty() {
+                                resolved_all = false;
+                                break;
+                            }
+                            let array_refs: Vec<&dyn arrow::array::Array> =
+                                arrays.iter().map(|a| a.as_ref()).collect();
+                            match arrow::compute::concat(&array_refs) {
+                                Ok(combined) => key_columns.push((field.name.clone(), combined)),
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Failed to concat equality delete values: {}",
+                                        e
+                                    );
+                                    resolved_all = false;
+                                    break;
                                 }
                             }
-                        } else {
-                            tracing::warn!("Multi-column equality deletes not yet optimized");
+                        }
+                        if resolved_all && !key_columns.is_empty() {
+                            let (columns, values): (Vec<_>, Vec<_>) =
+                                key_columns.into_iter().unzip();
+                            results.push(EqualityDelete { columns, values });
                         }
                     }
                     Err(e) => {

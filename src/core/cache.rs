@@ -904,12 +904,23 @@ pub async fn invalidate_table_caches(uri: &str) {
     // construct a `ManifestManager` from the raw path (tests, CLI helpers) key
     // the same caches without the scheme. Match both so neither view goes stale.
     let bare = uri.strip_prefix("file://").unwrap_or(&uri).to_string();
+    // Data-plane caches (bytes, Parquet metadata, blocks, blooms, delete maps)
+    // are keyed by object paths that embed the table directory but not always
+    // the full URI, so match the final path segment as well.
+    let table_dir = bare
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
     macro_rules! invalidate_scoped {
         ($cache:expr) => {{
             let u = uri.clone();
             let b = bare.clone();
-            let _ =
-                $cache.invalidate_entries_if(move |k: &String, _| k.contains(&u) || k.contains(&b));
+            let d = table_dir.clone();
+            let _ = $cache.invalidate_entries_if(move |k: &String, _| {
+                k.contains(&u) || k.contains(&b) || (!d.is_empty() && k.contains(&d))
+            });
             // `invalidate_entries_if` is applied lazily; flush it so a caller
             // that reads the index immediately after a rebuild sees the new
             // bytes rather than the cached ones.
@@ -923,6 +934,19 @@ pub async fn invalidate_table_caches(uri: &str) {
     invalidate_scoped!(INDEX_CACHE);
     invalidate_scoped!(CSR_GRAPH_CACHE);
     invalidate_scoped!(INVERTED_INDEX_CACHE);
+    // Data-plane and metadata caches derived from the same data files: a
+    // rebuilt or compacted table must not serve bytes, Parquet metadata,
+    // blocks, bloom filters, analyzer state, or delete maps from the previous
+    // segment layout.
+    invalidate_scoped!(BYTE_CACHE);
+    invalidate_scoped!(PARQUET_BYTES_CACHE);
+    invalidate_scoped!(PARQUET_META_CACHE);
+    invalidate_scoped!(BLOCK_CACHE);
+    invalidate_scoped!(BLOOM_FILTER_CACHE);
+    invalidate_scoped!(ANALYZER_META_CACHE);
+    invalidate_scoped!(POSITION_DELETE_CACHE);
+    invalidate_scoped!(FULL_DELETE_FILE_CACHE);
+    invalidate_scoped!(EQUALITY_DELETE_CACHE);
     // The manifest caches are tiny (bounded entry counts, short TTLs) and are
     // keyed by both the normalized and raw table path depending on the caller.
     // Clearing them globally is cheap and avoids a stale-version read.

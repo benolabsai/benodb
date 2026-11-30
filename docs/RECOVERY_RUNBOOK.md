@@ -12,7 +12,7 @@ BenoDB’s RPO depends entirely on your configured `WalDurability` setting (`BDB
 - **`WalDurability::Async` (`"async"`)**: **RPO <= sync window**. Batches are handed to the WAL worker channel without blocking for `fdatasync`; the worker syncs every `BDB_WAL_SYNC_BATCH_SIZE` (`10` batches) or `BDB_WAL_SYNC_INTERVAL_MS` (`100` ms). Writes buffered inside the un-synced window are lost on hard termination.
 
 ### RTO (Recovery Time Objective)
-- **Data Availability**: **Seconds**. On startup, BenoDB reads the latest manifest (`_manifest/v{N}.json`), replays uncommitted records from the segmented WAL while skipping any `benostream:tx_id` already present in the manifest property `benostream.committed_wal_tx`, and immediately resumes queries (falling back to Parquet scans while secondary indexes rebuild).
+- **Data Availability**: **Seconds**. On startup, BenoDB reads the latest manifest (`_manifest/v{N}.json`), replays uncommitted records from the segmented WAL while skipping any `benodb:tx_id` already present in the manifest property `benodb.committed_wal_tx` (or the `benodb.wal_tx_archive` history chain for older unpruned segments), and immediately resumes queries (falling back to Parquet scans while secondary indexes rebuild).
 - **Performance Recovery (Index Rebuild)**: **Minutes to Hours**. If an index is lost or corrupted, queries degrade deterministically to Parquet/exact scans. Rebuilding the index executes asynchronously without blocking ingestion.
 
 ---
@@ -41,7 +41,7 @@ The Write-Ahead Log (`_wal/` by default for local tables, or `BDB_WAL_DIR` for r
 
 In most crash scenarios (`SIGKILL`, power loss mid-append, or crash between manifest commit and WAL cleanup), no manual action is required:
 - **Torn Trailing Frame / Interrupted Header:** On startup, `open_wal_segment` and `SafeIpcSegmentIter` automatically recover from 0-byte segments, zeroed preallocation headers (`<= 8` bytes), truncated Arrow IPC continuation/schema headers at EOF (`Empty`), and an `UnexpectedEof` mid-way through a trailing uncommitted batch frame (logging a `warn` and preserving every complete synced prefix batch).
-- **Idempotent Crash Replay:** If the process exited after committing `_manifest/v{N}.json` (`CommitPhase::ManifestCommitted`) but before watermark pruning deleted the sealed `.arrow` segment, startup filters out every batch whose `benostream:tx_id` already appears in `benostream.committed_wal_tx` and registers the segment for pruning on the next commit.
+- **Idempotent Crash Replay:** If the process exited after committing `_manifest/v{N}.json` (`CommitPhase::ManifestCommitted`) but before watermark pruning deleted the sealed `.arrow` segment, startup filters out every batch whose `benodb:tx_id` already appears in `benodb.committed_wal_tx` (or `benodb.wal_tx_archive`) and registers the segment for pruning on the next commit.
 
 ### Manual Quarantine Procedure (Mid-Stream Byte Corruption)
 

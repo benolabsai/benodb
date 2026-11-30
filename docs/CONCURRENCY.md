@@ -22,16 +22,17 @@ If another client successfully committed `v101.json` while the first client was 
 - In each retry, the client re-reads the *new* latest version, merges its changes again, and attempts to commit the *next* version (e.g., `v102`).
 - Randomized backoff is used between retries to reduce contention. For concurrent writes buffered inside a single handle, commits transition explicitly through `PendingCommit` (`Staging -> ManifestCommitted -> IcebergPublished`); see [ADR-008](https://benolabsai.com/docs/guides/adr_008.html).
 
-## Distributed Locking (`FileBasedLock`)
+## Distributed Locking (`FileBasedLock`) & Coordinated Ingest
 
-In addition to catalog-level atomicity, BenoDB includes a built-in cloud-agnostic distributed lock mechanism (`FileBasedLock`):
+BenoDB includes a built-in cloud-agnostic distributed lock mechanism (`FileBasedLock`) and an object-store work coordinator (`ObjectStoreCoordinator` / `WorkCoordinator`):
 - **Object Storage CAS**: Uses atomic conditional object creation (`PutMode::Create`) on S3, GCS, Azure Blob, and local filesystems.
 - **Heartbeats & Expiration**: Automatically manages lock leases with configurable TTL and proactive heartbeat renewals.
 - **Maintenance Locking**: Compaction and snapshot expiration acquire dedicated maintenance locks to prevent concurrent mutations while active queries proceed cleanly.
+- **Transaction & Coordination Scope**: BenoDB provides **single-table OCC + at-least-once work leases** with publication fencing and manifest-recorded work-unit idempotency (`benodb.committed_work_units`) so stolen leases converge without duplicate rows. It does **not** provide cross-table (multi-table) atomic transactions or multi-node consensus (Raft/Paxos).
 
 ## Write-Ahead Log (WAL) Durability Modes
 
-BenoDB writes each incoming batch as a transaction-tagged Arrow IPC record (`benostream:tx_id`, `benostream:seq`) into rotated WAL segment files (`log_<timestamp>_<pid>_<seq>.arrow` under `BDB_WAL_DIR` or `{table_uri}/_wal`). Before committing a snapshot, the active segment is flushed and sealed via `rotate_async()` so concurrent writes open a fresh segment, and `prune_committed_segments()` removes sealed segments only once every transaction ID in that file appears in the durable manifest (`benostream.committed_wal_tx`).
+BenoDB writes each incoming batch as a transaction-tagged Arrow IPC record (`benodb:tx_id`, `benodb:seq`) into rotated WAL segment files (`log_<timestamp>_<pid>_<seq>.arrow` under `BDB_WAL_DIR` or `{table_uri}/_wal`). Before committing a snapshot, the active segment is flushed and sealed via `rotate_async()` so concurrent writes open a fresh segment, and `prune_committed_segments()` removes sealed segments only once every transaction ID in that file appears in the durable manifest (`benodb.committed_wal_tx`). If a sealed segment remains unpruned across commits, its committed TX IDs remain pinned in `benodb.committed_wal_tx` and older evicted TX IDs roll into `_manifest/wal_tx_archive_*.json` (`benodb.wal_tx_archive`).
 
 Two `WalDurability` policies are supported via `BDB_WAL_DURABILITY` or `TableBuilder::with_durability(...)`:
 - **`sync` (Default, `WalDurability::Sync`)**: Runs `fdatasync` (`File::sync_data`, falling back to `File::sync_all`) on the WAL segment before acknowledging the write to the caller (`RPO = 0` for acknowledged writes). Failed syncs propagate as write errors rather than false acknowledgements.

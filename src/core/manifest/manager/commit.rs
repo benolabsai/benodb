@@ -9,7 +9,10 @@ use object_store::ObjectStore;
 use std::collections::{HashMap, HashSet};
 
 use super::super::types::*;
-use super::{CommitMetadata, ManifestManager};
+use super::{
+    CommitMetadata, ManifestManager, WalTxArchive, MAX_TRACKED_WAL_TX, WAL_TX_ARCHIVE_BATCH,
+    WAL_TX_ARCHIVE_KEY,
+};
 use crate::core::storage::is_already_exists;
 
 /// Minimum age (seconds) before vacuum will delete an unreferenced file.
@@ -99,6 +102,159 @@ fn to_iceberg_manifest_entry(
 }
 
 impl ManifestManager {
+    /// Write a full tiered Avro manifest set (data chunks + optional delete
+    /// manifest + manifest list) for `entries` and return `(inline_entries,
+    /// manifest_list_path, written_avro_paths)`.
+    async fn write_tiered_manifest_list(
+        &self,
+        entries: &[ManifestEntry],
+        global_delete_files: &[crate::core::manifest::DeleteFile],
+        previous_delete_paths: &HashSet<String>,
+        table_schema: &Schema,
+        table_spec: &PartitionSpec,
+        effective_format_version: i32,
+        new_ver: u64,
+    ) -> Result<(
+        Vec<ManifestEntry>,
+        Option<String>,
+        Vec<object_store::path::Path>,
+    )> {
+        if entries.is_empty() {
+            return Ok((Vec::new(), None, Vec::new()));
+        }
+
+        let mut manifest_files = Vec::new();
+        let mut written_paths = Vec::new();
+        let mut futures = futures::stream::FuturesUnordered::new();
+
+        let writer =
+            crate::core::iceberg::IcebergWriter::with_format_version(effective_format_version);
+        let new_ver_i64 = new_ver as i64;
+        let store = self.store.clone();
+        let root_uri = self.root_uri.clone();
+
+        let mut qualified_entries = entries.to_vec();
+        for e in &mut qualified_entries {
+            if !e.file_path.contains("://") && !e.file_path.starts_with('/') {
+                e.file_path = format!(
+                    "{}/{}",
+                    root_uri.trim_end_matches('/'),
+                    e.file_path.trim_start_matches('/')
+                );
+            }
+            e.delete_files.clear();
+        }
+
+        let spec_entries: Vec<crate::core::iceberg::IcebergManifestEntry> = qualified_entries
+            .iter()
+            .map(|e| to_iceberg_manifest_entry(e, table_spec, table_schema))
+            .collect();
+        let chunks = writer.write_manifest_chunks(
+            &spec_entries,
+            table_spec,
+            table_schema,
+            new_ver_i64,
+            new_ver_i64,
+            crate::core::manifest::types::MANIFEST_TARGET_SIZE_BYTES,
+        )?;
+
+        for (chunk_idx, (bytes, file_count, row_count)) in chunks.into_iter().enumerate() {
+            let uuid = uuid::Uuid::new_v4();
+            let filename = format!("{}-m{}.avro", uuid, chunk_idx);
+            let path = self.manifest_dir.child(filename);
+            written_paths.push(path.clone());
+            let store = store.clone();
+            let partition_spec_id = table_spec.spec_id;
+            let manifest_path_abs = format!(
+                "{}/{}",
+                root_uri.trim_end_matches('/'),
+                path.to_string().trim_start_matches('/')
+            );
+
+            futures.push(async move {
+                let manifest_length = bytes.len() as i64;
+                store.put(&path, bytes.into()).await?;
+
+                Result::<ManifestListEntry>::Ok(ManifestListEntry {
+                    manifest_path: manifest_path_abs,
+                    manifest_length,
+                    partition_spec_id,
+                    content: 0,
+                    sequence_number: new_ver_i64,
+                    min_sequence_number: new_ver_i64,
+                    added_snapshot_id: new_ver_i64,
+                    added_files_count: file_count as i32,
+                    existing_files_count: 0,
+                    deleted_files_count: 0,
+                    added_rows_count: row_count,
+                    existing_rows_count: 0,
+                    deleted_rows_count: 0,
+                    partition_stats: HashMap::new(),
+                })
+            });
+        }
+
+        while let Some(res) = futures.next().await {
+            manifest_files.push(res?);
+        }
+
+        if let Some((bytes, added_deletes, existing_deletes)) = writer.write_delete_manifest(
+            global_delete_files,
+            previous_delete_paths,
+            table_spec,
+            table_schema,
+            new_ver_i64,
+            new_ver_i64,
+        )? {
+            let uuid = uuid::Uuid::new_v4();
+            let path = self.manifest_dir.child(format!("{}-d0.avro", uuid));
+            let manifest_path_abs = format!(
+                "{}/{}",
+                root_uri.trim_end_matches('/'),
+                path.to_string().trim_start_matches('/')
+            );
+            let manifest_length = bytes.len() as i64;
+            let partition_spec_id = table_spec.spec_id;
+            self.store.put(&path, bytes.into()).await?;
+            written_paths.push(path);
+            manifest_files.push(ManifestListEntry {
+                manifest_path: manifest_path_abs,
+                manifest_length,
+                partition_spec_id,
+                content: 1,
+                sequence_number: new_ver_i64,
+                min_sequence_number: new_ver_i64,
+                added_snapshot_id: new_ver_i64,
+                added_files_count: added_deletes as i32,
+                existing_files_count: existing_deletes as i32,
+                deleted_files_count: 0,
+                added_rows_count: 0,
+                existing_rows_count: 0,
+                deleted_rows_count: 0,
+                partition_stats: HashMap::new(),
+            });
+        }
+
+        let list_uuid = uuid::Uuid::new_v4();
+        let list_filename = format!("snap-{}-{}.avro", new_ver, list_uuid);
+        let list_path_loc = self.manifest_dir.child(list_filename);
+
+        let writer =
+            crate::core::iceberg::IcebergWriter::with_format_version(effective_format_version);
+        let list_bytes = writer.write_manifest_list(&manifest_files)?;
+        self.store.put(&list_path_loc, list_bytes.into()).await?;
+        let list_path_str = list_path_loc.to_string();
+        written_paths.push(list_path_loc);
+
+        Ok((Vec::new(), Some(list_path_str), written_paths))
+    }
+
+    async fn cleanup_uncommitted_files(&self, paths: &[object_store::path::Path]) {
+        for p in paths {
+            let _ = self.store.delete(p).await;
+        }
+    }
+
     /// Commit a change to the timeline.
     /// Uses optimistic concurrency control with retries and PutMode::Create
     /// to ensure atomicity under high concurrency.
@@ -112,13 +268,15 @@ impl ManifestManager {
         let max_retries = 100;
         for attempt in 0..max_retries {
             // Use the version cache (load_latest) on the first attempt unless an exact
-            // expected_version precondition requires reading the latest durable head directly.
-            let (current_manifest, current_ver) =
-                if attempt == 0 && metadata.expected_version.is_none() {
-                    self.load_latest().await?
-                } else {
-                    self.load_latest_direct().await?
-                };
+            // expected_version or work_unit_id precondition requires reading the latest durable head directly.
+            let (current_manifest, current_ver) = if attempt == 0
+                && metadata.expected_version.is_none()
+                && metadata.work_unit_id.is_none()
+            {
+                self.load_latest().await?
+            } else {
+                self.load_latest_direct().await?
+            };
 
             if let Some(expected) = metadata.expected_version {
                 if current_ver != expected {
@@ -128,6 +286,19 @@ impl ManifestManager {
                             actual: current_ver,
                         },
                     ));
+                }
+            }
+
+            if let Some(ref unit_id) = metadata.work_unit_id {
+                if self.is_work_unit_committed(&current_manifest, unit_id).await {
+                    tracing::info!(
+                        work_unit = %unit_id,
+                        version = current_ver,
+                        "Coordinated work unit already durably committed; converging idempotently"
+                    );
+                    self.update_version_cache_monotonic(&current_manifest, current_ver)
+                        .await;
+                    return Ok(current_manifest);
                 }
             }
 
@@ -254,6 +425,19 @@ impl ManifestManager {
                     }
                 }
             }
+            // Drop file-scoped deletion vectors whose target data file is no
+            // longer in the live manifest so compaction/CoW rewrites can be GC'd.
+            let active_rel_paths: HashSet<String> = new_entries
+                .iter()
+                .map(|e| self.relativize_path(&e.file_path))
+                .collect();
+            global_delete_files.retain(|df| match &df.content {
+                crate::core::manifest::DeleteContent::DeletionVector {
+                    referenced_data_file: Some(ref_file),
+                    ..
+                } => active_rel_paths.contains(&self.relativize_path(ref_file)),
+                _ => true,
+            });
             // Delete files already present in the parent snapshot are EXISTING in
             // this snapshot's delete manifest, not ADDED again.
             let previous_delete_paths: std::collections::HashSet<String> = current_manifest
@@ -265,6 +449,10 @@ impl ManifestManager {
             // 2. Decide if we need a ManifestList (Scalability)
             // BenoStreamDB v0.4: Always use Tiered Manifests (ManifestList -> ManifestFile)
             // chunked by 8MB to ensure 100% Iceberg Spec compatibility.
+            if let Some(fence) = &metadata.publication_fence {
+                fence().await?;
+            }
+            let mut written_avro_paths: Vec<object_store::path::Path> = Vec::new();
             let (final_entries, manifest_list_path) = if !new_entries.is_empty() {
                 if is_append_only && !add_entries.is_empty() {
                     // Append-only fast path: write only the new entries to a new
@@ -320,6 +508,7 @@ impl ManifestManager {
                         let uuid = uuid::Uuid::new_v4();
                         let filename = format!("{}-m{}.avro", uuid, chunk_idx);
                         let path = self.manifest_dir.child(filename);
+                        written_avro_paths.push(path.clone());
                         let store = store.clone();
                         let partition_spec_id = table_spec.spec_id;
                         let manifest_path_abs = format!(
@@ -375,6 +564,7 @@ impl ManifestManager {
                         let manifest_length = bytes.len() as i64;
                         let partition_spec_id = table_spec.spec_id;
                         self.store.put(&path, bytes.into()).await?;
+                        written_avro_paths.push(path);
                         new_manifest_files.push(ManifestListEntry {
                             manifest_path: manifest_path_abs,
                             manifest_length,
@@ -412,23 +602,12 @@ impl ManifestManager {
                     );
                     let list_bytes = writer.write_manifest_list(&manifest_files)?;
                     self.store.put(&list_path_loc, list_bytes.into()).await?;
+                    let list_path_str = list_path_loc.to_string();
+                    written_avro_paths.push(list_path_loc);
 
-                    (Vec::new(), Some(list_path_loc.to_string()))
+                    (Vec::new(), Some(list_path_str))
                 } else {
-                    let mut manifest_files = Vec::new();
-                    let mut futures = futures::stream::FuturesUnordered::new();
-
-                    let writer = crate::core::iceberg::IcebergWriter::with_format_version(
-                        effective_format_version,
-                    );
                     let default_schema = crate::core::manifest::Schema::default();
-                    // Prefer the schema being written in this commit. On the very
-                    // first commit `current_manifest.schemas` is still empty, so
-                    // falling back to it would hand the manifest writer an empty
-                    // schema — `bounds_avro_values` then finds no field ids, writes
-                    // no lower/upper bounds, and the reader reconstructs empty
-                    // `column_stats` for the first segment (making stats pruning
-                    // silently miss it).
                     let table_schema = metadata
                         .updated_schemas
                         .as_ref()
@@ -437,139 +616,19 @@ impl ManifestManager {
                         .unwrap_or(&default_schema)
                         .clone();
                     let table_spec = current_manifest.partition_spec.clone();
-                    let new_ver_i64 = new_ver as i64;
-                    let store = self.store.clone();
-                    // The `manifest_path` written into the manifest list must be an
-                    // absolute location: the Iceberg spec defines it as the manifest
-                    // file's location, and external readers (PyIceberg) resolve a
-                    // relative path against the process CWD, not the table root.
-                    let root_uri = self.root_uri.clone();
-
-                    // Iceberg requires `data_file.file_path` to be a full URI.
-                    // Qualify the relative store paths for the manifest; the internal
-                    // reader relativizes them back against the root URI (see
-                    // `load_avro_manifest_static`), so `entry.file_path` stays
-                    // store-relative everywhere else.
-                    let mut qualified_entries = new_entries.clone();
-                    for e in &mut qualified_entries {
-                        if !e.file_path.contains("://") && !e.file_path.starts_with('/') {
-                            e.file_path = format!(
-                                "{}/{}",
-                                root_uri.trim_end_matches('/'),
-                                e.file_path.trim_start_matches('/')
-                            );
-                        }
-                        // The per-entry delete list is a read-time derived view; the
-                        // authoritative list is `global_delete_files`.
-                        e.delete_files.clear();
-                    }
-
-                    let spec_entries: Vec<crate::core::iceberg::IcebergManifestEntry> =
-                        qualified_entries
-                            .iter()
-                            .map(|e| to_iceberg_manifest_entry(e, &table_spec, &table_schema))
-                            .collect();
-                    let chunks = writer.write_manifest_chunks(
-                        &spec_entries,
-                        &table_spec,
-                        &table_schema,
-                        new_ver_i64,
-                        new_ver_i64,
-                        crate::core::manifest::types::MANIFEST_TARGET_SIZE_BYTES,
-                    )?;
-
-                    for (chunk_idx, (bytes, file_count, row_count)) in
-                        chunks.into_iter().enumerate()
-                    {
-                        let uuid = uuid::Uuid::new_v4();
-                        let filename = format!("{}-m{}.avro", uuid, chunk_idx);
-                        let path = self.manifest_dir.child(filename);
-                        let store = store.clone();
-                        let partition_spec_id = table_spec.spec_id;
-                        let manifest_path_abs = format!(
-                            "{}/{}",
-                            root_uri.trim_end_matches('/'),
-                            path.to_string().trim_start_matches('/')
-                        );
-
-                        futures.push(async move {
-                            let manifest_length = bytes.len() as i64;
-                            store.put(&path, bytes.into()).await?;
-
-                            Result::<ManifestListEntry>::Ok(ManifestListEntry {
-                                manifest_path: manifest_path_abs,
-                                manifest_length,
-                                partition_spec_id,
-                                content: 0, // Data
-                                sequence_number: new_ver_i64,
-                                min_sequence_number: new_ver_i64,
-                                added_snapshot_id: new_ver_i64,
-                                added_files_count: file_count as i32,
-                                existing_files_count: 0,
-                                deleted_files_count: 0,
-                                added_rows_count: row_count,
-                                existing_rows_count: 0,
-                                deleted_rows_count: 0,
-                                partition_stats: HashMap::new(),
-                            })
-                        });
-                    }
-
-                    while let Some(res) = futures.next().await {
-                        manifest_files.push(res?);
-                    }
-
-                    // Delete files live in their own manifest: Iceberg requires a
-                    // manifest to contain a single content type.
-                    if let Some((bytes, added_deletes, existing_deletes)) = writer
-                        .write_delete_manifest(
+                    let (inline_entries, list_path_opt, paths) = self
+                        .write_tiered_manifest_list(
+                            &new_entries,
                             &global_delete_files,
                             &previous_delete_paths,
-                            &table_spec,
                             &table_schema,
-                            new_ver_i64,
-                            new_ver_i64,
-                        )?
-                    {
-                        let uuid = uuid::Uuid::new_v4();
-                        let path = self.manifest_dir.child(format!("{}-d0.avro", uuid));
-                        let manifest_path_abs = format!(
-                            "{}/{}",
-                            root_uri.trim_end_matches('/'),
-                            path.to_string().trim_start_matches('/')
-                        );
-                        let manifest_length = bytes.len() as i64;
-                        let partition_spec_id = table_spec.spec_id;
-                        self.store.put(&path, bytes.into()).await?;
-                        manifest_files.push(ManifestListEntry {
-                            manifest_path: manifest_path_abs,
-                            manifest_length,
-                            partition_spec_id,
-                            content: 1, // Deletes
-                            sequence_number: new_ver_i64,
-                            min_sequence_number: new_ver_i64,
-                            added_snapshot_id: new_ver_i64,
-                            added_files_count: added_deletes as i32,
-                            existing_files_count: existing_deletes as i32,
-                            deleted_files_count: 0,
-                            added_rows_count: 0,
-                            existing_rows_count: 0,
-                            deleted_rows_count: 0,
-                            partition_stats: HashMap::new(),
-                        });
-                    }
-
-                    let list_uuid = uuid::Uuid::new_v4();
-                    let list_filename = format!("snap-{}-{}.avro", new_ver, list_uuid);
-                    let list_path_loc = self.manifest_dir.child(list_filename);
-
-                    let writer = crate::core::iceberg::IcebergWriter::with_format_version(
-                        effective_format_version,
-                    );
-                    let list_bytes = writer.write_manifest_list(&manifest_files)?;
-                    self.store.put(&list_path_loc, list_bytes.into()).await?;
-
-                    (Vec::new(), Some(list_path_loc.to_string()))
+                            &table_spec,
+                            effective_format_version,
+                            new_ver,
+                        )
+                        .await?;
+                    written_avro_paths = paths;
+                    (inline_entries, list_path_opt)
                 }
             } else {
                 (Vec::new(), None)
@@ -652,31 +711,46 @@ impl ManifestManager {
                     new_manifest.properties.remove(key);
                 }
             }
-            if !metadata.append_committed_wal_tx.is_empty() {
-                const MAX_TRACKED_WAL_TX: usize = 256;
-                let mut merged: Vec<String> = Vec::new();
-                let mut seen: HashSet<String> = HashSet::new();
-                if let Some(existing) = new_manifest.properties.get("benodb.committed_wal_tx") {
-                    for token in existing.split(',') {
-                        let trimmed = token.trim();
-                        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                            merged.push(trimmed.to_string());
-                        }
-                    }
+            let mut pending_archive_paths: Vec<object_store::path::Path> = Vec::new();
+            if !metadata.append_committed_wal_tx.is_empty() || !metadata.pinned_wal_tx.is_empty() {
+                let mut wal_append_and_pin = Vec::new();
+                wal_append_and_pin.extend_from_slice(&metadata.pinned_wal_tx);
+                wal_append_and_pin.extend_from_slice(&metadata.append_committed_wal_tx);
+                if let Some(p) = self
+                    .append_bounded_property_tokens(
+                        &mut new_manifest,
+                        new_ver,
+                        "benodb.committed_wal_tx",
+                        WAL_TX_ARCHIVE_KEY,
+                        "wal_tx_archive",
+                        MAX_TRACKED_WAL_TX,
+                        WAL_TX_ARCHIVE_BATCH,
+                        &metadata.append_committed_wal_tx,
+                        &wal_append_and_pin,
+                    )
+                    .await?
+                {
+                    pending_archive_paths.push(p);
                 }
-                for tx in &metadata.append_committed_wal_tx {
-                    let trimmed = tx.trim();
-                    if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                        merged.push(trimmed.to_string());
-                    }
+            }
+            if let Some(ref unit_id) = metadata.work_unit_id {
+                let unit_tokens = [unit_id.clone()];
+                if let Some(p) = self
+                    .append_bounded_property_tokens(
+                        &mut new_manifest,
+                        new_ver,
+                        super::COMMITTED_WORK_UNITS_KEY,
+                        super::WORK_UNITS_ARCHIVE_KEY,
+                        "work_units_archive",
+                        super::MAX_TRACKED_WORK_UNITS,
+                        super::WORK_UNITS_ARCHIVE_BATCH,
+                        &unit_tokens,
+                        &[],
+                    )
+                    .await?
+                {
+                    pending_archive_paths.push(p);
                 }
-                if merged.len() > MAX_TRACKED_WAL_TX {
-                    let drain_count = merged.len() - MAX_TRACKED_WAL_TX;
-                    merged.drain(..drain_count);
-                }
-                new_manifest
-                    .properties
-                    .insert("benodb.committed_wal_tx".to_string(), merged.join(","));
             }
 
             // Fill in the dimension from a known model id, then enforce the
@@ -710,7 +784,13 @@ impl ManifestManager {
 
             // 3b. Verify publication fencing invariant (if configured)
             if let Some(fence) = &metadata.publication_fence {
-                fence().await?;
+                if let Err(e) = fence().await {
+                    for arch_path in pending_archive_paths.drain(..) {
+                        let _ = self.store.delete(&arch_path).await;
+                    }
+                    self.cleanup_uncommitted_files(&written_avro_paths).await;
+                    return Err(e);
+                }
             }
 
             // 4. Write v{N+1}.json with PutMode::Create (Atomic)
@@ -755,6 +835,10 @@ impl ManifestManager {
                     return Ok(new_manifest);
                 }
                 Err(e) if is_already_exists(&e) => {
+                    for arch_path in pending_archive_paths.drain(..) {
+                        let _ = self.store.delete(&arch_path).await;
+                    }
+                    self.cleanup_uncommitted_files(&written_avro_paths).await;
                     self.invalidate_latest_version_cache().await;
                     metrics::counter!("bdb_manifest_commit_retries_total").increment(1);
                     metrics::counter!("bdb_manifest_commit_rebases_total").increment(1);
@@ -820,29 +904,38 @@ impl ManifestManager {
             let merged_entries: Vec<ManifestEntry> = entry_map.into_values().collect();
             let new_ver = current_ver + 1;
 
-            let mut new_manifest = Manifest::new_with_spec(
-                new_ver,
-                merged_entries,
-                Some(current_ver),
-                current_manifest.schemas.clone(),
-                current_manifest.current_schema_id,
-                current_manifest.partition_spec.clone(),
-            );
+            let default_schema = crate::core::manifest::Schema::default();
+            let table_schema = current_manifest
+                .schemas
+                .iter()
+                .find(|s| s.schema_id == current_manifest.current_schema_id)
+                .or_else(|| current_manifest.schemas.last())
+                .unwrap_or(&default_schema)
+                .clone();
+            let previous_delete_paths: HashSet<String> = current_manifest
+                .delete_files
+                .iter()
+                .map(|d| d.file_path.clone())
+                .collect();
+            let (final_entries, manifest_list_path, written_avro_paths) = self
+                .write_tiered_manifest_list(
+                    &merged_entries,
+                    &current_manifest.delete_files,
+                    &previous_delete_paths,
+                    &table_schema,
+                    &current_manifest.partition_spec,
+                    current_manifest.format_version,
+                    new_ver,
+                )
+                .await?;
 
-            new_manifest.partition_specs = current_manifest.partition_specs.clone();
-            new_manifest.default_spec_id = current_manifest.default_spec_id;
-            new_manifest.properties = current_manifest.properties.clone();
-            new_manifest.sort_orders = current_manifest.sort_orders.clone();
-            new_manifest.default_sort_order_id = current_manifest.default_sort_order_id;
-            new_manifest.manifest_list_path = current_manifest.manifest_list_path.clone();
-            new_manifest.format_version = current_manifest.format_version;
-            // Carry the authoritative, partition-scoped delete list forward.
-            new_manifest.delete_files = current_manifest.delete_files.clone();
+            let mut new_manifest = current_manifest.next_version_from(new_ver);
+            new_manifest.entries = final_entries;
+            new_manifest.manifest_list_path = manifest_list_path;
 
             // LSM index preservation: Retain table-level indexes whose source
             // segments remain 100% active in `merged_entries`.
-            let active_seg_ids: HashSet<String> = new_manifest
-                .entries
+            let active_seg_ids: HashSet<String> = merged_entries
                 .iter()
                 .map(|e| {
                     let name = e.file_path.rsplit('/').next().unwrap_or(&e.file_path);
@@ -886,6 +979,7 @@ impl ManifestManager {
                     return Ok(new_manifest);
                 }
                 Err(e) if is_already_exists(&e) => {
+                    self.cleanup_uncommitted_files(&written_avro_paths).await;
                     self.invalidate_latest_version_cache().await;
                     attempt += 1;
                     if attempt >= max_retries {
@@ -902,6 +996,7 @@ impl ManifestManager {
                     continue;
                 }
                 Err(e) => {
+                    self.cleanup_uncommitted_files(&written_avro_paths).await;
                     self.invalidate_latest_version_cache().await;
                     return Err(e.into());
                 }
@@ -924,7 +1019,11 @@ impl ManifestManager {
         let max_retries = 10;
         let mut attempt = 0;
         loop {
-            let (current_manifest, current_ver) = self.load_latest().await?;
+            let (current_manifest, current_ver) = if attempt == 0 {
+                self.load_latest().await?
+            } else {
+                self.load_latest_direct().await?
+            };
             let all_existing = self.load_all_entries(&current_manifest).await?;
 
             let mut existing_map: HashMap<String, ManifestEntry> = all_existing
@@ -933,38 +1032,56 @@ impl ManifestManager {
                 .collect();
 
             let mut final_entries = Vec::with_capacity(snapshot_entries.len());
+            let mut synced_deletes: Vec<crate::core::manifest::DeleteFile> = Vec::new();
+            let mut seen_deletes: HashSet<String> = HashSet::new();
             for mut entry in snapshot_entries.clone() {
                 if let Some(existing) = existing_map.remove(&entry.file_path) {
                     if entry.index_files.is_empty() && !existing.index_files.is_empty() {
                         entry.index_files = existing.index_files;
                     }
                 }
+                for df in entry.delete_files.drain(..) {
+                    if seen_deletes.insert(df.file_path.clone()) {
+                        synced_deletes.push(df);
+                    }
+                }
                 final_entries.push(entry);
             }
 
             let new_ver = current_ver + 1;
-            let mut new_manifest = Manifest::new_with_spec(
-                new_ver,
-                final_entries,
-                Some(current_ver),
-                current_manifest.schemas.clone(),
-                current_manifest.current_schema_id,
-                current_manifest.partition_spec.clone(),
-            );
+            let default_schema = crate::core::manifest::Schema::default();
+            let table_schema = current_manifest
+                .schemas
+                .iter()
+                .find(|s| s.schema_id == current_manifest.current_schema_id)
+                .or_else(|| current_manifest.schemas.last())
+                .unwrap_or(&default_schema)
+                .clone();
+            let previous_delete_paths: HashSet<String> = current_manifest
+                .delete_files
+                .iter()
+                .map(|d| d.file_path.clone())
+                .collect();
+            let (inline_entries, manifest_list_path, written_avro_paths) = self
+                .write_tiered_manifest_list(
+                    &final_entries,
+                    &synced_deletes,
+                    &previous_delete_paths,
+                    &table_schema,
+                    &current_manifest.partition_spec,
+                    current_manifest.format_version,
+                    new_ver,
+                )
+                .await?;
 
-            new_manifest.partition_specs = current_manifest.partition_specs.clone();
-            new_manifest.default_spec_id = current_manifest.default_spec_id;
-            new_manifest.properties = current_manifest.properties.clone();
-            new_manifest.sort_orders = current_manifest.sort_orders.clone();
-            new_manifest.default_sort_order_id = current_manifest.default_sort_order_id;
-            new_manifest.manifest_list_path = current_manifest.manifest_list_path.clone();
-            new_manifest.format_version = current_manifest.format_version;
-            new_manifest.delete_files = current_manifest.delete_files.clone();
+            let mut new_manifest = current_manifest.next_version_from(new_ver);
+            new_manifest.entries = inline_entries;
+            new_manifest.manifest_list_path = manifest_list_path;
+            new_manifest.delete_files = synced_deletes;
 
             // LSM index preservation: Retain table-level indexes whose source
-            // segments remain 100% active in `new_manifest.entries`.
-            let active_seg_ids: HashSet<String> = new_manifest
-                .entries
+            // segments remain 100% active in `final_entries`.
+            let active_seg_ids: HashSet<String> = final_entries
                 .iter()
                 .map(|e| {
                     let name = e.file_path.rsplit('/').next().unwrap_or(&e.file_path);
@@ -1007,6 +1124,7 @@ impl ManifestManager {
                     return Ok(new_manifest);
                 }
                 Err(e) if is_already_exists(&e) => {
+                    self.cleanup_uncommitted_files(&written_avro_paths).await;
                     self.invalidate_latest_version_cache().await;
                     attempt += 1;
                     if attempt >= max_retries {
@@ -1021,6 +1139,7 @@ impl ManifestManager {
                     continue;
                 }
                 Err(e) => {
+                    self.cleanup_uncommitted_files(&written_avro_paths).await;
                     self.invalidate_latest_version_cache().await;
                     return Err(e.into());
                 }
@@ -1037,7 +1156,7 @@ impl ManifestManager {
         let max_retries = 10;
         let mut attempt = 0;
         loop {
-            let (_, current_ver) = self.load_latest().await?;
+            let (_, current_ver) = self.load_latest_direct().await?;
             if manifest.version != current_ver + 1 {
                 return Err(anyhow::anyhow!(
                     "Manifest version mismatch: expected {}, got {}",
@@ -1090,17 +1209,25 @@ impl ManifestManager {
         let mut attempt = 0;
 
         loop {
-            let (_current_manifest, current_ver) = self.load_latest().await?;
+            let (_current_manifest, current_ver) = if attempt == 0 {
+                self.load_latest().await?
+            } else {
+                self.load_latest_direct().await?
+            };
             let new_ver = current_ver + 1;
 
             // Load the target version we want to rollback to
             let target_manifest = self.load_version(version).await?;
+            // Verify the target snapshot's entries/manifest-list are still readable
+            // (e.g., not already deleted by vacuum/expire_snapshots).
+            let _ = self.load_all_entries(&target_manifest).await?;
 
             // Create a new manifest that is a copy of the target,
-            // but with a new version number and pointing to the current version as previous.
+            // but with a new version number, fresh timestamp, and pointing to current_ver.
             let mut new_manifest = target_manifest.clone();
             new_manifest.version = new_ver;
             new_manifest.prev_version = Some(current_ver);
+            new_manifest.timestamp_ms = Utc::now().timestamp_millis();
 
             let filename = format!("v{}.json", new_ver);
             let path = self.manifest_dir.child(filename);
@@ -1119,6 +1246,7 @@ impl ManifestManager {
                         new_ver,
                         version
                     );
+                    crate::core::cache::MANIFEST_FULL_CACHE.invalidate_all();
                     self.update_version_cache_monotonic(&new_manifest, new_ver)
                         .await;
                     return Ok(new_manifest);
@@ -1144,6 +1272,151 @@ impl ManifestManager {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn append_bounded_property_tokens(
+        &self,
+        new_manifest: &mut Manifest,
+        new_ver: u64,
+        prop_key: &str,
+        archive_key: &str,
+        archive_prefix: &str,
+        max_tracked: usize,
+        archive_batch: usize,
+        append_tokens: &[String],
+        pinned_tokens: &[String],
+    ) -> Result<Option<object_store::path::Path>> {
+        let mut merged: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Some(existing) = new_manifest.properties.get(prop_key) {
+            for token in existing.split(',') {
+                let trimmed = token.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    merged.push(trimmed.to_string());
+                }
+            }
+        }
+        for tok in append_tokens {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                merged.push(trimmed.to_string());
+            }
+        }
+
+        let pinned: HashSet<&str> = pinned_tokens
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut written_archive_path = None;
+        if merged.len() > max_tracked {
+            let split_idx = merged.len() - max_tracked;
+            let mut retained_pinned: Vec<String> = Vec::new();
+            let mut evictable: Vec<String> = Vec::new();
+            for tok in &merged[..split_idx] {
+                if pinned.contains(tok.as_str()) {
+                    retained_pinned.push(tok.clone());
+                } else {
+                    evictable.push(tok.clone());
+                }
+            }
+
+            if evictable.len() >= archive_batch {
+                let prev = new_manifest.properties.get(archive_key).cloned();
+                let archive = WalTxArchive {
+                    prev,
+                    tx_ids: evictable,
+                };
+                let archive_bytes = serde_json::to_vec(&archive)?;
+                let archive_filename =
+                    format!("{}_v{}_{}.json", archive_prefix, new_ver, uuid::Uuid::new_v4());
+                let archive_obj_path = self.manifest_dir.child(archive_filename.as_str());
+                self.store
+                    .put(&archive_obj_path, archive_bytes.into())
+                    .await?;
+                written_archive_path = Some(archive_obj_path);
+                new_manifest
+                    .properties
+                    .insert(archive_key.to_string(), archive_filename);
+
+                retained_pinned.extend(merged.drain(split_idx..));
+                merged = retained_pinned;
+            }
+        }
+
+        if !merged.is_empty() {
+            new_manifest
+                .properties
+                .insert(prop_key.to_string(), merged.join(","));
+        }
+        Ok(written_archive_path)
+    }
+
+    pub(crate) fn root_uri(&self) -> &str {
+        &self.root_uri
+    }
+
+    pub(crate) fn relativize_path(&self, file_path: &str) -> String {
+        super::load::relativize_file_path(&self.root_uri, file_path)
+    }
+
+    /// Collect all store-relative data, index, delete, and table-index files referenced
+    /// by `manifest` and its resolved `entries`.
+    pub(crate) fn collect_referenced_files(
+        &self,
+        manifest: &Manifest,
+        entries: &[ManifestEntry],
+        out: &mut HashSet<String>,
+    ) {
+        for entry in entries {
+            out.insert(self.relativize_path(&entry.file_path));
+            for index in &entry.index_files {
+                out.insert(self.relativize_path(&index.file_path));
+            }
+            for del in &entry.delete_files {
+                out.insert(self.relativize_path(&del.file_path));
+            }
+        }
+        // The authoritative delete list is partition-scoped; keep every
+        // delete file even if no data entry shares its partition.
+        for del in &manifest.delete_files {
+            out.insert(self.relativize_path(&del.file_path));
+        }
+        for tidx in &manifest.table_indexes {
+            out.insert(self.relativize_path(&tidx.file_path));
+            for s in &tidx.shard_files {
+                out.insert(self.relativize_path(s));
+            }
+        }
+    }
+
+    async fn load_version_skipping_missing(&self, v: u64) -> Result<Option<Manifest>> {
+        match self.load_version(v).await {
+            Ok(m) => Ok(Some(m)),
+            Err(e) => {
+                // `load_version` wraps store errors inside moka's cache error string,
+                // stripping `object_store::Error::NotFound`. Probe the underlying object
+                // directly so genuine version gaps still skip while corrupt manifests
+                // fail closed.
+                let m_path = self.manifest_dir.child(format!("v{}.json", v));
+                match self.store.head(&m_path).await {
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    Ok(_) => Err(anyhow::anyhow!(
+                        "Vacuum aborted: failed to load manifest v{}: {}",
+                        v,
+                        e
+                    )),
+                    Err(head_err) => Err(anyhow::anyhow!(
+                        "Vacuum aborted: failed to load manifest v{} ({}); store probe failed: {}",
+                        v,
+                        e,
+                        head_err
+                    )),
+                }
+            }
+        }
+    }
+
     /// Delete old manifest files and any data/index files NOT referenced by the latest N versions.
     /// Returns the number of files deleted.
     pub async fn vacuum(&self, retention_versions: usize) -> Result<usize> {
@@ -1151,7 +1424,7 @@ impl ManifestManager {
             return Err(anyhow::anyhow!("Retention versions must be at least 1"));
         }
 
-        let (_latest_m, latest_ver) = self.load_latest().await?;
+        let (_latest_m, latest_ver) = self.load_latest_direct().await?;
         if latest_ver == 0 {
             return Ok(0);
         }
@@ -1168,21 +1441,8 @@ impl ManifestManager {
             .max(1);
 
         for v in start_ver..=latest_ver {
-            let m = match self.load_version(v).await {
-                Ok(m) => m,
-                Err(e) => {
-                    // Only skip if the version file genuinely does not exist (e.g. gap in history)
-                    if let Some(object_store::Error::NotFound { .. }) =
-                        e.downcast_ref::<object_store::Error>()
-                    {
-                        continue;
-                    }
-                    return Err(anyhow::anyhow!(
-                        "Vacuum aborted: failed to load manifest v{}: {}",
-                        v,
-                        e
-                    ));
-                }
+            let Some(m) = self.load_version_skipping_missing(v).await? else {
+                continue;
             };
 
             // Collect all data, index, and delete files.
@@ -1192,33 +1452,14 @@ impl ManifestManager {
                 anyhow::anyhow!("Vacuum aborted: failed to load entries for v{}: {}", v, e)
             })?;
 
-            for entry in entries {
-                active_files.insert(entry.file_path.clone());
-                for index in entry.index_files {
-                    active_files.insert(index.file_path.clone());
-                }
-                for del in entry.delete_files {
-                    active_files.insert(del.file_path.clone());
-                }
-            }
-            // The authoritative delete list is partition-scoped; keep every
-            // delete file even if no data entry shares its partition.
-            for del in &m.delete_files {
-                active_files.insert(del.file_path.clone());
-            }
-            for tidx in &m.table_indexes {
-                active_files.insert(tidx.file_path.clone());
-                for s in &tidx.shard_files {
-                    active_files.insert(s.clone());
-                }
-            }
+            self.collect_referenced_files(&m, &entries, &mut active_files);
 
             // Keep the manifest file itself and its manifest list (if tiered)
             let m_name = format!("v{}.json", v);
             let m_path = self.manifest_dir.child(m_name);
             manifest_files_to_keep.insert(m_path.to_string());
             if let Some(ref mlp) = m.manifest_list_path {
-                manifest_files_to_keep.insert(mlp.clone());
+                manifest_files_to_keep.insert(self.relativize_path(mlp));
             }
         }
 
@@ -1271,7 +1512,7 @@ impl ManifestManager {
         //    race: a writer may have committed a new file (or a new manifest
         //    version) after we computed the retention window above.
         //    Must fail-closed if re-validation fails.
-        let (latest_m, latest_ver_now) = self.load_latest().await?;
+        let (latest_m, latest_ver_now) = self.load_latest_direct().await?;
         let latest_entries = self.load_all_entries(&latest_m).await.map_err(|e| {
             anyhow::anyhow!(
                 "Vacuum aborted: failed to load latest manifest entries during revalidation: {}",
@@ -1279,26 +1520,9 @@ impl ManifestManager {
             )
         })?;
 
-        for entry in latest_entries {
-            active_files.insert(entry.file_path.clone());
-            for index in entry.index_files {
-                active_files.insert(index.file_path.clone());
-            }
-            for del in entry.delete_files {
-                active_files.insert(del.file_path.clone());
-            }
-        }
-        for del in &latest_m.delete_files {
-            active_files.insert(del.file_path.clone());
-        }
-        for tidx in &latest_m.table_indexes {
-            active_files.insert(tidx.file_path.clone());
-            for s in &tidx.shard_files {
-                active_files.insert(s.clone());
-            }
-        }
+        self.collect_referenced_files(&latest_m, &latest_entries, &mut active_files);
         if let Some(ref mlp) = latest_m.manifest_list_path {
-            manifest_files_to_keep.insert(mlp.clone());
+            manifest_files_to_keep.insert(self.relativize_path(mlp));
         }
         let start_ver_now = latest_ver_now
             .saturating_sub(retention_versions as u64 - 1)
@@ -1306,16 +1530,41 @@ impl ManifestManager {
         for v in start_ver_now..=latest_ver_now {
             let m_path = self.manifest_dir.child(format!("v{}.json", v));
             manifest_files_to_keep.insert(m_path.to_string());
+            if v > latest_ver && v < latest_ver_now {
+                if let Some(mid_m) = self.load_version_skipping_missing(v).await? {
+                    let mid_entries = self.load_all_entries(&mid_m).await.map_err(|e| {
+                        anyhow::anyhow!(
+                            "Vacuum aborted: failed to load manifest entries for v{} during revalidation: {}",
+                            v,
+                            e
+                        )
+                    })?;
+                    self.collect_referenced_files(&mid_m, &mid_entries, &mut active_files);
+                    if let Some(ref mlp) = mid_m.manifest_list_path {
+                        manifest_files_to_keep.insert(self.relativize_path(mlp));
+                    }
+                }
+            }
         }
 
         // 4. Delete candidates that are still unreferenced.
         let mut deleted_count = 0;
+        let mut deleted_manifests = false;
         for location in manifest_candidates {
             if !manifest_files_to_keep.contains(&location.to_string()) {
                 tracing::info!("Vacuum: Deleting old manifest {}", location);
                 self.store.delete(&location).await?;
+                let cache_key = self.get_cache_key(&location);
+                crate::core::cache::MANIFEST_CACHE
+                    .invalidate(&cache_key)
+                    .await;
+                deleted_manifests = true;
                 deleted_count += 1;
             }
+        }
+        if deleted_manifests {
+            crate::core::cache::MANIFEST_FULL_CACHE.invalidate_all();
+            self.invalidate_latest_version_cache().await;
         }
         for (location, path_str, modified) in data_candidates {
             if active_files.contains(&path_str) {
@@ -1394,10 +1643,12 @@ mod tests {
         ];
 
         let synced_manifest = manager.commit_synced_snapshot(new_snapshot_entries).await?;
-        assert_eq!(synced_manifest.entries.len(), 2);
+        assert!(synced_manifest.entries.is_empty());
+        assert!(synced_manifest.manifest_list_path.is_some());
+        let synced_entries = manager.load_all_entries(&synced_manifest).await?;
+        assert_eq!(synced_entries.len(), 2);
 
-        let files: Vec<String> = synced_manifest
-            .entries
+        let files: Vec<String> = synced_entries
             .iter()
             .map(|e| e.file_path.clone())
             .collect();
@@ -1409,8 +1660,7 @@ mod tests {
         );
 
         // Verify local secondary index on file_a was preserved
-        let entry_a_synced = synced_manifest
-            .entries
+        let entry_a_synced = synced_entries
             .iter()
             .find(|e| e.file_path == "file_a.parquet")
             .unwrap();
@@ -1471,6 +1721,357 @@ mod tests {
             store.get(&data_path).await.is_ok(),
             "live data file must be intact when vacuum aborts"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_wal_tx_pinning_and_archive_across_over_512_commits() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let test_id = uuid::Uuid::new_v4();
+        let base = format!("table_wal_arch_{test_id}");
+        let uri = format!("memory:///{base}");
+        let manager = ManifestManager::new(store.clone(), &base, &uri);
+
+        // Commit tx_0 (pinned as if an unpruned sealed WAL segment still references it).
+        let tx_0 = uuid::Uuid::new_v4();
+        let mut latest = manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    append_committed_wal_tx: vec![tx_0.to_string()],
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // Commit 530 more TXs while tx_0 stays pinned.
+        let mut all_txs = vec![tx_0];
+        for _ in 0..530 {
+            let tx = uuid::Uuid::new_v4();
+            all_txs.push(tx);
+            latest = manager
+                .commit(
+                    &[],
+                    &[],
+                    CommitMetadata {
+                        append_committed_wal_tx: vec![tx.to_string()],
+                        pinned_wal_tx: vec![tx_0.to_string()],
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+
+        // tx_0 must still remain directly in `benodb.committed_wal_tx` while pinned,
+        // and earlier non-pinned TXs must have been archived without losing any ID.
+        let inline_txs: HashSet<uuid::Uuid> = latest
+            .properties
+            .get("benodb.committed_wal_tx")
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|t| uuid::Uuid::parse_str(t.trim()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            inline_txs.contains(&tx_0),
+            "pinned tx_0 must remain in benodb.committed_wal_tx across >512 commits"
+        );
+        assert!(
+            latest.properties.contains_key(WAL_TX_ARCHIVE_KEY),
+            "evicted non-pinned TXs must roll into benodb.wal_tx_archive"
+        );
+        assert!(
+            inline_txs.len() <= MAX_TRACKED_WAL_TX + WAL_TX_ARCHIVE_BATCH + 1,
+            "inline committed_wal_tx size must stay bounded ({})",
+            inline_txs.len()
+        );
+
+        let missing_inline: HashSet<uuid::Uuid> = all_txs
+            .iter()
+            .copied()
+            .filter(|tx| !inline_txs.contains(tx))
+            .collect();
+        assert!(!missing_inline.is_empty());
+        let archived = manager
+            .resolve_archived_wal_txs(&latest, &missing_inline)
+            .await;
+        assert_eq!(
+            archived, missing_inline,
+            "every evicted TX ID must be recoverable from the archive chain"
+        );
+
+        // Once tx_0 is unpinned and another WAL batch of TXs rolls past the window,
+        // tx_0 moves cleanly into the archive rather than being dropped.
+        for _ in 0..300 {
+            let tx = uuid::Uuid::new_v4();
+            all_txs.push(tx);
+            latest = manager
+                .commit(
+                    &[],
+                    &[],
+                    CommitMetadata {
+                        append_committed_wal_tx: vec![tx.to_string()],
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        let inline_after: HashSet<uuid::Uuid> = latest
+            .properties
+            .get("benodb.committed_wal_tx")
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|t| uuid::Uuid::parse_str(t.trim()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(!inline_after.contains(&tx_0));
+        let mut check_set = HashSet::new();
+        check_set.insert(tx_0);
+        let recovered_tx0 = manager.resolve_archived_wal_txs(&latest, &check_set).await;
+        assert!(
+            recovered_tx0.contains(&tx_0),
+            "unpinned tx_0 must remain recoverable from benodb.wal_tx_archive"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_commit_imported_entries_and_next_commit_preserve_table_indexes() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store.clone(), "", "memory:///imported_tbl");
+
+        let seed_entry = ManifestEntry {
+            file_path: "seed.parquet".to_string(),
+            file_size_bytes: 128,
+            ..Default::default()
+        };
+        let mut seed_manifest = manager
+            .commit(std::slice::from_ref(&seed_entry), &[], CommitMetadata::default())
+            .await?;
+        seed_manifest.version = 2;
+        seed_manifest.prev_version = Some(1);
+        seed_manifest
+            .table_indexes
+            .push(crate::core::manifest::TableIndexFile {
+                format_version: 1,
+                index_id: "idx_1".to_string(),
+                index_category: "vector".to_string(),
+                algorithm: "cluster_hnsw".to_string(),
+                column_name: "vec".to_string(),
+                source_manifest_version: 1,
+                source_segments: vec!["seed".to_string()],
+                source_record_count: 10,
+                index_checksum: None,
+                file_path: "indexes/cluster_vec_2.puffin".to_string(),
+                shard_files: vec!["indexes/cluster_vec_2.puffin".to_string()],
+                blob_type: None,
+                cluster_count: 1,
+                dim: 4,
+                metric: "l2".to_string(),
+                compression: "none".to_string(),
+            });
+        manager.commit_manifest(seed_manifest).await?;
+
+        let mut updated_seed = seed_entry.clone();
+        updated_seed.index_files.push(crate::core::manifest::IndexFile {
+            file_path: "seed.hnsw".to_string(),
+            index_category: "vector".to_string(),
+            column_name: "vec".to_string(),
+            blob_type: None,
+            blob_offset: None,
+            blob_length: None,
+            ..Default::default()
+        });
+        let after_import = manager.commit_imported_entries(vec![updated_seed]).await?;
+        assert!(after_import.manifest_list_path.is_some());
+        assert!(
+            after_import.entries.is_empty(),
+            "tiered import must store entries in manifest list rather than inline"
+        );
+        assert_eq!(after_import.table_indexes.len(), 1);
+        let imported_entries = manager.load_all_entries(&after_import).await?;
+        assert_eq!(imported_entries.len(), 1);
+        assert_eq!(
+            imported_entries[0].index_files.len(),
+            1,
+            "commit_imported_entries must attach index_files to existing segment"
+        );
+
+        let appended = ManifestEntry {
+            file_path: "append_b.parquet".to_string(),
+            file_size_bytes: 512,
+            ..Default::default()
+        };
+        let after_append = manager
+            .commit(&[appended], &[], CommitMetadata::default())
+            .await?;
+        let final_entries = manager.load_all_entries(&after_append).await?;
+        let entry_map: HashMap<String, ManifestEntry> = final_entries
+            .into_iter()
+            .map(|e| (e.file_path.clone(), e))
+            .collect();
+        assert_eq!(
+            entry_map
+                .get("seed.parquet")
+                .map(|e| e.index_files.len()),
+            Some(1),
+            "subsequent append commit must preserve seed.parquet's imported index_files"
+        );
+        assert!(entry_map.contains_key("append_b.parquet"));
+        assert_eq!(after_append.table_indexes.len(), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_update_schema_and_partition_preserve_manifest_metadata() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store.clone(), "", "memory:///meta_preserve");
+
+        let tx = uuid::Uuid::new_v4();
+        let mut props = HashMap::new();
+        props.insert("custom.key".to_string(), "custom.val".to_string());
+        let m1 = manager
+            .commit(
+                &[ManifestEntry {
+                    file_path: "part_a.parquet".to_string(),
+                    file_size_bytes: 64,
+                    ..Default::default()
+                }],
+                &[],
+                CommitMetadata {
+                    updated_properties: Some(props),
+                    append_committed_wal_tx: vec![tx.to_string()],
+                    format_version: Some(3),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        let mut m2 = m1.clone();
+        m2.version = 2;
+        m2.prev_version = Some(1);
+        m2.sort_orders = vec![crate::core::manifest::SortOrder {
+            order_id: 7,
+            fields: Vec::new(),
+        }];
+        m2.default_sort_order_id = 7;
+        m2.last_column_id = 12;
+        m2.table_indexes
+            .push(crate::core::manifest::TableIndexFile {
+                format_version: 1,
+                index_id: "idx_2".to_string(),
+                index_category: "vector".to_string(),
+                algorithm: "cluster_hnsw".to_string(),
+                column_name: "vec".to_string(),
+                source_manifest_version: 1,
+                source_segments: vec!["part_a".to_string()],
+                source_record_count: 1,
+                index_checksum: None,
+                file_path: "indexes/c.puffin".to_string(),
+                shard_files: vec![],
+                blob_type: None,
+                cluster_count: 1,
+                dim: 4,
+                metric: "l2".to_string(),
+                compression: "none".to_string(),
+            });
+        manager.commit_manifest(m2).await?;
+
+        let evolved_schema = crate::core::manifest::Schema {
+            schema_id: 2,
+            fields: vec![crate::core::manifest::SchemaField {
+                id: 1,
+                name: "id".to_string(),
+                type_str: "int".to_string(),
+                required: true,
+                fields: vec![],
+                initial_default: None,
+                write_default: None,
+                indexes: vec![],
+            }],
+            identifier_field_ids: vec![1],
+        };
+        manager
+            .update_schema(vec![evolved_schema], 2, Some(15))
+            .await?;
+
+        let new_spec = crate::core::manifest::PartitionSpec {
+            spec_id: 1,
+            ..Default::default()
+        };
+        manager.update_partition_spec(new_spec).await?;
+
+        let (latest, latest_ver) = manager.load_latest_direct().await?;
+        assert_eq!(latest_ver, 4);
+        assert_eq!(latest.format_version, 3);
+        assert_eq!(latest.default_sort_order_id, 7);
+        assert_eq!(latest.sort_orders.len(), 1);
+        assert_eq!(latest.last_column_id, 15);
+        assert_eq!(latest.table_indexes.len(), 1);
+        assert_eq!(latest.properties.get("custom.key").map(String::as_str), Some("custom.val"));
+        assert!(latest
+            .properties
+            .get("benodb.committed_wal_tx")
+            .is_some_and(|s| s.contains(&tx.to_string())));
+        assert_eq!(latest.partition_specs.len(), 2);
+        assert_eq!(latest.default_spec_id, 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_vacuum_skips_version_gaps_and_relativizes_delete_paths() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store.clone(), "", "memory:///vac_gap");
+
+        let mut del_entry = ManifestEntry {
+            file_path: "memory:///vac_gap/data_v4.parquet".to_string(),
+            file_size_bytes: 64,
+            ..Default::default()
+        };
+        del_entry.delete_files.push(crate::core::manifest::DeleteFile {
+            file_path: "memory:///vac_gap/del_v4.parquet".to_string(),
+            content: crate::core::manifest::DeleteContent::Position,
+            file_size_bytes: 16,
+            record_count: 1,
+            partition_values: HashMap::new(),
+        });
+
+        let mut active = HashSet::new();
+        let dummy_m = Manifest::default();
+        manager.collect_referenced_files(&dummy_m, std::slice::from_ref(&del_entry), &mut active);
+        assert!(active.contains("data_v4.parquet"));
+        assert!(active.contains("del_v4.parquet"));
+
+        // Create manifests v1, v2, v4 leaving v3 absent (version gap).
+        for ver in [1u64, 2, 4] {
+            let mut m = Manifest::new(ver, vec![del_entry.clone()], None);
+            m.timestamp_ms = 1_000_000 + ver as i64;
+            let path = manager.manifest_path(&format!("v{}.json", ver));
+            store
+                .put(&path, serde_json::to_vec(&m)?.into())
+                .await?;
+        }
+        manager.invalidate_caches().await;
+
+        let deleted = manager.vacuum(2).await?;
+        assert_eq!(deleted, 2, "v1 and v2 manifests should be deleted while skipping gap v3");
+        assert!(store.head(&manager.manifest_path("v4.json")).await.is_ok());
+        assert!(store.head(&manager.manifest_path("v2.json")).await.is_err());
+
+        // Write corrupt v3 inside retention window -> vacuum must still fail closed.
+        store
+            .put(&manager.manifest_path("v3.json"), b"{corrupt".to_vec().into())
+            .await?;
+        manager.invalidate_caches().await;
+        let err = manager.vacuum(2).await.unwrap_err();
+        assert!(err.to_string().contains("Vacuum aborted"));
 
         Ok(())
     }

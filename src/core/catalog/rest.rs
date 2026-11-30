@@ -311,6 +311,13 @@ impl RestCatalogClient {
         )
     }
 
+    /// Bypass `HTTP_PROXY` / `HTTPS_PROXY` environment settings for this client
+    /// (useful for local loopback REST catalogs when an HTTP proxy is configured).
+    pub fn with_no_proxy(mut self) -> Self {
+        self.client = super::catalog_http_client_with_options(true);
+        self
+    }
+
     /// Attach ordered fallback Iceberg REST base URLs.
     ///
     /// The primary [`base_url`](Self::new) is probed first, then each candidate in order.

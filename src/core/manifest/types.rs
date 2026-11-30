@@ -457,6 +457,16 @@ impl Manifest {
             table_indexes: Vec::new(),
         }
     }
+
+    /// Create the next versioned manifest preserving all schema, partition,
+    /// sort, property, index, delete, and tiering metadata from `self`.
+    pub fn next_version_from(&self, version: u64) -> Self {
+        let mut next = self.clone();
+        next.version = version;
+        next.prev_version = Some(self.version);
+        next.timestamp_ms = Utc::now().timestamp_millis();
+        next
+    }
 }
 // Iceberg Target Manifest Size = 8MB
 

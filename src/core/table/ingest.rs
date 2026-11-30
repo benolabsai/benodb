@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use crate::core::manifest::{CommitMetadata, ManifestEntry, ManifestManager};
 use crate::core::segment::HybridSegmentWriter;
-use crate::core::table::coordinator::{ObjectStoreCoordinator, WorkCoordinator, WorkUnit};
+use crate::core::table::coordinator::{
+    ClaimOutcome, ObjectStoreCoordinator, WorkCoordinator, WorkUnit,
+};
 use crate::core::table::state::ColumnIndexConfig;
 use crate::core::table::Table;
 use crate::SegmentConfig;
@@ -378,6 +380,7 @@ impl Table {
         options: &IngestOptions,
         coordinator: Arc<dyn WorkCoordinator>,
     ) -> Result<IngestReport> {
+        self.ensure_writable()?;
         let mut report = IngestReport {
             units_total: coordinator.total_units(),
             ..Default::default()
@@ -403,23 +406,89 @@ impl Table {
         let mut trim_policy =
             crate::core::memory::HeapTrimPolicy::from_budget_or_env(options.memory_budget_bytes);
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let idle_timeout_secs = std::env::var("BDB_COORDINATOR_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(300);
+        let mut backoff_ms = 50u64;
+        let mut last_progress_count = completed.len();
+        let mut last_progress_at = std::time::Instant::now();
 
         loop {
             // Claim up to `parallelism` unleased units.
             let mut leases = Vec::new();
+            let mut all_completed = false;
             for _ in 0..parallelism {
-                match coordinator.claim(&completed).await? {
-                    Some(lease) => leases.push(lease),
-                    None => break,
+                match coordinator.try_claim(&completed).await? {
+                    ClaimOutcome::Claimed(lease) => leases.push(lease),
+                    ClaimOutcome::Busy => break,
+                    ClaimOutcome::AllCompleted => {
+                        all_completed = true;
+                        break;
+                    }
                 }
             }
             if leases.is_empty() {
-                break;
+                if all_completed {
+                    break;
+                }
+                completed = coordinator.completed().await?;
+                if completed.len() >= coordinator.total_units() {
+                    break;
+                }
+                if completed.len() > last_progress_count {
+                    last_progress_count = completed.len();
+                    last_progress_at = std::time::Instant::now();
+                    backoff_ms = 50;
+                } else if last_progress_at.elapsed().as_secs() >= idle_timeout_secs {
+                    anyhow::bail!(
+                        "Coordinated ingest stalled for {}s with {}/{} units completed",
+                        idle_timeout_secs,
+                        completed.len(),
+                        coordinator.total_units()
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(500);
+                continue;
+            }
+            backoff_ms = 50;
+            last_progress_at = std::time::Instant::now();
+
+            // Filter out units whose manifest commit already succeeded before a
+            // previous worker crashed prior to writing the `.done` marker.
+            let (head_manifest, head_ver) = manifest_manager.load_latest_direct().await?;
+            let mut pending_leases = Vec::with_capacity(leases.len());
+            for lease in leases {
+                if head_ver > 0
+                    && manifest_manager
+                        .is_work_unit_committed(&head_manifest, &lease.unit.slug())
+                        .await
+                {
+                    tracing::info!(
+                        unit = %lease.unit.key(),
+                        "Unit already committed in manifest v{}; marking coordinator complete without duplicate build",
+                        head_ver
+                    );
+                    let (head_m, head_ver) = manifest_manager.load_latest_direct().await?;
+                    if head_ver > 0 {
+                        self.sync_empty_schema_from_manifest(&head_m).await;
+                    }
+                    completed.insert(lease.unit.key());
+                    coordinator.complete(lease).await?;
+                    last_progress_count = last_progress_count.max(completed.len());
+                } else {
+                    pending_leases.push(lease);
+                }
+            }
+            if pending_leases.is_empty() {
+                continue;
             }
 
             // Build the claimed units in parallel.
-            let builds = futures::future::join_all(leases.iter().map(|lease| {
-                let table = self.clone();
+            let builds = futures::future::join_all(pending_leases.iter().map(|lease| {
+                let table = self.clone_for_background();
                 let unit = lease.unit.clone();
                 let attempt_slug = format!("{}_{}", unit.slug(), lease.attempt_id);
                 let base_path = base_path.clone();
@@ -429,6 +498,7 @@ impl Table {
                 let pk = pk.clone();
                 async move {
                     let batch = read_range(&unit.path, unit.row_start, unit.row_end)?;
+                    table.ensure_in_memory_schema_from_batch(&batch);
                     let rows = batch.num_rows();
                     let entries = table
                         .build_ingest_segment(
@@ -450,10 +520,14 @@ impl Table {
             // Commit serially so manifest versions stay ordered. A failed build
             // returns early, dropping its lease (released, not completed) so the
             // unit is retryable by another node.
-            for (lease, build) in leases.into_iter().zip(builds) {
+            for (lease, build) in pending_leases.into_iter().zip(builds) {
                 let (unit, entries, rows) = build?;
                 let paths: Vec<String> = entries.iter().map(|e| e.file_path.clone()).collect();
+                let mut committed_by_us = false;
                 if !entries.is_empty() {
+                    let _maintenance_guard = self.locks.maintenance_lock.read().await;
+                    let _commit_guard = self.locks.commit_lock.lock().await;
+
                     // Check lease fencing: verify that our lease is still validly held
                     // and has not expired or been stolen by another worker.
                     coordinator.verify_lease(&lease).await?;
@@ -466,26 +540,55 @@ impl Table {
                         );
                         completed.insert(unit.key());
                         coordinator.complete(lease).await?;
+                        last_progress_count = last_progress_count.max(completed.len());
                         continue;
                     }
 
-                    manifest_manager
-                        .commit(
-                            &entries,
-                            &[],
-                            CommitMetadata {
-                                skip_missing_remove_paths: true,
-                                publication_fence: Some(lease.fencing_verifier()),
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
+                    let (pre_manifest, pre_ver) = manifest_manager.load_latest_direct().await?;
+                    let unit_slug = unit.slug();
+                    if pre_ver > 0
+                        && manifest_manager
+                            .is_work_unit_committed(&pre_manifest, &unit_slug)
+                            .await
+                    {
+                        tracing::info!(
+                            "Unit {} already committed in manifest v{}; skipping duplicate commit.",
+                            unit.key(),
+                            pre_ver
+                        );
+                        self.sync_empty_schema_from_manifest(&pre_manifest).await;
+                    } else {
+                        let commit_meta = self.build_ingest_commit_metadata(
+                            &pre_manifest,
+                            Some(unit_slug.clone()),
+                            Some(lease.fencing_verifier()),
+                        );
+                        let new_manifest = manifest_manager
+                            .commit(&entries, &[], commit_meta)
+                            .await?;
+                        // Only advance Iceberg snapshot & report if our entries were actually
+                        // committed rather than converging idempotently on a racer's commit.
+                        let committed_entries = manifest_manager.load_all_entries(&new_manifest).await?;
+                        let our_entries_landed = paths
+                            .first()
+                            .is_some_and(|p| committed_entries.iter().any(|e| e.file_path == *p));
+                        if our_entries_landed {
+                            self.publish_snapshot_async(&new_manifest, "append").await?;
+                            committed_by_us = true;
+                        }
+                        self.sync_empty_schema_from_manifest(&new_manifest).await;
+                    }
+                } else {
+                    committed_by_us = true;
                 }
                 completed.insert(unit.key());
                 coordinator.complete(lease).await?;
-                report.units_committed += 1;
-                report.rows_ingested += rows;
-                report.segments.extend(paths);
+                last_progress_count = last_progress_count.max(completed.len());
+                if committed_by_us {
+                    report.units_committed += 1;
+                    report.rows_ingested += rows;
+                    report.segments.extend(paths);
+                }
 
                 if trim_policy.maybe_trim() {
                     tracing::info!(
@@ -512,6 +615,7 @@ impl Table {
         planned: Vec<(String, usize, usize)>,
         options: &IngestOptions,
     ) -> Result<IngestReport> {
+        self.ensure_writable()?;
         let mut report = IngestReport {
             units_total: planned.len(),
             ..Default::default()
@@ -565,6 +669,7 @@ impl Table {
                 let pk = pk.clone();
                 async move {
                     let batch = read_range(&unit.path, unit.row_start, unit.row_end)?;
+                    table.ensure_in_memory_schema_from_batch(&batch);
                     let rows = batch.num_rows();
                     let entries = table
                         .build_ingest_segment(
@@ -601,16 +706,15 @@ impl Table {
             let (unit, entries, rows) = res?;
             let paths: Vec<String> = entries.iter().map(|e| e.file_path.clone()).collect();
             if !entries.is_empty() {
-                manifest_manager
-                    .commit(
-                        &entries,
-                        &[],
-                        CommitMetadata {
-                            skip_missing_remove_paths: true,
-                            ..Default::default()
-                        },
-                    )
+                let _maintenance_guard = self.locks.maintenance_lock.read().await;
+                let _commit_guard = self.locks.commit_lock.lock().await;
+                let (pre_manifest, _) = manifest_manager.load_latest_direct().await?;
+                let commit_meta = self.build_ingest_commit_metadata(&pre_manifest, None, None);
+                let new_manifest = manifest_manager
+                    .commit(&entries, &[], commit_meta)
                     .await?;
+                self.publish_snapshot_async(&new_manifest, "append").await?;
+                self.sync_empty_schema_from_manifest(&new_manifest).await;
             }
             completed.insert(unit.key());
             self.save_ingest_state(&completed).await?;
@@ -632,6 +736,70 @@ impl Table {
         }
 
         Ok(report)
+    }
+
+    fn ensure_in_memory_schema_from_batch(&self, batch: &RecordBatch) {
+        let mut lock = self.schema_state.schema.write();
+        if lock.fields().is_empty() && !batch.schema().fields().is_empty() {
+            *lock = batch.schema();
+        }
+    }
+
+    async fn sync_empty_schema_from_manifest(&self, manifest: &crate::core::manifest::Manifest) {
+        if !self.arrow_schema().fields().is_empty() {
+            return;
+        }
+        if let Some(s) = manifest
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == manifest.current_schema_id)
+            .or_else(|| manifest.schemas.last())
+        {
+            let mut lock = self.schema_state.schema.write();
+            if lock.fields().is_empty() {
+                *lock = Arc::new(s.to_arrow());
+            }
+            return;
+        }
+        let inferred = Self::load_initial_schema(self.store.clone(), &self.uri).await;
+        if !inferred.fields().is_empty() {
+            let mut lock = self.schema_state.schema.write();
+            if lock.fields().is_empty() {
+                *lock = inferred;
+            }
+        }
+    }
+
+    fn build_ingest_commit_metadata(
+        &self,
+        pre_manifest: &crate::core::manifest::Manifest,
+        work_unit_id: Option<String>,
+        publication_fence: Option<
+            Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync>,
+        >,
+    ) -> CommitMetadata {
+        let mut meta = CommitMetadata {
+            skip_missing_remove_paths: true,
+            work_unit_id,
+            publication_fence,
+            ..Default::default()
+        };
+        if pre_manifest.schemas.is_empty() {
+            let arrow_schema = self.arrow_schema();
+            if !arrow_schema.fields().is_empty() {
+                let iceberg_schema = crate::core::manifest::Schema::from_arrow(&arrow_schema, 1);
+                let max_id = iceberg_schema
+                    .fields
+                    .iter()
+                    .map(|f| f.id)
+                    .max()
+                    .unwrap_or(0);
+                meta.updated_schemas = Some(vec![iceberg_schema]);
+                meta.updated_schema_id = Some(1);
+                meta.updated_last_column_id = Some(max_id);
+            }
+        }
+        meta
     }
 
     /// Build private partitioned segments (data + indexes) from `batch` and

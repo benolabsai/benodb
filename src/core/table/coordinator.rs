@@ -86,6 +86,16 @@ pub struct Lease {
     guard: LockGuard,
 }
 
+impl std::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lease")
+            .field("unit", &self.unit)
+            .field("generation", &self.generation)
+            .field("attempt_id", &self.attempt_id)
+            .finish()
+    }
+}
+
 impl Lease {
     pub fn new(unit: WorkUnit, guard: LockGuard) -> Self {
         let generation = guard.generation();
@@ -108,14 +118,39 @@ impl Lease {
     }
 }
 
+/// Outcome of attempting to claim a work unit from a [`WorkCoordinator`].
+#[derive(Debug)]
+pub enum ClaimOutcome {
+    /// Successfully acquired a lease for a unit of work.
+    Claimed(Lease),
+    /// All remaining incomplete units are currently leased by other workers.
+    Busy,
+    /// Every unit in the queue has been completed.
+    AllCompleted,
+}
+
 /// Lease-based work coordination across machines.
 #[async_trait]
 pub trait WorkCoordinator: Send + Sync {
     /// Total number of units in the queue.
     fn total_units(&self) -> usize;
 
+    /// Claim the next unleased, incomplete unit, distinguishing between
+    /// "all remaining units are currently leased (`Busy`)" and "`AllCompleted`".
+    async fn try_claim(&self, completed: &HashSet<String>) -> Result<ClaimOutcome> {
+        if let Some(lease) = self.claim(completed).await? {
+            return Ok(ClaimOutcome::Claimed(lease));
+        }
+        let done = self.completed().await?;
+        if done.len() < self.total_units() {
+            Ok(ClaimOutcome::Busy)
+        } else {
+            Ok(ClaimOutcome::AllCompleted)
+        }
+    }
+
     /// Claim the next unleased, incomplete unit. `None` means the queue is
-    /// drained (every unit is either complete or currently leased elsewhere).
+    /// currently drained (`Busy` or `AllCompleted`).
     async fn claim(&self, completed: &HashSet<String>) -> Result<Option<Lease>>;
 
     /// Verify that the lease is still validly held and has not expired or been fenced out.
@@ -182,7 +217,8 @@ impl WorkCoordinator for ObjectStoreCoordinator {
         self.units.len()
     }
 
-    async fn claim(&self, completed: &HashSet<String>) -> Result<Option<Lease>> {
+    async fn try_claim(&self, completed: &HashSet<String>) -> Result<ClaimOutcome> {
+        let mut saw_busy = false;
         for unit in &self.units {
             if completed.contains(&unit.key()) {
                 continue;
@@ -206,10 +242,23 @@ impl WorkCoordinator for ObjectStoreCoordinator {
                     drop(guard);
                     continue;
                 }
-                return Ok(Some(Lease::new(unit.clone(), guard)));
+                return Ok(ClaimOutcome::Claimed(Lease::new(unit.clone(), guard)));
+            } else {
+                saw_busy = true;
             }
         }
-        Ok(None)
+        if saw_busy {
+            Ok(ClaimOutcome::Busy)
+        } else {
+            Ok(ClaimOutcome::AllCompleted)
+        }
+    }
+
+    async fn claim(&self, completed: &HashSet<String>) -> Result<Option<Lease>> {
+        match self.try_claim(completed).await? {
+            ClaimOutcome::Claimed(lease) => Ok(Some(lease)),
+            ClaimOutcome::Busy | ClaimOutcome::AllCompleted => Ok(None),
+        }
     }
 
     async fn verify_lease(&self, lease: &Lease) -> Result<()> {
@@ -504,5 +553,46 @@ mod tests {
         }
         assert_eq!(done.len(), 3);
         assert!(c.claim(&done).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn try_claim_distinguishes_busy_from_all_completed() {
+        let s = store();
+        let two_units = vec![
+            WorkUnit::new("u.parquet", 0, 10),
+            WorkUnit::new("u.parquet", 10, 20),
+        ];
+        let c1 = ObjectStoreCoordinator::new(s.clone(), two_units.clone(), Duration::from_secs(60));
+        let c2 = ObjectStoreCoordinator::new(s.clone(), two_units, Duration::from_secs(60));
+        let done = HashSet::new();
+
+        let l1 = match c1.try_claim(&done).await.unwrap() {
+            ClaimOutcome::Claimed(l) => l,
+            other => panic!("expected first claim, got {other:?}"),
+        };
+        let l2 = match c1.try_claim(&done).await.unwrap() {
+            ClaimOutcome::Claimed(l) => l,
+            other => panic!("expected second claim, got {other:?}"),
+        };
+
+        assert!(
+            matches!(c2.try_claim(&done).await.unwrap(), ClaimOutcome::Busy),
+            "c2 must see Busy while incomplete units remain leased by c1"
+        );
+
+        c1.complete(l1).await.unwrap();
+        assert!(
+            matches!(c2.try_claim(&done).await.unwrap(), ClaimOutcome::Busy),
+            "c2 must still see Busy while 1 incomplete unit remains leased"
+        );
+
+        c1.complete(l2).await.unwrap();
+        assert!(
+            matches!(
+                c2.try_claim(&done).await.unwrap(),
+                ClaimOutcome::AllCompleted
+            ),
+            "c2 must see AllCompleted once every unit has a done marker"
+        );
     }
 }

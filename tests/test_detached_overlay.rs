@@ -98,3 +98,51 @@ async fn test_sync_on_non_overlay_table_errors() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// A mounted overlay is read-only: the write guard must reject every mutation,
+/// and the marker must survive rebuilding the handle from the overlay prefix
+/// (the builder-restore path).
+#[tokio::test]
+async fn test_mounted_overlay_rejects_writes() -> anyhow::Result<()> {
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::record_batch::RecordBatch;
+
+    let upstream = tempdir()?;
+    let overlay = tempdir()?;
+    let upstream_uri = write_minimal_iceberg_table(upstream.path())?;
+    let overlay_uri = format!("file://{}", overlay.path().display());
+
+    let table = Table::mount_external_iceberg(upstream_uri, overlay_uri.clone()).await?;
+    let batch = RecordBatch::try_new(
+        table.arrow_schema(),
+        vec![
+            Arc::new(Int64Array::from(vec![1i64])),
+            Arc::new(StringArray::from(vec!["x"])),
+        ],
+    )?;
+
+    let err = table
+        .write_async(vec![batch.clone()])
+        .await
+        .expect_err("writing to a mounted overlay must be rejected");
+    assert!(
+        err.to_string().contains("read-only"),
+        "unexpected error: {err}"
+    );
+
+    // Reopening from the overlay prefix restores the read-only marker.
+    let reopened = benodb::core::table::TableBuilder::new(overlay_uri)
+        .with_index_all(false)
+        .build_async()
+        .await?;
+    let err = reopened
+        .write_async(vec![batch])
+        .await
+        .expect_err("reopened overlays must stay read-only");
+    assert!(
+        err.to_string().contains("read-only"),
+        "unexpected error: {err}"
+    );
+
+    Ok(())
+}

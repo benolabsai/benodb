@@ -223,10 +223,29 @@ pub mod filter;
 pub mod scan;
 pub mod stats;
 
+/// A parsed Iceberg equality-delete record: one key column set plus the
+/// deleted tuples.
+///
+/// Iceberg equality deletes may declare **multiple** equality field ids; a
+/// row is deleted only when *every* key column matches the same tuple. The
+/// earlier single-column representation forced multi-column deletes to be
+/// skipped with a warning, which left deleted rows visible.
 #[derive(Clone)]
 pub struct EqualityDelete {
-    pub column_name: String,
-    pub values: arrow::array::ArrayRef,
+    /// Key column names, in the delete file's `equality_ids` order.
+    pub columns: Vec<String>,
+    /// One array per column, each of length = number of deleted tuples.
+    pub values: Vec<arrow::array::ArrayRef>,
+}
+
+impl EqualityDelete {
+    /// Single-column convenience constructor.
+    pub fn single(column_name: String, values: arrow::array::ArrayRef) -> Self {
+        Self {
+            columns: vec![column_name],
+            values: vec![values],
+        }
+    }
 }
 // use url::Url; // Unused
 

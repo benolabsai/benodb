@@ -1217,6 +1217,7 @@ impl ClusterIndex {
             if shard.shard_idx == 0 {
                 write_header_blobs(
                     &mut writer,
+                    column,
                     &centroids,
                     metric,
                     quantizer.as_ref(),
@@ -1556,6 +1557,7 @@ impl ClusterIndex {
             if shard.shard_idx == 0 {
                 write_header_blobs(
                     &mut writer,
+                    column,
                     &centroids,
                     metric,
                     quantizer.as_ref(),
@@ -3553,19 +3555,25 @@ fn blob_type_for(_quantizer: Option<&QuantizerImpl>) -> &'static str {
 /// Write the centroids and segment-table blobs.
 fn write_header_blobs<W: std::io::Write + std::io::Seek>(
     writer: &mut PuffinWriter<W>,
+    column: &str,
     centroids: &[Vec<f32>],
     metric: VectorMetric,
     quantizer: Option<&QuantizerImpl>,
     segment_table: &[String],
 ) -> Result<()> {
     let centroids_bytes = centroids_to_parquet(centroids, metric, quantizer)?;
+    // Record the indexed column so readers can scope blobs by column on tables
+    // that carry more than one vector index.
     writer.add_blob(
         PUFFIN_BLOB_HNSW_IVF_CENTROIDS.to_string(),
         Vec::new(),
         0,
         1,
         &centroids_bytes,
-        HashMap::from([("filename".to_string(), "centroids.parquet".to_string())]),
+        HashMap::from([
+            ("filename".to_string(), "centroids.parquet".to_string()),
+            ("column".to_string(), column.to_string()),
+        ]),
     )?;
 
     let segments_bytes = segments_to_parquet(segment_table)?;
@@ -3575,7 +3583,10 @@ fn write_header_blobs<W: std::io::Write + std::io::Seek>(
         0,
         1,
         &segments_bytes,
-        HashMap::from([("filename".to_string(), "segments.parquet".to_string())]),
+        HashMap::from([
+            ("filename".to_string(), "segments.parquet".to_string()),
+            ("column".to_string(), column.to_string()),
+        ]),
     )?;
     Ok(())
 }

@@ -673,6 +673,18 @@ impl TableProvider for BenoStreamTableProvider {
                     if left_parts.is_empty() || right_parts.is_empty() {
                         return Vec::new();
                     }
+                    // The pushdown API attaches one SQL predicate *per column*.
+                    // An OR across different columns (`a = 1 OR b = 2`) cannot
+                    // be represented that way without misapplying the predicate
+                    // to `a`, so leave it to DataFusion's post-filter instead.
+                    let mut columns: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for (col, _) in left_parts.iter().chain(right_parts.iter()) {
+                        columns.insert(col.as_str());
+                    }
+                    if columns.len() != 1 {
+                        return Vec::new();
+                    }
                     let left_sql = left_parts
                         .iter()
                         .map(|(_, s)| s.as_str())

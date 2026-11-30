@@ -850,6 +850,18 @@ impl Table {
         new_manifest: &crate::core::manifest::Manifest,
         operation: &str,
     ) -> Result<()> {
+        self.publish_snapshot_with_lineage_async(new_manifest, operation, None, None, None)
+            .await
+    }
+
+    pub(crate) async fn publish_snapshot_with_lineage_async(
+        &self,
+        new_manifest: &crate::core::manifest::Manifest,
+        operation: &str,
+        v3_first_row_id: Option<i64>,
+        v3_added_rows: Option<i64>,
+        v3_next_row_id: Option<i64>,
+    ) -> Result<()> {
         let snapshot_id = new_manifest.version as i64;
         let catalog_tuple = match (
             &self.catalog_state.catalog,
@@ -893,9 +905,9 @@ impl Table {
                 prior_catalog_meta
                     .as_ref()
                     .and_then(|m| m.current_snapshot_id),
-                None,
-                None,
-                None,
+                v3_first_row_id,
+                v3_added_rows,
+                v3_next_row_id,
                 false,
             )
             .await?;
@@ -913,9 +925,9 @@ impl Table {
                     meta_store_arc.as_ref(),
                     new_manifest,
                     operation,
-                    None,
-                    None,
-                    None,
+                    v3_first_row_id,
+                    v3_added_rows,
+                    v3_next_row_id,
                     false,
                     written_metadata_loc,
                     published_snap,
@@ -1404,7 +1416,7 @@ impl Table {
         let _ = self.wait_for_background_tasks_async().await;
 
         let manager = ManifestManager::new(self.store.clone(), "", &self.uri);
-        let (manifest, entries, version) = manager.load_latest_full().await?;
+        let (manifest, entries, version) = manager.load_latest_direct_full_arc().await?;
         if entries.is_empty() {
             anyhow::bail!("rebuild_cluster_index: table has no data files");
         }
@@ -1435,11 +1447,13 @@ impl Table {
         )
         .await?;
 
+        let _commit_guard = self.locks.commit_lock.lock().await;
+
         // An index belongs to the checkpoint it was built from. If the table
         // advanced while the build ran, the artifact describes a data set that
         // no longer matches the head, so refuse rather than publish an index
         // whose `source_manifest_version` is a lie. Rerun against the new head.
-        let (_, _, current_version) = manager.load_latest_full().await?;
+        let (_, current_version) = manager.load_latest_direct().await?;
         if current_version != version {
             anyhow::bail!(
                 "rebuild_cluster_index: the table advanced from version {} to {} during the build; the artifact would not match its checkpoint",
@@ -1457,24 +1471,10 @@ impl Table {
         let saved_paths = index.save(self.store.clone(), &path).await?;
         let primary_path = saved_paths.first().cloned().unwrap_or(path.clone());
 
-        let mut new_manifest = manifest.clone();
+        let mut new_manifest = (*manifest).clone();
         new_manifest.version = new_version;
         new_manifest.prev_version = Some(version);
         new_manifest.timestamp_ms = chrono::Utc::now().timestamp_millis();
-
-        // Collect superseded cluster index shards before replacement to clean them up post-commit
-        let old_shards_to_clean: Vec<String> = manifest
-            .table_indexes
-            .iter()
-            .filter(|idx| idx.column_name == column)
-            .flat_map(|idx| {
-                let mut files = idx.shard_files.clone();
-                if files.is_empty() {
-                    files.push(idx.file_path.clone());
-                }
-                files
-            })
-            .collect();
 
         new_manifest
             .table_indexes
@@ -1495,11 +1495,10 @@ impl Table {
         self.publish_snapshot_async(&new_manifest, "replace")
             .await?;
 
-        // Delete superseded cluster index shard files from the replaced index
-        for old_shard in old_shards_to_clean {
-            let p = object_store::path::Path::from(old_shard.as_str());
-            let _ = self.store.delete(&p).await;
-        }
+        // Do NOT delete the superseded cluster index shards immediately: prior
+        // manifest versions still reference them for `at_version()` time travel
+        // and `rollback_to_snapshot()`. `vacuum()` / `expire_snapshots()` reap
+        // unreferenced shards once those older versions age out.
 
         // A rebuild replaces the artifact bytes; drop this table's caches that
         // could still serve the previous one. Scoped to the URI so concurrent

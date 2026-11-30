@@ -32,6 +32,21 @@ pub(crate) use partition::*;
 #[allow(unused_imports)]
 pub(crate) use schema::*;
 
+pub(crate) const MAX_TRACKED_WAL_TX: usize = 256;
+pub(crate) const WAL_TX_ARCHIVE_BATCH: usize = 256;
+pub(crate) const WAL_TX_ARCHIVE_KEY: &str = "benodb.wal_tx_archive";
+pub(crate) const MAX_WAL_TX_ARCHIVE_DEPTH: usize = 256;
+pub(crate) const COMMITTED_WORK_UNITS_KEY: &str = "benodb.committed_work_units";
+pub(crate) const WORK_UNITS_ARCHIVE_KEY: &str = "benodb.work_units_archive";
+pub(crate) const MAX_TRACKED_WORK_UNITS: usize = 512;
+pub(crate) const WORK_UNITS_ARCHIVE_BATCH: usize = 256;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WalTxArchive {
+    pub prev: Option<String>,
+    pub tx_ids: Vec<String>,
+}
+
 // ── ManifestManager struct ──────────────────────────────────────────────────
 #[derive(Clone)]
 pub struct ManifestManager {
@@ -90,6 +105,15 @@ pub struct CommitMetadata {
     /// `benodb.committed_wal_tx` property inside the OCC commit loop so
     /// concurrent writers never overwrite one another's idempotency markers.
     pub append_committed_wal_tx: Vec<String>,
+    /// Committed WAL transaction UUIDs still present in unpruned sealed WAL
+    /// segments on this writer; `commit()` retains them in
+    /// `benodb.committed_wal_tx` even if total history exceeds `MAX_TRACKED_WAL_TX`.
+    pub pinned_wal_tx: Vec<String>,
+    /// Optional coordinated ingest work-unit identifier (`WorkUnit::slug()`).
+    /// When set, `commit()` checks `benodb.committed_work_units` (and any rolled
+    /// archive) inside the OCC loop and converges idempotently if already
+    /// committed, then records the unit atomically inside `v{N+1}.json`.
+    pub work_unit_id: Option<String>,
     /// Optional publication fencing validator invoked immediately before writing
     /// `v{N+1}.json` to storage. In an OCC retry loop, this validator runs on every
     /// attempt, ensuring that any lease, fencing token, or external invariant is
@@ -104,6 +128,7 @@ impl std::fmt::Debug for CommitMetadata {
             .field("expected_version", &self.expected_version)
             .field("format_version", &self.format_version)
             .field("is_fast_append", &self.is_fast_append)
+            .field("work_unit_id", &self.work_unit_id)
             .field("has_publication_fence", &self.publication_fence.is_some())
             .finish()
     }

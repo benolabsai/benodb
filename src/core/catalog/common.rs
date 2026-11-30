@@ -582,3 +582,35 @@ pub async fn persist_updates_to_storage(
         rel_path.trim_start_matches('/')
     ))
 }
+
+#[cfg(test)]
+mod table_requirement_wire_tests {
+    use super::TableRequirement;
+
+    /// The `benodb-iceberg` crate's requirement enum must serialize to the
+    /// same wire shape this engine-side enum parses. The two previously used
+    /// different serde tags (`"requirement"` vs `"type"`), so requirements
+    /// built in `benodb-iceberg` produced payloads `SpecCatalog::commit_table`
+    /// could not deserialize.
+    #[test]
+    fn iceberg_crate_requirements_share_the_type_tag() {
+        let theirs = benodb_iceberg::catalog::TableRequirement::AssertTableUuid {
+            uuid: "u-3".to_string(),
+        };
+        let json = serde_json::to_value(&theirs).unwrap();
+        assert_eq!(json["type"], "assert-table-uuid");
+
+        let ours: TableRequirement = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            ours,
+            TableRequirement::AssertTableUuid {
+                uuid: "u-3".to_string()
+            }
+        );
+
+        let reflected = serde_json::to_value(&ours).unwrap();
+        let back: benodb_iceberg::catalog::TableRequirement =
+            serde_json::from_value(reflected).unwrap();
+        assert_eq!(back, theirs);
+    }
+}

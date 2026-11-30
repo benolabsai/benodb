@@ -66,10 +66,13 @@ impl PhysicalOptimizerRule for VectorSearchOptimizerRule {
                 return Ok(Transformed::no(plan));
             }
 
-            // Pass all vector searches for multi-vector optimization
-            let new_plan = build_optimized_plan(&pattern, &vector_searches, config)?;
-
-            Ok(Transformed::yes(new_plan))
+            // Pass all vector searches for multi-vector optimization. A
+            // `None` result means the rewrite would be unsafe (for example a
+            // filter column outside the scan projection), so keep the plan.
+            match build_optimized_plan(&pattern, &vector_searches, config)? {
+                Some(new_plan) => Ok(Transformed::yes(new_plan)),
+                None => Ok(Transformed::no(plan)),
+            }
         })
         .map(|t| t.data)
     }

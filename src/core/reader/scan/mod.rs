@@ -389,9 +389,11 @@ impl HybridReader {
                 .collect();
 
             for delete in &equality_deletes {
-                if let Ok(idx) = file_arrow_schema.index_of(&delete.column_name) {
-                    if !column_indices.contains(&idx) {
-                        column_indices.push(idx);
+                for column in &delete.columns {
+                    if let Ok(idx) = file_arrow_schema.index_of(column) {
+                        if !column_indices.contains(&idx) {
+                            column_indices.push(idx);
+                        }
                     }
                 }
             }
@@ -2072,8 +2074,10 @@ impl HybridReader {
                 }
             }
             for del in &eq_deletes {
-                if !required_cols.contains(&del.column_name) {
-                    required_cols.push(del.column_name.clone());
+                for column in &del.columns {
+                    if !required_cols.contains(column) {
+                        required_cols.push(column.clone());
+                    }
                 }
             }
 
@@ -2305,8 +2309,10 @@ impl HybridReader {
             }
         }
         for del in &eq_deletes {
-            if !required_cols.contains(&del.column_name) {
-                required_cols.push(del.column_name.clone());
+            for column in &del.columns {
+                if !required_cols.contains(column) {
+                    required_cols.push(column.clone());
+                }
             }
         }
 

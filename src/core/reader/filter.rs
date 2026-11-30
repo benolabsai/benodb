@@ -936,9 +936,11 @@ impl HybridReader {
                 .filter_map(|field| file_arrow_schema.index_of(field.name()).ok())
                 .collect();
             for del in &equality_deletes {
-                if let Ok(idx) = file_arrow_schema.index_of(&del.column_name) {
-                    if !column_indices.contains(&idx) {
-                        column_indices.push(idx);
+                for column in &del.columns {
+                    if let Ok(idx) = file_arrow_schema.index_of(column) {
+                        if !column_indices.contains(&idx) {
+                            column_indices.push(idx);
+                        }
                     }
                 }
             }
@@ -1005,9 +1007,25 @@ impl HybridReader {
             if !equality_deletes.is_empty() && batch.num_rows() > 0 {
                 let mut keep_mask = arrow::array::BooleanArray::from(vec![true; batch.num_rows()]);
                 for delete in &equality_deletes {
-                    if let Some(col) = batch.column_by_name(&delete.column_name) {
-                        let delete_mask = check_is_in(col, &delete.values)?;
-                        let not_delete = arrow::compute::not(&delete_mask)?;
+                    // All key columns of one delete record must match for the
+                    // tuple to match; composite deletes AND their predicates.
+                    let mut tuple_match =
+                        arrow::array::BooleanArray::from(vec![true; batch.num_rows()]);
+                    let mut evaluable = true;
+                    for (column, values) in delete.columns.iter().zip(delete.values.iter()) {
+                        match batch.column_by_name(column) {
+                            Some(col) => {
+                                let column_match = check_is_in(col, values)?;
+                                tuple_match = arrow::compute::and(&tuple_match, &column_match)?;
+                            }
+                            None => {
+                                evaluable = false;
+                                break;
+                            }
+                        }
+                    }
+                    if evaluable {
+                        let not_delete = arrow::compute::not(&tuple_match)?;
                         keep_mask = arrow::compute::and(&keep_mask, &not_delete)?;
                     }
                 }

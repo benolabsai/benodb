@@ -19,7 +19,7 @@ use std::collections::HashMap;
 /// the catalog's current metadata before any update in the same commit
 /// applies. A failed assertion rejects the whole commit.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "requirement", rename_all = "kebab-case")]
+#[serde(tag = "type", rename_all = "kebab-case")]
 pub enum TableRequirement {
     /// The table's UUID must match — the table has not been dropped and
     /// recreated concurrently.
@@ -159,7 +159,7 @@ mod tests {
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"requirement": "assert-table-uuid", "uuid": "u-1"})
+            serde_json::json!({"type": "assert-table-uuid", "uuid": "u-1"})
         );
         let back: TableRequirement = serde_json::from_value(json).unwrap();
         assert_eq!(back, r);
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn ref_snapshot_requirement_allows_null_snapshot() {
         let json = serde_json::json!({
-            "requirement": "assert-ref-snapshot-id",
+            "type": "assert-ref-snapshot-id",
             "ref": "main",
             "snapshot-id": null
         });

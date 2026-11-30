@@ -279,6 +279,10 @@ impl Table {
         table.data_store = Some(create_object_store(&upstream_data_store_uri(
             &iceberg_meta.location,
         )?)?);
+        // A mounted table is read-only: BenoDB owns only the overlay prefix.
+        table
+            .read_only
+            .store(true, std::sync::atomic::Ordering::Relaxed);
 
         // If this overlay already synced the current upstream snapshot, keep
         // reopening strictly read-only (no redundant manifest version bump).
@@ -397,39 +401,38 @@ impl Table {
     /// Start a background worker that periodically synchronizes the detached
     /// overlay with the upstream Iceberg table.
     ///
-    /// The worker stops when all external references to the table are dropped,
-    /// mirroring [`Table::start_streaming_flush_task`].
+    /// The worker stops when all external references to the table are dropped
+    /// (via [`DaemonShutdownGuard`](crate::core::table::DaemonShutdownGuard)) or
+    /// when [`Table::shutdown_async`] is called, mirroring
+    /// [`Table::start_streaming_flush_task`].
     pub fn start_detached_sync_worker(&self, interval: std::time::Duration) {
-        let bg_table = self.clone();
-        let future = async move {
+        let bg_table = self.clone_for_background();
+        let mut shutdown_rx = self.subscribe_daemon_shutdown();
+        self.spawn_daemon_loop(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
-                ticker.tick().await;
-
-                // If only this task holds the autocommit Arc, all external
-                // references are gone and the worker can exit.
-                if std::sync::Arc::strong_count(&bg_table.autocommit) == 1 {
-                    tracing::debug!("All table references dropped, stopping detached sync worker");
-                    break;
-                }
-
-                match bg_table.sync_detached_overlay_async().await {
-                    Ok(true) => tracing::info!("Detached overlay sync imported a new snapshot"),
-                    Ok(false) => {}
-                    Err(e) => tracing::error!("Detached overlay sync failed: {}", e),
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            tracing::debug!("Shutdown requested, stopping detached sync worker");
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if *shutdown_rx.borrow() {
+                            tracing::debug!("Shutdown requested, stopping detached sync worker");
+                            break;
+                        }
+                        match bg_table.sync_detached_overlay_async().await {
+                            Ok(true) => tracing::info!("Detached overlay sync imported a new snapshot"),
+                            Ok(false) => {}
+                            Err(e) => tracing::error!("Detached overlay sync failed: {}", e),
+                        }
+                    }
                 }
             }
-        };
-
-        let handle = if let Some(rt) = &self.rt {
-            rt.spawn(future)
-        } else {
-            tokio::spawn(future)
-        };
-
-        if let Ok(mut tasks) = self.background_tasks.try_lock() {
-            tasks.push(handle);
-        }
+        });
     }
 }
 
@@ -962,14 +965,15 @@ mod tests {
         table.wait_for_background_tasks_async().await.unwrap();
 
         let manifest = table.manifest().await.unwrap();
-        assert_eq!(manifest.entries.len(), 1);
+        let entries = table.manifest_manager().load_all_entries(&manifest).await.unwrap();
+        assert_eq!(entries.len(), 1);
         assert!(
-            manifest.entries[0].file_path.starts_with("file:///"),
+            entries[0].file_path.starts_with("file:///"),
             "bare upstream path must normalize to file:/// URI: {}",
-            manifest.entries[0].file_path
+            entries[0].file_path
         );
         assert!(
-            !manifest.entries[0].index_files.is_empty(),
+            !entries[0].index_files.is_empty(),
             "BM25 sidecar index must be built for bare-path upstream Parquet"
         );
 

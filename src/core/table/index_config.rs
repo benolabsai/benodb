@@ -92,7 +92,7 @@ impl Table {
             .map(|(col, _)| col.clone())
             .collect();
         if !cols_to_backfill.is_empty() {
-            let table_clone = self.clone();
+            let table_clone = self.clone_for_background();
             let handle = tokio::spawn(async move {
                 if let Err(e) = table_clone.backfill_indexes_async(cols_to_backfill).await {
                     tracing::error!("Failed to backfill indexes: {}", e);

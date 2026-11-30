@@ -2,7 +2,7 @@
 
 use crate::core::manifest::ManifestManager;
 use crate::core::storage::create_object_store;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use futures::StreamExt;
 use object_store::path::Path;
 use object_store::ObjectStore;
@@ -17,15 +17,8 @@ pub struct Maintenance {
 impl Maintenance {
     pub fn new(uri: &str) -> Result<Self> {
         let store = create_object_store(uri)?;
-        // Base path logic matching Compactor
-        let base_path = if uri.starts_with("file://") {
-            "".to_string()
-        } else {
-            let url = url::Url::parse(uri).context("Invalid URI")?;
-            url.path().trim_start_matches('/').to_string()
-        };
-
-        let manifest_manager = ManifestManager::new(store.clone(), &base_path, uri);
+        // Base path logic matching Compactor (`create_object_store` already wraps remote URIs in PrefixStore)
+        let manifest_manager = ManifestManager::new(store.clone(), "", uri);
 
         Ok(Self {
             store,
@@ -36,10 +29,7 @@ impl Maintenance {
     /// Iceberg-compatible command: expire_snapshots
     /// Removes old manifest versions and deletes data files that are ONLY reachable from expired snapshots.
     pub async fn expire_snapshots(&self, retain_last: usize) -> Result<()> {
-        let lock_path = Path::from(format!(
-            "{}/commit.lock",
-            self.manifest_manager.manifest_dir
-        ));
+        let lock_path = self.manifest_manager.manifest_path("commit.lock");
         let lock = crate::core::lock::FileBasedLock::new(self.store.clone(), lock_path, 60);
         let _dist_guard = lock.acquire().await?;
 
@@ -68,11 +58,10 @@ impl Maintenance {
         for m in retained {
             // Load all entries including those in manifest lists
             let all_entries = self.manifest_manager.load_all_entries(m).await?;
-            for entry in &all_entries {
-                valid_files.insert(entry.file_path.clone());
-                for idx in &entry.index_files {
-                    valid_files.insert(idx.file_path.clone());
-                }
+            self.manifest_manager
+                .collect_referenced_files(m, &all_entries, &mut valid_files);
+            if let Some(ref mlp) = m.manifest_list_path {
+                valid_files.insert(self.manifest_manager.relativize_path(mlp));
             }
         }
 
@@ -81,11 +70,22 @@ impl Maintenance {
         for m in expired {
             // Load all entries including those in manifest lists
             let all_entries = self.manifest_manager.load_all_entries(m).await?;
-            for entry in &all_entries {
-                candidate_files.insert(entry.file_path.clone());
-                for idx in &entry.index_files {
-                    candidate_files.insert(idx.file_path.clone());
-                }
+            self.manifest_manager
+                .collect_referenced_files(m, &all_entries, &mut candidate_files);
+            if let Some(ref mlp) = m.manifest_list_path {
+                candidate_files.insert(self.manifest_manager.relativize_path(mlp));
+            }
+        }
+
+        // Re-check latest durable manifest before deleting anything in case an OCC writer
+        // committed after `walk_history()`.
+        let (latest_m, latest_ver) = self.manifest_manager.load_latest_direct().await?;
+        if latest_ver > 0 {
+            let latest_entries = self.manifest_manager.load_all_entries(&latest_m).await?;
+            self.manifest_manager
+                .collect_referenced_files(&latest_m, &latest_entries, &mut valid_files);
+            if let Some(ref mlp) = latest_m.manifest_list_path {
+                valid_files.insert(self.manifest_manager.relativize_path(mlp));
             }
         }
 
@@ -110,6 +110,11 @@ impl Maintenance {
             if let Err(e) = self.store.delete(&p).await {
                 tracing::warn!("Failed to delete expired file {}: {}", path_str, e);
             } else {
+                crate::core::cache::invalidate_file_caches(
+                    self.manifest_manager.root_uri(),
+                    &path_str,
+                )
+                .await;
                 deletions += 1;
                 tracing::debug!("Deleted: {}", path_str);
             }
@@ -129,6 +134,9 @@ impl Maintenance {
                 tracing::debug!("Deleted expired manifest: v{}.json", m.version);
             }
         }
+        if manifest_deletions > 0 {
+            self.manifest_manager.invalidate_caches().await;
+        }
         tracing::info!("Expired {} manifest files.", manifest_deletions);
 
         Ok(())
@@ -138,10 +146,7 @@ impl Maintenance {
     /// Scans storage and deletes files not referenced by ANY valid manifest (Active + History).
     /// Used to clean up failed writes (partial uploads).
     pub async fn remove_orphan_files(&self, older_than_ms: i64) -> Result<()> {
-        let lock_path = Path::from(format!(
-            "{}/commit.lock",
-            self.manifest_manager.manifest_dir
-        ));
+        let lock_path = self.manifest_manager.manifest_path("commit.lock");
         let lock = crate::core::lock::FileBasedLock::new(self.store.clone(), lock_path, 60);
         let _dist_guard = lock.acquire().await?;
 
@@ -150,31 +155,12 @@ impl Maintenance {
         // 1. Collect Global Valid Set
         let mut all_valid_files = HashSet::new();
         for m in history {
-            // Load all entries including those in manifest lists
+            // Load all entries including those in manifest lists.
+            // `collect_referenced_files` also retains table-level index artifacts
+            // (and shard files) referenced from `m.table_indexes`, not just segment entries.
             let all_entries = self.manifest_manager.load_all_entries(&m).await?;
-            for entry in &all_entries {
-                all_valid_files.insert(entry.file_path.clone());
-                for idx in &entry.index_files {
-                    all_valid_files.insert(idx.file_path.clone());
-                }
-                for del in &entry.delete_files {
-                    all_valid_files.insert(del.file_path.clone());
-                }
-            }
-            for del in &m.delete_files {
-                all_valid_files.insert(del.file_path.clone());
-            }
-            // Table level index artifacts are referenced from the manifest, not
-            // from a segment entry. Omitting them made a routine orphan sweep
-            // delete a 40 GB table index: at 100M, `remove_orphan_files(0)`
-            // unlinked all 77 shards because nothing in the live set mentioned
-            // them, leaving the table with no vector index at all.
-            for table_index in &m.table_indexes {
-                all_valid_files.insert(table_index.file_path.clone());
-                for shard in &table_index.shard_files {
-                    all_valid_files.insert(shard.clone());
-                }
-            }
+            self.manifest_manager
+                .collect_referenced_files(&m, &all_entries, &mut all_valid_files);
         }
 
         tracing::debug!("Valid files in history: {}", all_valid_files.len());
@@ -365,6 +351,92 @@ mod tests {
             "live position delete file must be preserved"
         );
         assert!(!orphan_path.exists(), "true orphan file must be removed");
+
+        std::fs::remove_dir_all(&temp_dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_expire_snapshots_preserves_delete_files_and_table_indexes() -> Result<()> {
+        let temp_dir =
+            std::env::temp_dir().join(format!("test_expire_del_tidx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(temp_dir.join("indexes"))?;
+        let uri = format!("file://{}", temp_dir.to_str().unwrap());
+
+        crate::core::cache::LATEST_VERSION_CACHE.invalidate_all();
+        crate::core::cache::MANIFEST_CACHE.invalidate_all();
+        crate::core::cache::MANIFEST_FULL_CACHE.invalidate_all();
+
+        let maintenance = Maintenance::new(&uri)?;
+        let manager = &maintenance.manifest_manager;
+
+        let seg_old = create_dummy_segment(temp_dir.to_str().unwrap(), "seg_old").await?;
+        let seg_new = create_dummy_segment(temp_dir.to_str().unwrap(), "seg_new").await?;
+        std::fs::write(temp_dir.join("shared_pos_del.parquet"), b"del")?;
+        std::fs::write(temp_dir.join("indexes/cluster_vec.puffin"), b"idx")?;
+
+        let shared_del = crate::core::manifest::DeleteFile {
+            file_path: format!("{}/shared_pos_del.parquet", uri),
+            content: crate::core::manifest::DeleteContent::Position,
+            file_size_bytes: 3,
+            record_count: 1,
+            partition_values: Default::default(),
+        };
+
+        let mut e1 = seg_old.clone();
+        e1.delete_files.push(shared_del.clone());
+        let m1 = manager
+            .commit(
+                &[e1],
+                &[],
+                crate::core::manifest::CommitMetadata::default(),
+            )
+            .await?;
+
+        let mut m2 = m1.next_version_from(2);
+        let mut e2 = seg_new.clone();
+        e2.delete_files.push(shared_del.clone());
+        m2.manifest_list_path = None;
+        m2.entries = vec![e2];
+        m2.delete_files = vec![shared_del];
+        m2.table_indexes = vec![crate::core::manifest::TableIndexFile {
+            format_version: 1,
+            index_id: "idx_maint".to_string(),
+            index_category: "vector".to_string(),
+            algorithm: "cluster_hnsw".to_string(),
+            column_name: "vec".to_string(),
+            source_manifest_version: 2,
+            source_segments: vec!["seg_new".to_string()],
+            source_record_count: 1,
+            index_checksum: None,
+            file_path: format!("{}/indexes/cluster_vec.puffin", uri),
+            shard_files: vec![format!("{}/indexes/cluster_vec.puffin", uri)],
+            blob_type: None,
+            cluster_count: 1,
+            dim: 4,
+            metric: "l2".to_string(),
+            compression: "none".to_string(),
+        }];
+        manager.commit_manifest(m2).await?;
+
+        maintenance.expire_snapshots(1).await?;
+
+        assert!(
+            !temp_dir.join("seg_old.parquet").exists(),
+            "expired seg_old.parquet must be deleted"
+        );
+        assert!(
+            temp_dir.join("seg_new.parquet").exists(),
+            "retained seg_new.parquet must exist"
+        );
+        assert!(
+            temp_dir.join("shared_pos_del.parquet").exists(),
+            "retained delete file referenced with full URI must not be deleted"
+        );
+        assert!(
+            temp_dir.join("indexes/cluster_vec.puffin").exists(),
+            "retained table_index shard must not be deleted"
+        );
 
         std::fs::remove_dir_all(&temp_dir)?;
         Ok(())

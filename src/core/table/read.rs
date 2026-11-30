@@ -751,7 +751,12 @@ impl Table {
         // predicate, no delete files on any entry, and no uncommitted/staging
         // buffer rows, because the artifact has no scalar-filter or delete
         // awareness and covers only persisted segments.
-        let has_deletes = all_entries.iter().any(|e| !e.delete_files.is_empty());
+        // The artifact is delete-unaware, so *any* delete state must disable the
+        // fast path: position deletes surface either in the authoritative
+        // manifest list (`manifest.delete_files`, which also carries equality
+        // deletes) or in the read-time derived per-entry view.
+        let has_deletes = !manifest.delete_files.is_empty()
+            || all_entries.iter().any(|e| !e.delete_files.is_empty());
         if !has_deletes && expr.is_none() && staging_snap.is_none() && active_snap.0.is_empty() {
             if let Some(ref vps) = vector_filters {
                 if vps.len() == 1 {
@@ -1434,7 +1439,11 @@ impl Table {
             target_schema.clone()
         };
 
-        if manifest_version == 0 || expr.is_none() {
+        // A pushed predicate must be applied even on a version-0 handle (a
+        // freshly opened or pinned table has no manifest-level metadata yet).
+        // Returning `stream_all(target_schema)` here skipped the filter and
+        // surfaced rows the predicate excludes.
+        if expr.is_none() {
             let t_setup = std::time::Instant::now();
             let mut stream = reader.stream_all(target_schema).await?;
             crate::telemetry::metrics::READ_PHASE_SECONDS

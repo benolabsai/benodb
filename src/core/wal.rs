@@ -665,6 +665,15 @@ impl WriteAheadLog {
         self
     }
 
+    /// Return the set of transaction UUIDs belonging to sealed WAL segments still on disk.
+    pub fn sealed_txs(&self) -> HashSet<uuid::Uuid> {
+        let reg = self.segments.lock();
+        reg.sealed
+            .iter()
+            .flat_map(|e| e.txs.iter().copied())
+            .collect()
+    }
+
     /// Register a WAL segment recovered on startup so watermark pruning can delete it
     /// once all its transactions (including assigned synthetic UUIDs for legacy untagged
     /// records) have committed to the manifest.

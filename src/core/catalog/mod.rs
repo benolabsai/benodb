@@ -28,16 +28,22 @@ use async_trait::async_trait;
 /// surfaces as an ordinary error instead of an indefinite hang.
 /// Override with `BDB_CATALOG_TIMEOUT_SECS`.
 pub(crate) fn catalog_http_client() -> reqwest::Client {
+    catalog_http_client_with_options(false)
+}
+
+pub(crate) fn catalog_http_client_with_options(no_proxy: bool) -> reqwest::Client {
     let secs = std::env::var("BDB_CATALOG_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(30);
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(secs))
-        .connect_timeout(std::time::Duration::from_secs(secs.min(10)))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .connect_timeout(std::time::Duration::from_secs(secs.min(10)));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 use arrow::datatypes::SchemaRef;

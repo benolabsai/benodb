@@ -553,6 +553,7 @@ impl Table {
                         match crate::core::index::hnsw_ivf::HnswIvfIndex::load_centroids_from_puffin(
                             self.store.clone(),
                             &full_path,
+                            Some(idx.column_name.as_str()),
                             true,
                         )
                         .await

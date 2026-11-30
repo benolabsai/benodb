@@ -1233,7 +1233,7 @@ impl Table {
                 Vec::new()
             };
 
-            let head_committed: HashSet<uuid::Uuid> = head_manifest
+            let mut head_committed: HashSet<uuid::Uuid> = head_manifest
                 .properties
                 .get("benodb.committed_wal_tx")
                 .map(|s| {
@@ -1242,6 +1242,19 @@ impl Table {
                         .collect()
                 })
                 .unwrap_or_default();
+
+            let missing_head_txs: HashSet<uuid::Uuid> = wal_tx_ids
+                .iter()
+                .copied()
+                .filter(|tx| !head_committed.contains(tx))
+                .collect();
+            if !missing_head_txs.is_empty() {
+                head_committed.extend(
+                    manifest_manager
+                        .resolve_archived_wal_txs(&head_manifest, &missing_head_txs)
+                        .await,
+                );
+            }
 
             let row_id_base: i64 = existing_entries
                 .iter()
@@ -1638,6 +1651,18 @@ impl Table {
 
             let append_committed_wal_tx: Vec<String> =
                 wal_tx_ids.iter().map(|t| t.to_string()).collect();
+            let pinned_wal_tx: Vec<String> = {
+                let sealed_txs = {
+                    let wal = self.wal_state.wal.lock().await;
+                    wal.sealed_txs()
+                };
+                let committed = self.commit_buffer.committed_wal_txs.lock();
+                sealed_txs
+                    .into_iter()
+                    .filter(|tx| committed.contains(tx))
+                    .map(|tx| tx.to_string())
+                    .collect()
+            };
 
             let commit_metadata = crate::core::manifest::CommitMetadata {
                 updated_schemas: final_schemas,
@@ -1658,6 +1683,7 @@ impl Table {
                 },
                 publication_fence: _cross_process_guard.as_ref().map(|g| g.fencing_verifier()),
                 append_committed_wal_tx,
+                pinned_wal_tx,
                 ..Default::default()
             };
 
@@ -1934,8 +1960,16 @@ impl Table {
         }
         let pruned_paths = {
             let wal = self.wal_state.wal.lock().await;
-            wal.prune_committed_segments(&committed_set)
-                .context("Failed to prune committed WAL segments")?
+            match wal.prune_committed_segments(&committed_set) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to prune committed WAL segments; retaining sealed segments and pinned TX IDs for retry on next commit"
+                    );
+                    Vec::new()
+                }
+            }
         };
         if !pruned_paths.is_empty() {
             let pruned_set: HashSet<String> = pruned_paths

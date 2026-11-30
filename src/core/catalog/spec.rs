@@ -203,7 +203,8 @@ mod tests {
 
     /// The typed requirements serialize to the JSON the engine's backends
     /// already parse — the adapter's commit path is a serialization, not a
-    /// translation.
+    /// translation. The REST spec tags requirements with `"type"` (not
+    /// `"requirement"`), and `benodb-iceberg` uses the same tag.
     #[test]
     fn commit_payload_serialization_matches_the_rest_shapes() {
         let requirements = [TableRequirement::AssertTableUuid { uuid: "u-1".into() }];
@@ -220,7 +221,7 @@ mod tests {
             .map(serde_json::to_value)
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(requirements_json[0]["requirement"], "assert-table-uuid");
+        assert_eq!(requirements_json[0]["type"], "assert-table-uuid");
         assert_eq!(updates_json[0]["action"], "set-location");
         assert_eq!(updates_json[0]["location"], "s3://bucket/t2");
     }

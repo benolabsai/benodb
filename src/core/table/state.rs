@@ -250,8 +250,18 @@ impl Table {
         *self.pinned_version.write() = None;
     }
 
-    /// Error unless the handle is unpinned, used by every write path.
+    /// Error unless the handle is unpinned and writable, used by every write
+    /// path. Detached overlays read an upstream table BenoDB does not own, so
+    /// they are permanently write-blocked.
     pub fn ensure_writable(&self) -> Result<()> {
+        if self
+            .read_only
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            anyhow::bail!(
+                "table is mounted read-only (detached overlay over an external table); writes are not permitted"
+            );
+        }
         if let Some(version) = self.pinned_version() {
             anyhow::bail!(
                 "table handle is pinned to version {} for reads; call unpin() before writing",

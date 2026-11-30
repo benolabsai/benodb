@@ -364,28 +364,43 @@ impl Table {
         iceberg_metadata_uri: String,
         interval: std::time::Duration,
     ) -> Result<()> {
-        let table = self.clone();
+        let table = self.clone_for_background();
+        let mut shutdown_rx = self.subscribe_daemon_shutdown();
 
-        let handle = tokio::spawn(async move {
+        self.spawn_daemon_loop(async move {
             let mut last_processed_snapshot = None;
+            let mut ticker = tokio::time::interval(interval);
 
             loop {
-                match table
-                    .check_and_import_new_snapshot(
-                        &iceberg_metadata_uri,
-                        &mut last_processed_snapshot,
-                    )
-                    .await
-                {
-                    Ok(true) => tracing::debug!("Snapshot Observer: New snapshot processed."),
-                    Ok(false) => {}
-                    Err(e) => tracing::error!("Snapshot Observer Error: {}", e),
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            tracing::debug!("Shutdown requested, stopping iceberg observer");
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if *shutdown_rx.borrow() {
+                            tracing::debug!("Shutdown requested, stopping iceberg observer");
+                            break;
+                        }
+                        match table
+                            .check_and_import_new_snapshot(
+                                &iceberg_metadata_uri,
+                                &mut last_processed_snapshot,
+                            )
+                            .await
+                        {
+                            Ok(true) => tracing::debug!("Snapshot Observer: New snapshot processed."),
+                            Ok(false) => {}
+                            Err(e) => tracing::error!("Snapshot Observer Error: {}", e),
+                        }
+                    }
                 }
-                tokio::time::sleep(interval).await;
             }
         });
 
-        self.background_tasks.lock().await.push(handle);
         Ok(())
     }
 
@@ -499,6 +514,8 @@ impl Table {
         let manifest_list = crate::core::iceberg::read_manifest_list(&bytes[..])?;
 
         let mut all_entries = Vec::new();
+        let mut all_data_entries: Vec<crate::core::manifest::ManifestEntry> = Vec::new();
+        let mut all_delete_files: Vec<crate::core::manifest::DeleteFile> = Vec::new();
 
         for ml_entry in manifest_list {
             let bytes = self
@@ -586,27 +603,145 @@ impl Table {
                 }
             }
 
-            // Deduplicate by path before linking: the manifest can list the
-            // same physical delete file many times, and the nested link loop
-            // below is O(delete_files x data_entries).
-            {
-                let mut seen = std::collections::HashSet::new();
-                delete_files.retain(|d| seen.insert(d.file_path.clone()));
-            }
-
-            for df in delete_files {
-                for data in &mut data_entries {
-                    if data.partition_values == df.partition_values {
-                        data.delete_files.push(df.clone());
-                    }
-                }
-            }
-            all_entries.extend(data_entries);
+            all_data_entries.extend(data_entries);
+            all_delete_files.extend(delete_files);
         }
 
-        let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        // Delete files are partition-scoped and may live in a *different*
+        // manifest than the data files they delete (Spark, Trino, and Flink
+        // distribute them freely), so deduplicate and link them globally after
+        // every manifest has been read. A deletion vector that names its target
+        // data file is attached only to that file.
+        {
+            let mut seen = std::collections::HashSet::new();
+            all_delete_files.retain(|d| seen.insert(d.file_path.clone()));
+        }
+        link_delete_files(&mut all_data_entries, &all_delete_files);
+        all_entries.extend(all_data_entries);
+
+    
+
+    let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
         manifest_manager.commit_synced_snapshot(all_entries).await?;
 
         Ok(())
+    }
+}
+
+/// Attach each delete file to the data entries it applies to.
+///
+/// A deletion vector that names its target data file is scoped to that file
+/// only; every other delete is partition-scoped. Linking runs globally (after
+/// all manifests are read) because independent writers may place a delete file
+/// in a different manifest than the data files it deletes.
+pub(crate) fn link_delete_files(
+    data_entries: &mut [crate::core::manifest::ManifestEntry],
+    delete_files: &[crate::core::manifest::DeleteFile],
+) {
+    for delete_file in delete_files {
+        let referenced = match &delete_file.content {
+            crate::core::manifest::types::DeleteContent::DeletionVector {
+                referenced_data_file: Some(target),
+                ..
+            } => Some(benodb_iceberg::normalize_scheme(target)),
+            _ => None,
+        };
+        for data in data_entries.iter_mut() {
+            let applies = match &referenced {
+                Some(target) => benodb_iceberg::normalize_scheme(&data.file_path) == *target,
+                None => data.partition_values == delete_file.partition_values,
+            };
+            if applies {
+                data.delete_files.push(delete_file.clone());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod delete_link_tests {
+    use super::link_delete_files;
+    use crate::core::manifest::types::{DeleteContent, DeleteFile, ManifestEntry};
+    use std::collections::HashMap;
+
+    fn entry(path: &str, partition: Option<(&str, &str)>) -> ManifestEntry {
+        let mut partition_values = HashMap::new();
+        if let Some((k, v)) = partition {
+            partition_values.insert(k.to_string(), serde_json::json!(v));
+        }
+        ManifestEntry {
+            file_path: path.to_string(),
+            file_size_bytes: 1,
+            record_count: 1,
+            file_checksum: None,
+            index_files: Vec::new(),
+            delete_files: Vec::new(),
+            column_stats: HashMap::new(),
+            partition_values,
+            clustering_strategy: None,
+            clustering_columns: None,
+            min_clustering_score: None,
+            max_clustering_score: None,
+            normalization_mins: None,
+            normalization_maxs: None,
+            first_row_id: None,
+        }
+    }
+
+    fn position_delete(path: &str, partition: Option<(&str, &str)>) -> DeleteFile {
+        let mut partition_values = HashMap::new();
+        if let Some((k, v)) = partition {
+            partition_values.insert(k.to_string(), serde_json::json!(v));
+        }
+        DeleteFile {
+            file_path: path.to_string(),
+            content: DeleteContent::Position,
+            file_size_bytes: 1,
+            record_count: 1,
+            partition_values,
+        }
+    }
+
+    /// Delete files must link across manifests: a position delete in one
+    /// manifest applies to a data file listed by another when the partitions
+    /// match.
+    #[test]
+    fn cross_manifest_partition_scope_links() {
+        let mut data = vec![
+            entry("s3://warehouse/t/data/a.parquet", Some(("region", "us"))),
+            entry("s3://warehouse/t/data/b.parquet", Some(("region", "eu"))),
+        ];
+        let deletes = vec![position_delete(
+            "s3://warehouse/t/data/del.parquet",
+            Some(("region", "us")),
+        )];
+        link_delete_files(&mut data, &deletes);
+        assert_eq!(data[0].delete_files.len(), 1);
+        assert!(data[1].delete_files.is_empty());
+    }
+
+    /// A deletion vector naming its target data file must not leak to other
+    /// files in the same partition.
+    #[test]
+    fn deletion_vector_targets_only_the_referenced_file() {
+        let mut data = vec![
+            entry("s3://warehouse/t/data/a.parquet", None),
+            entry("s3://warehouse/t/data/b.parquet", None),
+        ];
+        let deletes = vec![DeleteFile {
+            file_path: "s3://warehouse/t/data/dv.puffin".to_string(),
+            content: DeleteContent::DeletionVector {
+                puffin_file_path: "s3://warehouse/t/data/dv.puffin".to_string(),
+                referenced_data_file: Some("s3a://warehouse/t/data/b.parquet".to_string()),
+                content_offset: 0,
+                content_size_in_bytes: 1,
+            },
+            file_size_bytes: 1,
+            record_count: 1,
+            partition_values: HashMap::new(),
+        }];
+        link_delete_files(&mut data, &deletes);
+        assert!(data[0].delete_files.is_empty());
+        assert_eq!(data[1].delete_files.len(), 1);
     }
 }

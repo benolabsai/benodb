@@ -29,7 +29,7 @@ pub fn build_optimized_plan(
     pattern: &DetectedKnnPattern,
     vector_searches: &[ParsedVectorSearch],
     config: &ConfigOptions,
-) -> Result<Arc<dyn ExecutionPlan>> {
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     // Read configuration from session config
     let search_config = VectorSearchConfig::from_session_config(config);
 
@@ -85,18 +85,53 @@ pub fn build_optimized_plan(
     }
 
     // Construct optimized scan (use unprojected `base_schema` so projection indices stay valid)
+    // With a filter present, the scan must not cap rows before that filter
+    // runs; otherwise a filtered query can return fewer than `k` matches.
+    let scan_limit = if pattern.filter.is_some() {
+        None
+    } else {
+        Some(k_with_offset)
+    };
     let scan_exec = VectorScanExec::new(
         pattern.benodb_exec.table.clone(),
         pattern.benodb_exec.partitions.clone(),
         pattern.benodb_exec.projection.clone(),
         pattern.benodb_exec.filter_str.clone(),
         vector_params,
-        Some(k_with_offset),
+        scan_limit,
         pattern.benodb_exec.base_schema.clone(),
     )?;
 
+    // The filter must run *before* the top-k merge: `WHERE ... ORDER BY dist
+    // LIMIT k` filters rows first, then takes k of the survivors. A FilterExec
+    // above VectorMergeExec would instead take k rows and filter afterwards.
+    let mut merge_input: Arc<dyn ExecutionPlan> = Arc::new(scan_exec);
+    if let Some(ref filter) = pattern.filter {
+        let scan_schema = merge_input.schema();
+        let required = datafusion::physical_expr::utils::collect_columns(filter);
+        let mut missing: Vec<&str> = Vec::new();
+        for column in &required {
+            if scan_schema.field_with_name(column.name()).is_err() {
+                missing.push(column.name());
+            }
+        }
+        if !missing.is_empty() {
+            // The vector scan's projection omits a filter column. Rewriting
+            // would either drop the predicate or fail at execution, so leave
+            // the original (correct) plan in place instead.
+            tracing::debug!(
+                "VectorSearchOptimizer: skipping rewrite; filter columns {:?} are not in the \
+                 vector scan projection",
+                missing
+            );
+            return Ok(None);
+        }
+        merge_input = Arc::new(FilterExec::try_new(filter.clone(), merge_input)?);
+        tracing::debug!("VectorSearchOptimizer: Applied filter before top-k merge");
+    }
+
     let merge_exec = VectorMergeExec::new(
-        Arc::new(scan_exec),
+        merge_input,
         pattern.limit,
         pattern.offset,
         pattern.benodb_exec.schema.clone(),
@@ -107,12 +142,5 @@ pub fn build_optimized_plan(
         Index will be used if available, otherwise will fall back to sequential scan."
     );
 
-    // If there was a filter, wrap it
-    let mut result: Arc<dyn ExecutionPlan> = Arc::new(merge_exec);
-    if let Some(ref f) = pattern.filter {
-        result = Arc::new(FilterExec::try_new(f.clone(), result)?);
-        tracing::debug!("VectorSearchOptimizer: Added filter predicate to optimized plan");
-    }
-
-    Ok(result)
+    Ok(Some(Arc::new(merge_exec)))
 }

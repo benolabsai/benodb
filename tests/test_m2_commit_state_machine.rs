@@ -1211,7 +1211,9 @@ async fn pillar1_axum_rest_catalog_409_conflict_requirements_and_diverged_locati
         let _ = axum::serve(listener, app).await;
     });
 
-    let rest_catalog = Arc::new(RestCatalogClient::new(format!("http://{addr}"), None));
+    let rest_catalog = Arc::new(
+        RestCatalogClient::new(format!("http://{addr}"), None).with_no_proxy(),
+    );
     let table = TableBuilder::new(&table_uri)
         .with_index_all(false)
         .with_durability(WalDurability::Sync)
@@ -2344,6 +2346,83 @@ async fn pillar9_concurrent_reader_vs_flush_linearizability_stress() -> Result<(
 
     let final_expected: Vec<i32> = [1, 2].into_iter().chain(100..100 + 24 * 4).collect();
     assert_eq!(read_ids_sorted_unique(&table).await?, final_expected);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn pillar4_wal_prune_failure_across_over_256_commits_no_duplicate_replay() -> Result<()> {
+    let _guard = exclusive_fault_guard().await;
+    let dir = tempdir()?;
+    let uri = canon_dir_uri(dir.path());
+    drop(Table::create_async(uri.clone(), scalar_schema()).await?);
+
+    // 1. Commit a WAL segment, then inject a failure before segment pruning (`WalTruncate`)
+    //    so the committed WAL file remains unpruned on disk across process boundaries.
+    {
+        let table = Table::new_async(uri.clone()).await?;
+        table.write_async(vec![make_scalar_batch(1, 5)?]).await?;
+        let _cg = CrashGuard::arm(CrashPoint::WalTruncate);
+        let err = table.commit_async().await;
+        assert!(
+            err.is_err(),
+            "WalTruncate crash injection must abort before pruning"
+        );
+    }
+
+    let wal_files_before = list_wal_arrow_files(&dir.path().join("_wal"))?;
+    assert!(
+        !wal_files_before.is_empty(),
+        "committed WAL segment must remain on disk after WalTruncate failure"
+    );
+
+    // 2. Commit >520 more transactions via ManifestManager (simulating other writers
+    //    advancing past both MAX_TRACKED_WAL_TX=256 and WAL_TX_ARCHIVE_BATCH=256
+    //    without touching the unpruned local WAL segment).
+    let store = create_object_store(&uri)?;
+    let mm = ManifestManager::new(store, "", &uri);
+    for _ in 0..530 {
+        mm.commit(
+            &[],
+            &[],
+            benodb::core::manifest::CommitMetadata {
+                append_committed_wal_tx: vec![uuid::Uuid::new_v4().to_string()],
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+
+    let (latest_m, _) = mm.load_latest_direct().await?;
+    assert!(
+        latest_m.properties.contains_key("benodb.wal_tx_archive"),
+        "archive property must be populated once >256 TXs age out"
+    );
+
+    // 3. Restart/reopen the table while the old WAL segment is still on disk.
+    //    Idempotent WAL recovery must resolve the aged-out TX via the archive
+    //    and skip replaying rows 1..=5.
+    let reopened = Table::new_async(uri.clone()).await?;
+    assert_eq!(
+        reopened.write_buffer_row_count(),
+        0,
+        "already-committed WAL batches must NOT be replayed after >256 commits"
+    );
+    assert_eq!(read_ids_sorted_unique(&reopened).await?, vec![1, 2, 3, 4, 5]);
+
+    // 4. Subsequent write + commit prunes the recovered WAL segment cleanly without duplicates.
+    reopened
+        .write_async(vec![make_scalar_batch(6, 5)?])
+        .await?;
+    reopened.commit_async().await?;
+    assert!(
+        list_wal_arrow_files(&dir.path().join("_wal"))?.is_empty(),
+        "recovered committed WAL segment must be pruned on next commit"
+    );
+    assert_eq!(
+        read_ids_sorted_unique(&reopened).await?,
+        (1..=10).collect::<Vec<_>>()
+    );
 
     Ok(())
 }

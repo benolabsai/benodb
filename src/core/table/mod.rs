@@ -25,7 +25,7 @@ pub use builder::TableBuilder;
 pub mod catalog;
 pub mod coordinator;
 pub mod detached;
-pub use coordinator::{Lease, ObjectStoreCoordinator, WorkCoordinator, WorkUnit};
+pub use coordinator::{ClaimOutcome, Lease, ObjectStoreCoordinator, WorkCoordinator, WorkUnit};
 pub use detached::DetachedOverlayCatalog;
 pub mod fluent;
 pub use fluent::TableQuery;
@@ -83,11 +83,41 @@ static LIVE_BACKGROUND_TASKS: std::sync::LazyLock<
     parking_lot::Mutex<Vec<std::sync::Weak<tokio::sync::Mutex<Vec<JoinHandle<()>>>>>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
 
+type DaemonRegistryEntry = (
+    std::sync::Weak<tokio::sync::watch::Sender<bool>>,
+    std::sync::Weak<parking_lot::Mutex<Vec<JoinHandle<()>>>>,
+);
+
+static LIVE_DAEMON_TASKS: std::sync::LazyLock<parking_lot::Mutex<Vec<DaemonRegistryEntry>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(Vec::new()));
+
+/// Drops when the final user [`Table`] handle goes away, waking all long-lived
+/// table daemons immediately without waiting for periodic intervals.
+pub(crate) struct DaemonShutdownGuard {
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for DaemonShutdownGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(true);
+    }
+}
+
 /// Register a table's background-task queue for exit-time draining.
 pub(crate) fn register_background_tasks(arc: &Arc<tokio::sync::Mutex<Vec<JoinHandle<()>>>>) {
     let mut reg = LIVE_BACKGROUND_TASKS.lock();
     reg.retain(|w| w.strong_count() > 0);
     reg.push(Arc::downgrade(arc));
+}
+
+/// Register a table's daemon-task queue for exit-time shutdown and draining.
+pub(crate) fn register_daemon_tasks(
+    tx: &Arc<tokio::sync::watch::Sender<bool>>,
+    arc: &Arc<parking_lot::Mutex<Vec<JoinHandle<()>>>>,
+) {
+    let mut reg = LIVE_DAEMON_TASKS.lock();
+    reg.retain(|(_, w)| w.strong_count() > 0);
+    reg.push((Arc::downgrade(tx), Arc::downgrade(arc)));
 }
 
 /// Await every live table's background tasks, bounded so shutdown cannot hang.
@@ -107,6 +137,28 @@ pub async fn drain_background_tasks(budget: std::time::Duration) {
     for arc in arcs {
         let taken: Vec<_> = {
             let mut handles = arc.lock().await;
+            handles.drain(..).collect()
+        };
+        for handle in taken {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let _ = tokio::time::timeout(remaining, handle).await;
+        }
+    }
+
+    let daemons: Vec<_> = LIVE_DAEMON_TASKS
+        .lock()
+        .iter()
+        .filter_map(|(tx_w, q_w)| q_w.upgrade().map(|q| (tx_w.upgrade(), q)))
+        .collect();
+    for (tx_opt, q_arc) in daemons {
+        if let Some(tx) = tx_opt {
+            let _ = tx.send(true);
+        }
+        let taken: Vec<_> = {
+            let mut handles = q_arc.lock();
             handles.drain(..).collect()
         };
         for handle in taken {
@@ -305,8 +357,18 @@ pub struct Table {
     pub(crate) locks: LockSet,
     pub(crate) wal_state: WalState,
     pub(crate) background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// Long-lived polling/flush daemons kept separate from finite `background_tasks`
+    /// so `wait_for_background_tasks_async()` never blocks or deadlocks on daemons.
+    pub(crate) daemon_tasks: Arc<parking_lot::Mutex<Vec<JoinHandle<()>>>>,
+    pub(crate) daemon_shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Held only by user `Table` handles (NOT background clones) so dropping the
+    /// last user handle signals daemon shutdown even across multiple clones/daemons.
+    pub(crate) daemon_shutdown_guard: Option<Arc<DaemonShutdownGuard>>,
     pub(crate) resource_limits: ResourceLimits,
     pub(crate) autocommit: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when the handle reads an external table through a detached overlay.
+    /// Every write path refuses to mutate a table BenoDB does not own.
+    pub(crate) read_only: Arc<std::sync::atomic::AtomicBool>,
     /// Naming pattern to use for unnamed columns
     pub(crate) label_pattern: LabelPattern,
     /// Broadcast channel for `Table::subscribe()` — committed batches and
@@ -409,8 +471,12 @@ impl Clone for Table {
             locks: self.locks.clone(),
             wal_state: self.wal_state.clone(),
             background_tasks: self.background_tasks.clone(),
+            daemon_tasks: self.daemon_tasks.clone(),
+            daemon_shutdown_tx: self.daemon_shutdown_tx.clone(),
+            daemon_shutdown_guard: self.daemon_shutdown_guard.clone(),
             resource_limits: self.resource_limits.clone(),
             autocommit: self.autocommit.clone(),
+            read_only: self.read_only.clone(),
             label_pattern: self.label_pattern,
             subscribers: self.subscribers.clone(),
         }
@@ -443,6 +509,32 @@ impl Drop for Table {
 }
 
 impl Table {
+    /// Clone this handle for use by internal background tasks without keeping
+    /// [`DaemonShutdownGuard`] alive when all external user handles drop.
+    pub(crate) fn clone_for_background(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.daemon_shutdown_guard = None;
+        cloned
+    }
+
+    pub(crate) fn subscribe_daemon_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.daemon_shutdown_tx.subscribe()
+    }
+
+    pub(crate) fn spawn_daemon_loop<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let handle = if let Some(rt) = &self.rt {
+            rt.spawn(future)
+        } else {
+            tokio::spawn(future)
+        };
+        let mut daemons = self.daemon_tasks.lock();
+        daemons.retain(|h| !h.is_finished());
+        daemons.push(handle);
+    }
+
     pub(crate) fn bump_buffer_epoch(&self) {
         self.commit_buffer
             .buffer_epoch
@@ -464,45 +556,42 @@ impl Table {
 
     /// Starts a background task to automatically flush the write buffer at the specified interval.
     pub fn start_streaming_flush_task(&self, interval: std::time::Duration) {
-        let bg_table = self.clone();
-        let future = async move {
+        let bg_table = self.clone_for_background();
+        let mut shutdown_rx = self.subscribe_daemon_shutdown();
+        self.spawn_daemon_loop(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            tracing::debug!("Shutdown requested, stopping streaming ingest task");
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        if *shutdown_rx.borrow() {
+                            tracing::debug!("Shutdown requested, stopping streaming ingest task");
+                            break;
+                        }
+                        let has_pending = {
+                            let pc = bg_table.commit_buffer.pending_commit.lock();
+                            let pending = bg_table.commit_buffer.pending_writes.read();
+                            pc.is_some() || !pending.is_empty()
+                        };
 
-                // If autocommit strong count is exactly 1, only this task holds it.
-                // This means all external references to the Table are gone.
-                if std::sync::Arc::strong_count(&bg_table.autocommit) == 1 {
-                    tracing::debug!("All table references dropped, stopping streaming ingest task");
-                    break;
-                }
-
-                let has_pending = {
-                    let pc = bg_table.commit_buffer.pending_commit.lock();
-                    let pending = bg_table.commit_buffer.pending_writes.read();
-                    pc.is_some() || !pending.is_empty()
-                };
-
-                if has_pending {
-                    tracing::info!(
-                        "Micro-batch timer elapsed. Flushing buffer to Iceberg snapshot."
-                    );
-                    if let Err(e) = bg_table.commit_async().await {
-                        tracing::error!("Background flush failed: {}", e);
+                        if has_pending {
+                            tracing::info!(
+                                "Micro-batch timer elapsed. Flushing buffer to Iceberg snapshot."
+                            );
+                            if let Err(e) = bg_table.commit_async().await {
+                                tracing::error!("Background flush failed: {}", e);
+                            }
+                        }
                     }
                 }
             }
-        };
-
-        let handle = if let Some(rt) = &self.rt {
-            rt.spawn(future)
-        } else {
-            tokio::spawn(future)
-        };
-
-        if let Ok(mut tasks) = self.background_tasks.try_lock() {
-            tasks.push(handle);
-        }
+        });
     }
 
     pub async fn new_async(uri: String) -> Result<Self> {
@@ -686,6 +775,26 @@ impl Table {
         }
     }
 
+    /// Signal long-lived daemon loops (streaming flush, detached sync, iceberg
+    /// observer) to stop and wait for both daemons and finite background tasks.
+    pub async fn shutdown_async(&self) -> Result<()> {
+        let _ = self.daemon_shutdown_tx.send(true);
+        let daemons = {
+            let mut d = self.daemon_tasks.lock();
+            std::mem::take(&mut *d)
+        };
+        for task in daemons {
+            task.await
+                .map_err(|e| anyhow::anyhow!("Background daemon task failed: {}", e))?;
+        }
+        self.wait_for_background_tasks_async().await
+    }
+
+    /// Synchronous counterpart to [`Table::shutdown_async`].
+    pub fn shutdown(&self) -> Result<()> {
+        self.block_on_io(self.shutdown_async())?
+    }
+
     /// Wake writers blocked by the ingest RAM high-water mark.
     ///
     /// Called when a background task has released memory — a segment index build
@@ -847,14 +956,9 @@ impl Table {
     }
 
     /// Iceberg V3 row lineage: append the `_row_id` and
-    /// `_last_updated_sequence_number` metadata columns to a batch.
-    ///
-    /// `_row_id` is a monotonically assigned `long` (Iceberg spec v3), starting
-    /// at `first_row_id` for the first row of the batch. The caller advances the
-    /// base across batches and data files so that row IDs are unique and
-    /// contiguous within each file — i.e. `_row_id == first_row_id + position`.
-    pub(crate) fn add_v3_metadata_columns(
-        &self,
+    /// Append V3 row-lineage metadata columns (`_row_id` and
+    /// `_last_updated_sequence_number`) to a batch.
+    pub(crate) fn add_v3_metadata_columns_to_batch(
         batch: &RecordBatch,
         sequence_number: i64,
         first_row_id: i64,
@@ -884,6 +988,21 @@ impl Table {
         new_columns.push(seq_array);
 
         Ok(RecordBatch::try_new(new_schema, new_columns)?)
+    }
+
+    /// `_last_updated_sequence_number` metadata columns to a batch.
+    ///
+    /// `_row_id` is a monotonically assigned `long` (Iceberg spec v3), starting
+    /// at `first_row_id` for the first row of the batch. The caller advances the
+    /// base across batches and data files so that row IDs are unique and
+    /// contiguous within each file — i.e. `_row_id == first_row_id + position`.
+    pub(crate) fn add_v3_metadata_columns(
+        &self,
+        batch: &RecordBatch,
+        sequence_number: i64,
+        first_row_id: i64,
+    ) -> Result<RecordBatch> {
+        Self::add_v3_metadata_columns_to_batch(batch, sequence_number, first_row_id)
     }
 
     pub(crate) async fn load_initial_schema(store: Arc<dyn ObjectStore>, _uri: &str) -> SchemaRef {

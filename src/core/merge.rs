@@ -68,6 +68,140 @@ pub struct MergePlanner {
     default_device: Option<String>,
     global_centroids: HashMap<String, Vec<Vec<f32>>>,
     format_version: i32,
+    v3_row_id_base: i64,
+    v3_sequence_number: i64,
+}
+
+fn strip_v3_columns(schema: &arrow::datatypes::SchemaRef) -> arrow::datatypes::SchemaRef {
+    let fields: Vec<arrow::datatypes::FieldRef> = schema
+        .fields()
+        .iter()
+        .filter(|f| f.name() != "_row_id" && f.name() != "_last_updated_sequence_number")
+        .cloned()
+        .collect();
+    if fields.len() == schema.fields().len() {
+        schema.clone()
+    } else {
+        Arc::new(arrow::datatypes::Schema::new(fields))
+    }
+}
+
+fn attach_v3_columns(
+    batch: &RecordBatch,
+    row_ids: Arc<dyn Array>,
+    seqs: Arc<dyn Array>,
+) -> Result<RecordBatch> {
+    use arrow::datatypes::{DataType, Field};
+
+    let mut fields: Vec<arrow::datatypes::FieldRef> = batch.schema().fields().iter().cloned().collect();
+    fields.push(Arc::new(Field::new("_row_id", DataType::Int64, false)));
+    fields.push(Arc::new(Field::new(
+        "_last_updated_sequence_number",
+        DataType::Int64,
+        false,
+    )));
+    let schema = Arc::new(arrow::datatypes::Schema::new(fields));
+    let mut cols = batch.columns().to_vec();
+    cols.push(row_ids);
+    cols.push(seqs);
+    Ok(RecordBatch::try_new(schema, cols)?)
+}
+
+fn extract_kept_v3_columns(
+    original_batches: &[RecordBatch],
+    keep_mask: &arrow::array::BooleanArray,
+    original_entry: &ManifestEntry,
+    default_seq: i64,
+    next_row_id: &mut i64,
+) -> Result<(Arc<dyn Array>, Arc<dyn Array>)> {
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    let non_empty: Vec<&RecordBatch> = original_batches
+        .iter()
+        .filter(|b| b.num_rows() > 0)
+        .collect();
+    let all_have_v3 = !non_empty.is_empty()
+        && non_empty.iter().all(|b| {
+            b.column_by_name("_row_id").is_some()
+                && b.column_by_name("_last_updated_sequence_number").is_some()
+        });
+
+    if all_have_v3 {
+        let v3_schema = Arc::new(Schema::new(vec![
+            Field::new("_row_id", DataType::Int64, true),
+            Field::new("_last_updated_sequence_number", DataType::Int64, true),
+        ]));
+        let mut projected = Vec::with_capacity(non_empty.len());
+        for b in non_empty {
+            let rid = match b.column_by_name("_row_id") {
+                Some(c) if *c.data_type() == DataType::Int64 => c.clone(),
+                Some(c) => arrow::compute::cast(c.as_ref(), &DataType::Int64)?,
+                None => anyhow::bail!("missing _row_id column in V3 batch"),
+            };
+            let seq = match b.column_by_name("_last_updated_sequence_number") {
+                Some(c) if *c.data_type() == DataType::Int64 => c.clone(),
+                Some(c) => arrow::compute::cast(c.as_ref(), &DataType::Int64)?,
+                None => anyhow::bail!("missing _last_updated_sequence_number column in V3 batch"),
+            };
+            projected.push(RecordBatch::try_new(v3_schema.clone(), vec![rid, seq])?);
+        }
+        let combined = arrow::compute::concat_batches(&v3_schema, &projected)?;
+        let filtered = arrow::compute::filter_record_batch(&combined, keep_mask)?;
+        let rid_arr = filtered
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| anyhow::anyhow!("_row_id column is not Int64"))?;
+        let seq_arr = filtered
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| anyhow::anyhow!("_last_updated_sequence_number column is not Int64"))?;
+
+        let mut out_ids = Vec::with_capacity(filtered.num_rows());
+        let mut out_seqs = Vec::with_capacity(filtered.num_rows());
+        for i in 0..filtered.num_rows() {
+            let id = if rid_arr.is_valid(i) {
+                rid_arr.value(i)
+            } else {
+                let fresh = *next_row_id;
+                *next_row_id += 1;
+                fresh
+            };
+            let seq = if seq_arr.is_valid(i) {
+                seq_arr.value(i)
+            } else {
+                default_seq
+            };
+            out_ids.push(id);
+            out_seqs.push(seq);
+        }
+        return Ok((
+            Arc::new(Int64Array::from(out_ids)),
+            Arc::new(Int64Array::from(out_seqs)),
+        ));
+    }
+
+    let mut out_ids = Vec::new();
+    let mut out_seqs = Vec::new();
+    for i in 0..keep_mask.len() {
+        if keep_mask.is_valid(i) && keep_mask.value(i) {
+            let id = if let Some(orig_base) = original_entry.first_row_id {
+                orig_base + i as i64
+            } else {
+                let fresh = *next_row_id;
+                *next_row_id += 1;
+                fresh
+            };
+            out_ids.push(id);
+            out_seqs.push(default_seq);
+        }
+    }
+    Ok((
+        Arc::new(Int64Array::from(out_ids)),
+        Arc::new(Int64Array::from(out_seqs)),
+    ))
 }
 
 impl Default for MergePlanner {
@@ -92,7 +226,15 @@ impl MergePlanner {
             default_device: None,
             global_centroids: HashMap::new(),
             format_version: 2,
+            v3_row_id_base: 0,
+            v3_sequence_number: 1,
         }
+    }
+
+    pub fn with_v3_lineage(mut self, row_id_base: i64, sequence_number: i64) -> Self {
+        self.v3_row_id_base = row_id_base;
+        self.v3_sequence_number = sequence_number;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -250,7 +392,8 @@ impl MergePlanner {
         candidate_entries: &[ManifestEntry],
     ) -> Result<Vec<MergeCommitAction>> {
         // maps seg_id -> Vec<(source_row_idx, segment_row_idx)>
-        let mut updates_by_segment: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut updates_by_segment: std::collections::BTreeMap<String, Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
         let mut unmatched_rows: HashSet<usize> = (0..source_batch.num_rows()).collect();
 
         // Prepare projected schema for reading ONLY key columns
@@ -307,22 +450,74 @@ impl MergePlanner {
                 reader = reader.with_iceberg_schema(ischema.clone());
             }
 
-            // ONLY load the key columns into memory to prevent OOM.
-            // Drain the whole stream within a single runtime turn instead of
+            // ONLY load the key columns (plus any equality-delete columns) into memory
+            // to prevent OOM. Drain the whole stream within a single runtime turn instead of
             // re-entering block_on for every batch poll.
             // Read without delete skipping so `i` equals physical Parquet row offset,
             // while skipping rows already present in `deleted_bm`.
             let (original_batches, deleted_bm) = self.runtime_block_on(async {
-                let del_bm = match del_reader {
-                    Some(dr) => dr.load_merged_deletes().await.unwrap_or_default(),
-                    None => roaring::RoaringBitmap::new(),
+                let (mut del_bm, eq_deletes) = match del_reader {
+                    Some(dr) => (
+                        dr.load_merged_deletes().await?,
+                        dr.load_equality_deletes().await?,
+                    ),
+                    None => (roaring::RoaringBitmap::new(), Vec::new()),
                 };
+                let scan_schema = if eq_deletes.is_empty() {
+                    key_schema.clone()
+                } else {
+                    let mut scan_fields = key_schema.fields().to_vec();
+                    for eq_del in &eq_deletes {
+                        for column in &eq_del.columns {
+                            if scan_fields.iter().any(|f| f.name() == column) {
+                                continue;
+                            }
+                            if let Ok(f) = schema.field_with_name(column) {
+                                scan_fields.push(Arc::new(f.clone()));
+                            } else if let Some(ref ts) = self.table_schema {
+                                if let Ok(f) = ts.field_with_name(column) {
+                                    scan_fields.push(Arc::new(f.clone()));
+                                }
+                            }
+                        }
+                    }
+                    Arc::new(arrow::datatypes::Schema::new(scan_fields))
+                };
+                let eq_cols: Vec<String> = eq_deletes
+                    .iter()
+                    .flat_map(|d| d.columns.iter().cloned())
+                    .collect();
+
                 let mut stream = reader
-                    .stream_raw_row_groups(None, Some(key_schema.clone()))
+                    .stream_raw_row_groups(None, Some(scan_schema))
                     .await?;
                 let mut batches = Vec::new();
+                let mut current_row_offset = 0usize;
                 while let Some(b) = stream.next().await {
-                    batches.push(b?);
+                    let b = b?;
+                    let num_rows = b.num_rows();
+                    if num_rows == 0 {
+                        continue;
+                    }
+                    if !eq_deletes.is_empty() {
+                        let eq_batch = if eq_cols.iter().any(|c| b.column_by_name(c).is_none()) {
+                            reader.pad_missing_schema_columns(b.clone(), &eq_cols).await?
+                        } else {
+                            b.clone()
+                        };
+                        let eq_keep =
+                            crate::core::reader::HybridReader::apply_eq_deletes_keep_mask(
+                                &eq_batch,
+                                &eq_deletes,
+                            )?;
+                        for r in 0..num_rows {
+                            if !eq_keep.is_valid(r) || !eq_keep.value(r) {
+                                del_bm.insert((current_row_offset + r) as u32);
+                            }
+                        }
+                    }
+                    current_row_offset += num_rows;
+                    batches.push(b);
                 }
                 Ok::<(Vec<RecordBatch>, roaring::RoaringBitmap), anyhow::Error>((batches, del_bm))
             })?;
@@ -386,6 +581,7 @@ impl MergePlanner {
 
         let mut commit_actions = Vec::new();
         let format_version = self.format_version.max(2);
+        let mut next_row_id = self.v3_row_id_base;
 
         let delete_writer = crate::core::iceberg::iceberg_delete::IcebergDeleteWriter::new(
             base_path.to_string(),
@@ -393,10 +589,12 @@ impl MergePlanner {
             store.clone(),
         );
 
-        let cow_target_schema = self
-            .table_schema
-            .clone()
-            .unwrap_or_else(|| source_batch.schema());
+        let cow_target_schema = strip_v3_columns(
+            &self
+                .table_schema
+                .clone()
+                .unwrap_or_else(|| source_batch.schema()),
+        );
 
         // 2. Process matched updates
         for (seg_id, matched_rows) in updates_by_segment {
@@ -483,12 +681,38 @@ impl MergePlanner {
                 let indices_arr = indices_builder.finish();
                 let raw_updates_batch =
                     arrow::compute::take_record_batch(source_batch, &indices_arr)?;
-                let updates_batch = align_batch_to_schema(&raw_updates_batch, &cow_target_schema)?;
+                let updates_user_batch =
+                    align_batch_to_schema(&raw_updates_batch, &cow_target_schema)?;
 
-                let new_batch = arrow::compute::concat_batches(
-                    &cow_target_schema,
-                    &[filtered_batch, updates_batch],
-                )?;
+                let (new_batch, cow_first_row_id) = if format_version >= 3 {
+                    let (kept_row_ids, kept_seqs) = extract_kept_v3_columns(
+                        &original_batches,
+                        &keep_mask,
+                        &original_entry,
+                        self.v3_sequence_number,
+                        &mut next_row_id,
+                    )?;
+                    let filtered_v3 = attach_v3_columns(&filtered_batch, kept_row_ids, kept_seqs)?;
+                    let update_first_row_id = next_row_id;
+                    let updates_v3 =
+                        crate::core::table::Table::add_v3_metadata_columns_to_batch(
+                            &updates_user_batch,
+                            self.v3_sequence_number,
+                            update_first_row_id,
+                        )?;
+                    next_row_id += updates_v3.num_rows() as i64;
+                    let combined = arrow::compute::concat_batches(
+                        &filtered_v3.schema(),
+                        &[filtered_v3, updates_v3],
+                    )?;
+                    (combined, Some(update_first_row_id))
+                } else {
+                    let combined = arrow::compute::concat_batches(
+                        &cow_target_schema,
+                        &[filtered_batch, updates_user_batch],
+                    )?;
+                    (combined, None)
+                };
 
                 let rel_dir = rel_parquet
                     .rfind('/')
@@ -545,6 +769,7 @@ impl MergePlanner {
                     self.runtime_block_on(writer.finish_indexing())?;
                 }
                 let mut new_entry = writer.to_manifest_entry();
+                new_entry.first_row_id = cow_first_row_id;
                 self.runtime_block_on(writer.upload_to_store())?;
                 new_entry.file_path =
                     crate::core::segment::ensure_prefix(&hive_dir, &new_entry.file_path);
@@ -642,9 +867,9 @@ impl MergePlanner {
             let indices_arr = indices_builder.finish();
             let raw_inserts = arrow::compute::take_record_batch(source_batch, &indices_arr)?;
             let aligned_inserts = if let Some(ref ts) = self.table_schema {
-                align_batch_to_schema(&raw_inserts, ts)?
+                align_batch_to_schema(&raw_inserts, &strip_v3_columns(ts))?
             } else {
-                raw_inserts
+                align_batch_to_schema(&raw_inserts, &strip_v3_columns(&raw_inserts.schema()))?
             };
 
             let partitioned = self.partition_spec.partition_batch(&aligned_inserts)?;
@@ -652,6 +877,19 @@ impl MergePlanner {
                 if part_batch.num_rows() == 0 {
                     continue;
                 }
+                let (write_batch, entry_first_row_id) = if format_version >= 3 {
+                    let first_row_id = next_row_id;
+                    let with_v3 = crate::core::table::Table::add_v3_metadata_columns_to_batch(
+                        &part_batch,
+                        self.v3_sequence_number,
+                        first_row_id,
+                    )?;
+                    next_row_id += with_v3.num_rows() as i64;
+                    (with_v3, Some(first_row_id))
+                } else {
+                    (part_batch, None)
+                };
+
                 let hive_dir = self.partition_spec.partition_to_path(&partition_values);
                 let new_seg_id = format!("seg_{}", Uuid::new_v4());
                 let rel_new_parquet = crate::core::segment::ensure_prefix(
@@ -678,12 +916,13 @@ impl MergePlanner {
                     .with_global_centroids(self.global_centroids.clone());
                 writer.primary_key = self.primary_key.clone();
                 writer.set_store(store.clone());
-                writer.write_batch(&part_batch)?;
-                if self.should_build_indexes(&part_batch) {
-                    writer.build_indexes(&part_batch, 0)?;
+                writer.write_batch(&write_batch)?;
+                if self.should_build_indexes(&write_batch) {
+                    writer.build_indexes(&write_batch, 0)?;
                     self.runtime_block_on(writer.finish_indexing())?;
                 }
                 let mut new_entry = writer.to_manifest_entry();
+                new_entry.first_row_id = entry_first_row_id;
                 self.runtime_block_on(writer.upload_to_store())?;
                 new_entry.file_path =
                     crate::core::segment::ensure_prefix(&hive_dir, &new_entry.file_path);
