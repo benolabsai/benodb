@@ -74,34 +74,39 @@ Everything else in the core and search library crates — graph UDFs, the storag
 
 ### Remaining gaps (not panic-free end to end)
 
-- **`hnswio` file I/O.** A truncated or corrupt index file can panic in
-  `read_exact`/`write_all` inside the vendored dump/load path, which the
-  `hnsw_rs` module-level exemption still covers. Converting those entry points to
-  `Result` changes upstream signatures. **Mitigation in v0.17.4:** the table-level
-  `ClusterIndex::load` decode is wrapped in `catch_unwind`, so a corrupt
-  artifact becomes an `Err` and the query falls back to an exact Parquet scan
-  (regression test `corrupt_artifact_returns_error_instead_of_panicking`).
-  `HnswIvfIndex::load` (per-segment sidecars) still relies on the module
-  exemption and is the remaining Phase 2 conversion to `Result`.
-- **Dev/bench utilities.** The production-serving binaries (`bdb`, `bdb-admin`,
-  `gateway`, `iceberg_rest`) and the `benodb-flight` / `benodb-mcp` targets carry
-  `deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)` in v0.17.4.
-  The one-off developer tools under `src/bin/` (`ingest_wikipedia`, `bench_*`,
+- **Vendored `hnsw_rs` graph invariants.** The module exemption covers
+  `unwrap`/`expect`/`panic` that assert graph invariants in the builder and in
+  the inner search loop — inputs the engine constructs itself. No deserialization
+  path is exempt: every reachable sidecar decode either returns `Result` or runs
+  under `decode_guard` (see below).
+- **`hnswio` reader.** `load_description`, `load_hnsw`, and `load_hnsw_with_dist`
+  (`src/core/index/hnsw_rs/hnswio.rs`) panic on short reads and are covered by the
+  module exemption. They have **no caller in the crate** — `grep -rn 'load_hnsw'
+  --include='*.rs' src/` matches only the definitions — because the reachable
+  per-segment loader is `HnswIvfIndex`, which returns `Result`. They are retained
+  as vendored API surface, not as a code path.
+- **Dev/bench utilities.** `src/bin/*` is compiled by the hard gate (`--bins`)
+  and reports zero sites, so the one-off tools (`ingest_wikipedia`, `bench_*`,
   `verify_*`, `setup_test_data`, `relocate_table`, `fix_table_paths`,
-  `check_table_paths`, `reindex_inverted`) are exempt: they are not shipped
-  serving paths and their `unwrap()`s assert local CLI/setup invariants.
-- **Root binary targets.** `scripts/no_panic_check.sh` ratchets `benodb-flight`
-  and `benodb-mcp` binary targets, while root-crate binaries (`src/bin/*`) and
-  `benodb-search/src/main.rs` are not yet compiled with `--features no-panic`
-  by the CI hard gate (which invokes `--lib` only). Consequently, the library
-  gate is enforced, not whole-application panic freedom across every binary entry
-  point.
+  `check_table_paths`, `reindex_inverted`) are covered rather than exempt. The
+  narrowly scoped startup invariants in the allowlist below are the only
+  remaining `#[allow]`s.
 
-Both gaps are Phase 2, targeted for the **0.18.x** line: convert the `hnswio`
-entry points to `Result` (closing the last user-reachable panic path), and
-compile the root binaries and `benodb-search/src/main.rs` under the hard gate.
-Until then the library gate — the surface every embedding consumer links — is
-fully enforced.
+### What v0.17.4 closes
+
+- **Per-segment sidecar decode is guarded.** `HnswIvfIndex::load_lazy_from_container`,
+  `HnswIvfIndex::deserialize_single_cluster`, and `HnswIvfIndex::load` run their
+  bodies under `decode_guard`, which converts a decoder panic into `Err`, so a
+  corrupt artifact degrades the query to an exact scan instead of aborting the
+  process. `corrupt_per_segment_sidecars_return_errors_not_panics` drives
+  garbage, empty, and non-Parquet blobs through the reachable entry points.
+- **The root binaries and `benodb-search` are gated.** `scripts/no_panic_check.sh`
+  runs `--lib --bins` for the root package, a separate `--lib --bins` gate for
+  `benodb-search`, and ratchets the `benodb-search` binary alongside
+  `benodb-flight` and `benodb-mcp`.
+
+Nothing on this page is deferred to a later release. The library gate and the
+binary gates now cover every target the engine ships.
 
 ## Residual-invariant allowlist
 

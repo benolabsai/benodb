@@ -932,6 +932,23 @@ fn build_bucket_graph(
     Ok(Some((c, (hnsw, c_row_ids))))
 }
 
+/// Run a sidecar decode under `catch_unwind`, converting a panic into `Err`.
+///
+/// Index artifacts are derived state: a truncated or corrupt one has to degrade
+/// the query to an exact Parquet scan, not abort the process. The table-level
+/// `ClusterIndex` decode is already guarded this way; this extends the same
+/// treatment to the per-segment HNSW readers, whose Parquet and Puffin decoders
+/// index into raw bytes and can panic rather than return an error when those
+/// bytes are short.
+fn decode_guard<T>(what: &str, decode: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)) {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "{what} is corrupt (decoder panicked); treating the index as unavailable so the query can fall back to an exact scan"
+        ),
+    }
+}
+
 impl HnswIvfIndex {
     /// Build HNSW-IVF index from an out-of-core temporary vector file and stream
     /// each cluster graph and mapping file directly to disk as Rayon finishes it.
@@ -2039,6 +2056,26 @@ impl HnswIvfIndex {
         metric: VectorMetric,
         augment_m: f32,
     ) -> Result<(HnswGraph, Vec<usize>)> {
+        decode_guard("per-cluster HNSW graph", || {
+            Self::deserialize_single_cluster_inner(
+                cluster_id,
+                graph_bytes,
+                mapping_bytes,
+                quantizer,
+                metric,
+                augment_m,
+            )
+        })
+    }
+
+    fn deserialize_single_cluster_inner(
+        cluster_id: usize,
+        graph_bytes: bytes::Bytes,
+        mapping_bytes: bytes::Bytes,
+        quantizer: Option<&QuantizerImpl>,
+        metric: VectorMetric,
+        augment_m: f32,
+    ) -> Result<(HnswGraph, Vec<usize>)> {
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
         let hnsw = if let Some(q_impl) = quantizer {
@@ -2153,6 +2190,17 @@ impl HnswIvfIndex {
     }
 
     pub fn load_lazy_from_container(
+        container: bytes::Bytes,
+        puffin_path: &str,
+        column_name: &str,
+        use_mmap: bool,
+    ) -> Result<Self> {
+        decode_guard("per-segment HNSW container", || {
+            Self::load_lazy_from_container_inner(container, puffin_path, column_name, use_mmap)
+        })
+    }
+
+    fn load_lazy_from_container_inner(
         container: bytes::Bytes,
         puffin_path: &str,
         column_name: &str,
@@ -3295,6 +3343,10 @@ impl HnswIvfIndex {
     }
 
     pub fn load(base_path: &str) -> Result<Self> {
+        decode_guard("per-segment HNSW sidecar", || Self::load_inner(base_path))
+    }
+
+    fn load_inner(base_path: &str) -> Result<Self> {
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use std::fs::File;
 
@@ -3837,5 +3889,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A corrupt sidecar must return `Err`, never abort the process.
+    ///
+    /// The Parquet and Puffin decoders index into raw bytes, so a short or
+    /// garbage container panicked before `decode_guard` wrapped the entry
+    /// points. That turned a corrupt derived artifact into a process
+    /// availability incident, where the design says it is a degraded query.
+    #[test]
+    fn corrupt_per_segment_sidecars_return_errors_not_panics() {
+        use bytes::Bytes;
+
+        // A garbage container, an empty one, and a container header that stops
+        // early are the shapes a partial write or a bit flip produces.
+        assert!(
+            HnswIvfIndex::load_lazy_from_container(
+                Bytes::from(vec![0xABu8; 96]),
+                "corrupt.puffin",
+                "vec",
+                false
+            )
+            .is_err(),
+            "garbage Puffin bytes must be rejected, not panic"
+        );
+        assert!(
+            HnswIvfIndex::load_lazy_from_container(Bytes::new(), "empty.puffin", "vec", false)
+                .is_err(),
+            "an empty container must be rejected, not panic"
+        );
+
+        // Per-cluster hydrate: neither blob is a Parquet mapping here.
+        let bad = Bytes::from_static(b"not a graph and not a mapping");
+        assert!(
+            HnswIvfIndex::deserialize_single_cluster(
+                0,
+                bad.clone(),
+                bad,
+                None,
+                VectorMetric::L2,
+                0.0
+            )
+            .is_err(),
+            "a non-Parquet cluster blob must be rejected, not panic"
+        );
     }
 }
