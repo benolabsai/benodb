@@ -1099,7 +1099,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "benodb"
-version = "0.17.2"
+version = "0.17.4"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1119,6 +1119,7 @@ dependencies = [
  "axum 0.7.9",
  "base64 0.22.1",
  "benodb-gpu-ann",
+ "benodb-iceberg",
  "bincode",
  "bytemuck",
  "bytes",
@@ -1217,8 +1218,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "benodb-iceberg"
+version = "0.17.4"
+dependencies = [
+ "anyhow",
+ "apache-avro",
+ "arrow",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "lazy_static",
+ "moka",
+ "murmur3",
+ "object_store",
+ "once_cell",
+ "parquet",
+ "prometheus",
+ "roaring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "zstd 0.13.3",
+]
+
+[[package]]
 name = "benodb-search"
-version = "0.17.2"
+version = "0.17.4"
 dependencies = [
  "anyhow",
  "arrow",

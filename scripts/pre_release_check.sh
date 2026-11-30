@@ -217,9 +217,13 @@ echo "PASS: Core parser and fuzzer regression tests passed."
 # REST catalog payload shapes, the transaction validator, and scan planning.
 # The root package's `--lib` runs above never select that package.
 echo ""
-echo "--> [9/16] Running the benodb-iceberg unit tests..."
+# The Flight SQL gateway's unit tests are in the same blind spot: the root
+# package `--lib` run selects the root package alone, so its session-isolation
+# and stream-cap tests ran nowhere but CI's coverage job.
+echo "--> [9/16] Running the workspace member unit tests (benodb-iceberg, benodb-flight)..."
 ${CARGO_CMD} test -p benodb-iceberg --lib
-echo "PASS: Iceberg format crate tests passed."
+${CARGO_CMD} test -p benodb-flight --lib
+echo "PASS: Iceberg format crate and Flight SQL gateway tests passed."
 
 # 10. Index usage proof
 #
@@ -261,6 +265,17 @@ if [[ -f "${REPO_ROOT}/../benolabs/.venv/bin/python" ]]; then
     PY_BIN="${REPO_ROOT}/../benolabs/.venv/bin/python"
 elif [[ -f "${REPO_ROOT}/.venv/bin/python" ]]; then
     PY_BIN="${REPO_ROOT}/.venv/bin/python"
+fi
+
+# The interpreter resolution above assumes a checkout whose sibling directory
+# holds the venv (`../benolabs/.venv`). A git worktree has no such sibling, so it
+# falls back to the system interpreter, which has no extension installed, and
+# the failure surfaces as a bare ImportError inside the test module.
+if ! ${PY_BIN} -c 'import benodb' >/dev/null 2>&1; then
+    echo "FAIL: '${PY_BIN}' cannot import benodb."
+    echo "      Run this from the primary checkout, or point it at a venv that"
+    echo "      has the extension installed (maturin develop)."
+    exit 1
 fi
 
 if [[ -f "${REPO_ROOT}/tests/python/test_vector_string_conformance.py" ]]; then

@@ -1610,6 +1610,15 @@ mod stream_tests {
             req
         };
 
+        // `session_key` scopes a pinned header to the caller: `hdr:{subject}:{id}`
+        // when the interceptor attached claims, `hdr:{peer}:{id}` otherwise, and
+        // these in-process requests have no peer. Ask for the key the server will
+        // use instead of hard-coding a shape that the scoping changes.
+        let key_a = session_key(&session_request("client-a"));
+        let key_b = session_key(&session_request("client-b"));
+        assert_ne!(key_a, key_b, "each client must map to its own session");
+        assert!(key_a.contains("client-a"), "unexpected session key {key_a}");
+
         service
             .do_action_begin_transaction(
                 ActionBeginTransactionRequest {},
@@ -1620,18 +1629,19 @@ mod stream_tests {
 
         {
             let sessions = service.sessions.lock().await;
-            let a = sessions.get("hdr:client-a").expect("client A state");
+            let a = sessions.get(&key_a).expect("client A state");
             assert!(!a.autocommit, "client A must be in a transaction");
+            assert_eq!(sessions.len(), 1, "only client A opened a transaction");
             assert!(
                 !sessions
-                    .get("hdr:client-b")
+                    .get(&key_b)
                     .map(|tx| !tx.autocommit)
                     .unwrap_or(false),
                 "client B must not inherit client A's transaction"
             );
         }
 
-        // Ending A's transaction resets only A.
+        // Ending A's transaction drops only A's entry.
         let mut end_req = Request::new(Action {
             r#type: "end_transaction".to_string(),
             body: Vec::new().into(),
@@ -1652,9 +1662,12 @@ mod stream_tests {
             .expect("rollback client A");
 
         let sessions = service.sessions.lock().await;
-        assert!(sessions.get("hdr:client-a").expect("A state").autocommit);
         assert!(
-            sessions.get("hdr:client-b").is_none(),
+            sessions.get(&key_a).is_none(),
+            "ending a transaction must drop the entry, not reset it"
+        );
+        assert!(
+            sessions.get(&key_b).is_none(),
             "client B never entered a transaction"
         );
     }

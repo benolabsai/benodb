@@ -205,6 +205,18 @@ jobs:
           RUST_LOG: "error"
         run: cargo test -p benodb-iceberg --lib
 
+      # Same manifest-as-workspace selection as the clippy step above: the
+      # `cargo test --lib --tests` runs select the root package alone, so the
+      # Flight SQL gateway's unit tests ran nowhere except the coverage job.
+      # Its session-isolation test asserted a hard-coded transaction key and a
+      # reset-on-rollback that the implementation no longer does; the coverage
+      # job caught it, nothing else did.
+      - name: Run benodb-flight tests
+        env:
+          SKIP_GPU_TESTS: "1"
+          RUST_LOG: "error"
+        run: cargo test -p benodb-flight --lib
+
       - name: Run Cargo Tests (with python feature)
         timeout-minutes: 20
         env:
