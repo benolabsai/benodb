@@ -821,7 +821,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_setGpuContext(
 
     // Shared device-string mapping (see `context_from_device_str`).
     let context = crate::core::index::gpu::context_from_device_str(&device);
-    crate::core::index::gpu::set_thread_gpu_context(Some(context));
+    crate::core::index::gpu::set_global_gpu_context(Some(context));
 
     1 // true
 }
@@ -841,7 +841,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_setGpuContext(
 
     // Shared device-string mapping (see `context_from_device_str`).
     let context = crate::core::index::gpu::context_from_device_str(&device);
-    crate::core::index::gpu::set_thread_gpu_context(Some(context));
+    crate::core::index::gpu::set_global_gpu_context(Some(context));
 
     1 // true
 }

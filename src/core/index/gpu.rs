@@ -1756,8 +1756,21 @@ fn compute_binary_cpu(
     Ok(out)
 }
 
-/// Set the global GPU context.
+/// Set this thread's GPU context override.
+///
+/// Thread-local, so two concurrent workers pinning different devices (or a
+/// per-query `device=` override) no longer clobber each other through a shared
+/// global slot. Use [`set_global_gpu_context`] for a process-wide pin.
 pub fn set_thread_gpu_context(ctx: Option<ComputeContext>) {
+    THREAD_GPU_CONTEXT.with(|c| *c.borrow_mut() = ctx);
+}
+
+/// Set the process-wide GPU context.
+///
+/// Every thread without its own override resolves to this context. Intended for
+/// configuration entry points (server startup, host-engine `setGpuContext`
+/// calls, writer configuration), not per-query overrides.
+pub fn set_global_gpu_context(ctx: Option<ComputeContext>) {
     *GLOBAL_GPU_CONTEXT.write() = ctx;
 }
 
@@ -1877,7 +1890,7 @@ pub fn gpu_device_pool() -> Vec<String> {
 /// Parse a comma-separated device list and install it as the pool.
 ///
 /// Blank entries are ignored. A list of 0 devices clears the pool; a single
-/// device is a no-op (use [`set_thread_gpu_context`] for a process-wide pin).
+/// device is a no-op (use [`set_global_gpu_context`] for a process-wide pin).
 /// Returns the parsed list. Never panics on arbitrary input.
 pub fn set_gpu_device_pool_from_str(devices: &str) -> Vec<String> {
     let list = parse_device_pool(devices);
@@ -1944,6 +1957,32 @@ mod tests {
         let v = vec![1.0, 0.0, 0.0, 1.0];
         let d = compute_distance(&q, &v, 2, VectorMetric::L2).unwrap();
         assert_eq!(d[0], 0.0);
+    }
+
+    #[test]
+    fn thread_context_is_thread_local_and_global_is_process_wide() {
+        let cpu = context_from_device_str("cpu");
+
+        set_thread_gpu_context(Some(cpu.clone()));
+        assert!(get_thread_gpu_context().is_some());
+
+        // Another thread must not observe this thread's override.
+        let observed = std::thread::spawn(|| get_thread_gpu_context().is_some())
+            .join()
+            .expect("thread");
+        assert!(
+            !observed,
+            "a per-thread GPU context must not leak to other threads"
+        );
+
+        // A process-wide pin is visible everywhere.
+        set_thread_gpu_context(None);
+        set_global_gpu_context(Some(cpu));
+        let observed = std::thread::spawn(|| get_thread_gpu_context().is_some())
+            .join()
+            .expect("thread");
+        assert!(observed, "a global GPU context must be visible to workers");
+        set_global_gpu_context(None);
     }
 
     #[test]

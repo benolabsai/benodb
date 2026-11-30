@@ -9,7 +9,7 @@ use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use rayon::prelude::*; // used in join
                        // allow wide imports to find standard items
-use crate::core::index::gpu::{set_thread_gpu_context, ComputeContext};
+use crate::core::index::gpu::{set_global_gpu_context, ComputeContext};
 use crate::core::manifest::{ColumnStats, ManifestEntry, ManifestValue, VectorStats};
 use object_store::ObjectStore;
 use parquet::file::statistics::Statistics as ParquetStats;
@@ -1906,7 +1906,7 @@ impl HybridSegmentWriter {
                         ctx.backend,
                         col_name
                     );
-                    set_thread_gpu_context(Some(ctx));
+                    set_global_gpu_context(Some(ctx));
                 } else {
                     tracing::warn!("Failed to parse device string: {}", device_str);
                 }

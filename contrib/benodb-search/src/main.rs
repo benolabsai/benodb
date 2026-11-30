@@ -95,7 +95,7 @@ async fn main() {
             tracing::warn!(error = %e, device = %device_str, "Failed to initialize requested compute device; falling back to auto-detect");
             benodb::core::index::gpu::ComputeContext::auto_detect()
         });
-    benodb::core::index::gpu::set_thread_gpu_context(Some(compute_ctx.clone()));
+    benodb::core::index::gpu::set_global_gpu_context(Some(compute_ctx.clone()));
     tracing::info!(
         backend = compute_ctx.backend_name(),
         device_id = compute_ctx.device_id,

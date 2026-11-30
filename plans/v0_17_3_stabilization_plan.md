@@ -178,7 +178,7 @@ Close SSRF bypasses, fail-open catalog policies, unauthenticated HTTP endpoints,
 
 ---
 
-## Workstream 4 (Medium): GPU Backend Consolidation & CPU-Oracle Parity
+## Workstream 4 (Medium): GPU Backend Consolidation & CPU-Oracle Parity — COMPLETED (v0.17.3)
 
 **Targets:** `benodb-gpu-ann/`, `src/core/index/{gpu,nvrtc}.rs`
 
@@ -195,6 +195,14 @@ Fix broken CUDA kernel loading in `benodb-gpu-ann`, fix `set_thread_gpu_context`
 
 ### Exit Criteria
 - `benodb-gpu-ann` CUDA PTX loading succeeds without silent `auto_detect()` fallback; every supported backend passes differential parity against the CPU oracle.
+
+### Delivered (v0.17.3)
+- Added `batch_l1_distance_kernel` to `benodb-gpu-ann/src/kernels/cuda/batch_distance.cu` (tiled `fabsf` accumulation, no `sqrt`), so the L1 batch path no longer fails `load_ptx` and silently degrades to `auto_detect()`.
+- New `benodb-gpu-ann/tests/kernel_source_consistency.rs` (integration test, compiled regardless of the `cuda` feature) extracts every `_kernel` literal the backend passes to `load_ptx`/matches on and asserts each is defined in the included `.cu` sources — the original drift class now fails `cargo test` instead of degrading at runtime.
+- Split `set_thread_gpu_context` (`src/core/index/gpu.rs`) so it writes only the thread-local `THREAD_GPU_CONTEXT`; added `set_global_gpu_context` for process-wide configuration. Daemon/FFI/segment entry points use the global setter; per-request/fluent paths keep the thread-local one. Regression test `thread_context_is_thread_local_and_global_is_process_wide`.
+- Extended `tests/test_gpu_cpu_parity.rs` to 6 tests: batch distance vs scalar oracle on every available backend (CPU/CUDA/MPS/Intel/ROCm) for L2, cosine, inner-product, L1, plus a binary dataset for Hamming/Jaccard; `compute_kmeans` assignments vs nearest-centroid oracle; PQ LUT distance vs the independent scalar codebook `distance_adc`; and SQ/BenoQuant/PQ top-1 ranking invariants.
+- Cleaned a pre-existing `clippy::needless_range_loop` in `benodb-gpu-ann/src/fastscan.rs` so `cargo clippy -p benodb-gpu-ann --all-targets -- -D warnings` is clean.
+- Full dedup of `src/core/index/gpu.rs` onto `benodb-gpu-ann` is deliberately **not** attempted here; per the plan's freeze clause, no new GPU algorithms are added until the parity suite stays green in CI.
 
 ---
 

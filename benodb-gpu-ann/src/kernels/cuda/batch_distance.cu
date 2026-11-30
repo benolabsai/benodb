@@ -56,6 +56,56 @@ extern "C" __global__ void batch_l2_distance_kernel(
     }
 }
 
+extern "C" __global__ void batch_l1_distance_kernel(
+    const float* __restrict__ queries,
+    const float* __restrict__ vectors,
+    float* __restrict__ distances,
+    int dim,
+    int n_queries,
+    int n_vectors
+) {
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+
+    int v_idx = blockIdx.x * TILE_N + tx;
+    int q_idx = blockIdx.y * TILE_M + ty;
+
+    __shared__ float s_q[TILE_M][TILE_K + 1];
+    __shared__ float s_v[TILE_N][TILE_K + 1];
+
+    float acc = 0.0f;
+
+    for (int k_step = 0; k_step < dim; k_step += TILE_K) {
+        int k_tx = k_step + tx;
+
+        if (q_idx < n_queries && k_tx < dim) {
+            s_q[ty][tx] = queries[q_idx * dim + k_tx];
+        } else {
+            s_q[ty][tx] = 0.0f;
+        }
+
+        int v_load = blockIdx.x * TILE_N + ty;
+        if (v_load < n_vectors && k_tx < dim) {
+            s_v[ty][tx] = vectors[v_load * dim + k_tx];
+        } else {
+            s_v[ty][tx] = 0.0f;
+        }
+
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < TILE_K; ++k) {
+            acc += fabsf(s_q[ty][k] - s_v[tx][k]);
+        }
+
+        __syncthreads();
+    }
+
+    if (q_idx < n_queries && v_idx < n_vectors) {
+        distances[q_idx * n_vectors + v_idx] = acc;
+    }
+}
+
 extern "C" __global__ void batch_cosine_distance_kernel(
     const float* __restrict__ queries,
     const float* __restrict__ vectors,

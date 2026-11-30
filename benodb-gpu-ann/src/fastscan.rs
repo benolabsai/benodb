@@ -369,14 +369,16 @@ mod tests {
         assert_eq!(dists_raw.len(), 32);
 
         // First vector is the query itself: distance to first vector should be minimal
-        let mut min_idx = 0;
-        let mut min_dist = dists_raw[0];
-        for i in 1..32 {
-            if dists_raw[i] < min_dist {
-                min_dist = dists_raw[i];
-                min_idx = i;
-            }
-        }
+        let (min_idx, _min_dist) = dists_raw
+            .iter()
+            .enumerate()
+            .fold((0usize, u32::MAX), |(bi, bd), (i, &d)| {
+                if d < bd {
+                    (i, d)
+                } else {
+                    (bi, bd)
+                }
+            });
         assert_eq!(
             min_idx, 0,
             "Query itself should be nearest in the first block"
