@@ -174,6 +174,17 @@ pub trait WorkCoordinator: Send + Sync {
 /// Each unit is guarded by a [`FileBasedLock`] at `_ingest_leases/<slug>.lock`;
 /// completion is recorded as a marker object at `_ingest_done/<slug>.done`
 /// whose body is the unit key.
+///
+/// **Coordination strength is a property of the backend.** The lease primitive
+/// needs two primitives: an atomic create (every backend here has one, including
+/// the local filesystem) and an atomic conditional update (S3/GCS/Azure do; the
+/// local filesystem reports `NotImplemented`). Without the second, releasing a
+/// lock falls back to an unconditional delete, which can drop a lease that
+/// another process acquired in the window between the expiry check and the
+/// delete. A remote store is therefore probed at first claim and refused if it
+/// cannot do conditional updates; a local store is treated as single-node local
+/// coordination, and `allowing_non_atomic_release()` (or
+/// `BDB_ALLOW_NON_CAS_COORDINATION=1`) acknowledges the narrower guarantee.
 pub struct ObjectStoreCoordinator {
     store: Arc<dyn ObjectStore>,
     units: Vec<WorkUnit>,
@@ -181,11 +192,17 @@ pub struct ObjectStoreCoordinator {
     done_prefix: Path,
     ttl: Duration,
     clock_skew_ms: u64,
+    require_conditional_update: bool,
+    /// Result of the one-time capability probe, memoised per coordinator.
+    capability: tokio::sync::OnceCell<std::result::Result<(), String>>,
 }
 
 impl ObjectStoreCoordinator {
     /// Create a coordinator over `units`, leasing with `ttl`.
     pub fn new(store: Arc<dyn ObjectStore>, units: Vec<WorkUnit>, ttl: Duration) -> Self {
+        let require = std::env::var("BDB_ALLOW_NON_CAS_COORDINATION")
+            .map(|v| !(v == "1" || v.eq_ignore_ascii_case("true")))
+            .unwrap_or(true);
         Self {
             store,
             units,
@@ -193,7 +210,20 @@ impl ObjectStoreCoordinator {
             done_prefix: Path::from("_ingest_done"),
             ttl,
             clock_skew_ms: 5_000,
+            require_conditional_update: require,
+            capability: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// Accept a backend whose conditional update is unavailable.
+    ///
+    /// The lease release then degrades to an unconditional delete, which is
+    /// correct for one process coordinating against itself and is not safe
+    /// across independent machines sharing a filesystem. Callers opt in
+    /// explicitly rather than receiving that silently.
+    pub fn allowing_non_atomic_release(mut self) -> Self {
+        self.require_conditional_update = false;
+        self
     }
 
     /// Override the NTP clock-skew allowance (ms) used when judging expiry.
@@ -209,6 +239,91 @@ impl ObjectStoreCoordinator {
     fn done_path(&self, unit: &WorkUnit) -> Path {
         Path::from(format!("{}/{}.done", self.done_prefix, unit.slug()))
     }
+
+    /// Refuse a backend that cannot perform an atomic conditional update.
+    ///
+    /// Probed once per coordinator: a backend without the primitive is a
+    /// deployment error, not a per-claim condition.
+    async fn ensure_coordination_backend(&self) -> Result<()> {
+        if !self.require_conditional_update {
+            return Ok(());
+        }
+        // A local filesystem is legitimate single-node coordination. One process
+        // cannot race itself, so the fallback release is exact there.
+        if crate::core::cache::local_store_root(self.store.as_ref()).is_some() {
+            return Ok(());
+        }
+        let checked = self
+            .capability
+            .get_or_init(|| async {
+                probe_conditional_update(self.store.as_ref())
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+        match checked {
+            Ok(()) => Ok(()),
+            Err(message) => Err(anyhow::anyhow!("{message}")),
+        }
+    }
+}
+
+/// Verify that `store` supports an atomic conditional update.
+///
+/// The probe is a create followed by an update against the version it returned,
+/// which is the pair [`FileBasedLock`] needs in order to release a lease without
+/// clobbering a newer owner.
+async fn probe_conditional_update(store: &dyn ObjectStore) -> Result<()> {
+    use object_store::{PutMode, PutOptions, UpdateVersion};
+
+    let key = Path::from("_ingest_leases/.capability-probe");
+    let created = match store
+        .put_opts(
+            &key,
+            b"probe".to_vec().into(),
+            PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(result) => result,
+        // A previous probe died before cleanup; adopt what is already there.
+        Err(object_store::Error::AlreadyExists { .. }) => match store.head(&key).await {
+            Ok(meta) => object_store::PutResult {
+                e_tag: meta.e_tag.clone(),
+                version: meta.version.clone(),
+            },
+            Err(e) => return Err(anyhow::anyhow!("coordination capability probe failed: {e}")),
+        },
+        Err(e) => return Err(anyhow::anyhow!("coordination capability probe failed: {e}")),
+    };
+
+    let outcome = store
+        .put_opts(
+            &key,
+            b"probe-2".to_vec().into(),
+            PutOptions {
+                mode: PutMode::Update(UpdateVersion {
+                    e_tag: created.e_tag.clone(),
+                    version: created.version.clone(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+    let _ = store.delete(&key).await;
+
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(object_store::Error::NotImplemented) => Err(anyhow::anyhow!(
+            "multi-machine coordination requires a store with an atomic conditional update (S3, GCS, Azure). \
+             A local filesystem is single-node coordination only; set BDB_ALLOW_NON_CAS_COORDINATION=1 or call \
+             ObjectStoreCoordinator::allowing_non_atomic_release() to accept that narrower guarantee."
+        )),
+        Err(e) => Err(anyhow::anyhow!("coordination capability probe failed: {e}")),
+    }
 }
 
 #[async_trait]
@@ -218,6 +333,7 @@ impl WorkCoordinator for ObjectStoreCoordinator {
     }
 
     async fn try_claim(&self, completed: &HashSet<String>) -> Result<ClaimOutcome> {
+        self.ensure_coordination_backend().await?;
         let mut saw_busy = false;
         for unit in &self.units {
             if completed.contains(&unit.key()) {
@@ -593,6 +709,128 @@ mod tests {
                 ClaimOutcome::AllCompleted
             ),
             "c2 must see AllCompleted once every unit has a done marker"
+        );
+    }
+
+    /// A store without atomic conditional update is refused, not downgraded
+    /// silently, and the refusal names the opt-out.
+    #[tokio::test]
+    async fn non_cas_store_is_refused_unless_opted_in() {
+        #[derive(Debug)]
+        struct NoConditionalUpdate {
+            inner: Arc<dyn ObjectStore>,
+        }
+
+        impl std::fmt::Display for NoConditionalUpdate {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "NoConditionalUpdate")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for NoConditionalUpdate {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                // The one primitive the local filesystem lacks, and the one the
+                // lease release depends on.
+                if matches!(opts.mode, object_store::PutMode::Update(_)) {
+                    return Err(object_store::Error::NotImplemented);
+                }
+                self.inner.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+            async fn delete(&self, location: &Path) -> object_store::Result<()> {
+                self.inner.delete(location).await
+            }
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+                self.inner.copy(from, to).await
+            }
+            async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+                self.inner.copy_if_not_exists(from, to).await
+            }
+        }
+
+        let weak: Arc<dyn ObjectStore> = Arc::new(NoConditionalUpdate { inner: store() });
+        let refused = ObjectStoreCoordinator::new(weak.clone(), units(), Duration::from_secs(60));
+        let err = refused
+            .claim(&HashSet::new())
+            .await
+            .expect_err("a backend without conditional update must be refused");
+        assert!(
+            err.to_string().contains("conditional update"),
+            "the refusal must name the missing primitive, got: {err}"
+        );
+
+        let opted_in = ObjectStoreCoordinator::new(weak, units(), Duration::from_secs(60))
+            .allowing_non_atomic_release();
+        let lease = opted_in
+            .claim(&HashSet::new())
+            .await
+            .expect("the opt-in accepts the narrower guarantee")
+            .expect("a lease is available");
+        assert_eq!(lease.unit.key(), units()[0].key());
+    }
+
+    /// Two coordinators must not both steal the same expired lease.
+    #[tokio::test]
+    async fn simultaneous_expiry_and_acquisition_yields_one_owner() {
+        let s = store();
+        let one = vec![units()[0].clone()];
+        let c1 = ObjectStoreCoordinator::new(s.clone(), one.clone(), Duration::from_secs(60));
+        let c2 = ObjectStoreCoordinator::new(s.clone(), one, Duration::from_secs(60));
+
+        let expired = crate::core::lock::LockPayload {
+            owner: "dead-node".to_string(),
+            expires_at: 0,
+            generation: 1,
+        };
+        s.put(
+            &c1.lease_path(&units()[0]),
+            serde_json::to_vec(&expired).unwrap().into(),
+        )
+        .await
+        .unwrap();
+
+        let done = HashSet::new();
+        let (a, b) = tokio::join!(c1.claim(&done), c2.claim(&done));
+        let winners = [a.unwrap(), b.unwrap()]
+            .into_iter()
+            .flatten()
+            .filter(|lease| lease.unit.key() == units()[0].key())
+            .count();
+        assert_eq!(
+            winners, 1,
+            "an expired lease must be stolen exactly once, not once per contender"
         );
     }
 }

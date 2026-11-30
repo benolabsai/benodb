@@ -91,6 +91,276 @@ fn observe_wal_backlog(reg: &WalSegmentRegistry) {
     WAL_UNPRUNED_BYTES_GAUGE.set(reg.sealed_bytes() as i64);
 }
 
+/// Durable copy of the write-ahead log for a table that lives in an object store.
+///
+/// The local WAL directory is staging: it is what the Arrow writer appends to
+/// and what compaction rewrites. It survives a process crash and nothing else.
+/// When the table itself lives in an object store, a write that was
+/// acknowledged has to exist in that store too, or losing the host discards
+/// writes the client was told were durable. A local WAL is therefore not a
+/// valid primary for a remote table.
+///
+/// Each sync barrier uploads the batches it is about to acknowledge as one
+/// immutable Arrow IPC *file* under `_wal/<segment>/part-<seq>.arrow`. Parts are
+/// written once and never appended to, so recovery needs no torn-tail handling.
+/// Replay prefers the local copy of a segment and falls back to the parts only
+/// for a segment name with no local file, which is exactly the host-loss case:
+/// staging is gone, the bucket is not.
+pub(crate) struct WalMirror {
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: object_store::path::Path,
+    next_part: AtomicU64,
+}
+
+/// One uploaded part: its sequence number and its object key.
+type MirroredPart = (u64, object_store::path::Path);
+
+impl WalMirror {
+    pub(crate) fn new(
+        store: Arc<dyn object_store::ObjectStore>,
+        prefix: object_store::path::Path,
+    ) -> Self {
+        Self {
+            store,
+            prefix,
+            next_part: AtomicU64::new(0),
+        }
+    }
+
+    fn part_key(&self, segment_name: &str, seq: u64) -> object_store::path::Path {
+        self.prefix
+            .child(segment_name)
+            .child(format!("part-{:010}.arrow", seq))
+    }
+
+    /// Upload `batches` as one immutable part of `segment`.
+    ///
+    /// The caller only treats the write as acknowledged after this returns
+    /// `Ok`: the object store, not staging, is what makes it durable.
+    async fn upload(&self, segment: &Path, batches: &[RecordBatch]) -> Result<()> {
+        if batches.is_empty() {
+            return Ok(());
+        }
+        let name = segment
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow::anyhow!("WAL segment path has no file name"))?;
+        let seq = self.next_part.fetch_add(1, Ordering::Relaxed);
+        let bytes = encode_wal_part(batches)?;
+        self.store
+            .put(&self.part_key(name, seq), bytes.into())
+            .await
+            .with_context(|| format!("upload WAL part for segment '{name}'"))?;
+        Ok(())
+    }
+
+    /// Every uploaded part, grouped by segment name and ordered by sequence.
+    async fn list_parts(&self) -> Result<std::collections::BTreeMap<String, Vec<MirroredPart>>> {
+        let mut grouped: std::collections::BTreeMap<String, Vec<MirroredPart>> =
+            std::collections::BTreeMap::new();
+        let mut stream = self.store.list(Some(&self.prefix));
+        loop {
+            match futures::TryStreamExt::try_next(&mut stream).await {
+                Ok(Some(meta)) => {
+                    let segments: Vec<String> = meta
+                        .location
+                        .parts()
+                        .map(|p| p.as_ref().to_string())
+                        .collect();
+                    // `_wal/<segment>/part-<seq>.arrow`
+                    if segments.len() < 3 {
+                        continue;
+                    }
+                    let name = segments[1].clone();
+                    let file = segments[2].clone();
+                    let Some(seq) = file
+                        .strip_prefix("part-")
+                        .and_then(|s| s.strip_suffix(".arrow"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                    else {
+                        continue;
+                    };
+                    grouped
+                        .entry(name)
+                        .or_default()
+                        .push((seq, meta.location.clone()));
+                }
+                Ok(None) => break,
+                Err(object_store::Error::NotFound { .. }) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        for parts in grouped.values_mut() {
+            parts.sort_by_key(|(seq, _)| *seq);
+        }
+        Ok(grouped)
+    }
+
+    /// Download every segment that has no local copy into `dir`.
+    ///
+    /// Batches are deduplicated by `(tx_id, sequence)` because a compaction
+    /// rewrites a segment under a new name while the parts of the segments it
+    /// replaced are still present until the next prune.
+    async fn restore(&self, dir: &Path) -> Result<usize> {
+        let grouped = self.list_parts().await?;
+        let mut restored = 0usize;
+        let mut seen: HashSet<(uuid::Uuid, u64)> = HashSet::new();
+        for (name, parts) in grouped {
+            if dir.join(&name).exists() {
+                continue;
+            }
+            let mut batches = Vec::new();
+            for (_, key) in parts {
+                let bytes = self
+                    .store
+                    .get(&key)
+                    .await
+                    .with_context(|| format!("download WAL part {}", key))?
+                    .bytes()
+                    .await?;
+                batches.extend(decode_wal_part(&bytes)?);
+            }
+            batches.retain(|b| match extract_wal_tx(b) {
+                Some(hdr) => seen.insert((hdr.tx_id, hdr.sequence_number)),
+                // An untagged batch cannot be deduplicated safely, and untagged
+                // batches predate the mirror, so keep it only if nothing has
+                // been restored yet.
+                None => seen.is_empty(),
+            });
+            if batches.is_empty() {
+                continue;
+            }
+            // Staging segments are Arrow IPC *streams*; parts are IPC *files*.
+            // The restore writes the format `open_wal_segment` reads, so the
+            // ordinary replay path needs no special case.
+            let target = dir.join(&name);
+            let schema = batches[0].schema();
+            let file = File::create(&target)
+                .with_context(|| format!("create restored WAL segment {}", target.display()))?;
+            {
+                let mut writer = StreamWriter::try_new(file, &schema)?;
+                for b in &batches {
+                    writer.write(b)?;
+                }
+                writer.finish()?;
+                writer
+                    .into_inner()
+                    .map_err(|e| anyhow::anyhow!("restored WAL segment flush error: {e}"))?
+                    .sync_all()?;
+            }
+            sync_dir(dir)?;
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
+    /// Delete every uploaded part of one segment (after it was pruned).
+    async fn delete_segment(&self, segment: &Path) -> Result<()> {
+        let Some(name) = segment.file_name().and_then(|n| n.to_str()) else {
+            return Ok(());
+        };
+        let grouped = self.list_parts().await?;
+        let Some(parts) = grouped.get(name) else {
+            return Ok(());
+        };
+        for (_, key) in parts {
+            match self.store.delete(key).await {
+                Ok(()) => {}
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace the uploaded parts with the current contents of `dir`.
+    ///
+    /// Compaction rewrites the segments, so the parts that describe the old
+    /// layout have to go. Uploading the rewritten files afterwards keeps the
+    /// bucket equal to staging; a crash between the two leaves the bucket empty,
+    /// which is the same exposure the table had before any upload happened.
+    async fn replace_all(&self, dir: &Path) -> Result<()> {
+        self.delete_all().await?;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("arrow") {
+                files.push(path);
+            }
+        }
+        files.sort();
+        for path in files {
+            match open_wal_segment(&path)? {
+                OpenedWalSegment::Vanished | OpenedWalSegment::Empty => continue,
+                OpenedWalSegment::Reader(reader) => {
+                    let mut batches = Vec::new();
+                    for b in reader {
+                        batches.push(b?);
+                    }
+                    self.upload(&path, &batches).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete every uploaded part.
+    async fn delete_all(&self) -> Result<()> {
+        let mut keys = Vec::new();
+        let mut stream = self.store.list(Some(&self.prefix));
+        loop {
+            match futures::TryStreamExt::try_next(&mut stream).await {
+                Ok(Some(meta)) => keys.push(meta.location.clone()),
+                Ok(None) => break,
+                Err(object_store::Error::NotFound { .. }) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        for key in keys {
+            match self.store.delete(&key).await {
+                Ok(()) => {}
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Serialize `batches` into one self-contained Arrow IPC file.
+fn encode_wal_part(batches: &[RecordBatch]) -> Result<Vec<u8>> {
+    let schema = batches
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("cannot encode an empty WAL part"))?
+        .schema();
+    let mut buf: Vec<u8> = Vec::new();
+    {
+        let mut writer = arrow::ipc::writer::FileWriter::try_new(&mut buf, &schema)?;
+        for b in batches {
+            writer.write(b)?;
+        }
+        writer.finish()?;
+    }
+    Ok(buf)
+}
+
+/// Decode one Arrow IPC file produced by [`encode_wal_part`].
+fn decode_wal_part(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
+    let reader =
+        arrow::ipc::reader::FileReader::try_new(std::io::Cursor::new(bytes.to_vec()), None)
+            .context("WAL part is not a readable Arrow IPC file")?;
+    let mut out = Vec::new();
+    for b in reader {
+        out.push(b?);
+    }
+    Ok(out)
+}
+
 /// Recovered batches grouped by source WAL segment file.
 #[derive(Debug, Clone)]
 pub struct WalRecoveredSegment {
@@ -330,6 +600,9 @@ pub struct WriteAheadLog {
     tx: Option<mpsc::Sender<LogOp>>,
     config: WalConfig,
     segments: Arc<parking_lot::Mutex<WalSegmentRegistry>>,
+    /// Durable copy of the log in the table's own object store, when the table
+    /// is remote. `None` for a local table, where `dir` *is* the durable store.
+    mirror: Option<Arc<WalMirror>>,
 }
 
 #[derive(Debug, Clone)]
@@ -337,6 +610,61 @@ pub struct WalConfig {
     pub compact_threshold_mb: u64,
     pub sync_batch_size: usize,
     pub sync_interval_ms: u64,
+}
+
+impl WriteAheadLog {
+    /// Mirror every acknowledged append into `store` under `prefix`.
+    ///
+    /// A local WAL directory cannot be the durable copy for a table whose data
+    /// lives in an object store: staging survives a process crash and nothing
+    /// else, so a host loss would discard writes that were already acknowledged.
+    /// With a mirror the sync barrier uploads before replying, and startup
+    /// restores any segment the bucket has and staging does not.
+    pub fn with_object_store_mirror(
+        mut self,
+        store: Arc<dyn object_store::ObjectStore>,
+        prefix: object_store::path::Path,
+    ) -> Self {
+        self.mirror = Some(Arc::new(WalMirror::new(store, prefix)));
+        self
+    }
+
+    /// Restore segments that exist only in the mirror into the local staging
+    /// directory, so the ordinary replay path can read them.
+    ///
+    /// Returns the number of segments restored. Zero means staging already had
+    /// everything, which is the normal same-host restart.
+    pub async fn restore_from_mirror(&self) -> Result<usize> {
+        match &self.mirror {
+            Some(mirror) => mirror.restore(&self.dir).await,
+            None => Ok(0),
+        }
+    }
+
+    /// Prune committed segments, deleting their uploaded parts as well.
+    ///
+    /// The synchronous variant only knows about staging; a remote table must
+    /// drop the object-store copy too or the bucket keeps every acknowledged
+    /// write forever.
+    pub async fn prune_committed_segments_async(
+        &self,
+        committed: &HashSet<uuid::Uuid>,
+    ) -> Result<Vec<PathBuf>> {
+        let removed = self.prune_committed_segments(committed)?;
+        if let Some(mirror) = &self.mirror {
+            for path in &removed {
+                if let Err(e) = mirror.delete_segment(path).await {
+                    crate::telemetry::metrics::WAL_PRUNE_FAILURES_TOTAL.inc();
+                    tracing::warn!(
+                        segment = %path.display(),
+                        error = %e,
+                        "Failed to delete a pruned WAL segment from the object store"
+                    );
+                }
+            }
+        }
+        Ok(removed)
+    }
 }
 
 impl Default for WalConfig {
@@ -427,12 +755,41 @@ fn seal_active_writer(
     observe_wal_backlog(&reg);
 }
 
-fn sync_and_notify_pending(
+/// Flush staging, upload what this flush covers, then acknowledge.
+///
+/// The order is the durability contract: a caller waiting on a sync reply must
+/// not observe `Ok` until the batch is in the mirror (when one is configured)
+/// as well as in staging. A failed upload leaves the batches queued, so the
+/// next flush retries them rather than losing them.
+async fn sync_and_notify_pending(
     writer_opt: &mut Option<StreamWriter<File>>,
     pending_syncs: &mut Vec<oneshot::Sender<Result<()>>>,
+    mirror: Option<&Arc<WalMirror>>,
+    segments: &Arc<parking_lot::Mutex<WalSegmentRegistry>>,
+    pending_mirror: &mut Vec<RecordBatch>,
 ) -> Result<()> {
-    match writer_opt.as_mut().map(sync_wal).unwrap_or(Ok(())) {
+    let mut outcome = match writer_opt.as_mut() {
+        Some(wal_writer) => sync_wal(wal_writer),
+        None => Ok(()),
+    };
+
+    if outcome.is_ok() {
+        if let (Some(mirror), false) = (mirror, pending_mirror.is_empty()) {
+            // Read the active segment under the registry lock, then release it:
+            // the upload is an await and the lock is not held across it.
+            let active = {
+                let reg = segments.lock();
+                reg.active.as_ref().map(|e| e.path.clone())
+            };
+            if let Some(segment) = active {
+                outcome = mirror.upload(&segment, pending_mirror).await;
+            }
+        }
+    }
+
+    match outcome {
         Ok(()) => {
+            pending_mirror.clear();
             for tx in pending_syncs.drain(..) {
                 let _ = tx.send(Ok(()));
             }
@@ -448,7 +805,8 @@ fn sync_and_notify_pending(
     }
 }
 
-fn ensure_worker_writer<'a>(
+#[allow(clippy::too_many_arguments)]
+async fn ensure_worker_writer<'a>(
     dir: &Path,
     batch_schema: &SchemaRef,
     writer_opt: &'a mut Option<StreamWriter<File>>,
@@ -456,6 +814,8 @@ fn ensure_worker_writer<'a>(
     pending_syncs: &mut Vec<oneshot::Sender<Result<()>>>,
     batch_count: &mut usize,
     segments: &Arc<parking_lot::Mutex<WalSegmentRegistry>>,
+    mirror: Option<&Arc<WalMirror>>,
+    pending_mirror: &mut Vec<RecordBatch>,
 ) -> Result<&'a mut StreamWriter<File>> {
     let schema_changed = match current_schema {
         None => true,
@@ -464,7 +824,14 @@ fn ensure_worker_writer<'a>(
 
     if schema_changed || writer_opt.is_none() {
         if writer_opt.is_some() {
-            let sync_res = sync_and_notify_pending(writer_opt, pending_syncs);
+            let sync_res = sync_and_notify_pending(
+                writer_opt,
+                pending_syncs,
+                mirror,
+                segments,
+                pending_mirror,
+            )
+            .await;
             *batch_count = 0;
             seal_active_writer(writer_opt, current_schema, segments);
             sync_res?;
@@ -687,6 +1054,7 @@ impl WriteAheadLog {
             tx: None,
             config: WalConfig::default(),
             segments: Arc::new(parking_lot::Mutex::new(WalSegmentRegistry::default())),
+            mirror: None,
         }
     }
 
@@ -793,6 +1161,8 @@ impl WriteAheadLog {
         let config = self.config.clone();
         let mut current_schema: Option<SchemaRef> = self.schema.take();
         let segments = self.segments.clone();
+        let mirror = self.mirror.clone();
+        let mut pending_mirror: Vec<RecordBatch> = Vec::new();
 
         tokio::spawn(async move {
             let mut pending_syncs: Vec<oneshot::Sender<Result<()>>> = Vec::new();
@@ -817,7 +1187,9 @@ impl WriteAheadLog {
                                     &mut pending_syncs,
                                     &mut batch_count,
                                     &segments,
-                                ) {
+                                    mirror.as_ref(),
+                                    &mut pending_mirror,
+                                ).await {
                                     Ok(w) => w,
                                     Err(e) => {
                                         let _ = reply_tx.send(Err(e));
@@ -831,6 +1203,9 @@ impl WriteAheadLog {
                                     let _ = reply_tx.send(Err(anyhow::anyhow!("WAL write failed: {}", e)));
                                 } else {
                                     record_batch_tx(&batch, &segments);
+                                    if mirror.is_some() {
+                                        pending_mirror.push(batch);
+                                    }
                                     tracing::debug!(
                                         rows,
                                         wal_writer_write_ms = t_wal_write.elapsed().as_millis(),
@@ -840,7 +1215,7 @@ impl WriteAheadLog {
                                     batch_count += 1;
 
                                     if batch_count >= sync_batch_size {
-                                        let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+                                        let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
                                         batch_count = 0;
                                     }
                                 }
@@ -854,7 +1229,9 @@ impl WriteAheadLog {
                                     &mut pending_syncs,
                                     &mut batch_count,
                                     &segments,
-                                ) {
+                                    mirror.as_ref(),
+                                    &mut pending_mirror,
+                                ).await {
                                     Ok(w) => w,
                                     Err(e) => {
                                         let _ = reply_tx.send(Err(e));
@@ -866,18 +1243,21 @@ impl WriteAheadLog {
                                     let _ = reply_tx.send(Err(anyhow::anyhow!("WAL write failed: {}", e)));
                                 } else {
                                     record_batch_tx(&batch, &segments);
+                                    if mirror.is_some() {
+                                        pending_mirror.push(batch);
+                                    }
                                     pending_syncs.push(reply_tx);
-                                    let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+                                    let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
                                     batch_count = 0;
                                 }
                             }
                             Some(LogOp::Flush(reply_tx)) => {
-                                let res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+                                let res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
                                 batch_count = 0;
                                 let _ = reply_tx.send(res);
                             }
                             Some(LogOp::Rotate(reply_tx)) => {
-                                let sync_res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+                                let sync_res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
                                 batch_count = 0;
                                 seal_active_writer(&mut writer_opt, &mut current_schema, &segments);
                                 let _ = reply_tx.send(sync_res);
@@ -893,16 +1273,33 @@ impl WriteAheadLog {
                                     reg.active = None;
                                     reg.sealed.clear();
                                 }
-                                let _ = reply_tx.send(remove_all_wal_files(&dir));
+                                pending_mirror.clear();
+                                let res = match remove_all_wal_files(&dir) {
+                                    Ok(()) => match mirror.as_ref() {
+                                        Some(m) => m.delete_all().await,
+                                        None => Ok(()),
+                                    },
+                                    Err(e) => Err(e),
+                                };
+                                let _ = reply_tx.send(res);
                             }
                             Some(LogOp::Compact(reply_tx)) => {
-                                let sync_res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+                                let sync_res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
                                 batch_count = 0;
                                 seal_active_writer(&mut writer_opt, &mut current_schema, &segments);
                                 let res = match sync_res {
                                     Ok(()) => compact_wal_directory(&dir, &segments),
                                     Err(e) => Err(e),
                                 };
+                                // Compaction rewrote the segments, so the parts that
+                                // described the old layout no longer describe staging.
+                                if res.is_ok() {
+                                    if let Some(m) = mirror.as_ref() {
+                                        if let Err(e) = m.replace_all(&dir).await {
+                                            tracing::warn!(error = %e, "Failed to refresh the object-store WAL after compaction");
+                                        }
+                                    }
+                                }
                                 let _ = reply_tx.send(res);
                             }
                             None => break,
@@ -910,7 +1307,7 @@ impl WriteAheadLog {
                     }
                     _ = timeout => {
                         if !pending_syncs.is_empty() {
-                            let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+                            let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
                             batch_count = 0;
                         }
                     }
@@ -929,13 +1326,20 @@ impl WriteAheadLog {
                             &mut pending_syncs,
                             &mut batch_count,
                             &segments,
-                        ) {
+                            mirror.as_ref(),
+                            &mut pending_mirror,
+                        )
+                        .await
+                        {
                             Ok(writer) => {
                                 if let Err(e) = writer.write(&batch) {
                                     let _ = reply_tx
                                         .send(Err(anyhow::anyhow!("WAL write failed: {}", e)));
                                 } else {
                                     record_batch_tx(&batch, &segments);
+                                    if mirror.is_some() {
+                                        pending_mirror.push(batch);
+                                    }
                                     pending_syncs.push(reply_tx);
                                 }
                             }
@@ -945,11 +1349,25 @@ impl WriteAheadLog {
                         }
                     }
                     LogOp::Flush(reply_tx) => {
-                        let res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+                        let res = sync_and_notify_pending(
+                            &mut writer_opt,
+                            &mut pending_syncs,
+                            mirror.as_ref(),
+                            &segments,
+                            &mut pending_mirror,
+                        )
+                        .await;
                         let _ = reply_tx.send(res);
                     }
                     LogOp::Rotate(reply_tx) => {
-                        let res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+                        let res = sync_and_notify_pending(
+                            &mut writer_opt,
+                            &mut pending_syncs,
+                            mirror.as_ref(),
+                            &segments,
+                            &mut pending_mirror,
+                        )
+                        .await;
                         seal_active_writer(&mut writer_opt, &mut current_schema, &segments);
                         let _ = reply_tx.send(res);
                     }
@@ -958,25 +1376,55 @@ impl WriteAheadLog {
                         for tx in pending_syncs.drain(..) {
                             let _ = tx.send(Ok(()));
                         }
-                        let mut reg = segments.lock();
-                        reg.active = None;
-                        reg.sealed.clear();
-                        drop(reg);
-                        let _ = reply_tx.send(remove_all_wal_files(&dir));
+                        {
+                            let mut reg = segments.lock();
+                            reg.active = None;
+                            reg.sealed.clear();
+                        }
+                        pending_mirror.clear();
+                        let res = match remove_all_wal_files(&dir) {
+                            Ok(()) => match mirror.as_ref() {
+                                Some(m) => m.delete_all().await,
+                                None => Ok(()),
+                            },
+                            Err(e) => Err(e),
+                        };
+                        let _ = reply_tx.send(res);
                     }
                     LogOp::Compact(reply_tx) => {
-                        let sync_res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+                        let sync_res = sync_and_notify_pending(
+                            &mut writer_opt,
+                            &mut pending_syncs,
+                            mirror.as_ref(),
+                            &segments,
+                            &mut pending_mirror,
+                        )
+                        .await;
                         seal_active_writer(&mut writer_opt, &mut current_schema, &segments);
                         let res = match sync_res {
                             Ok(()) => compact_wal_directory(&dir, &segments),
                             Err(e) => Err(e),
                         };
+                        if res.is_ok() {
+                            if let Some(m) = mirror.as_ref() {
+                                if let Err(e) = m.replace_all(&dir).await {
+                                    tracing::warn!(error = %e, "Failed to refresh the object-store WAL after compaction");
+                                }
+                            }
+                        }
                         let _ = reply_tx.send(res);
                     }
                 }
             }
 
-            let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs);
+            let _ = sync_and_notify_pending(
+                &mut writer_opt,
+                &mut pending_syncs,
+                mirror.as_ref(),
+                &segments,
+                &mut pending_mirror,
+            )
+            .await;
             if let Some(mut writer) = writer_opt {
                 let _ = writer.finish();
                 if let Err(e) = writer.get_ref().sync_all() {
@@ -1923,6 +2371,149 @@ mod tests {
         assert_eq!(torn.len(), 1);
         assert_eq!(torn[0].num_rows(), 5);
 
+        Ok(())
+    }
+
+    /// An acknowledged write has to survive the loss of staging.
+    ///
+    /// The local directory is staging. Simulating a host loss means throwing it
+    /// away and opening a new one against the same bucket; everything that was
+    /// acknowledged must still replay.
+    #[tokio::test]
+    async fn mirrored_wal_survives_losing_staging() -> Result<()> {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+
+        let staging_a = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(store.clone(), prefix.clone());
+        wal.spawn_worker()?;
+
+        let tx = uuid::Uuid::new_v4();
+        let tagged = tag_batch_with_wal_tx(&create_test_batch(0, 10), tx, 0)?;
+        wal.append_sync(tagged).await?;
+        assert!(
+            !std::fs::read_dir(staging_a.path())?.next().is_none(),
+            "staging must hold the segment the write was acknowledged against"
+        );
+
+        // Host loss: new staging, same bucket.
+        let staging_b = tempdir()?;
+        let recovered =
+            WriteAheadLog::new(staging_b.path()).with_object_store_mirror(store.clone(), prefix);
+        assert_eq!(
+            recovered.restore_from_mirror().await?,
+            1,
+            "the acknowledged segment must be recoverable from the bucket"
+        );
+        let (batches, segments) = recovered.replay_with_segments()?;
+        assert_eq!(segments.len(), 1);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 10);
+        Ok(())
+    }
+
+    /// No acknowledgement before the bucket has the batch.
+    ///
+    /// A store that refuses writes has to fail the append, not report success
+    /// against staging alone, or a caller is told a write is durable when the
+    /// only copy is on a disk that is about to disappear.
+    #[tokio::test]
+    async fn mirrored_wal_does_not_acknowledge_when_the_upload_fails() -> Result<()> {
+        #[derive(Debug)]
+        struct PutFailingStore;
+
+        impl std::fmt::Display for PutFailingStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "PutFailingStore")
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl object_store::ObjectStore for PutFailingStore {
+            async fn put_opts(
+                &self,
+                _location: &object_store::path::Path,
+                _payload: object_store::PutPayload,
+                _opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                Err(object_store::Error::Generic {
+                    store: "put-failing",
+                    source: Box::new(std::io::Error::other("BucketUnavailable")),
+                })
+            }
+            async fn put_multipart_opts(
+                &self,
+                _location: &object_store::path::Path,
+                _opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                Err(object_store::Error::Generic {
+                    store: "put-failing",
+                    source: Box::new(std::io::Error::other("BucketUnavailable")),
+                })
+            }
+            async fn get_opts(
+                &self,
+                _location: &object_store::path::Path,
+                _options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                Err(object_store::Error::NotFound {
+                    path: String::new(),
+                    source: Box::new(std::io::Error::other("not found")),
+                })
+            }
+            async fn delete(
+                &self,
+                _location: &object_store::path::Path,
+            ) -> object_store::Result<()> {
+                Ok(())
+            }
+            fn list(
+                &self,
+                _prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                Box::pin(futures::stream::empty())
+            }
+            async fn list_with_delimiter(
+                &self,
+                _prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                Ok(object_store::ListResult {
+                    common_prefixes: Vec::new(),
+                    objects: Vec::new(),
+                })
+            }
+            async fn copy(
+                &self,
+                _from: &object_store::path::Path,
+                _to: &object_store::path::Path,
+            ) -> object_store::Result<()> {
+                Ok(())
+            }
+            async fn copy_if_not_exists(
+                &self,
+                _from: &object_store::path::Path,
+                _to: &object_store::path::Path,
+            ) -> object_store::Result<()> {
+                Ok(())
+            }
+        }
+
+        let staging = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging.path()).with_object_store_mirror(
+            Arc::new(PutFailingStore),
+            object_store::path::Path::from("_wal"),
+        );
+        wal.spawn_worker()?;
+
+        let tagged = tag_batch_with_wal_tx(&create_test_batch(0, 4), uuid::Uuid::new_v4(), 0)?;
+        let outcome = wal.append_sync(tagged).await;
+        assert!(
+            outcome.is_err(),
+            "an append whose upload failed must not be acknowledged"
+        );
         Ok(())
     }
 }

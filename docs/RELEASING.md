@@ -16,26 +16,30 @@ place operators can find.
 - A change that adds user-visible capability belongs in the next minor line, not
   in a `0.17.x` patch.
 
-## Durability prerequisite (read this before deploying)
+## Durability model (read this before deploying)
 
-Remote object-store tables (`s3://`, `gs://`, `az://`) **must** be configured
-with a persistent local WAL directory:
+`WalDurability::Sync` gives **RPO = 0**; `WalDurability::Async` gives **RPO =
+one sync window** (`BDB_WAL_SYNC_BATCH_SIZE` batches or `BDB_WAL_SYNC_INTERVAL_MS`).
 
-```rust
-let table = Table::new_async("s3://bucket/table")
-    .with_wal_dir("/var/lib/benodb/wal")
-    .with_durability(WalDurability::Sync) // the default
-    .build()
-    .await?;
-```
+Where the acknowledged bytes land depends on the table:
 
-or with `BDB_WAL_DIR=/var/lib/benodb/wal` in the environment.
+- **`file://` tables.** The WAL directory is `<table>/_wal`. `fdatasync` on the
+  segment is the durable write, and nothing leaves the node.
+- **Object-store tables (`s3://`, `gs://`, `az://`, `abfs://`).** The local
+  directory is *staging*. Every batch is uploaded to
+  `<table>/_wal/<segment>/part-<seq>.arrow` before the sync barrier acknowledges
+  it, so a node loss does not discard acknowledged writes. Startup restores any
+  segment the bucket has and staging does not, then replays it.
 
-Without `BDB_WAL_DIR`, the WAL falls back to temporary local storage
-(`/tmp/benostream_wal/...`) and logs a startup warning. `WalDurability::Sync`
-gives **RPO = 0**; `WalDurability::Async` gives **RPO = one sync window**
-(`BDB_WAL_SYNC_BATCH_SIZE` batches or `BDB_WAL_SYNC_INTERVAL_MS`). See
-[`RECOVERY_RUNBOOK.md`](RECOVERY_RUNBOOK.md) for the full recovery model and
+That means `BDB_WAL_DIR` / `TableBuilder::with_wal_dir()` no longer decide
+durability for a remote table; they choose the staging location, which affects
+only how much is re-downloaded on restart. Point it at a fast local disk if the
+default `/tmp/benodb_wal_staging/...` competes with the page cache.
+
+A failed upload fails the append. The batch is not acknowledged and stays queued
+for the next flush, which is the same contract `fdatasync` failure already had.
+
+See [`RECOVERY_RUNBOOK.md`](RECOVERY_RUNBOOK.md) for the full recovery model and
 [`CONCURRENCY.md`](CONCURRENCY.md) for how sealed segments are pruned.
 
 ## Pre-tag checklist

@@ -89,6 +89,11 @@ total=$((total + COUNT))
 run_clippy "benodb-search (lib):" -p benodb-search --lib
 total=$((total + COUNT))
 
+# The gateway's own entry point is a separate target from its lib, and it is the
+# one an operator actually runs.
+run_clippy "benodb-search (bin):" -p benodb-search --bin benodb-search
+total=$((total + COUNT))
+
 run_clippy "benodb-iceberg (lib):" -p benodb-iceberg --lib
 total=$((total + COUNT))
 
@@ -98,11 +103,10 @@ total=$((total + COUNT))
 run_clippy "benodb-mcp (bin):" -p benodb-mcp --bin benodb-mcp
 total=$((total + COUNT))
 
-# NOTE: binary targets are intentionally not counted here. `cargo clippy --bin
-# <name>` re-lints the same-package lib (so the count duplicates the `--lib`
-# line) and does not reliably emit the bin's own diagnostics. Bin sources are
-# covered by the staged `no-panic` feature on their crate roots once CI turns it
-# on, and are remediated directly.
+# NOTE: the root package's `src/bin/*` targets are covered by the hard gate's
+# `--bins`, not by the ratchet. `cargo clippy --bin <name>` re-lints the
+# same-package lib, so counting bins here would double-count the lib's sites;
+# the hard gate is exact because it fails on any diagnostic at all.
 
 if [[ "${WRITE}" == "1" ]]; then
     printf '%s\n' "${total}" >"${BASELINE_FILE}"
@@ -137,9 +141,11 @@ HARD_FEATURES="no-panic"
 [[ -n "${FEATURES}" ]] && HARD_FEATURES="${FEATURES},no-panic"
 
 echo "no-panic: enforcing the hard gate (--features ${HARD_FEATURES})"
-if ! cargo clippy --no-deps --lib --features "${HARD_FEATURES}" >/dev/null 2>&1; then
+# `--bins` is load bearing: the serving binaries are what an operator runs, and
+# a `--lib`-only gate never compiles them under the restriction lints.
+if ! cargo clippy --no-deps --lib --bins --features "${HARD_FEATURES}" >/dev/null 2>&1; then
     echo "no-panic: FAIL - hard gate violated (unwrap/expect/panic in production code)" >&2
-    cargo clippy --no-deps --lib --features "${HARD_FEATURES}" 2>&1 \
+    cargo clippy --no-deps --lib --bins --features "${HARD_FEATURES}" 2>&1 \
         | grep -E '^(error|warning)' | head -n 20 >&2
     exit 1
 fi
@@ -150,6 +156,15 @@ echo "no-panic: enforcing the hard gate for benodb-iceberg (--features no-panic)
 if ! cargo clippy --no-deps -p benodb-iceberg --lib --features no-panic >/dev/null 2>&1; then
     echo "no-panic: FAIL - benodb-iceberg hard gate violated (unwrap/expect/panic in production code)" >&2
     cargo clippy --no-deps -p benodb-iceberg --lib --features no-panic 2>&1 \
+        | grep -E '^(error|warning)' | head -n 20 >&2
+    exit 1
+fi
+
+# The search gateway carries its own staged feature for the same reason.
+echo "no-panic: enforcing the hard gate for benodb-search (--features no-panic)"
+if ! cargo clippy --no-deps -p benodb-search --lib --bins --features no-panic >/dev/null 2>&1; then
+    echo "no-panic: FAIL - benodb-search hard gate violated (unwrap/expect/panic in production code)" >&2
+    cargo clippy --no-deps -p benodb-search --lib --bins --features no-panic 2>&1 \
         | grep -E '^(error|warning)' | head -n 20 >&2
     exit 1
 fi

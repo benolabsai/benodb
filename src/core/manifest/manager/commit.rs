@@ -249,10 +249,35 @@ impl ManifestManager {
         Ok((Vec::new(), Some(list_path_str), written_paths))
     }
 
-    async fn cleanup_uncommitted_files(&self, paths: &[object_store::path::Path]) {
+    /// Remove manifest artifacts written for a commit that did not land.
+    ///
+    /// A failed delete here is not a snapshot-correctness problem: the objects
+    /// are unreferenced and vacuum reclaims them. It is still worth counting.
+    /// Every retried commit writes a fresh manifest artifact, so under sustained
+    /// write contention an unreclaimed artifact set grows with the retry count,
+    /// and "the delete failed" is the only signal an operator would ever get.
+    ///
+    /// Returns how many paths could not be removed. A missing object is not a
+    /// failure: the delete is idempotent, and another writer may have reclaimed
+    /// it already.
+    async fn cleanup_uncommitted_files(&self, paths: &[object_store::path::Path]) -> usize {
+        let mut failures = 0usize;
         for p in paths {
-            let _ = self.store.delete(p).await;
+            match self.store.delete(p).await {
+                Ok(()) => {}
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    failures += 1;
+                    metrics::counter!("bdb_orphan_cleanup_failures_total").increment(1);
+                    tracing::warn!(
+                        path = %p,
+                        error = %e,
+                        "Failed to delete an unpublished manifest artifact; leaving it for vacuum"
+                    );
+                }
+            }
         }
+        failures
     }
 
     /// Commit a change to the timeline.
@@ -1631,6 +1656,112 @@ mod tests {
     use super::*;
     use object_store::memory::InMemory;
     use std::sync::Arc;
+
+    /// A store that owns its writes but refuses every delete.
+    ///
+    /// Models the case that matters operationally: the commit published nothing,
+    /// so the artifact is garbage, but a bucket policy or a transient permission
+    /// failure means it cannot be reclaimed right now.
+    #[derive(Debug)]
+    struct DeleteFailingStore {
+        inner: InMemory,
+    }
+
+    impl std::fmt::Display for DeleteFailingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "DeleteFailingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for DeleteFailingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, _location: &object_store::path::Path) -> object_store::Result<()> {
+            Err(object_store::Error::Generic {
+                store: "delete-failing",
+                source: Box::new(std::io::Error::other("AccessDenied")),
+            })
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_uncommitted_files_counts_only_real_failures() -> Result<()> {
+        let path = object_store::path::Path::from("metadata/uncommitted.avro");
+
+        // A missing object is not a failure: the delete is idempotent, and a
+        // concurrent writer may have reclaimed it first.
+        let healthy = ManifestManager::new(Arc::new(InMemory::new()), "", "memory:///table");
+        assert_eq!(
+            healthy
+                .cleanup_uncommitted_files(std::slice::from_ref(&path))
+                .await,
+            0
+        );
+
+        let failing = ManifestManager::new(
+            Arc::new(DeleteFailingStore {
+                inner: InMemory::new(),
+            }),
+            "",
+            "memory:///table",
+        );
+        assert_eq!(
+            failing
+                .cleanup_uncommitted_files(std::slice::from_ref(&path))
+                .await,
+            1,
+            "an unreclaimable artifact must be reported, not swallowed"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_commit_synced_snapshot_reconciles() -> Result<()> {

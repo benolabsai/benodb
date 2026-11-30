@@ -1966,7 +1966,10 @@ impl Table {
         }
         let pruned_paths = {
             let wal = self.wal_state.wal.lock().await;
-            match wal.prune_committed_segments(&committed_set) {
+            // The async variant also drops the object-store copy of each pruned
+            // segment. For a remote table the bucket holds the durable WAL, so
+            // pruning only staging would keep every acknowledged write forever.
+            match wal.prune_committed_segments_async(&committed_set).await {
                 Ok(paths) => paths,
                 Err(e) => {
                     tracing::warn!(

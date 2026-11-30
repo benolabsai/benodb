@@ -366,27 +366,27 @@ impl TableBuilder {
         };
         let partition_spec = Arc::new(manifest.partition_spec.clone());
 
-        // Initialize WAL
+        // Initialize the WAL.
+        //
+        // A local directory is the durable log for a local table. For a table in
+        // an object store it can only be staging: staging survives a process
+        // crash and not a host loss, so an acknowledged write also has to exist
+        // in the bucket. `with_object_store_mirror` makes the sync barrier upload
+        // before it acknowledges, and startup restores any segment the bucket has
+        // that staging does not.
+        let local_table = uri.starts_with("file://");
         let wal_dir = if let Some(dir) = self.wal_dir {
             dir
         } else if let Ok(env_dir) = std::env::var("BDB_WAL_DIR") {
             std::path::PathBuf::from(env_dir)
-        } else if uri.starts_with("file://") {
+        } else if local_table {
             let path = uri.strip_prefix("file://").unwrap_or(&uri);
             std::path::PathBuf::from(path).join("_wal")
         } else {
             let safe_uri = uri.replace("://", "_").replace("/", "_");
-            let dir = std::env::temp_dir().join("benostream_wal").join(safe_uri);
-            // `warn!`, not `info!`: falling back to a temp-dir WAL means the
-            // writes are not durable across a machine loss, which operators
-            // must see in production logs.
-            tracing::warn!(
-                "Table initialized with remote URI '{}' using default WAL directory '{}'. \
-                For persistent machine-loss durability, configure a persistent WAL path using with_wal_dir() or BDB_WAL_DIR.",
-                uri,
-                dir.display()
-            );
-            dir
+            std::env::temp_dir()
+                .join("benodb_wal_staging")
+                .join(safe_uri)
         };
 
         if !wal_dir.exists() {
@@ -394,7 +394,26 @@ impl TableBuilder {
         }
 
         let mut wal = WriteAheadLog::new(wal_dir);
+        if !local_table {
+            wal =
+                wal.with_object_store_mirror(store.clone(), object_store::path::Path::from("_wal"));
+        }
         let _ = wal.spawn_worker();
+
+        // Restore segments the bucket has and staging does not, which is the
+        // host-loss case. A same-host restart restores nothing.
+        match wal.restore_from_mirror().await {
+            Ok(0) => {}
+            Ok(restored) => {
+                tracing::info!(
+                    restored,
+                    "Restored WAL segments from the object store after a staging miss"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to restore WAL segments from the object store")
+            }
+        }
 
         // Replay WAL (Recovery) - single pass to avoid double reads while preserving
         // segment membership for safe watermark pruning after commit.

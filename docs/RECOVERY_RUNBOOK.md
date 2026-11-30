@@ -4,13 +4,13 @@ This document outlines the formal recovery procedures for BenoDB, detailing RPO/
 
 BenoDB is designed around a strict separation of **authoritative state** (Iceberg snapshots, Parquet data files) and **derived state** (HNSW/BM25 indexes). This architecture ensures that most "database corruption" events are merely cache-invalidation events that can be resolved without data loss.
 
-> **Deployment prerequisite for remote tables.** If the table URI is `s3://`, `gs://`, or `az://`, you **must** point `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) at persistent local storage and keep `WalDurability::Sync` (the default). Without it the WAL lives in `/tmp` and a node loss discards every write acknowledged since the last manifest commit, turning the **RPO = 0** guarantee into a non-zero loss window. See [`RELEASING.md`](RELEASING.md#durability-prerequisite-read-this-before-deploying).
+> **Remote tables keep the WAL in the table's own bucket.** For an `s3://`, `gs://`, or `az://` URI the local WAL directory is staging only: every batch is uploaded to `<table>/_wal/<segment>/part-<seq>.arrow` before the `WalDurability::Sync` barrier acknowledges it, and startup restores any segment the bucket holds and staging does not. A node loss therefore does not discard acknowledged writes, and the staging location (`BDB_WAL_DIR`, `TableBuilder::with_wal_dir()`, or the default `/tmp/benodb_wal_staging/...`) affects only how much is re-downloaded on restart, not durability. See [`RELEASING.md`](RELEASING.md#durability-prerequisite-read-this-before-deploying).
 
 ## Recovery Objectives
 
 ### RPO (Recovery Point Objective)
 BenoDB’s RPO depends entirely on your configured `WalDurability` setting (`BDB_WAL_DURABILITY` / `TableBuilder::with_durability`):
-- **`WalDurability::Sync` (`"sync"`, Default)**: **RPO = 0**. Every acknowledged write waits for `fdatasync` (`File::sync_data`, falling back to `File::sync_all`) on the WAL segment before the caller receives `Ok`. Failed syncs return an error to the caller. Note: for `s3://`, `gs://`, or `az://` tables, configure a persistent local volume via `BDB_WAL_DIR` or `TableBuilder::with_wal_dir()`; otherwise the WAL defaults to temporary local storage (`/tmp/benostream_wal/...`) and logs a startup warning.
+- **`WalDurability::Sync` (`"sync"`, Default)**: **RPO = 0**. Every acknowledged write waits for `fdatasync` (`File::sync_data`, falling back to `File::sync_all`) on the WAL segment before the caller receives `Ok`, and for a remote table it also waits for the upload of that batch into the table's bucket. A failed sync or upload returns an error to the caller; the batches stay queued and the next flush retries them. Local tables have no bucket to upload to, so `fdatasync` is the whole guarantee.
 - **`WalDurability::Async` (`"async"`)**: **RPO <= sync window**. Batches are handed to the WAL worker channel without blocking for `fdatasync`; the worker syncs every `BDB_WAL_SYNC_BATCH_SIZE` (`10` batches) or `BDB_WAL_SYNC_INTERVAL_MS` (`100` ms). Writes buffered inside the un-synced window are lost on hard termination.
 
 ### RTO (Recovery Time Objective)
@@ -27,7 +27,7 @@ Because Iceberg/Parquet in the object store is the authoritative source of truth
 **Action:**
 1. Provision a new compute node.
 2. Ensure the node has IAM/network access to the backing object store (S3/GCS/Azure).
-3. Start the BenoDB process pointing to the existing URI (with `BDB_WAL_DIR` pointing to persistent local WAL storage if present):
+3. Start the BenoDB process pointing to the existing URI. Startup restores any uncommitted WAL segments from `<table>/_wal/` before replaying them:
    ```rust
    let table = Table::new_async("s3://my-bucket/my-table").await?;
    ```
@@ -37,7 +37,14 @@ Because Iceberg/Parquet in the object store is the authoritative source of truth
 
 ## 2. WAL Recovery Procedure
 
-The Write-Ahead Log (`_wal/` by default for local tables, or `BDB_WAL_DIR` for remote URIs) stores durable writes in rotated Arrow IPC stream segments named `log_<timestamp>_<pid>_<seq>.arrow` until the transaction commits to a manifest and watermark pruning removes the sealed file (`prune_committed_segments`).
+The Write-Ahead Log stores durable writes in rotated Arrow IPC stream segments named `log_<timestamp>_<pid>_<seq>.arrow` until the transaction commits to a manifest and watermark pruning removes the sealed file (`prune_committed_segments`). Where those segments live depends on the table:
+
+| Table URI | Authoritative WAL | Staging |
+|---|---|---|
+| `file://…` | `<table>/_wal/` | same directory |
+| `s3://`, `gs://`, `az://`, `abfs://` | `<table>/_wal/<segment>/part-<seq>.arrow` | `BDB_WAL_DIR`, `with_wal_dir()`, or `/tmp/benodb_wal_staging/…` |
+
+A part is one immutable Arrow IPC *file* containing the batches of one sync barrier. Parts are written once and never appended to, so recovery from the bucket needs no torn-tail handling; the torn-tail rules below apply to the staging segments. Replay prefers a staging segment when one exists and reads parts only for a segment name staging does not have, which is the host-loss case. Pruning a committed segment deletes its parts too.
 
 ### Automatic Startup Recovery (Standard Crashes & Torn Tails)
 
