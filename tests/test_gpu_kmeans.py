@@ -4,7 +4,7 @@ import time
 
 def benchmark_kmeans_direct():
     print("="*50)
-    print("BENOSTREAMDB GPU K-MEANS DIRECT BENCHMARK")
+    print("BENODB GPU K-MEANS DIRECT BENCHMARK")
     print("="*50)
 
     # 1. Setup Data

@@ -11,7 +11,7 @@ from openai import OpenAI
 # RAG Demo: BenoDB + Hugging Face SciFact Benchmark
 # -------------------------------------------------------
 
-print("=== BENOSTREAMDB RAG DEMO (SciFact Benchmark) ===")
+print("=== BENODB RAG DEMO (SciFact Benchmark) ===")
 
 # 1. Setup Models & Embeddings
 local_embedder = SentenceTransformer("all-MiniLM-L6-v2")

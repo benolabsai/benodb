@@ -247,7 +247,7 @@ pruned path share the same app and engine APIs — only scale differs.
   *installed* extension timestamp; maturin has been observed reporting
   “Installed” while leaving a stale `.so`, so edits appear inert (this cost us
   an evening). Force it explicitly:
-  `cargo build --features python && cp target/debug/libbenostreamdb.so
+  `cargo build --features python && cp target/debug/libbenodb.so
   .venv*/lib/python*/site-packages/benodb/benodb.abi3.so`
 - **Queries are slow / reading hundreds of GB** → check that segments actually
   carry indexes: a nodes dir with far more `seg_*.parquet` files than

@@ -89,7 +89,7 @@ Spawn the server on a background task so `init_metrics_exporter()` returns.
 - `src/handlers/metrics.rs`: append
   `benodb::telemetry::metrics::gather_text()` to
   `state.metrics.gather_text()`. Namespaces do not collide
-  (`bdb_search_*` vs `benostreamdb_*`).
+  (`bdb_search_*` vs `bdb_*`).
 - Add a test asserting a core metric name appears in the `/metrics` body.
 
 ### 5. JNI bridge — `src/core/ffi.rs`
@@ -129,13 +129,13 @@ Follow-up (optional, larger): register the parsed metrics into Spark's
 - `cargo build --features java`
 - `cargo test -p benodb-flight` and the search metrics test.
 - Manual: `curl localhost:9090/metrics` on Flight SQL; confirm
-  `benostreamdb_*` and `bdb_search_*` both appear on `bdb-search`.
+  `bdb_*` and `bdb_search_*` both appear on `bdb-search`.
 
 ### 7. Documentation
 
 - `docs/monitoring.md`: document the endpoints per deployment mode, the
   `BDB_METRICS_BIND`/`BDB_METRICS_PORT` knobs, and the full metric catalog
-  (`benostreamdb_*` and `bdb_search_*`) with what a rising value means.
+  (`bdb_*` and `bdb_search_*`) with what a rising value means.
 - `docs/CONFIGURATION.md`: add the two metrics env vars.
 - `docs/RESOURCE_LIMITS.md`: cross-reference the metrics endpoint.
 

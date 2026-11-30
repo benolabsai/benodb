@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Get git tag version for version injection
     let version = get_git_version();
-    println!("cargo:rustc-env=BENOSTREAMDB_VERSION={}", version);
+    println!("cargo:rustc-env=BENODB_VERSION={}", version);
 
     // Write version constant to version.rs for use in code. Propagate the error
     // rather than panicking: a build-script failure surfaces as a normal cargo

@@ -4,7 +4,7 @@ import time
 
 def test_mps_gpu():
     print("="*50)
-    print("BENOSTREAMDB MPS GPU VALIDATION")
+    print("BENODB MPS GPU VALIDATION")
     print("="*50)
     
     # 1. Detect GPU Context

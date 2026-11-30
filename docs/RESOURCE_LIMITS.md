@@ -140,10 +140,10 @@ They reference the same `M`, so they move together:
 | `BDB_INDEX_BUILD_CONCURRENCY` | `clamp(effective memory / 8 GiB, 1, nproc)` | Maximum concurrent segment index builds. Each build holds its segment's vectors plus the HNSW/IVF/quantizer structures — several GB at a 1 GB flush size. Unbounded, the runtime fans out one build per worker thread, which is what OOM-killed the Wikipedia load at 105 GB RSS. Always bounded; a non-positive value is ignored. |
 | `BDB_DATAFUSION_MEMORY_GB` | `0.5 × effective memory` | DataFusion query memory limit. SQL operators spill to disk at this limit instead of OOMing. Applied to `Table.execute_sql` — where the `subgraph`, `communities`, and BFS UDFs run — and to `Session` (which also accepts an explicit `limit_bytes`). Independent of the ingest budget; a non-positive value is ignored. |
 
-Observability: `benostreamdb_ingest_rss_bytes`,
-`benostreamdb_ingest_backpressure_pauses_total`,
-`benostreamdb_ingest_backpressure_pause_seconds`,
-`benostreamdb_index_build_gate_wait_seconds`. A rising gate-wait time means the
+Observability: `bdb_ingest_rss_bytes`,
+`bdb_ingest_backpressure_pauses_total`,
+`bdb_ingest_backpressure_pause_seconds`,
+`bdb_index_build_gate_wait_seconds`. A rising gate-wait time means the
 build gate, not the CPU, is the throughput limit.
 
 ## Disk
@@ -152,7 +152,7 @@ build gate, not the CPU, is the throughput limit.
 | --- | --- | --- |
 | `BDB_MIN_FREE_DISK_GB` | `1` | Free-space admission threshold for local (`file://`) tables. A write is refused with a descriptive error when the target filesystem is below it, so the failure happens *before* any bytes are written rather than mid-segment. Fail-open: if the free space cannot be queried, the write proceeds. A non-positive value is ignored. |
 
-Observability: `benostreamdb_free_disk_bytes`, sampled at each flush.
+Observability: `bdb_free_disk_bytes`, sampled at each flush.
 
 The check walks up to the nearest existing ancestor of the staging path, so a
 table directory that does not exist yet still resolves to its parent filesystem

@@ -298,7 +298,7 @@ round-trip, nanosecond timestamps, delete reflection, V3 row lineage) and
 [`tests/integration/test_bdb_to_pyiceberg.py`](https://github.com/benolabsai/benodb/blob/main/tests/integration/test_bdb_to_pyiceberg.py#L1)
 (PyIceberg reads a BenoDB table end-to-end).
 
-**Published matrix:** [`docs/ICEBERG_COMPATIBILITY.md`](https://www.benostreamdb.org/guides/iceberg_compatibility.html)
+**Published matrix:** [`docs/ICEBERG_COMPATIBILITY.md`](https://www.benodb.org/guides/iceberg_compatibility.html)
 — the feature matrix and known deviations.
 
 ### 2.6 WS5 finding — compaction resurrected deleted rows
@@ -543,9 +543,9 @@ review's GC-vs-reader race.
 ## 4. Cross-cutting tracks
 
 - **Compatibility matrices** — explicit conformance matrices published for
-  Iceberg ([`ICEBERG_COMPATIBILITY.md`](https://www.benostreamdb.org/guides/iceberg_compatibility.html)),
+  Iceberg ([`ICEBERG_COMPATIBILITY.md`](https://www.benodb.org/guides/iceberg_compatibility.html)),
   connectors ([`docs/integrations/`](https://github.com/benolabsai/benodb/tree/main/docs/integrations)),
-  and supported platforms ([`SUPPORT_MATRIX.md`](https://www.benostreamdb.org/guides/support_matrix.html));
+  and supported platforms ([`SUPPORT_MATRIX.md`](https://www.benodb.org/guides/support_matrix.html));
   V3 DV + multi-catalog automation is recorded in [ADR-010](https://github.com/benolabsai/benodb/blob/main/docs/architecture/ADR_010_ICEBERG_V3_DELETION_VECTORS_AND_CROSS_ENGINE_CONFORMANCE.md).
 - **Security (untrusted network)** — static API key (`BDB_API_KEY`),
   HS256/RS256 JWT + RBAC claim extraction ([`src/core/auth.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/auth.rs#L1)),
@@ -558,7 +558,7 @@ review's GC-vs-reader race.
   limits (`>10k` snapshots / small files / partitions) and automated
   p99-under-compaction profiling.
 - **Benchmark honesty** — maintain reproducible benchmark discipline
-  ([`BENCHMARKING.md`](https://www.benostreamdb.org/guides/benchmarking.html),
+  ([`BENCHMARKING.md`](https://www.benodb.org/guides/benchmarking.html),
   `lastfm-64-dot` recall collapse fixed and verified). Expand CI sweeps across
   sustained concurrent queries, multi-writer throughput, recovery time,
   object-store throttling, and skewed predicates.
@@ -615,8 +615,8 @@ eventually hung) as the workload progressed. The `#[ignore]`d
 
 ### 8.2 Measurement
 
-Per-phase instrumentation (`benostreamdb_merged_deletes_phase_seconds`,
-`benostreamdb_merged_deletes_cache_total`, `benostreamdb_delete_file_cache_total`)
+Per-phase instrumentation (`bdb_merged_deletes_phase_seconds`,
+`bdb_merged_deletes_cache_total`, `bdb_delete_file_cache_total`)
 showed, at 30 steps:
 
 | Phase | Total | Share |
@@ -757,7 +757,7 @@ asserts the manifest list grows 1 → 2 on a pure append and consolidates back t
 
 **Profile.** Instrumented [`stream_row_groups`](https://github.com/benolabsai/benodb/blob/main/src/core/reader/scan.rs#L527)
 (setup phases) and [`read_segment_expr`](https://github.com/benolabsai/benodb/blob/main/src/core/table/read.rs#L907)
-(decode/filter) with a `benostreamdb_read_phase_seconds` histogram. On the
+(decode/filter) with a `bdb_read_phase_seconds` histogram. On the
 60-step randomized workload (550 reads):
 
 | Phase | Before | After |
