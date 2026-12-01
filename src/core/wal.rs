@@ -109,11 +109,17 @@ fn observe_wal_backlog(reg: &WalSegmentRegistry) {
 pub(crate) struct WalMirror {
     store: Arc<dyn object_store::ObjectStore>,
     prefix: object_store::path::Path,
+    /// Generation the next upload writes into. Compaction moves it forward; it
+    /// is cached here because uploads and compaction both run on the WAL worker.
+    generation: AtomicU64,
     next_part: AtomicU64,
 }
 
 /// One uploaded part: its sequence number and its object key.
 type MirroredPart = (u64, object_store::path::Path);
+
+/// Key holding the published generation.
+const CURRENT_GENERATION_OBJECT: &str = "CURRENT";
 
 impl WalMirror {
     pub(crate) fn new(
@@ -123,17 +129,29 @@ impl WalMirror {
         Self {
             store,
             prefix,
-            next_part: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            // Seed from the clock so parts written by successive processes into
+            // the same generation never collide, and still sort in write order.
+            next_part: AtomicU64::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0),
+            ),
         }
     }
 
-    fn part_key(&self, segment_name: &str, seq: u64) -> object_store::path::Path {
-        self.prefix
-            .child(segment_name)
-            .child(format!("part-{:010}.arrow", seq))
+    fn generation_root(&self, generation: u64) -> object_store::path::Path {
+        self.prefix.child(format!("g{generation:012}"))
     }
 
-    /// Upload `batches` as one immutable part of `segment`.
+    fn part_key(&self, generation: u64, segment_name: &str, seq: u64) -> object_store::path::Path {
+        self.generation_root(generation)
+            .child(segment_name)
+            .child(format!("part-{seq:020}.arrow"))
+    }
+
+    /// Upload `batches` as one immutable part of `segment` in the current generation.
     ///
     /// The caller only treats the write as acknowledged after this returns
     /// `Ok`: the object store, not staging, is what makes it durable.
@@ -145,20 +163,34 @@ impl WalMirror {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| anyhow::anyhow!("WAL segment path has no file name"))?;
+        let generation = self.generation.load(Ordering::Relaxed);
         let seq = self.next_part.fetch_add(1, Ordering::Relaxed);
         let bytes = encode_wal_part(batches)?;
         self.store
-            .put(&self.part_key(name, seq), bytes.into())
+            .put(&self.part_key(generation, name, seq), bytes.into())
             .await
             .with_context(|| format!("upload WAL part for segment '{name}'"))?;
         Ok(())
     }
 
-    /// Every uploaded part, grouped by segment name and ordered by sequence.
-    async fn list_parts(&self) -> Result<std::collections::BTreeMap<String, Vec<MirroredPart>>> {
+    /// List every part of one generation, grouped by segment and ordered.
+    async fn list_parts_of(
+        &self,
+        generation: u64,
+    ) -> Result<std::collections::BTreeMap<String, Vec<MirroredPart>>> {
+        self.group_parts(Some(&self.generation_root(generation)))
+            .await
+    }
+
+    /// Group parts under one prefix (a generation root, or the mirror prefix for
+    /// the flat layout written before generations existed).
+    async fn group_parts(
+        &self,
+        under: Option<&object_store::path::Path>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<MirroredPart>>> {
         let mut grouped: std::collections::BTreeMap<String, Vec<MirroredPart>> =
             std::collections::BTreeMap::new();
-        let mut stream = self.store.list(Some(&self.prefix));
+        let mut stream = self.store.list(under);
         loop {
             match futures::TryStreamExt::try_next(&mut stream).await {
                 Ok(Some(meta)) => {
@@ -199,18 +231,80 @@ impl WalMirror {
         Ok(grouped)
     }
 
-    /// Download every segment that has no local copy into `dir`.
+    /// The generation a reader should trust.
+    ///
+    /// `CURRENT` is written only after a replacement generation is verified
+    /// complete, so it is the authority whenever it exists. Without it, the
+    /// highest numbered generation is the best available: uploads never delete
+    /// anything, so the newest one is whole. With neither, fall back to the flat
+    /// layout that predates generations.
+    async fn readable_generation(&self) -> Result<Option<u64>> {
+        let current = self.prefix.child(CURRENT_GENERATION_OBJECT);
+        match self.store.get(&current).await {
+            Ok(result) => {
+                let bytes = result.bytes().await?;
+                return Ok(String::from_utf8_lossy(&bytes).trim().parse::<u64>().ok());
+            }
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        let mut highest: Option<u64> = None;
+        let mut stream = self.store.list(Some(&self.prefix));
+        loop {
+            match futures::TryStreamExt::try_next(&mut stream).await {
+                Ok(Some(meta)) => {
+                    // The generation component follows the mirror prefix, which
+                    // itself can be several components deep (`<table>/_wal`), so
+                    // look for the `g<12 digits>` part rather than the first one.
+                    for part in meta.location.parts() {
+                        let name = part.as_ref();
+                        if let Some(digits) = name.strip_prefix('g') {
+                            if digits.len() == 12 {
+                                if let Ok(gen) = digits.parse::<u64>() {
+                                    highest = Some(highest.map_or(gen, |h: u64| h.max(gen)));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(object_store::Error::NotFound { .. }) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(highest)
+    }
+
+    /// Download every segment of the readable generation into `dir`.
     ///
     /// Batches are deduplicated by `(tx_id, sequence)` because a compaction
     /// rewrites a segment under a new name while the parts of the segments it
-    /// replaced are still present until the next prune.
+    /// replaced can still be present until the previous generation is dropped.
     async fn restore(&self, dir: &Path) -> Result<usize> {
-        let grouped = self.list_parts().await?;
+        let grouped = match self.readable_generation().await? {
+            Some(generation) => self.list_parts_of(generation).await?,
+            // No CURRENT and no generation directories: the flat layout.
+            None => self.group_parts(Some(&self.prefix)).await?,
+        };
         let mut restored = 0usize;
         let mut seen: HashSet<(uuid::Uuid, u64)> = HashSet::new();
         for (name, parts) in grouped {
-            if dir.join(&name).exists() {
-                continue;
+            let local = dir.join(&name);
+            if local.exists() {
+                // A crash can truncate a staging segment to zero bytes; that one
+                // is replaced from the mirror, whose parts are immutable and
+                // therefore complete. Anything with bytes in it is left alone:
+                // a segment being appended to by a live writer also fails to
+                // parse, and replacing it would resurrect batches the writer has
+                // already committed, which surfaces as duplicate rows. The
+                // repair is therefore deliberately narrow — zero length only.
+                let empty = std::fs::metadata(&local)
+                    .map(|m| m.len() == 0)
+                    .unwrap_or(false);
+                if !empty {
+                    continue;
+                }
             }
             let mut batches = Vec::new();
             for (_, key) in parts {
@@ -257,17 +351,23 @@ impl WalMirror {
         Ok(restored)
     }
 
-    /// Delete every uploaded part of one segment (after it was pruned).
+    /// Delete every uploaded part of one segment in the readable generation.
     async fn delete_segment(&self, segment: &Path) -> Result<()> {
         let Some(name) = segment.file_name().and_then(|n| n.to_str()) else {
             return Ok(());
         };
-        let grouped = self.list_parts().await?;
-        let Some(parts) = grouped.get(name) else {
-            return Ok(());
-        };
-        for (_, key) in parts {
-            match self.store.delete(key).await {
+        let generation = self.generation.load(Ordering::Relaxed);
+        let mut keys: Vec<object_store::path::Path> =
+            match self.list_parts_of(generation).await?.get(name) {
+                Some(parts) => parts.iter().map(|(_, k)| k.clone()).collect(),
+                None => Vec::new(),
+            };
+        // Also drop a flat-layout copy left by a pre-generation release.
+        if let Some(parts) = self.group_parts(Some(&self.prefix)).await?.get(name) {
+            keys.extend(parts.iter().map(|(_, k)| k.clone()));
+        }
+        for key in keys {
+            match self.store.delete(&key).await {
                 Ok(()) => {}
                 Err(object_store::Error::NotFound { .. }) => {}
                 Err(e) => return Err(e.into()),
@@ -276,43 +376,117 @@ impl WalMirror {
         Ok(())
     }
 
-    /// Replace the uploaded parts with the current contents of `dir`.
+    /// Replace the readable generation with the current contents of `dir`.
     ///
-    /// Compaction rewrites the segments, so the parts that describe the old
-    /// layout have to go. Uploading the rewritten files afterwards keeps the
-    /// bucket equal to staging; a crash between the two leaves the bucket empty,
-    /// which is the same exposure the table had before any upload happened.
+    /// Compaction rewrites staging, so the parts that describe the previous
+    /// segmentation have to be replaced. Ordering matters: the new generation is
+    /// uploaded and verified *before* `CURRENT` moves, and the previous
+    /// generation is deleted only afterwards. A crash at any point therefore
+    /// leaves at least one complete generation readable, which is the property
+    /// that makes the mirror a durability guarantee rather than a best effort —
+    /// the writes in staging at compaction time were already acknowledged.
     async fn replace_all(&self, dir: &Path) -> Result<()> {
-        self.delete_all().await?;
-        let entries = match std::fs::read_dir(dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
+        let from = self.readable_generation().await?;
+        let to = from.map_or(0, |g| g + 1);
+
         let mut files = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("arrow") {
-                files.push(path);
+        match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("arrow")
+                    {
+                        files.push(path);
+                    }
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         files.sort();
-        for path in files {
-            match open_wal_segment(&path)? {
+
+        let mut staged = 0usize;
+        for path in &files {
+            let mut batches = Vec::new();
+            match open_wal_segment(path)? {
                 OpenedWalSegment::Vanished | OpenedWalSegment::Empty => continue,
                 OpenedWalSegment::Reader(reader) => {
-                    let mut batches = Vec::new();
                     for b in reader {
                         batches.push(b?);
                     }
-                    self.upload(&path, &batches).await?;
                 }
+            }
+            if batches.is_empty() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| anyhow::anyhow!("WAL segment path has no file name"))?;
+            let seq = self.next_part.fetch_add(1, Ordering::Relaxed);
+            let bytes = encode_wal_part(&batches)?;
+            self.store
+                .put(&self.part_key(to, name, seq), bytes.into())
+                .await
+                .with_context(|| format!("upload WAL part for segment '{name}'"))?;
+            staged += 1;
+        }
+
+        // Verify before publishing: a generation that is missing a segment is
+        // never made readable.
+        let listed = self.list_parts_of(to).await?;
+        let segments_with_parts = listed.values().filter(|parts| !parts.is_empty()).count();
+        if segments_with_parts != staged {
+            anyhow::bail!(
+                "WAL mirror generation {to} is incomplete ({segments_with_parts} of {staged} segments uploaded); \
+                 refusing to publish it, the previous generation stays readable"
+            );
+        }
+
+        let current = self.prefix.child(CURRENT_GENERATION_OBJECT);
+        self.store
+            .put(&current, to.to_string().into_bytes().into())
+            .await
+            .with_context(|| format!("publish WAL mirror generation {to}"))?;
+        self.generation.store(to, Ordering::Relaxed);
+
+        // The previous generation is unreachable now; reclaim it. Failure is not
+        // a durability problem — the objects are unreferenced.
+        if let Some(previous) = from {
+            if let Err(e) = self.delete_generation(previous).await {
+                tracing::warn!(
+                    generation = previous,
+                    error = %e,
+                    "Failed to reclaim the previous WAL mirror generation; it is unreferenced"
+                );
             }
         }
         Ok(())
     }
 
-    /// Delete every uploaded part.
+    async fn delete_generation(&self, generation: u64) -> Result<()> {
+        let mut keys = Vec::new();
+        let mut stream = self.store.list(Some(&self.generation_root(generation)));
+        loop {
+            match futures::TryStreamExt::try_next(&mut stream).await {
+                Ok(Some(meta)) => keys.push(meta.location.clone()),
+                Ok(None) => break,
+                Err(object_store::Error::NotFound { .. }) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        for key in keys {
+            match self.store.delete(&key).await {
+                Ok(()) => {}
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete every uploaded part. Safe only after a commit: nothing
+    /// acknowledged is outstanding at that point.
     async fn delete_all(&self) -> Result<()> {
         let mut keys = Vec::new();
         let mut stream = self.store.list(Some(&self.prefix));
@@ -331,6 +505,7 @@ impl WalMirror {
                 Err(e) => return Err(e.into()),
             }
         }
+        self.generation.store(0, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -1296,13 +1471,17 @@ impl WriteAheadLog {
                                 };
                                 // Compaction rewrote the segments, so the parts that
                                 // described the old layout no longer describe staging.
-                                if res.is_ok() {
-                                    if let Some(m) = mirror.as_ref() {
-                                        if let Err(e) = m.replace_all(&dir).await {
-                                            tracing::warn!(error = %e, "Failed to refresh the object-store WAL after compaction");
-                                        }
-                                    }
-                                }
+                                let res = match res {
+                                    Ok(()) => match mirror.as_ref() {
+                                        Some(m) => m.replace_all(&dir).await.map_err(|e| {
+                                            anyhow::anyhow!(
+                                                "WAL compaction rewrote staging but the object-store mirror was not refreshed; the previous generation stays readable: {e}"
+                                            )
+                                        }),
+                                        None => Ok(()),
+                                    },
+                                    Err(e) => Err(e),
+                                };
                                 let _ = reply_tx.send(res);
                             }
                             None => break,
@@ -1408,13 +1587,17 @@ impl WriteAheadLog {
                             Ok(()) => compact_wal_directory(&dir, &segments),
                             Err(e) => Err(e),
                         };
-                        if res.is_ok() {
-                            if let Some(m) = mirror.as_ref() {
-                                if let Err(e) = m.replace_all(&dir).await {
-                                    tracing::warn!(error = %e, "Failed to refresh the object-store WAL after compaction");
-                                }
-                            }
-                        }
+                        let res = match res {
+                            Ok(()) => match mirror.as_ref() {
+                                Some(m) => m.replace_all(&dir).await.map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "WAL compaction rewrote staging but the object-store mirror was not refreshed; the previous generation stays readable: {e}"
+                                    )
+                                }),
+                                None => Ok(()),
+                            },
+                            Err(e) => Err(e),
+                        };
                         let _ = reply_tx.send(res);
                     }
                 }
@@ -2581,6 +2764,179 @@ mod tests {
         for key in keys {
             let _ = store.delete(&key).await;
         }
+        Ok(())
+    }
+
+    /// Delegates to an inner store, but fails `put` for keys the predicate rejects.
+    struct PutFilterStore {
+        inner: Arc<dyn object_store::ObjectStore>,
+        reject: Box<dyn Fn(&object_store::path::Path) -> bool + Send + Sync>,
+    }
+
+    impl std::fmt::Debug for PutFilterStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PutFilterStore")
+        }
+    }
+
+    impl std::fmt::Display for PutFilterStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PutFilterStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for PutFilterStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if (self.reject)(location) {
+                return Err(object_store::Error::Generic {
+                    store: "put-filter",
+                    source: Box::new(std::io::Error::other("injected upload failure")),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    fn filtered_store(
+        inner: Arc<dyn object_store::ObjectStore>,
+        reject: impl Fn(&object_store::path::Path) -> bool + Send + Sync + 'static,
+    ) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(PutFilterStore {
+            inner,
+            reject: Box::new(reject),
+        })
+    }
+
+    /// A compaction whose mirror upload fails must not cost an acknowledged write.
+    ///
+    /// Replacement publishes a new generation only after verifying it; the
+    /// previous generation stays readable until then. Failing the upload of the
+    /// new generation therefore leaves every acknowledged batch recoverable,
+    /// which is the property the deletion-first implementation did not have.
+    #[tokio::test]
+    async fn failed_compaction_keeps_the_previous_generation_restorable() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        // Generation 0 (the live uploads) succeeds; generation 1 (the compaction
+        // rewrite) cannot be written.
+        let failing = filtered_store(bucket.clone(), |p| p.as_ref().contains("g000000000001"));
+
+        let staging_a = tempdir()?;
+        let mut wal =
+            WriteAheadLog::new(staging_a.path()).with_object_store_mirror(failing, prefix.clone());
+        wal.spawn_worker()?;
+        let tx = uuid::Uuid::new_v4();
+        wal.append_sync(tag_batch_with_wal_tx(&create_test_batch(0, 5), tx, 0)?)
+            .await?;
+        wal.append_sync(tag_batch_with_wal_tx(&create_test_batch(5, 5), tx, 1)?)
+            .await?;
+
+        let compact = wal.compact_async().await;
+        assert!(
+            compact.is_err(),
+            "compaction must report that the durable copy was not refreshed"
+        );
+
+        // Host loss after the failed compaction: staging is gone, and the
+        // published generation must still hold both acknowledged batches.
+        let staging_b = tempdir()?;
+        let recovered =
+            WriteAheadLog::new(staging_b.path()).with_object_store_mirror(bucket, prefix);
+        recovered.restore_from_mirror().await?;
+        let (batches, _) = recovered.replay_with_segments()?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            rows, 10,
+            "both acknowledged batches must still be recoverable"
+        );
+        Ok(())
+    }
+
+    /// A torn staging segment is repaired from the mirror.
+    ///
+    /// The crash that makes recovery necessary can also truncate the local file.
+    /// An unreadable segment is replaced by the immutable mirror copy; a readable
+    /// one is left alone, so a valid older staging file is never overwritten.
+    #[tokio::test]
+    async fn torn_local_segment_is_repaired_from_the_mirror() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal.spawn_worker()?;
+        let tagged = tag_batch_with_wal_tx(&create_test_batch(0, 6), uuid::Uuid::new_v4(), 0)?;
+        wal.append_sync(tagged).await?;
+
+        // Simulate a crash mid-write: the segment keeps its name and loses its body.
+        let segment = std::fs::read_dir(staging.path())?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("arrow"))
+            .expect("a staging segment");
+        std::fs::write(&segment, b"")?;
+
+        let reopened = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
+        assert_eq!(
+            reopened.restore_from_mirror().await?,
+            1,
+            "a torn local segment must be repaired from the mirror"
+        );
+        let (batches, _) = reopened.replay_with_segments()?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 6);
         Ok(())
     }
 }

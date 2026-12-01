@@ -276,7 +276,15 @@ impl ObjectStoreCoordinator {
 async fn probe_conditional_update(store: &dyn ObjectStore) -> Result<()> {
     use object_store::{PutMode, PutOptions, UpdateVersion};
 
-    let key = Path::from("_ingest_leases/.capability-probe");
+    // One key per probe. A fixed key made concurrent startup a race: two
+    // processes create the same object, one gets `AlreadyExists`, and both then
+    // conditionally update against the same version, so the loser saw a version
+    // conflict and concluded a capable backend was incapable. It also made the
+    // cleanup unconditional across processes.
+    let key = Path::from(format!(
+        "_ingest_leases/.capability-probe/{}",
+        uuid::Uuid::new_v4()
+    ));
     let created = match store
         .put_opts(
             &key,
@@ -289,14 +297,6 @@ async fn probe_conditional_update(store: &dyn ObjectStore) -> Result<()> {
         .await
     {
         Ok(result) => result,
-        // A previous probe died before cleanup; adopt what is already there.
-        Err(object_store::Error::AlreadyExists { .. }) => match store.head(&key).await {
-            Ok(meta) => object_store::PutResult {
-                e_tag: meta.e_tag.clone(),
-                version: meta.version.clone(),
-            },
-            Err(e) => return Err(anyhow::anyhow!("coordination capability probe failed: {e}")),
-        },
         Err(e) => return Err(anyhow::anyhow!("coordination capability probe failed: {e}")),
     };
 
@@ -313,7 +313,16 @@ async fn probe_conditional_update(store: &dyn ObjectStore) -> Result<()> {
             },
         )
         .await;
-    let _ = store.delete(&key).await;
+
+    // Deleting our own probe object says nothing about the backend's capability:
+    // a lifecycle policy or a transient error must not fail startup.
+    if let Err(e) = store.delete(&key).await {
+        tracing::warn!(
+            probe = %key,
+            error = %e,
+            "Coordination capability probe object could not be deleted; it is unreferenced and expires with the prefix"
+        );
+    }
 
     match outcome {
         Ok(_) => Ok(()),
@@ -322,6 +331,9 @@ async fn probe_conditional_update(store: &dyn ObjectStore) -> Result<()> {
              A local filesystem is single-node coordination only; set BDB_ALLOW_NON_CAS_COORDINATION=1 or call \
              ObjectStoreCoordinator::allowing_non_atomic_release() to accept that narrower guarantee."
         )),
+        // A version conflict here can only mean the object changed under us,
+        // which a unique key rules out; report it as a probe failure rather than
+        // as a missing capability.
         Err(e) => Err(anyhow::anyhow!("coordination capability probe failed: {e}")),
     }
 }
@@ -832,5 +844,29 @@ mod tests {
             winners, 1,
             "an expired lease must be stolen exactly once, not once per contender"
         );
+    }
+
+    /// Concurrent startup must not make a capable backend look incapable.
+    ///
+    /// The probe used one fixed key, so two processes racing through it could
+    /// see `AlreadyExists`, share a version, and have one conditional update
+    /// lose as a conflict — reported as "no conditional update support" on a
+    /// backend that has it. A unique key per probe makes that impossible.
+    #[tokio::test]
+    async fn concurrent_capability_probes_all_succeed() {
+        let s = store();
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let c = ObjectStoreCoordinator::new(s.clone(), units(), Duration::from_secs(60));
+            handles.push(tokio::spawn(async move { c.claim(&HashSet::new()).await }));
+        }
+        for handle in handles {
+            let outcome = handle.await.expect("coordinator task panicked");
+            assert!(
+                outcome.is_ok(),
+                "a backend with conditional update must never be refused by a race: {:?}",
+                outcome.err()
+            );
+        }
     }
 }

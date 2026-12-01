@@ -863,6 +863,32 @@ impl ManifestManager {
                     return Ok(new_manifest);
                 }
                 Err(e) if is_already_exists(&e) => {
+                    // Ambiguous ack: the PUT can land and still return an error
+                    // (a proxy timeout, a retried request). If v{new_ver} holds
+                    // exactly the entries this attempt tried to add on top of the
+                    // base it read, the commit already succeeded — retrying would
+                    // append them again at the next version and duplicate rows in
+                    // every later full scan.
+                    if !add_entries.is_empty() {
+                        if let Ok(landed) = self.load_version(new_ver).await {
+                            let adds_present = add_entries.iter().all(|added| {
+                                landed
+                                    .entries
+                                    .iter()
+                                    .any(|e| e.file_path == added.file_path)
+                            });
+                            let size_matches = landed.entries.len()
+                                == current_manifest.entries.len() + add_entries.len();
+                            if adds_present && size_matches {
+                                tracing::info!(
+                                    version = new_ver,
+                                    "Manifest PUT reported an error but landed; treating the commit as successful"
+                                );
+                                self.update_version_cache_monotonic(&landed, new_ver).await;
+                                return Ok(landed);
+                            }
+                        }
+                    }
                     for arch_path in pending_archive_paths.drain(..) {
                         let _ = self.store.delete(&arch_path).await;
                     }

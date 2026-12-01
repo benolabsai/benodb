@@ -402,17 +402,23 @@ impl TableBuilder {
 
         // Restore segments the bucket has and staging does not, which is the
         // host-loss case. A same-host restart restores nothing.
-        match wal.restore_from_mirror().await {
-            Ok(0) => {}
-            Ok(restored) => {
-                tracing::info!(
-                    restored,
-                    "Restored WAL segments from the object store after a staging miss"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "Failed to restore WAL segments from the object store")
-            }
+        //
+        // This fails closed. "The mirror is empty" and "the mirror could not be
+        // read" are indistinguishable without inspecting it, and treating an
+        // inspection failure as nothing-to-recover would start the table without
+        // the writes it acknowledged — the exact guarantee the mirror exists to
+        // provide. Local tables have no mirror, so this is a no-op for them.
+        let restored = wal.restore_from_mirror().await.map_err(|e| {
+            anyhow::anyhow!(
+                "Remote WAL recovery failed; refusing startup rather than serving a table without its \
+                 acknowledged writes: {e}"
+            )
+        })?;
+        if restored > 0 {
+            tracing::info!(
+                restored,
+                "Restored WAL segments from the object store after a staging miss"
+            );
         }
 
         // Replay WAL (Recovery) - single pass to avoid double reads while preserving
