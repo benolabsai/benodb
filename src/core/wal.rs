@@ -5998,10 +5998,116 @@ mod tests {
     /// winner's recovery-intent record: the records are keyed per claimant
     /// and epoch, and the loser's record does not match the lease, so the
     /// winner's ownership stays reconstructible after a restart.
+    ///
+    /// The interleaving is made genuinely concurrent and controlled: a
+    /// barrier-enabled store parks each claimant's intent-record put until
+    /// BOTH records are persisted, then releases both claimants to race the
+    /// lease CAS. Exactly one wins, and the winner's identity reconstructs
+    /// ownership.
     #[tokio::test]
     async fn concurrent_claimants_keep_the_winners_recovery_record() -> Result<()> {
-        let bucket: Arc<dyn object_store::ObjectStore> =
+        /// Parks every recovery-intent put until both claimants' records are
+        /// persisted, then releases them together.
+        #[derive(Debug)]
+        struct IntentBarrierStore {
+            inner: Arc<dyn object_store::ObjectStore>,
+            arrived: std::sync::atomic::AtomicUsize,
+            expected: usize,
+        }
+
+        impl std::fmt::Display for IntentBarrierStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "intent-barrier")
+            }
+        }
+
+        impl IntentBarrierStore {
+            async fn wait_for_all(&self) {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                while tokio::time::Instant::now() < deadline {
+                    if self.arrived.load(std::sync::atomic::Ordering::SeqCst) >= self.expected {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl object_store::ObjectStore for IntentBarrierStore {
+            async fn put_opts(
+                &self,
+                location: &object_store::path::Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                if location.as_ref().contains("/RECOVERY/") {
+                    self.arrived
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Both claimants' intent records are persisted before
+                    // either proceeds to the lease CAS.
+                    self.wait_for_all().await;
+                }
+                self.inner.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &object_store::path::Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                location: &object_store::path::Path,
+                options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+            async fn delete(
+                &self,
+                location: &object_store::path::Path,
+            ) -> object_store::Result<()> {
+                self.inner.delete(location).await
+            }
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.inner.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+            async fn copy(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+            ) -> object_store::Result<()> {
+                self.inner.copy(from, to).await
+            }
+            async fn copy_if_not_exists(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+            ) -> object_store::Result<()> {
+                self.inner.copy_if_not_exists(from, to).await
+            }
+        }
+        let inner: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
+        // The claimants' intent-record puts pass through the barrier store:
+        // both records are persisted before either claimant reaches the
+        // lease CAS.
+        let bucket: Arc<dyn object_store::ObjectStore> = Arc::new(IntentBarrierStore {
+            inner: inner.clone(),
+            arrived: std::sync::atomic::AtomicUsize::new(0),
+            expected: 2,
+        });
         let prefix = object_store::path::Path::from("_wal");
 
         // Writer A acknowledges a write; its host dies.
@@ -6025,11 +6131,21 @@ mod tests {
             .put(&lease_key, serde_json::to_vec(&expired)?.into())
             .await?;
 
-        // Two recoverers read the same expired lease (etag E0, epoch 3) and
-        // both persist their recovery-intent records. The records are keyed
-        // per claimant, so neither overwrites the other.
-        let mirror_1 = WalMirror::new(bucket.clone(), prefix.clone(), "i-recoverer-1".into());
-        let mirror_2 = WalMirror::new(bucket.clone(), prefix.clone(), "i-recoverer-2".into());
+        // Two recoverers read the same expired lease (same etag, epoch 3),
+        // both persist their recovery-intent records through the barrier
+        // store, and both then race the lease CAS concurrently. The records
+        // are keyed per claimant, so neither overwrites the other, and the
+        // CAS is atomic, so exactly one wins.
+        let mirror_1 = Arc::new(WalMirror::new(
+            bucket.clone(),
+            prefix.clone(),
+            "i-recoverer-1".into(),
+        ));
+        let mirror_2 = Arc::new(WalMirror::new(
+            bucket.clone(),
+            prefix.clone(),
+            "i-recoverer-2".into(),
+        ));
         let (etag, lease) = match bucket.get(&lease_key).await {
             Ok(result) => {
                 let etag = result.meta.e_tag.clone();
@@ -6039,12 +6155,21 @@ mod tests {
             Err(e) => return Err(e.into()),
         };
         assert!(lease.is_some());
-        let won = mirror_1.take_over_lease(&base, etag.clone(), 3).await?;
-        assert!(won, "the first claimant's lease CAS must win");
-        // The second claimant writes its own record, then loses the CAS on
-        // the stale etag.
-        let lost = mirror_2.take_over_lease(&base, etag, 3).await?;
-        assert!(!lost, "the second claimant's lease CAS must lose");
+        let base_1 = base.clone();
+        let base_2 = base.clone();
+        let etag_1 = etag.clone();
+        let mirror_1_for_task = Arc::clone(&mirror_1);
+        let mirror_2_for_task = Arc::clone(&mirror_2);
+        let (won_1, won_2) = tokio::join!(
+            async move { mirror_1_for_task.take_over_lease(&base_1, etag_1, 3).await },
+            async move { mirror_2_for_task.take_over_lease(&base_2, etag, 3).await },
+        );
+        let won_1 = won_1?;
+        let won_2 = won_2?;
+        assert!(
+            won_1 ^ won_2,
+            "exactly one claimant must win the lease CAS: won_1={won_1}, won_2={won_2}"
+        );
 
         // Both records exist, keyed per claimant: the loser could not
         // overwrite the winner's.
@@ -6077,12 +6202,24 @@ mod tests {
         // matches it. Ownership reconstruction run by the winner's identity
         // re-claims the namespace; the loser's record does not match the
         // lease and is ignored.
-        mirror_1.reclaim_owned_recoveries().await?;
+        let lease_now: serde_json::Value =
+            serde_json::from_slice(&bucket.get(&lease_key).await?.bytes().await?)?;
+        let winner = if lease_now["owner"].as_str() == Some(mirror_1.owner_token.as_str()) {
+            &mirror_1
+        } else {
+            assert_eq!(
+                lease_now["owner"].as_str(),
+                Some(mirror_2.owner_token.as_str()),
+                "the lease must name one of the two claimants"
+            );
+            &mirror_2
+        };
+        winner.reclaim_owned_recoveries().await?;
         let lease_after: serde_json::Value =
             serde_json::from_slice(&bucket.get(&lease_key).await?.bytes().await?)?;
         assert_eq!(
             lease_after["owner"].as_str(),
-            Some(mirror_1.owner_token.as_str()),
+            Some(winner.owner_token.as_str()),
             "the winner's claim must be reconstructible after the loser's record write"
         );
         assert_eq!(lease_after["epoch"].as_u64(), Some(5));
