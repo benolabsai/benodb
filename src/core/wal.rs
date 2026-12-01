@@ -173,6 +173,22 @@ const CURRENT_GENERATION_OBJECT: &str = "CURRENT";
 /// epoch, and the last heartbeat, as JSON.
 const WRITER_LEASE_OBJECT: &str = "LEASE";
 
+/// Directory holding a namespace's recovery-intent records, one per claimant
+/// and epoch, written before the lease CAS and never overwritten.
+const RECOVERY_RECORDS_DIR: &str = "RECOVERY";
+
+/// The key of one recovery-intent record: immutable per claimant and epoch,
+/// so concurrent claimants of the same expired lease never overwrite one
+/// another's durable state.
+fn recovery_record_key(
+    base: &object_store::path::Path,
+    claimant: &str,
+    epoch: u64,
+) -> object_store::path::Path {
+    base.child(RECOVERY_RECORDS_DIR)
+        .child(format!("{claimant}-{epoch}.json"))
+}
+
 /// A writer namespace's lease.
 ///
 /// `owner` is a per-incarnation token: two processes on one staging path
@@ -597,78 +613,88 @@ impl WalMirror {
                 continue;
             }
             let base = instances_root.child(instance_id);
-            let recovery = match self.store.get(&base.child("RECOVERY")).await {
-                Ok(result) => result.bytes().await?,
-                Err(object_store::Error::NotFound { .. }) => continue,
-                Err(e) => return Err(e.into()),
-            };
-            let record: serde_json::Value = match serde_json::from_slice(&recovery) {
-                Ok(record) => record,
-                Err(e) => {
+            // Recovery-intent records are immutable and keyed per claimant
+            // and epoch, so concurrent claimants never overwrite one
+            // another's durable state. Every record naming this writer is
+            // validated against the authoritative lease: only a record whose
+            // claimant and epoch match the lease's owner and epoch
+            // authorizes a reclaim — a record from a claimant that lost the
+            // lease CAS, or that the lease has since moved past, is ignored.
+            let mut record_stream = self.store.list(Some(&base.child(RECOVERY_RECORDS_DIR)));
+            let mut records = Vec::new();
+            loop {
+                match futures::TryStreamExt::try_next(&mut record_stream).await {
+                    Ok(Some(meta)) => records.push(meta),
+                    Ok(None) => break,
+                    Err(object_store::Error::NotFound { .. }) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            for record_meta in records {
+                let record_bytes = match self.store.get(&record_meta.location).await {
+                    Ok(result) => result.bytes().await?,
+                    Err(object_store::Error::NotFound { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let record: serde_json::Value = match serde_json::from_slice(&record_bytes) {
+                    Ok(record) => record,
+                    Err(e) => {
+                        tracing::warn!(
+                            path = %record_meta.location,
+                            error = %e,
+                            "Corrupt recovery-intent record; ignoring it"
+                        );
+                        continue;
+                    }
+                };
+                if record["destination"].as_str() != Some(self.instance.as_str()) {
+                    continue;
+                }
+                let (Some(record_claimant), Some(record_epoch)) =
+                    (record["claimant"].as_str(), record["epoch"].as_u64())
+                else {
                     tracing::warn!(
+                        path = %record_meta.location,
+                        "Recovery-intent record is missing its claimant or epoch; ignoring it"
+                    );
+                    continue;
+                };
+                let (etag, lease) = match self.store.get(&base.child(WRITER_LEASE_OBJECT)).await {
+                    Ok(result) => {
+                        let etag = result.meta.e_tag.clone();
+                        let bytes = result.bytes().await?;
+                        let lease = serde_json::from_slice::<WalLease>(&bytes).ok();
+                        (etag, lease)
+                    }
+                    Err(object_store::Error::NotFound { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                let Some(lease) = lease else {
+                    continue;
+                };
+                if lease.owner != record_claimant || lease.epoch != record_epoch {
+                    tracing::debug!(
                         namespace = %base,
-                        error = %e,
-                        "Corrupt RECOVERY record; ignoring it for ownership reconstruction"
+                        lease_owner = %lease.owner,
+                        lease_epoch = lease.epoch,
+                        record_claimant = %record_claimant,
+                        record_epoch,
+                        "Recovery-intent record does not match the lease; ignoring it"
                     );
                     continue;
                 }
-            };
-            if record["destination"].as_str() != Some(self.instance.as_str()) {
-                continue;
-            }
-            // This writer (by staging identity) owned the claim — but a stale
-            // record must never authorize takeover of a newer lease. Another
-            // writer may have claimed the namespace after this writer died:
-            // its lease would name a different owner at a higher epoch, and
-            // its own RECOVERY record may not be written yet. The takeover is
-            // authorized only when the current lease still belongs to the
-            // record's claimant at the record's epoch; the takeover itself
-            // stays e_tag-conditional.
-            let (record_claimant, record_epoch) =
-                (record["claimant"].as_str(), record["epoch"].as_u64());
-            let (Some(record_claimant), Some(record_epoch)) = (record_claimant, record_epoch)
-            else {
-                tracing::warn!(
-                    namespace = %base,
-                    "RECOVERY record is missing its claimant or epoch; ignoring it"
-                );
-                continue;
-            };
-            let (etag, lease) = match self.store.get(&base.child(WRITER_LEASE_OBJECT)).await {
-                Ok(result) => {
-                    let etag = result.meta.e_tag.clone();
-                    let bytes = result.bytes().await?;
-                    let lease = serde_json::from_slice::<WalLease>(&bytes).ok();
-                    (etag, lease)
+                // The lease still belongs to this writer's previous incarnation
+                // at the recorded epoch: the incarnation is dead — this is its
+                // restart — so take the lease over and track it again.
+                if !self.take_over_lease(&base, etag, lease.epoch).await? {
+                    continue;
                 }
-                Err(object_store::Error::NotFound { .. }) => continue,
-                Err(e) => return Err(e.into()),
-            };
-            let Some(lease) = lease else {
-                continue;
-            };
-            if lease.owner != record_claimant || lease.epoch != record_epoch {
                 tracing::warn!(
-                    namespace = %base,
-                    lease_owner = %lease.owner,
-                    lease_epoch = lease.epoch,
-                    record_claimant = %record_claimant,
-                    record_epoch,
-                    "Stale RECOVERY record: the namespace's lease moved on; not reclaiming"
+                    instance = %instance_id,
+                    epoch = lease.epoch + 1,
+                    "Re-claimed an abandoned namespace this writer was recovering before it died"
                 );
-                continue;
             }
-            // The lease still belongs to this writer's previous incarnation
-            // at the recorded epoch: the incarnation is dead — this is its
-            // restart — so take the lease over and track it again.
-            if !self.take_over_lease(&base, etag, lease.epoch).await? {
-                continue;
-            }
-            tracing::warn!(
-                instance = %instance_id,
-                epoch = lease.epoch + 1,
-                "Re-claimed an abandoned namespace this writer was recovering before it died"
-            );
         }
         Ok(())
     }
@@ -1039,24 +1065,29 @@ impl WalMirror {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("WAL writer lease fencing epoch overflow"))?;
         // Durable recovery ownership is part of the claim protocol: the
-        // RECOVERY marker is written BEFORE the lease changes hands. A failed
-        // marker write aborts the takeover before the lease is touched, so a
-        // claim is never established without its durable ownership record. A
-        // crash between the marker and the lease leaves an orphan marker,
-        // which ownership reconstruction ignores: it requires the lease's
-        // owner and epoch to match the marker's claimant and epoch.
+        // recovery-intent record is written BEFORE the lease changes hands. A
+        // failed record write aborts the takeover before the lease is
+        // touched, so a claim is never established without its durable
+        // ownership record.
+        //
+        // The record is keyed by claimant and epoch and never overwritten:
+        // concurrent claimants of the same expired lease each write their own
+        // record, so the losing claimant cannot clobber the winner's durable
+        // state. Ownership reconstruction validates every record against the
+        // authoritative lease — only a record whose claimant and epoch match
+        // the lease's owner and epoch authorizes a reclaim — and ignores the
+        // losers. Superseded records are left in place: they are small, and
+        // deleting them safely requires knowing the claimant's copies are
+        // durable, which the record alone cannot show.
         let recovery = serde_json::json!({
             "claimant": self.owner_token,
             "epoch": epoch,
             "destination": self.instance.as_str(),
-            "heartbeat": unix_secs(),
         });
+        let record_key = recovery_record_key(base, &self.owner_token, epoch);
         if let Err(e) = self
             .store
-            .put(
-                &base.child("RECOVERY"),
-                serde_json::to_vec(&recovery)?.into(),
-            )
+            .put(&record_key, serde_json::to_vec(&recovery)?.into())
             .await
         {
             tracing::warn!(
@@ -1140,29 +1171,11 @@ impl WalMirror {
                     if let Some(claimed) = self.claimed_leases.lock().get_mut(&base) {
                         claimed.etag = result.e_tag;
                     }
-                    // Refresh the recovery ownership record's heartbeat too:
-                    // it is the observable marker of who owns the source
-                    // namespace and where its transactions went.
-                    let recovery = serde_json::json!({
-                        "claimant": self.owner_token,
-                        "epoch": claimed.epoch,
-                        "destination": self.instance.as_str(),
-                        "heartbeat": unix_secs(),
-                    });
-                    if let Err(e) = self
-                        .store
-                        .put(
-                            &object_store::path::Path::from(format!("{base}/RECOVERY")),
-                            serde_json::to_vec(&recovery)?.into(),
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            namespace = %base,
-                            error = %e,
-                            "Failed to refresh the recovery ownership record"
-                        );
-                    }
+                    // The recovery-intent record is immutable and needs no
+                    // refresh: its claimant and epoch are what ownership
+                    // reconstruction validates against the lease, and neither
+                    // changes while this writer holds the claim. The lease
+                    // heartbeat above is what keeps the claim alive.
                 }
                 Err(e) => {
                     // Lost the claim to another writer's takeover: stop
@@ -5407,29 +5420,20 @@ mod tests {
 
         // Model TTL passage with a real time gap, then run B's claimed-lease
         // heartbeat directly (the worker runs it on its TTL/3 throttle). The
-        // recovery record's heartbeat is the observable marker of the
-        // claimant keeping its ownership alive.
-        let claimed_at: serde_json::Value = serde_json::from_slice(
-            &bucket
-                .get(&object_store::path::Path::from(format!(
-                    "_wal/instances/{instance_a}/RECOVERY"
-                )))
-                .await?
-                .bytes()
-                .await?,
-        )?;
+        // claimed lease's heartbeat is the observable marker of the claimant
+        // keeping its ownership alive.
+        let claimed_at: serde_json::Value =
+            serde_json::from_slice(&bucket.get(&lease_key).await?.bytes().await?)?;
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         let mirror_b = wal_b.mirror.as_ref().unwrap();
         mirror_b.heartbeat_claimed_leases().await?;
-        let heartbeated: serde_json::Value = serde_json::from_slice(
-            &bucket
-                .get(&object_store::path::Path::from(format!(
-                    "_wal/instances/{instance_a}/RECOVERY"
-                )))
-                .await?
-                .bytes()
-                .await?,
-        )?;
+        let heartbeated: serde_json::Value =
+            serde_json::from_slice(&bucket.get(&lease_key).await?.bytes().await?)?;
+        assert_eq!(
+            heartbeated["owner"].as_str(),
+            claimed_at["owner"].as_str(),
+            "the claimant must still own the claimed namespace"
+        );
         assert!(
             heartbeated["heartbeat"].as_u64().unwrap_or(0)
                 > claimed_at["heartbeat"].as_u64().unwrap_or(0),
@@ -5791,17 +5795,21 @@ mod tests {
             .with_object_store_mirror(bucket.clone(), prefix.clone());
         wal_b.adopt_published_generation().await?;
         assert_eq!(wal_b.recover_abandoned_writers().await?.segments, 1);
+        let b_token = wal_b.mirror.as_ref().unwrap().owner_token.clone();
         let b_record: serde_json::Value = serde_json::from_slice(
             &bucket
-                .get(&object_store::path::Path::from(format!(
-                    "_wal/instances/{instance_a}/RECOVERY"
-                )))
+                .get(&recovery_record_key(
+                    &object_store::path::Path::from(format!("_wal/instances/{instance_a}")),
+                    &b_token,
+                    4,
+                ))
                 .await?
                 .bytes()
                 .await?,
         )?;
-        assert!(
-            b_record["claimant"].as_str().is_some(),
+        assert_eq!(
+            b_record["claimant"].as_str(),
+            Some(b_token.as_str()),
             "B's recovery record must name its claimant"
         );
         drop(wal_b);
@@ -5865,7 +5873,7 @@ mod tests {
                 payload: object_store::PutPayload,
                 opts: object_store::PutOptions,
             ) -> object_store::Result<object_store::PutResult> {
-                if location.as_ref().ends_with("/RECOVERY")
+                if location.as_ref().contains("/RECOVERY/")
                     && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
                 {
                     return Err(object_store::Error::Generic {
@@ -5983,6 +5991,101 @@ mod tests {
             1,
             "the namespace must remain claimable after the aborted takeover"
         );
+        Ok(())
+    }
+
+    /// Two concurrent claimants of one expired lease never overwrite the
+    /// winner's recovery-intent record: the records are keyed per claimant
+    /// and epoch, and the loser's record does not match the lease, so the
+    /// winner's ownership stays reconstructible after a restart.
+    #[tokio::test]
+    async fn concurrent_claimants_keep_the_winners_recovery_record() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+
+        // Writer A acknowledges a write; its host dies.
+        let staging_a = tempdir()?;
+        let mut wal_a = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal_a.adopt_published_generation().await?;
+        wal_a.spawn_worker()?;
+        wal_a
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(0, 5),
+                uuid::Uuid::new_v4(),
+                0,
+            )?)
+            .await?;
+        let instance_a = instance_id_for_staging(staging_a.path());
+        let base = object_store::path::Path::from(format!("_wal/instances/{instance_a}"));
+        let lease_key = base.child(WRITER_LEASE_OBJECT);
+        let expired = serde_json::json!({ "owner": "dead-writer", "epoch": 3, "heartbeat": 0 });
+        bucket
+            .put(&lease_key, serde_json::to_vec(&expired)?.into())
+            .await?;
+
+        // Two recoverers read the same expired lease (etag E0, epoch 3) and
+        // both persist their recovery-intent records. The records are keyed
+        // per claimant, so neither overwrites the other.
+        let mirror_1 = WalMirror::new(bucket.clone(), prefix.clone(), "i-recoverer-1".into());
+        let mirror_2 = WalMirror::new(bucket.clone(), prefix.clone(), "i-recoverer-2".into());
+        let (etag, lease) = match bucket.get(&lease_key).await {
+            Ok(result) => {
+                let etag = result.meta.e_tag.clone();
+                let bytes = result.bytes().await?;
+                (etag, serde_json::from_slice::<WalLease>(&bytes).ok())
+            }
+            Err(e) => return Err(e.into()),
+        };
+        assert!(lease.is_some());
+        let won = mirror_1.take_over_lease(&base, etag.clone(), 3).await?;
+        assert!(won, "the first claimant's lease CAS must win");
+        // The second claimant writes its own record, then loses the CAS on
+        // the stale etag.
+        let lost = mirror_2.take_over_lease(&base, etag, 3).await?;
+        assert!(!lost, "the second claimant's lease CAS must lose");
+
+        // Both records exist, keyed per claimant: the loser could not
+        // overwrite the winner's.
+        let winner_record = bucket
+            .get(&recovery_record_key(
+                &base,
+                mirror_1.owner_token.as_str(),
+                4,
+            ))
+            .await?;
+        let winner: serde_json::Value = serde_json::from_slice(&winner_record.bytes().await?)?;
+        assert_eq!(
+            winner["claimant"].as_str(),
+            Some(mirror_1.owner_token.as_str())
+        );
+        let loser_record = bucket
+            .get(&recovery_record_key(
+                &base,
+                mirror_2.owner_token.as_str(),
+                4,
+            ))
+            .await?;
+        let loser: serde_json::Value = serde_json::from_slice(&loser_record.bytes().await?)?;
+        assert_eq!(
+            loser["claimant"].as_str(),
+            Some(mirror_2.owner_token.as_str())
+        );
+
+        // The lease names the winner at epoch 4: only the winner's record
+        // matches it. Ownership reconstruction run by the winner's identity
+        // re-claims the namespace; the loser's record does not match the
+        // lease and is ignored.
+        mirror_1.reclaim_owned_recoveries().await?;
+        let lease_after: serde_json::Value =
+            serde_json::from_slice(&bucket.get(&lease_key).await?.bytes().await?)?;
+        assert_eq!(
+            lease_after["owner"].as_str(),
+            Some(mirror_1.owner_token.as_str()),
+            "the winner's claim must be reconstructible after the loser's record write"
+        );
+        assert_eq!(lease_after["epoch"].as_u64(), Some(5));
         Ok(())
     }
 
