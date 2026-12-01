@@ -454,13 +454,18 @@ impl TableBuilder {
         // epoch against this map inside the OCC loop and refuses to publish
         // if the takeover was recorded. A metadata-only commit; if it races
         // with a data commit, the OCC retry merges the fences monotonically.
+        // The claimant's own fencing identity rides along: a process that
+        // lost its own lease during startup must not publish recovery fences.
         if !recovered_abandoned.claims.is_empty() {
+            let (wal_fence, publication_fence) = (wal.fence_identity(), wal.publication_fence());
             manifest_manager
                 .commit(
                     &[],
                     &[],
                     crate::core::manifest::CommitMetadata {
                         advance_wal_fences: recovered_abandoned.claims,
+                        wal_fence,
+                        publication_fence,
                         ..Default::default()
                     },
                 )

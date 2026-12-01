@@ -85,13 +85,18 @@ impl Table {
         // emptied too — and advances the table epoch in the same version:
         // concurrent writers holding pre-truncate batches are fenced from
         // publishing them, so a truncate by one writer cannot be undone by
-        // another writer's next flush.
+        // another writer's next flush. Truncate is table-wide and destructive,
+        // so it carries the writer's fencing identity like the flush path:
+        // a writer whose lease was taken over must not truncate either.
+        let (wal_fence, publication_fence) = self.writer_fencing().await?;
         let new_manifest = manifest_manager
             .commit(
                 &[],
                 &[],
                 crate::core::manifest::CommitMetadata {
                     truncate_table: true,
+                    wal_fence,
+                    publication_fence,
                     ..Default::default()
                 },
             )
@@ -199,6 +204,23 @@ impl Table {
     /// forward from the last version this handle saw (one point lookup on the
     /// common path), and the epoch comes from that version's manifest content,
     /// which is immutable and cached.
+    /// The writer's fencing identity for manifest mutations: the namespace
+    /// identity and lease epoch validated inside the OCC loop, and the
+    /// publication fence verified at the atomic publication boundary.
+    ///
+    /// Every manifest mutation a mirror-backed writer initiates carries both;
+    /// a writer whose lease was taken over must not mutate the manifest at
+    /// all, not only through the flush path.
+    async fn writer_fencing(
+        &self,
+    ) -> Result<(
+        Option<(String, u64)>,
+        Option<Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync>>,
+    )> {
+        let wal = self.wal_state.wal.lock().await;
+        Ok((wal.fence_identity(), wal.publication_fence()))
+    }
+
     async fn current_table_epoch(&self) -> Result<u64> {
         let manager = ManifestManager::new(self.store.clone(), "", &self.uri);
         let base = self
@@ -1126,6 +1148,10 @@ impl Table {
         let spec_cap = self.schema_state.partition_spec.clone();
         let memory_reclaimed_cap = self.resource_limits.memory_reclaimed.clone();
         let manifest_manager_cap = ManifestManager::new(self.store.clone(), "", &self.uri);
+        // The originating writer's fencing identity, captured once and moved
+        // into every background task: a stale process whose namespace was
+        // taken over must not keep mutating the manifest.
+        let (wal_fence_cap, publication_fence_cap) = self.writer_fencing().await?;
 
         for (entry, batch, partition_values, segment_id) in pending_builds {
             let index_cols_c = index_cols_cap.clone();
@@ -1141,6 +1167,8 @@ impl Table {
             let spec_c = spec_cap.clone();
             let memory_reclaimed_c = memory_reclaimed_cap.clone();
             let manifest_manager_c = manifest_manager_cap.clone();
+            let wal_fence_c = wal_fence_cap.clone();
+            let publication_fence_c = publication_fence_cap.clone();
 
             // Count this build as queued before it waits for a permit; the guard
             // is moved into the task and released when the build finishes.
@@ -1215,8 +1243,13 @@ impl Table {
                         // removal is a no-op and the add would *resurrect* the file —
                         // whose rows the compacted replacement already contains, so
                         // every row in it becomes a duplicate. Commit no-op instead.
+                        // The background task carries the originating writer's
+                        // fencing identity: a stale process whose namespace was
+                        // taken over must not keep mutating the manifest.
                         let commit_metadata = crate::core::manifest::CommitMetadata {
                             discard_add_on_missing_remove: true,
+                            wal_fence: wal_fence_c.clone(),
+                            publication_fence: publication_fence_c.clone(),
                             ..Default::default()
                         };
                         let file_path = merged_entry.file_path.clone();
