@@ -694,3 +694,38 @@ async fn epoch_fencing_prevents_resurrection_after_concurrent_truncate() -> Resu
     assert_eq!(ids, vec![7, 8, 9], "post-truncate writes must publish");
     Ok(())
 }
+
+/// A corrupt table epoch in the manifest fails writes closed: silently
+/// reading it as "never truncated" would unfence stale writes.
+#[tokio::test]
+async fn corrupt_table_epoch_fails_writes_closed() -> Result<()> {
+    let dir = tempdir()?;
+    let uri = format!("file://{}", dir.path().to_str().unwrap());
+    let table = Table::new_async(uri.clone()).await?;
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))])?;
+    table.write_async(vec![batch.clone()]).await?;
+    table.commit_async().await?;
+
+    // Corrupt the epoch property in the head manifest.
+    let manager = ManifestManager::new(table.store.clone(), "", &table.uri);
+    let (mut head, ver) = manager.load_latest_direct().await?;
+    head.properties.insert(
+        crate::core::manifest::TABLE_EPOCH_KEY.to_string(),
+        "not-a-number".to_string(),
+    );
+    let path = manager.manifest_dir.child(format!("v{ver}.json"));
+    table
+        .store
+        .put(&path, serde_json::to_vec(&head)?.into())
+        .await?;
+    crate::core::cache::MANIFEST_CACHE.invalidate_all();
+    manager.invalidate_latest_version_cache().await;
+
+    let err = table.write_async(vec![batch]).await;
+    assert!(
+        err.is_err(),
+        "a corrupt table epoch must fail writes closed, not read as epoch zero"
+    );
+    Ok(())
+}

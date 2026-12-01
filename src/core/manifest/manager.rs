@@ -64,13 +64,18 @@ pub(crate) const COMMIT_ID_ARCHIVE_BATCH: usize = 256;
 pub(crate) const TABLE_EPOCH_KEY: &str = "benodb.table_epoch";
 
 /// Read a manifest's logical table epoch. An absent property (a table that
-/// was never truncated) means epoch 0.
-pub(crate) fn table_epoch(manifest: &Manifest) -> u64 {
-    manifest
-        .properties
-        .get(TABLE_EPOCH_KEY)
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
+/// was never truncated) means epoch 0; a present but malformed value is
+/// corruption of durable fencing metadata and fails closed — silently reading
+/// it as "never truncated" would unfence stale writes.
+pub(crate) fn table_epoch(manifest: &Manifest) -> Result<u64> {
+    match manifest.properties.get(TABLE_EPOCH_KEY) {
+        None => Ok(0),
+        Some(raw) => raw.trim().parse::<u64>().map_err(|_| {
+            anyhow::anyhow!(
+                "Manifest property '{TABLE_EPOCH_KEY}' holds an invalid epoch value '{raw}'"
+            )
+        }),
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -161,6 +166,16 @@ pub struct CommitMetadata {
     /// archive) inside the OCC loop and converges idempotently if already
     /// committed, then records the unit atomically inside `v{N+1}.json`.
     pub work_unit_id: Option<String>,
+    /// Semantic full-table truncate.
+    ///
+    /// When set, the commit clears *every* active data entry of the manifest
+    /// head it reads — on every OCC retry — instead of applying a precomputed
+    /// removal list. A truncate that loses the publication race to a
+    /// concurrent data commit still empties that commit's files, because the
+    /// clear is recomputed against the head the winning attempt reads. The
+    /// table epoch is advanced in the same manifest version, fencing writers
+    /// that buffered batches before the truncate.
+    pub truncate_table: bool,
     /// Optional publication fencing validator invoked immediately before writing
     /// `v{N+1}.json` to storage. In an OCC retry loop, this validator runs on every
     /// attempt, ensuring that any lease, fencing token, or external invariant is

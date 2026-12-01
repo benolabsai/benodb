@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -122,10 +122,19 @@ pub(crate) struct WalMirror {
     /// happens to be pruned — is what keeps a committed batch from being
     /// downloaded and replayed by a process that starts afterwards.
     part_txs: parking_lot::Mutex<HashMap<object_store::path::Path, HashSet<uuid::Uuid>>>,
-    /// Writer lease time-to-live, in seconds, and the unix-second timestamp
-    /// of the last heartbeat. A namespace whose lease has expired is
-    /// abandoned; other writers recover its acknowledged transactions.
+    /// Writer lease time-to-live, in seconds.
     lease_ttl_secs: u64,
+    /// This incarnation's owner token and the fencing epoch it holds.
+    owner_token: String,
+    lease_epoch: AtomicU64,
+    /// The e_tag of this writer's last successful lease write; `None` before
+    /// the first acquisition.
+    lease_etag: parking_lot::Mutex<Option<String>>,
+    /// Set when this writer loses its lease: uploads and publication are
+    /// rejected from then on.
+    fenced: AtomicBool,
+    /// Unix-second timestamp of the last successful lease renewal, used to
+    /// throttle the worker's periodic heartbeat for an idle writer.
     last_lease_refresh: AtomicU64,
 }
 
@@ -135,10 +144,25 @@ type MirroredPart = (u64, object_store::path::Path);
 /// Key holding the published generation.
 const CURRENT_GENERATION_OBJECT: &str = "CURRENT";
 
-/// Object holding a writer namespace's lease heartbeat, as unix seconds.
-/// A namespace whose lease has expired is abandoned; other writers recover
-/// its acknowledged transactions.
+/// Object holding a writer namespace's lease: the owner token, the fencing
+/// epoch, and the last heartbeat, as JSON.
 const WRITER_LEASE_OBJECT: &str = "LEASE";
+
+/// A writer namespace's lease.
+///
+/// `owner` is a per-incarnation token: two processes on one staging path
+/// cannot both hold the lease, and a resumed writer whose lease was taken
+/// over while it was paused fails its next renewal and is fenced. `epoch`
+/// increments on every takeover, so ownership order is monotonic. The lease
+/// is written with e_tag-conditional puts: acquisition uses `Create`, renewal
+/// and takeover use `Update` against the etag they read, so a stale writer's
+/// renewal fails once another writer holds the lease.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct WalLease {
+    owner: String,
+    epoch: u64,
+    heartbeat: u64,
+}
 
 fn unix_secs() -> u64 {
     std::time::SystemTime::now()
@@ -195,6 +219,10 @@ impl WalMirror {
                     .unwrap_or(0),
             ),
             lease_ttl_secs: wal_lease_ttl_secs(),
+            owner_token: uuid::Uuid::new_v4().to_string(),
+            lease_epoch: AtomicU64::new(0),
+            lease_etag: parking_lot::Mutex::new(None),
+            fenced: AtomicBool::new(false),
             last_lease_refresh: AtomicU64::new(0),
             part_txs: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -241,20 +269,13 @@ impl WalMirror {
         if batches.is_empty() {
             return Ok(());
         }
-        // Lease heartbeat, throttled to a third of the TTL. A writer that
-        // stops refreshing its lease is considered abandoned, and other
-        // writers recover its namespace; a failed refresh is not a write
-        // failure, because early recovery of this namespace's acknowledged
-        // transactions is safe either way.
-        let now = unix_secs();
-        let last = self.last_lease_refresh.load(Ordering::Relaxed);
-        if now.saturating_sub(last) >= self.lease_ttl_secs / 3 {
-            if let Err(e) = self.refresh_lease().await {
-                tracing::warn!(error = %e, "Failed to refresh the WAL writer lease");
-            } else {
-                self.last_lease_refresh.store(now, Ordering::Relaxed);
-            }
-        }
+        // Verify ownership on every barrier: a writer that lost its lease to
+        // another writer's takeover is fenced, and its uploads are rejected.
+        // The check is a read, not a write, so a store that fails a fraction
+        // of writes cannot starve the barrier; lease freshness itself is the
+        // worker heartbeat's job, and the publication boundary re-verifies
+        // ownership before any manifest commit lands.
+        self.verify_lease_owner().await?;
         let generation = self.generation.load(Ordering::Relaxed);
         let mut groups: Vec<(String, SchemaRef, Vec<RecordBatch>)> = Vec::new();
         for (segment, batch) in batches {
@@ -496,10 +517,10 @@ impl WalMirror {
     pub(crate) async fn adopt_published_generation(&self) -> Result<u64> {
         let generation = self.readable_generation().await?.unwrap_or(0);
         self.generation.store(generation, Ordering::Relaxed);
-        // Register the writer's lease: a namespace whose lease expires is
-        // considered abandoned, and other writers recover its acknowledged
-        // transactions.
-        self.refresh_lease().await?;
+        // Acquire the namespace's lease: a namespace whose lease expires is
+        // considered abandoned, and other writers claim and recover its
+        // acknowledged transactions.
+        self.acquire_lease().await?;
         Ok(generation)
     }
 
@@ -578,13 +599,6 @@ impl WalMirror {
         };
         let mut restored = 0usize;
         let mut seen: HashSet<(uuid::Uuid, u64)> = HashSet::new();
-        // Untagged batches cannot be deduplicated by identity, so across
-        // segments only the first segment contributing untagged batches keeps
-        // them: two segments holding the same untagged rows cannot be told
-        // apart. Within one segment they are kept together — dropping an
-        // untagged batch because a tagged batch was restored earlier in the
-        // same segment would lose acknowledged data.
-        let mut untagged_already_kept = false;
         for (name, parts) in grouped {
             let local = dir.join(&name);
             if local.exists() {
@@ -644,7 +658,7 @@ impl WalMirror {
                 }
             }
             if self
-                .materialize_segment(dir, &name, &parts, &mut seen, &mut untagged_already_kept)
+                .materialize_segment(dir, &name, &parts, &mut seen)
                 .await?
             {
                 restored += 1;
@@ -653,42 +667,234 @@ impl WalMirror {
         Ok(restored)
     }
 
-    /// Refresh this writer namespace's lease heartbeat.
-    async fn refresh_lease(&self) -> Result<()> {
+    /// Acquire or take over this namespace's lease at registration.
+    ///
+    /// The namespace is this writer's own — the instance id is derived from
+    /// its staging path — so taking over an existing lease, including one
+    /// held by a previous incarnation that died, is always legitimate. The
+    /// fencing epoch increments on every takeover, and the previous
+    /// incarnation's next renewal fails its e_tag precondition, which fences
+    /// it: a writer that was paused past the lease TTL cannot resume writing
+    /// after another writer took over.
+    async fn acquire_lease(&self) -> Result<()> {
         let key = self.instance_base().child(WRITER_LEASE_OBJECT);
-        self.store
-            .put(&key, unix_secs().to_string().into_bytes().into())
+        for _ in 0..3 {
+            let (etag, existing) = match self.store.get(&key).await {
+                Ok(result) => {
+                    let etag = result.meta.e_tag.clone();
+                    let bytes = result.bytes().await?;
+                    let existing = serde_json::from_slice::<WalLease>(&bytes).ok();
+                    (etag, existing)
+                }
+                Err(object_store::Error::NotFound { .. }) => (None, None),
+                Err(e) => return Err(e.into()),
+            };
+            let lease = WalLease {
+                owner: self.owner_token.clone(),
+                epoch: existing.as_ref().map_or(0, |l| l.epoch + 1),
+                heartbeat: unix_secs(),
+            };
+            self.lease_epoch.store(lease.epoch, Ordering::Relaxed);
+            let opts = match &etag {
+                Some(etag) => object_store::PutOptions {
+                    mode: object_store::PutMode::Update(object_store::UpdateVersion {
+                        e_tag: Some(etag.clone()),
+                        version: None,
+                    }),
+                    ..Default::default()
+                },
+                None => object_store::PutOptions {
+                    mode: object_store::PutMode::Create,
+                    ..Default::default()
+                },
+            };
+            match self
+                .store
+                .put_opts(&key, serde_json::to_vec(&lease)?.into(), opts)
+                .await
+            {
+                Ok(result) => {
+                    *self.lease_etag.lock() = result.e_tag;
+                    self.fenced.store(false, Ordering::Relaxed);
+                    return Ok(());
+                }
+                // Raced with a concurrent claimant: re-read and retry.
+                Err(_) => continue,
+            }
+        }
+        anyhow::bail!(
+            "Could not acquire the WAL writer lease at '{key}' after 3 attempts; \
+             another writer holds this staging namespace"
+        )
+    }
+
+    /// Renew the lease with an e_tag-conditional put.
+    ///
+    /// A failed renewal fences this writer: another writer owns the namespace
+    /// now, and its uploads and publication must stop.
+    async fn renew_lease(&self) -> Result<()> {
+        if self.fenced.load(Ordering::Relaxed) {
+            anyhow::bail!("WAL writer is fenced: the namespace lease was taken over");
+        }
+        let key = self.instance_base().child(WRITER_LEASE_OBJECT);
+        let etag = self.lease_etag.lock().clone();
+        let Some(etag) = etag else {
+            // Never acquired (a mirror that uploads without adoption):
+            // acquire instead of renewing.
+            return self.acquire_lease().await;
+        };
+        let lease = WalLease {
+            owner: self.owner_token.clone(),
+            epoch: self.lease_epoch.load(Ordering::Relaxed),
+            heartbeat: unix_secs(),
+        };
+        let opts = object_store::PutOptions {
+            mode: object_store::PutMode::Update(object_store::UpdateVersion {
+                e_tag: Some(etag),
+                version: None,
+            }),
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&key, serde_json::to_vec(&lease)?.into(), opts)
             .await
-            .with_context(|| format!("refresh WAL writer lease at '{key}'"))?;
+        {
+            Ok(result) => {
+                *self.lease_etag.lock() = result.e_tag;
+                self.last_lease_refresh
+                    .store(unix_secs(), Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) => {
+                // Only an ownership conflict fences the writer: the e_tag
+                // precondition failed because another writer rewrote the
+                // lease. A transient store failure leaves the writer
+                // unfenced — the next renewal retries, and a takeover that
+                // happened meanwhile fails that renewal's precondition
+                // instead.
+                if matches!(
+                    e,
+                    object_store::Error::Precondition { .. }
+                        | object_store::Error::AlreadyExists { .. }
+                ) {
+                    self.fenced.store(true, Ordering::Relaxed);
+                    Err(anyhow::anyhow!(
+                        "WAL writer lease renewal failed; the namespace was taken over: {e}"
+                    ))
+                } else {
+                    Err(anyhow::anyhow!(
+                        "WAL writer lease renewal failed transiently; the write was not acknowledged: {e}"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Verify that this writer still owns its namespace's lease.
+    ///
+    /// Used on every upload barrier and at the publication boundary. A writer
+    /// that lost its lease to a takeover is fenced from then on: its uploads
+    /// and publication are rejected, because the takeover may have recovered
+    /// the transactions it buffered.
+    async fn verify_lease_owner(&self) -> Result<()> {
+        if self.fenced.load(Ordering::Relaxed) {
+            anyhow::bail!("WAL writer is fenced: the namespace lease was taken over");
+        }
+        let key = self.instance_base().child(WRITER_LEASE_OBJECT);
+        let bytes = match self.store.get(&key).await {
+            Ok(result) => result.bytes().await?,
+            // A writer that uploads without having adopted (no lease yet)
+            // acquires one here; a lease cannot be missing while owned.
+            Err(object_store::Error::NotFound { .. }) => {
+                self.acquire_lease().await?;
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "WAL writer lease unreadable at the ownership check: {e}"
+                ))
+            }
+        };
+        let lease: WalLease = serde_json::from_slice(&bytes).map_err(|e| {
+            anyhow::anyhow!("WAL writer lease is corrupt at the ownership check: {e}")
+        })?;
+        if lease.owner != self.owner_token {
+            self.fenced.store(true, Ordering::Relaxed);
+            anyhow::bail!(
+                "WAL writer lost its namespace lease to another owner; refusing to upload or publish"
+            );
+        }
         Ok(())
     }
 
-    /// Whether the writer namespace at `base` is abandoned.
+    /// Whether the writer namespace at `base` is abandoned, and if so, claim
+    /// it by taking over its lease with a bumped fencing epoch.
     ///
-    /// A missing lease means the namespace predates leases or its writer died
-    /// before registering one; either way no live writer is refreshing it. A
-    /// corrupt lease cannot prove liveness and is treated as abandoned. Only
-    /// an unexpired lease marks a live writer.
-    async fn lease_expired_at(&self, base: &object_store::path::Path) -> Result<bool> {
-        match self.store.get(&base.child(WRITER_LEASE_OBJECT)).await {
+    /// A namespace without a lease is never claimed: an old-version writer
+    /// running during a rolling upgrade writes no lease, and its liveness
+    /// cannot be proven or disproven. A corrupt lease cannot prove liveness
+    /// either — a live writer rewrites it on its next heartbeat — so it reads
+    /// as abandoned. The claim is an e_tag-conditional put: a raced claimant
+    /// (another recoverer, or the owner's own renewal) loses and reports the
+    /// namespace as not abandoned.
+    async fn claim_abandoned(&self, base: &object_store::path::Path) -> Result<bool> {
+        let key = base.child(WRITER_LEASE_OBJECT);
+        let (etag, lease) = match self.store.get(&key).await {
             Ok(result) => {
+                let etag = result.meta.e_tag.clone();
                 let bytes = result.bytes().await?;
-                let text = String::from_utf8_lossy(&bytes);
-                match text.trim().parse::<u64>() {
-                    Ok(heartbeat) => {
-                        Ok(unix_secs().saturating_sub(heartbeat) > self.lease_ttl_secs)
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            namespace = %base,
-                            "Corrupt WAL writer lease; treating the namespace as abandoned"
-                        );
-                        Ok(true)
-                    }
-                }
+                let lease = serde_json::from_slice::<WalLease>(&bytes).ok();
+                (etag, lease)
             }
-            Err(object_store::Error::NotFound { .. }) => Ok(true),
-            Err(e) => Err(e.into()),
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let Some(lease) = lease else {
+            tracing::warn!(
+                namespace = %base,
+                "Corrupt WAL writer lease; treating the namespace as abandoned"
+            );
+            return self.take_over_lease(base, etag, 0).await;
+        };
+        if unix_secs().saturating_sub(lease.heartbeat) <= self.lease_ttl_secs {
+            return Ok(false);
+        }
+        self.take_over_lease(base, etag, lease.epoch).await
+    }
+
+    /// Write this writer's lease over an expired one, conditionally on the
+    /// etag that was read.
+    async fn take_over_lease(
+        &self,
+        base: &object_store::path::Path,
+        etag: Option<String>,
+        previous_epoch: u64,
+    ) -> Result<bool> {
+        let Some(etag) = etag else {
+            return Ok(false);
+        };
+        let key = base.child(WRITER_LEASE_OBJECT);
+        let lease = WalLease {
+            owner: self.owner_token.clone(),
+            epoch: previous_epoch + 1,
+            heartbeat: unix_secs(),
+        };
+        let opts = object_store::PutOptions {
+            mode: object_store::PutMode::Update(object_store::UpdateVersion {
+                e_tag: Some(etag),
+                version: None,
+            }),
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&key, serde_json::to_vec(&lease)?.into(), opts)
+            .await
+        {
+            Ok(_) => Ok(true),
+            // Raced with another claimant or the owner's own renewal.
+            Err(_) => Ok(false),
         }
     }
 
@@ -697,10 +903,19 @@ impl WalMirror {
     /// A namespace whose lease has expired belongs to a writer that is either
     /// dead or replaced. Its acknowledged, uncommitted transactions would
     /// otherwise be stranded: no process owns that namespace any more, so
-    /// nothing would ever commit them. The parts are restored into this
-    /// writer's staging under their original segment names, where the ordinary
-    /// replay path picks them up; the replay filter drops transactions another
-    /// writer already committed, and this writer's own commit records the rest.
+    /// nothing would ever commit them.
+    ///
+    /// Recovery is a durable ownership transfer, not a download-and-delete:
+    /// the claim takes over the namespace's lease with a bumped fencing epoch,
+    /// every part is copied into THIS writer's namespace and verified, and the
+    /// staging files are materialized from the durable copies. The source
+    /// namespace is left intact — deleting it while the recovered transactions
+    /// exist only in this process's staging would lose them if this process
+    /// died before its first manifest commit. The copies are registered for
+    /// commit-time reclamation like any part this writer uploaded, and the
+    /// claimed source namespace is inert: its lease reads fresh under this
+    /// writer's ownership, so no other writer re-recovers it.
+    ///
     /// Namespaces with an unexpired lease are never touched.
     ///
     /// Returns the number of segments restored.
@@ -713,7 +928,6 @@ impl WalMirror {
         };
         let mut recovered = 0usize;
         let mut seen: HashSet<(uuid::Uuid, u64)> = HashSet::new();
-        let mut untagged_already_kept = false;
         for prefix in listing.common_prefixes {
             let Some(instance_id) = prefix.parts().last() else {
                 continue;
@@ -723,64 +937,72 @@ impl WalMirror {
                 continue;
             }
             let base = instances_root.child(instance_id);
-            if !self.lease_expired_at(&base).await? {
+            if !self.claim_abandoned(&base).await? {
                 continue;
             }
             tracing::warn!(
                 instance = %instance_id,
-                "Recovering the mirror of an abandoned writer namespace (lease expired)"
+                "Claimed an abandoned writer namespace; copying its acknowledged transactions"
             );
-            let grouped = match self.readable_generation_at(&base).await? {
-                Some(generation) => {
-                    self.group_parts(Some(&base.child(format!("g{generation:012}"))))
-                        .await?
-                }
-                None => continue,
+            let Some(generation) = self.readable_generation_at(&base).await? else {
+                continue;
             };
+            let grouped = self
+                .group_parts(Some(&base.child(format!("g{generation:012}"))))
+                .await?;
             for (name, parts) in grouped {
+                // Copy every part into this writer's namespace, verified, and
+                // register the copies for commit-time reclamation.
+                let mut copied: Vec<MirroredPart> = Vec::new();
+                for (_, key) in parts {
+                    let part_bytes = self
+                        .store
+                        .get(&key)
+                        .await
+                        .with_context(|| format!("copy abandoned WAL part {}", key))?
+                        .bytes()
+                        .await?;
+                    let batches = decode_wal_part(&part_bytes)?;
+                    let summary = match self.store.get(&sidecar_key(&key)).await {
+                        Ok(result) => Some(result.bytes().await?),
+                        Err(object_store::Error::NotFound { .. }) => None,
+                        Err(e) => return Err(e.into()),
+                    };
+                    let summary = match summary {
+                        Some(bytes) => bytes.to_vec(),
+                        None => encode_part_summary(&batches),
+                    };
+                    let seq = self.next_part.fetch_add(1, Ordering::Relaxed);
+                    let copy_key =
+                        self.part_key(self.generation.load(Ordering::Relaxed), &name, seq);
+                    self.store
+                        .put(&copy_key, part_bytes.into())
+                        .await
+                        .with_context(|| format!("copy abandoned WAL part into {}", copy_key))?;
+                    self.store
+                        .put(&sidecar_key(&copy_key), summary.into())
+                        .await
+                        .with_context(|| {
+                            format!("copy abandoned WAL part summary into {}", copy_key)
+                        })?;
+                    let txs: HashSet<uuid::Uuid> = batches
+                        .iter()
+                        .filter_map(|b| extract_wal_tx(b).map(|hdr| hdr.tx_id))
+                        .collect();
+                    if !txs.is_empty() {
+                        self.part_txs.lock().insert(copy_key.clone(), txs);
+                    }
+                    copied.push((seq, copy_key));
+                }
                 if self
-                    .materialize_segment(dir, &name, &parts, &mut seen, &mut untagged_already_kept)
+                    .materialize_segment(dir, &name, &copied, &mut seen)
                     .await?
                 {
                     recovered += 1;
                 }
             }
-            // Reclaim the namespace: it is abandoned, and its transactions are
-            // now committed by this writer or were already. A writer that was
-            // only paused past the lease TTL recreates its parts on the next
-            // upload, and its own replay filter drops the transactions this
-            // writer committed.
-            if let Err(e) = self.delete_instance_subtree(&base).await {
-                tracing::warn!(
-                    instance = %instance_id,
-                    error = %e,
-                    "Failed to reclaim an abandoned writer namespace"
-                );
-            }
         }
         Ok(recovered)
-    }
-
-    /// Delete every object under one writer namespace.
-    async fn delete_instance_subtree(&self, base: &object_store::path::Path) -> Result<()> {
-        let mut keys = Vec::new();
-        let mut stream = self.store.list(Some(base));
-        loop {
-            match futures::TryStreamExt::try_next(&mut stream).await {
-                Ok(Some(meta)) => keys.push(meta.location.clone()),
-                Ok(None) => break,
-                Err(object_store::Error::NotFound { .. }) => break,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        for key in keys {
-            match self.store.delete(&key).await {
-                Ok(()) => {}
-                Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
     }
 
     /// Download one segment's mirror parts and write them into `dir` as a
@@ -800,7 +1022,6 @@ impl WalMirror {
         name: &str,
         parts: &[MirroredPart],
         seen: &mut HashSet<(uuid::Uuid, u64)>,
-        untagged_already_kept: &mut bool,
     ) -> Result<bool> {
         let mut batches = Vec::new();
         for (_, key) in parts {
@@ -813,19 +1034,16 @@ impl WalMirror {
                 .await?;
             batches.extend(decode_wal_part(&bytes)?);
         }
-        let mut kept_untagged = false;
         batches.retain(|b| match extract_wal_tx(b) {
             Some(hdr) => seen.insert((hdr.tx_id, hdr.sequence_number)),
-            None => {
-                if *untagged_already_kept {
-                    false
-                } else {
-                    kept_untagged = true;
-                    true
-                }
-            }
+            // Untagged batches carry no identity to deduplicate by, and they
+            // are preserved: dropping them would silently discard
+            // acknowledged writes. The duplicate risk — the same untagged
+            // rows under two segment names — only arises for legacy
+            // flat-layout data, and a duplicated legacy row is recoverable
+            // state, not lost state.
+            None => true,
         });
-        *untagged_already_kept |= kept_untagged;
         if batches.is_empty() {
             return Ok(false);
         }
@@ -1573,6 +1791,25 @@ impl WriteAheadLog {
             Some(mirror) => mirror.restore(&self.dir).await,
             None => Ok(0),
         }
+    }
+
+    /// A publication fence that verifies this writer still owns its
+    /// namespace's lease, enforced at the manifest publication boundary.
+    ///
+    /// A writer that lost its lease to a takeover must not publish: its
+    /// buffered batches belong to a namespace another writer now owns, and
+    /// the takeover may have recovered those batches already. `None` for a
+    /// local table, which has no mirror and no lease.
+    pub fn publication_fence(
+        &self,
+    ) -> Option<Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync>>
+    {
+        let mirror = self.mirror.clone()?;
+        Some(Arc::new(move || {
+            let mirror = mirror.clone();
+            Box::pin(async move { mirror.verify_lease_owner().await })
+                as futures::future::BoxFuture<'static, Result<()>>
+        }))
     }
 
     /// Recover the mirror parts of abandoned writer namespaces into staging.
@@ -2336,6 +2573,22 @@ impl WriteAheadLog {
                             let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
                             batch_count = 0;
                         }
+                       // Lease heartbeat independent of write traffic: an
+                       // idle writer must keep its lease fresh, or another
+                       // writer would declare its namespace abandoned and
+                       // recover its acknowledged transactions.
+                       if let Some(mirror) = mirror.as_ref() {
+                           let now = unix_secs();
+                           let last = mirror.last_lease_refresh.load(Ordering::Relaxed);
+                           if now.saturating_sub(last) >= mirror.lease_ttl_secs / 3 {
+                               if let Err(e) = mirror.renew_lease().await {
+                                   tracing::warn!(
+                                       error = %e,
+                                       "WAL writer lease renewal failed; the writer is fenced"
+                                   );
+                               }
+                           }
+                       }
                     }
                 }
             }
@@ -4479,7 +4732,14 @@ mod tests {
         let instance_a = instance_id_for_staging(staging_a.path());
         let lease_key =
             object_store::path::Path::from(format!("_wal/instances/{instance_a}/LEASE"));
-        bucket.put(&lease_key, b"0".to_vec().into()).await?;
+        let expired_lease = serde_json::json!({
+            "owner": "dead-writer",
+            "epoch": 3,
+            "heartbeat": 0
+        });
+        bucket
+            .put(&lease_key, serde_json::to_vec(&expired_lease)?.into())
+            .await?;
 
         // Host replacement: fresh staging, same bucket, fresh identity.
         let staging_b = tempdir()?;
@@ -4538,6 +4798,235 @@ mod tests {
             batches.is_empty(),
             "no other writer's batches may replay into a live peer"
         );
+        Ok(())
+    }
+
+    /// A writer that resumes after its lease was taken over is fenced: its
+    /// next upload fails the e_tag renewal and is rejected.
+    #[tokio::test]
+    async fn paused_writer_resuming_after_takeover_is_fenced() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging_a = tempdir()?;
+        let mut wal_a = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal_a.adopt_published_generation().await?;
+        wal_a.spawn_worker()?;
+        wal_a
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(0, 3),
+                uuid::Uuid::new_v4(),
+                0,
+            )?)
+            .await?;
+
+        // A pauses. Its lease expires and another writer takes the namespace
+        // over with a bumped fencing epoch.
+        let instance_a = instance_id_for_staging(staging_a.path());
+        let lease_key =
+            object_store::path::Path::from(format!("_wal/instances/{instance_a}/LEASE"));
+        let current: serde_json::Value =
+            serde_json::from_slice(&bucket.get(&lease_key).await?.bytes().await?)?;
+        let expired = serde_json::json!({
+            "owner": current["owner"],
+            "epoch": current["epoch"],
+            "heartbeat": 0
+        });
+        bucket
+            .put(&lease_key, serde_json::to_vec(&expired)?.into())
+            .await?;
+        let staging_b = tempdir()?;
+        let wal_b = WriteAheadLog::new(staging_b.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal_b.adopt_published_generation().await?;
+        assert_eq!(
+            wal_b.recover_abandoned_writers().await?,
+            1,
+            "the expired namespace must be claimable"
+        );
+
+        // A resumes: its renewal fails the e_tag precondition, the writer is
+        // fenced, and its uploads are rejected.
+        let resumed = wal_a
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(3, 3),
+                uuid::Uuid::new_v4(),
+                1,
+            )?)
+            .await;
+        assert!(
+            resumed.is_err(),
+            "a writer that lost its lease must not be able to keep uploading"
+        );
+        Ok(())
+    }
+
+    /// An idle writer's lease stays fresh: the worker heartbeats
+    /// independently of write traffic.
+    #[tokio::test]
+    async fn idle_writer_keeps_its_lease_fresh() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal.adopt_published_generation().await?;
+        wal.spawn_worker()?;
+        let before = unix_secs();
+
+        // No writes at all — the worker's periodic heartbeat must keep the
+        // lease current.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let instance = instance_id_for_staging(staging.path());
+        let lease_key = object_store::path::Path::from(format!("_wal/instances/{instance}/LEASE"));
+        let lease: serde_json::Value =
+            serde_json::from_slice(&bucket.get(&lease_key).await?.bytes().await?)?;
+        assert!(
+            lease["heartbeat"].as_u64().unwrap_or(0) >= before,
+            "the worker must heartbeat the lease without write traffic"
+        );
+        Ok(())
+    }
+
+    /// A namespace without a lease is never recovered: an old-version writer
+    /// running during a rolling upgrade writes no lease, and its liveness
+    /// cannot be proven or disproven.
+    #[tokio::test]
+    async fn namespace_without_a_lease_is_never_recovered() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging = tempdir()?;
+
+        // A pre-lease-era namespace: parts under an instance id, no LEASE.
+        let legacy_instance = "i0000000000000legacy";
+        let part_key = object_store::path::Path::from(format!(
+            "_wal/instances/{legacy_instance}/g000000000000/log_legacy/part-00000000000000000000.arrow"
+        ));
+        bucket
+            .put(
+                &part_key,
+                encode_wal_part(&[create_test_batch(0, 5)])?.into(),
+            )
+            .await?;
+
+        let wal = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
+        wal.adopt_published_generation().await?;
+        assert_eq!(
+            wal.recover_abandoned_writers().await?,
+            0,
+            "a namespace without a lease must not be taken over"
+        );
+        let (batches, _) = wal.replay_with_segments()?;
+        assert!(batches.is_empty());
+        Ok(())
+    }
+
+    /// Two abandoned writers with different untagged batches lose neither.
+    #[tokio::test]
+    async fn two_abandoned_writers_with_different_untagged_batches_lose_neither() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging = tempdir()?;
+
+        for (instance, segment, start) in [
+            ("i00000000000000dead1", "log_dead1.arrow", 0),
+            ("i00000000000000dead2", "log_dead2.arrow", 10),
+        ] {
+            let part_key = object_store::path::Path::from(format!(
+                "_wal/instances/{instance}/g000000000000/{segment}/part-00000000000000000000.arrow"
+            ));
+            let batches = [create_test_batch(start, 5)];
+            bucket
+                .put(&part_key, encode_wal_part(&batches)?.into())
+                .await?;
+            let lease_key =
+                object_store::path::Path::from(format!("_wal/instances/{instance}/LEASE"));
+            let expired = serde_json::json!({
+                "owner": format!("dead-{instance}"),
+                "epoch": 1,
+                "heartbeat": 0
+            });
+            bucket
+                .put(&lease_key, serde_json::to_vec(&expired)?.into())
+                .await?;
+        }
+
+        let wal = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
+        wal.adopt_published_generation().await?;
+        assert_eq!(
+            wal.recover_abandoned_writers().await?,
+            2,
+            "both abandoned namespaces must be recovered"
+        );
+        let (batches, _) = wal.replay_with_segments()?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 10, "neither writer's untagged batch may be discarded");
+        Ok(())
+    }
+
+    /// A replacement writer that dies after claiming an abandoned namespace,
+    /// before its first manifest commit, leaves the source recoverable: the
+    /// source namespace is copied, never deleted.
+    #[tokio::test]
+    async fn crash_after_abandoned_copy_leaves_the_source_recoverable() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+
+        // Writer A acknowledges a write; its host dies.
+        let staging_a = tempdir()?;
+        let mut wal_a = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal_a.adopt_published_generation().await?;
+        wal_a.spawn_worker()?;
+        wal_a
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(0, 5),
+                uuid::Uuid::new_v4(),
+                0,
+            )?)
+            .await?;
+        let instance_a = instance_id_for_staging(staging_a.path());
+        let lease_key =
+            object_store::path::Path::from(format!("_wal/instances/{instance_a}/LEASE"));
+        let expired = serde_json::json!({ "owner": "dead-writer", "epoch": 3, "heartbeat": 0 });
+        bucket
+            .put(&lease_key, serde_json::to_vec(&expired)?.into())
+            .await?;
+
+        // Replacement writer B claims the namespace, copies the parts, and
+        // dies before committing anything.
+        let staging_b = tempdir()?;
+        let wal_b = WriteAheadLog::new(staging_b.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal_b.adopt_published_generation().await?;
+        assert_eq!(wal_b.recover_abandoned_writers().await?, 1);
+        drop(wal_b);
+        wipe_staging(staging_b.path())?;
+
+        // Replacement writer C: A's namespace lease was re-heartbeated by B's
+        // claim, so backdate it again to model B's death, then recover.
+        let expired_again =
+            serde_json::json!({ "owner": "dead-writer", "epoch": 9, "heartbeat": 0 });
+        bucket
+            .put(&lease_key, serde_json::to_vec(&expired_again)?.into())
+            .await?;
+        let staging_c = tempdir()?;
+        let wal_c = WriteAheadLog::new(staging_c.path()).with_object_store_mirror(bucket, prefix);
+        wal_c.adopt_published_generation().await?;
+        assert_eq!(
+            wal_c.recover_abandoned_writers().await?,
+            1,
+            "the source namespace must remain recoverable after the replacement died"
+        );
+        let (batches, _) = wal_c.replay_with_segments()?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 5, "the acknowledged transaction must not be lost");
         Ok(())
     }
 

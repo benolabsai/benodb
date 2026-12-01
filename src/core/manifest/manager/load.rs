@@ -88,10 +88,10 @@ impl ManifestManager {
                 // stop short of the real head. Re-resolve the head the
                 // linearizable way; the head itself is never vacuumed.
                 let (manifest, head) = self.load_latest_direct_arc().await?;
-                return Ok((head, super::table_epoch(&manifest)));
+                return Ok((head, super::table_epoch(&manifest)?));
             }
         };
-        Ok((ver, super::table_epoch(&manifest)))
+        Ok((ver, super::table_epoch(&manifest)?))
     }
 
     /// Load the latest manifest bypassing `LATEST_VERSION_CACHE`, while still

@@ -79,29 +79,19 @@ impl Table {
 
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
 
-        // Step 1: Get all current entry paths
-        // We must load THE WHOLE current manifest to know what to remove.
-        let (current, entries, _) = manifest_manager.load_latest_full().await?;
-        let remove_paths: Vec<String> = entries.iter().map(|e| e.file_path.clone()).collect();
-
-        // Step 2: Commit with all paths in remove_paths and empty add_entries.
-        // This is a single atomic snapshot swap that points to an empty segment
-        // set and advances the table epoch in the same version: concurrent
-        // writers holding pre-truncate batches are fenced from publishing them,
-        // so a truncate by one writer cannot be undone by another writer's
-        // next flush.
-        let new_epoch = crate::core::manifest::table_epoch(&current) + 1;
-        let mut epoch_properties = HashMap::new();
-        epoch_properties.insert(
-            crate::core::manifest::TABLE_EPOCH_KEY.to_string(),
-            new_epoch.to_string(),
-        );
+        // A single atomic snapshot swap that clears every active entry of the
+        // manifest head — recomputed on every OCC retry, so a concurrent
+        // commit that lands between this read and the winning publication is
+        // emptied too — and advances the table epoch in the same version:
+        // concurrent writers holding pre-truncate batches are fenced from
+        // publishing them, so a truncate by one writer cannot be undone by
+        // another writer's next flush.
         let new_manifest = manifest_manager
             .commit(
                 &[],
-                &remove_paths,
+                &[],
                 crate::core::manifest::CommitMetadata {
-                    updated_properties: Some(epoch_properties),
+                    truncate_table: true,
                     ..Default::default()
                 },
             )
@@ -127,10 +117,7 @@ impl Table {
         // is published in the table metadata.
         self.publish_snapshot_async(&new_manifest, "delete").await?;
 
-        tracing::info!(
-            "Table truncated: metadata reset, all {} segments removed, buffers cleared.",
-            remove_paths.len()
-        );
+        tracing::info!("Table truncated: metadata reset, buffers cleared.");
         Ok(())
     }
 
@@ -1338,9 +1325,17 @@ impl Table {
             // snapshot. Fenced batches are dropped here; the caller marks
             // their WAL transactions committed, so watermark pruning reclaims
             // them and replay never re-applies them.
-            let head_epoch = crate::core::manifest::table_epoch(&head_manifest);
+            let head_epoch = crate::core::manifest::table_epoch(&head_manifest)?;
             let mut fenced = 0usize;
-            let epoch_aligned = write_epochs.len() == batches_to_write.len();
+            // Hard invariants, not fallbacks: the epochs and tx ids ride
+            // parallel to the batches, and a misalignment would silently
+            // disable fencing or idempotency.
+            if write_epochs.len() != batches_to_write.len() {
+                anyhow::bail!("WAL batch/epoch alignment invariant violated");
+            }
+            if !wal_tx_ids.is_empty() && wal_tx_ids.len() != batches_to_write.len() {
+                anyhow::bail!("WAL batch/tx-id alignment invariant violated");
+            }
             let uncommitted_batches: Vec<RecordBatch> =
                 if !wal_tx_ids.is_empty() && wal_tx_ids.len() == batches_to_write.len() {
                     batches_to_write
@@ -1348,14 +1343,13 @@ impl Table {
                         .zip(wal_tx_ids.iter())
                         .enumerate()
                         .filter(|(i, (_, tx))| {
-                            !head_committed.contains(tx)
-                                && (!epoch_aligned || {
-                                    let stale = write_epochs[*i] < head_epoch;
-                                    if stale {
-                                        fenced += 1;
-                                    }
-                                    !stale
-                                })
+                            !head_committed.contains(tx) && {
+                                let stale = write_epochs[*i] < head_epoch;
+                                if stale {
+                                    fenced += 1;
+                                }
+                                !stale
+                            }
                         })
                         .map(|(_, (b, _))| b.clone())
                         .collect()
@@ -1779,7 +1773,35 @@ impl Table {
                 } else {
                     None
                 },
-                publication_fence: _cross_process_guard.as_ref().map(|g| g.fencing_verifier()),
+                // The WAL writer's lease fence runs at the publication
+                // boundary: a writer that lost its namespace to a takeover
+                // must not publish, because the takeover may have recovered
+                // its buffered transactions already.
+                publication_fence: {
+                    let wal_fence = {
+                        let wal = self.wal_state.wal.lock().await;
+                        wal.publication_fence()
+                    };
+                    let pk_fence = _cross_process_guard.as_ref().map(|g| g.fencing_verifier());
+                    match (wal_fence, pk_fence) {
+                        (Some(a), Some(b)) => Some(Arc::new(move || {
+                            let a = a.clone();
+                            let b = b.clone();
+                            Box::pin(async move {
+                                a().await?;
+                                b().await
+                            })
+                                as futures::future::BoxFuture<'static, Result<()>>
+                        })
+                            as Arc<
+                                dyn Fn() -> futures::future::BoxFuture<'static, Result<()>>
+                                    + Send
+                                    + Sync,
+                            >),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    }
+                },
                 append_committed_wal_tx,
                 pinned_wal_tx,
                 ..Default::default()

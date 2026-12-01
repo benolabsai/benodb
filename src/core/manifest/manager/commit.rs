@@ -2,6 +2,7 @@
 
 //! Manifest commit operations: optimistic concurrency, rollback, vacuum, and import.
 
+use anyhow::Context;
 use anyhow::Result;
 use chrono::Utc;
 use futures::StreamExt;
@@ -59,16 +60,16 @@ fn receipt_token_digest(token: &str, commit_id: &str) -> Option<ReceiptDigest> {
 /// SHA-256 digest of one logical commit's intended effect, over a canonical
 /// length-prefixed serialization.
 ///
-/// Covered: the commit id; every added file (path, row count, byte size, and
-/// the delete files attached to it); every removed path; the property
-/// mutations; the schema/spec/sort-order ids; the format version; the
-/// work-unit id; the expected-version guard; and the rebase policy flags —
-/// all sorted for canonical ordering. The base version is deliberately
-/// excluded: a rebase onto a newer snapshot is the same logical transaction,
-/// and the digest must stay comparable across OCC retries. The nested
-/// `updated_schemas`, `updated_partition_specs`, and `updated_sort_orders`
-/// vectors are excluded because no canonical encoding of them is guaranteed
-/// across caller rebuilds; their identity fields above are covered instead.
+/// Covered: the commit id; every added file with its full effectful metadata
+/// (path, row count, byte size, checksum, row-lineage first row id,
+/// clustering fields, normalization bounds, delete files, index files, and
+/// the sorted partition values and column statistics); every removed path;
+/// the property mutations; the complete schema, partition-spec, and sort-order
+/// structures; the format version; the work-unit id; the expected-version
+/// guard; the truncate semantics; and the rebase policy flags — all sorted
+/// for canonical ordering. The base version is deliberately excluded: a
+/// rebase onto a newer snapshot is the same logical transaction, and the
+/// digest must stay comparable across OCC retries.
 fn commit_digest(
     commit_id: &uuid::Uuid,
     add_entries: &[ManifestEntry],
@@ -90,6 +91,31 @@ fn commit_digest(
             None => hash.update([0u8]),
         }
     }
+    fn opt_i64(hash: &mut sha2::Sha256, value: Option<i64>) {
+        match value {
+            Some(v) => {
+                hash.update([1u8]);
+                hash.update(v.to_le_bytes());
+            }
+            None => hash.update([0u8]),
+        }
+    }
+    fn opt_u64(hash: &mut sha2::Sha256, value: Option<u64>) {
+        match value {
+            Some(v) => {
+                hash.update([1u8]);
+                hash.update(v.to_le_bytes());
+            }
+            None => hash.update([0u8]),
+        }
+    }
+    fn json_field(hash: &mut sha2::Sha256, value: &impl serde::Serialize) {
+        // `serde_json` serializes structs in declaration order and maps in
+        // sorted order, so the encoding of one value is stable.
+        let bytes = serde_json::to_vec(value).unwrap_or_default();
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
 
     let mut hash = sha2::Sha256::new();
     field(&mut hash, commit_id.as_bytes());
@@ -101,15 +127,69 @@ fn commit_digest(
         field(&mut hash, entry.file_path.as_bytes());
         hash.update(entry.record_count.to_le_bytes());
         hash.update(entry.file_size_bytes.to_le_bytes());
-        let mut deletes: Vec<&str> = entry
-            .delete_files
-            .iter()
-            .map(|d| d.file_path.as_str())
-            .collect();
-        deletes.sort_unstable();
+        opt_i64(&mut hash, entry.first_row_id);
+        match &entry.file_checksum {
+            Some(c) => field(&mut hash, c.as_bytes()),
+            None => hash.update([0u8]),
+        }
+        opt_u64(&mut hash, entry.min_clustering_score);
+        opt_u64(&mut hash, entry.max_clustering_score);
+        match &entry.clustering_strategy {
+            Some(s) => field(&mut hash, s.as_bytes()),
+            None => hash.update([0u8]),
+        }
+        match &entry.clustering_columns {
+            Some(cols) => {
+                hash.update([1u8]);
+                hash.update((cols.len() as u64).to_le_bytes());
+                for col in cols {
+                    field(&mut hash, col.as_bytes());
+                }
+            }
+            None => hash.update([0u8]),
+        }
+        for bounds in [&entry.normalization_mins, &entry.normalization_maxs] {
+            match bounds {
+                Some(values) => {
+                    hash.update([1u8]);
+                    json_field(&mut hash, values);
+                }
+                None => hash.update([0u8]),
+            }
+        }
+
+        let mut deletes: Vec<&crate::core::manifest::DeleteFile> =
+            entry.delete_files.iter().collect();
+        deletes.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         hash.update((deletes.len() as u64).to_le_bytes());
-        for path in deletes {
-            field(&mut hash, path.as_bytes());
+        for delete in deletes {
+            json_field(&mut hash, delete);
+        }
+
+        let mut indexes: Vec<&crate::core::manifest::IndexFile> =
+            entry.index_files.iter().collect();
+        indexes.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        hash.update((indexes.len() as u64).to_le_bytes());
+        for index in indexes {
+            json_field(&mut hash, index);
+        }
+
+        let mut partitions: Vec<(&String, &serde_json::Value)> =
+            entry.partition_values.iter().collect();
+        partitions.sort_by(|a, b| a.0.cmp(b.0));
+        hash.update((partitions.len() as u64).to_le_bytes());
+        for (key, value) in partitions {
+            field(&mut hash, key.as_bytes());
+            json_field(&mut hash, value);
+        }
+
+        let mut stats: Vec<(&String, &crate::core::manifest::ColumnStats)> =
+            entry.column_stats.iter().collect();
+        stats.sort_by(|a, b| a.0.cmp(b.0));
+        hash.update((stats.len() as u64).to_le_bytes());
+        for (key, value) in stats {
+            field(&mut hash, key.as_bytes());
+            json_field(&mut hash, value);
         }
     }
 
@@ -146,6 +226,30 @@ fn commit_digest(
         None => hash.update([0u8]),
     }
 
+    // The complete schema, partition-spec, and sort-order structures: their
+    // serde encodings are field-order deterministic and map-free.
+    match &metadata.updated_schemas {
+        Some(schemas) => {
+            hash.update([1u8]);
+            json_field(&mut hash, schemas);
+        }
+        None => hash.update([0u8]),
+    }
+    match &metadata.updated_partition_specs {
+        Some(specs) => {
+            hash.update([1u8]);
+            json_field(&mut hash, specs);
+        }
+        None => hash.update([0u8]),
+    }
+    match &metadata.updated_sort_orders {
+        Some(orders) => {
+            hash.update([1u8]);
+            json_field(&mut hash, orders);
+        }
+        None => hash.update([0u8]),
+    }
+
     opt_i32(&mut hash, metadata.updated_schema_id);
     opt_i32(&mut hash, metadata.updated_default_spec_id);
     opt_i32(&mut hash, metadata.updated_default_sort_order_id);
@@ -155,6 +259,7 @@ fn commit_digest(
     hash.update([u8::from(metadata.require_remove_paths_exist)]);
     hash.update([u8::from(metadata.skip_missing_remove_paths)]);
     hash.update([u8::from(metadata.discard_add_on_missing_remove)]);
+    hash.update([u8::from(metadata.truncate_table)]);
     match metadata.expected_version {
         Some(v) => {
             hash.update([1u8]);
@@ -445,6 +550,11 @@ impl ManifestManager {
 
         // Walk the archive chain. `resolve_archived_tokens` matches whole
         // tokens; receipts are `id:digest` pairs, so the match is by prefix.
+        //
+        // Fail closed: a manifest that references an archive which cannot be
+        // read or decoded leaves the receipt's existence unknown, and treating
+        // an unknown receipt as absent would let a retry re-apply a
+        // transaction that may already have landed.
         let Some(mut cursor) = manifest
             .properties
             .get(super::COMMIT_ID_ARCHIVE_KEY)
@@ -458,19 +568,19 @@ impl ManifestManager {
             } else {
                 self.manifest_dir.child(cursor.as_str())
             };
-            let bytes = match self.store.get(&path).await {
-                Ok(res) => res.bytes().await?,
-                Err(object_store::Error::NotFound { .. }) => break,
-                Err(e) => {
-                    tracing::warn!(
-                        path = %path,
-                        error = %e,
-                        "Failed to load a commit-id archive while resolving a receipt"
-                    );
-                    break;
-                }
-            };
-            let archive: super::WalTxArchive = serde_json::from_slice(&bytes)?;
+            let bytes = self
+                .store
+                .get(&path)
+                .await
+                .with_context(|| {
+                    format!("Failed to load the referenced commit-id archive at '{path}' while resolving a receipt")
+                })?
+                .bytes()
+                .await?;
+            let archive: super::WalTxArchive =
+                serde_json::from_slice(&bytes).with_context(|| {
+                    format!("Failed to decode the referenced commit-id archive at '{path}'")
+                })?;
             for token in &archive.tx_ids {
                 if let Some(digest) = receipt_token_digest(token, commit_id) {
                     return Ok(Some(digest));
@@ -601,6 +711,21 @@ impl ManifestManager {
                 .map(|e| (e.file_path.clone(), e))
                 .collect();
             let new_ver = current_ver + 1;
+
+            // Semantic truncate: clear every active entry of the head this
+            // attempt read, on every retry. A concurrent commit that landed
+            // since the caller read the table is emptied too, so the winning
+            // attempt always publishes an empty snapshot regardless of the
+            // interleaving. The epoch is read here, before `current_manifest`
+            // is partially moved below.
+            let truncate_new_epoch = if metadata.truncate_table {
+                Some(super::table_epoch(&current_manifest)? + 1)
+            } else {
+                None
+            };
+            if metadata.truncate_table {
+                active_map.clear();
+            }
 
             // The writer must stamp the *table's* Iceberg format version into the
             // manifest Avro metadata, not the manifest-format version it inherited.
@@ -1001,6 +1126,15 @@ impl ManifestManager {
                 for key in removals {
                     new_manifest.properties.remove(key);
                 }
+            }
+            // The truncate advances the epoch against the head this attempt
+            // read, inside the OCC loop: a retry that rebases onto another
+            // truncate still advances past it, fencing every writer that
+            // observed the earlier epoch.
+            if let Some(new_epoch) = truncate_new_epoch {
+                new_manifest
+                    .properties
+                    .insert(super::TABLE_EPOCH_KEY.to_string(), new_epoch.to_string());
             }
             let mut pending_archive_paths: Vec<object_store::path::Path> = Vec::new();
             if !metadata.append_committed_wal_tx.is_empty() || !metadata.pinned_wal_tx.is_empty() {
@@ -2860,6 +2994,280 @@ mod tests {
         let (_, head_ver) = manager.load_latest_direct().await?;
         assert_eq!(head_ver, 1);
         Ok(())
+    }
+
+    /// Reusing a durable commit id with different schema contents conflicts:
+    /// the digest covers the complete schema structures, not just their ids.
+    #[tokio::test]
+    async fn commit_id_reuse_with_different_schema_contents_conflicts() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store, "", "memory:///commit_id_schema_conflict");
+
+        let field = |name: &str| crate::core::manifest::SchemaField {
+            id: 1,
+            name: name.to_string(),
+            type_str: "int".to_string(),
+            required: true,
+            fields: vec![],
+            initial_default: None,
+            write_default: None,
+            indexes: vec![],
+        };
+        let schema_a = crate::core::manifest::Schema {
+            schema_id: 2,
+            fields: vec![field("a")],
+            identifier_field_ids: vec![],
+        };
+        let schema_b = crate::core::manifest::Schema {
+            schema_id: 2,
+            fields: vec![field("b")],
+            identifier_field_ids: vec![],
+        };
+        let commit_id = uuid::Uuid::new_v4();
+        manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    commit_id: Some(commit_id),
+                    updated_schemas: Some(vec![schema_a]),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // Same id, same schema id, different schema definition: the receipt's
+        // digest covers the structure, so this is a conflict.
+        let err = manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    commit_id: Some(commit_id),
+                    updated_schemas: Some(vec![schema_b]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Idempotency-key conflict"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    /// A referenced receipt archive that cannot be read fails the retry
+    /// closed: an unavailable receipt is not proof that the transaction never
+    /// committed.
+    #[tokio::test]
+    async fn missing_receipt_archive_fails_closed() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store.clone(), "", "memory:///receipt_archive_missing");
+
+        let commit_id = uuid::Uuid::new_v4();
+        manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    commit_id: Some(commit_id),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // Roll the receipt window so the id lands in an archive.
+        for _ in 0..(crate::core::manifest::MAX_TRACKED_COMMIT_IDS
+            + crate::core::manifest::COMMIT_ID_ARCHIVE_BATCH)
+        {
+            manager.commit(&[], &[], CommitMetadata::default()).await?;
+        }
+
+        // Delete the archive the head references: the receipt's existence is
+        // unknown, so the retry must fail instead of re-applying.
+        let (head, _) = manager.load_latest_direct().await?;
+        let archive = head
+            .properties
+            .get(crate::core::manifest::COMMIT_ID_ARCHIVE_KEY)
+            .cloned()
+            .expect("the head must reference a receipt archive after rollover");
+        store
+            .delete(&manager.manifest_dir.child(archive.as_str()))
+            .await?;
+
+        let err = manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    commit_id: Some(commit_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("commit-id archive"),
+            "the retry must fail closed on an unreadable receipt archive: {err}"
+        );
+        Ok(())
+    }
+
+    /// Rejects the first `put_opts` to a matching filename with
+    /// `AlreadyExists` without landing it, then delegates.
+    #[derive(Debug)]
+    struct RejectOnceStore {
+        inner: InMemory,
+        reject_suffix: &'static str,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl std::fmt::Display for RejectOnceStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "reject-once")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for RejectOnceStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if location.as_ref().ends_with(self.reject_suffix)
+                && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(object_store::Error::AlreadyExists {
+                    path: location.to_string(),
+                    source: Box::new(std::io::Error::other("injected conflict")),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// A truncate that loses the publication race still empties the table:
+    /// the clear is recomputed against the head the winning attempt reads,
+    /// not the snapshot the caller read, so a concurrent commit that landed
+    /// in between is emptied too.
+    #[tokio::test]
+    async fn truncate_recomputed_against_the_head_on_retry() -> Result<()> {
+        let store = Arc::new(RejectOnceStore {
+            inner: InMemory::new(),
+            reject_suffix: "v3.json",
+            armed: std::sync::atomic::AtomicBool::new(true),
+        });
+        let manager = ManifestManager::new(store, "", "memory:///truncate_recompute");
+
+        let f1 = ManifestEntry {
+            file_path: "f1.parquet".to_string(),
+            file_size_bytes: 10,
+            ..Default::default()
+        };
+        manager
+            .commit(std::slice::from_ref(&f1), &[], CommitMetadata::default())
+            .await?;
+
+        // A concurrent writer commits F2 after the truncate caller read.
+        let f2 = ManifestEntry {
+            file_path: "f2.parquet".to_string(),
+            file_size_bytes: 20,
+            ..Default::default()
+        };
+        manager
+            .commit(std::slice::from_ref(&f2), &[], CommitMetadata::default())
+            .await?;
+
+        // The truncate's first publication attempt is rejected; the retry
+        // must clear the head it reads then — F1 and F2 both.
+        let landed = manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    truncate_table: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(landed.version, 3);
+        let entries = manager.load_all_entries(&landed).await?;
+        assert!(
+            entries.is_empty(),
+            "the truncate must empty the head it read, including the concurrent commit"
+        );
+        assert_eq!(
+            crate::core::manifest::table_epoch(&landed)?,
+            1,
+            "the truncate advances the epoch in the same version"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_table_epoch_fails_closed() {
+        let manifest = crate::core::manifest::Manifest::default();
+        assert_eq!(
+            crate::core::manifest::table_epoch(&manifest).unwrap(),
+            0,
+            "an absent epoch means the table was never truncated"
+        );
+        let mut corrupt = crate::core::manifest::Manifest::default();
+        corrupt.properties.insert(
+            crate::core::manifest::TABLE_EPOCH_KEY.to_string(),
+            "not-a-number".to_string(),
+        );
+        assert!(
+            crate::core::manifest::table_epoch(&corrupt).is_err(),
+            "a malformed epoch is corruption of fencing metadata, not epoch zero"
+        );
     }
 
     /// A commit receipt survives archive rollover and still resolves.

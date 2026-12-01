@@ -496,7 +496,7 @@ impl TableBuilder {
         // epoch in the manifest. Batches stamped before that advance belong to
         // a truncated table and are never re-buffered, or a restart would
         // resurrect truncated rows the same way an unfenced flush would.
-        let head_epoch = crate::core::manifest::table_epoch(&manifest);
+        let head_epoch = crate::core::manifest::table_epoch(&manifest)?;
         let mut skipped_fenced = 0usize;
         for seg in recovered_segments {
             if let Some(p) = seg.path.to_str() {
