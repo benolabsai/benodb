@@ -41,7 +41,7 @@ jobs:
         target: [x86_64, aarch64]
         python-version: ["3.10"] # ABI3 Universal Wheels
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -56,7 +56,7 @@ jobs:
           # We only need compilation, not the full driver
           sub-packages: '["nvcc", "cudart-dev"]'
       - name: Setup Zig
-        uses: mlugg/setup-zig@v1
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.13.0
       - name: Update version from tag
@@ -76,7 +76,7 @@ jobs:
             perl -i -pe 's/^dynamic = \["version"\]/version = \"$ENV{VERSION}\"/' contrib/benodb-mcp/pyproject.toml
             perl -i -pe 's/^(benodb = \{ version = )\"[^\"]*\"/${1}\"$ENV{CARGO_VERSION}\"/' contrib/benodb-mcp/Cargo.toml
           fi
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Build core wheels
@@ -152,7 +152,7 @@ jobs:
         target: [x86_64, aarch64]
         python-version: ["3.10"] # ABI3 Universal Wheels
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -175,7 +175,7 @@ jobs:
             perl -i -pe 's/^dynamic = \["version"\]/version = \"$ENV{VERSION}\"/' contrib/benodb-mcp/pyproject.toml
             perl -i -pe 's/^(benodb = \{ version = )\"[^\"]*\"/${1}\"$ENV{CARGO_VERSION}\"/' contrib/benodb-mcp/Cargo.toml
           fi
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Build core wheels
@@ -243,7 +243,7 @@ jobs:
         target: [x86_64]  # aarch64 not yet supported on Windows — no aarch64 Python interpreter available
         python-version: ["3.10"] # ABI3 Universal Wheels
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -281,7 +281,7 @@ jobs:
             perl -i -pe 's/^dynamic = \["version"\]/version = \"$ENV{VERSION}\"/' contrib/benodb-mcp/pyproject.toml
             perl -i -pe 's/^(benodb = \{ version = )\"[^\"]*\"/${1}\"$ENV{CARGO_VERSION}\"/' contrib/benodb-mcp/Cargo.toml
           fi
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       # sccache is off on Windows because its wrapper re-invokes rustc with the
@@ -358,7 +358,7 @@ jobs:
     needs: [ci]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Update version from tag
         shell: bash
         run: |
@@ -390,7 +390,7 @@ jobs:
     needs: [ci]
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
         with:
@@ -398,7 +398,7 @@ jobs:
           # not lazily install rustfmt/clippy and race the runner's cargo-fmt.
           components: rustfmt, clippy
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.10"
       - name: Install maturin
@@ -424,7 +424,7 @@ jobs:
     runs-on: ubuntu-latest
     if: "startsWith(github.ref, 'refs/tags/')"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
         with:
@@ -492,7 +492,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -569,7 +569,7 @@ jobs:
     needs: [soak-gate, reproducibility, interop]
     environment: release_pypi
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -629,7 +629,7 @@ jobs:
     needs: [linux, macos, windows, sdist, interop]
     environment: release_pypi
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Download core wheels
         uses: actions/download-artifact@v8
         with:
@@ -659,8 +659,8 @@ jobs:
     needs: [linux, macos, windows, interop]
     environment: release_pypi
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Download search gateway wheels
@@ -748,7 +748,7 @@ jobs:
       # This job no longer builds anything or talks to a registry directly — it
       # collects artifacts, verifies the result, and cuts the GitHub Release — so
       # it needs no Rust toolchain, cache or sccache.
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Update version from tag
         shell: bash
         run: |
@@ -801,7 +801,7 @@ jobs:
           pattern: wheels-mcp-*
           merge-multiple: true
           path: contrib/benodb-mcp/dist
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Build dbt adapter (for the release assets)
@@ -859,7 +859,7 @@ jobs:
           done
           ls -1 connector-artifacts | tail -10
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |

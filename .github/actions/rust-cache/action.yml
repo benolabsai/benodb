@@ -1,0 +1,41 @@
+# Copyright (c) 2026 Richard Albright and BenoDB Contributors.
+
+# Composite action: sccache (GitHub Actions cache backend) plus
+# Swatinem/rust-cache.
+#
+# sccache caches at the compilation-unit level keyed on the preprocessed
+# input, so unchanged crates — `benodb-iceberg` in particular — are not
+# recompiled by a job that has never built them before, and the cache
+# survives rust-cache evictions. rust-cache keeps the `target/` directory
+# (build-script binaries, fingerprints) that sccache does not cover. The two
+# are complementary, not redundant.
+#
+# `RUSTC_WRAPPER` is exported through `GITHUB_ENV` so every later `cargo`
+# invocation in the job — including maturin and the no-panic gate — goes
+# through sccache.
+name: 'Rust build cache'
+description: 'sccache (GHA cache backend) + Swatinem/rust-cache for the Rust workspace'
+inputs:
+  shared-key:
+    description: 'Shared key for Swatinem/rust-cache. Empty restores the action default (per-job key).'
+    required: false
+    default: 'ci-v2'
+  workspaces:
+    description: 'Optional workspaces list passed through to Swatinem/rust-cache.'
+    required: false
+    default: ''
+runs:
+  using: 'composite'
+  steps:
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@v0.0.11
+    - name: Configure sccache
+      shell: bash
+      run: |
+        echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+        echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+    - name: Cache Rust build artifacts
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: '${{ inputs.shared-key }}'
+        workspaces: '${{ inputs.workspaces }}'

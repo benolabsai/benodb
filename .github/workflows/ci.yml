@@ -43,7 +43,7 @@ jobs:
           sudo rm -rf /opt/ghc
           sudo rm -rf /opt/hostedtoolcache/CodeQL
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Check documentation links
         run: python3 scripts/check_docs_links.py
@@ -58,9 +58,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "ci-v2"
+        uses: ./.github/actions/rust-cache
 
       - name: Check formatting
         run: cargo fmt --check
@@ -99,8 +97,8 @@ jobs:
     name: Version single-source check
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # The ONE authored version is Cargo.toml [workspace.package].version. Every
@@ -161,7 +159,7 @@ jobs:
           sudo rm -rf /opt/ghc
           sudo rm -rf /opt/hostedtoolcache/CodeQL
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
@@ -182,9 +180,7 @@ jobs:
           sudo ldconfig
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "ci-v2"
+        uses: ./.github/actions/rust-cache
 
       - name: Run Cargo Tests (CPU only)
         env:
@@ -235,7 +231,7 @@ jobs:
     name: Metal Correctness (macOS)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
@@ -243,9 +239,7 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "ci-v2"
+        uses: ./.github/actions/rust-cache
 
       - name: Cross-backend correctness harness (CPU gold vs Metal)
         run: cargo test --lib cross_backend -- --nocapture
@@ -270,7 +264,7 @@ jobs:
           sudo rm -rf /opt/ghc
           sudo rm -rf /opt/hostedtoolcache/CodeQL
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
@@ -278,12 +272,10 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "ci-v2"
+        uses: ./.github/actions/rust-cache
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -361,10 +353,10 @@ jobs:
             target: tests/stress
             extra: ""
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -431,7 +423,7 @@ jobs:
     name: Cargo Audit
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
@@ -460,7 +452,7 @@ jobs:
           sudo rm -rf /opt/ghc
           sudo rm -rf /opt/hostedtoolcache/CodeQL
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
@@ -468,14 +460,12 @@ jobs:
           components: rustfmt, clippy
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "ci-v2"
+        uses: ./.github/actions/rust-cache
 
       - name: Run no-panic ratchet + hard gate
         run: bash scripts/no_panic_check.sh
@@ -487,7 +477,7 @@ jobs:
     name: Ecosystem Integrations
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
@@ -495,12 +485,10 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "ci-v2"
+        uses: ./.github/actions/rust-cache
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -575,15 +563,13 @@ jobs:
             java: "17"
             mvn-args: "-P spark-3.5"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "ci-v2"
+        uses: ./.github/actions/rust-cache
 
       - name: Set up JDK ${{ matrix.java }}
         uses: actions/setup-java@v6
@@ -695,14 +681,17 @@ jobs:
     name: Iceberg V3 Oracle
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: ./.github/actions/rust-cache
         with:
           # Separate cache: this job builds a different dependency graph
-          # (`iceberg` 0.11 pins arrow-* 58) than the engine jobs.
+          # (`iceberg` 0.11 pins arrow-* 58) than the engine jobs. An empty
+          # shared key restores the per-job default instead of the engine
+          # jobs' shared cache.
+          shared-key: ""
           workspaces: ". -> target\ntests/iceberg_rust_oracle -> tests/iceberg_rust_oracle/target"
       - name: Generate V2/V3 fixtures with the engine
         run: |
@@ -747,15 +736,13 @@ jobs:
       BDB_SSRF_ALLOW_HOSTS: localhost
       BDB_REQUIRE_S3_TESTS: "1"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "ci-v2"
+        uses: ./.github/actions/rust-cache
 
       # The image runs as a non-root user, so it needs a *volume* it can own: a
       # tmpfs is root-owned and the server exits with
@@ -800,7 +787,7 @@ jobs:
     name: Workflow Lint
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Run actionlint
         run: |
           bash <(curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
