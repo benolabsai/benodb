@@ -303,6 +303,28 @@ impl ManifestManager {
                 self.load_latest_direct().await?
             };
 
+            // A retry must not re-apply entries that a previous attempt of *this*
+            // commit already published. An ambiguous ack leaves the manifest
+            // written and the caller retrying: the retry re-reads the head, which
+            // is already ours, and appends the same entries at the next version —
+            // duplicate rows, with no `AlreadyExists` anywhere to signal it.
+            if attempt > 0 && !add_entries.is_empty() {
+                if let Ok(expanded) = self.load_all_entries(&current_manifest).await {
+                    if add_entries
+                        .iter()
+                        .all(|added| expanded.iter().any(|e| e.file_path == added.file_path))
+                    {
+                        tracing::info!(
+                            version = current_ver,
+                            "Entries from a previous attempt are already committed; not re-applying"
+                        );
+                        self.update_version_cache_monotonic(&current_manifest, current_ver)
+                            .await;
+                        return Ok(current_manifest);
+                    }
+                }
+            }
+
             if let Some(expected) = metadata.expected_version {
                 if current_ver != expected {
                     return Err(anyhow::Error::new(
@@ -871,15 +893,38 @@ impl ManifestManager {
                     // every later full scan.
                     if !add_entries.is_empty() {
                         if let Ok(landed) = self.load_version(new_ver).await {
-                            let adds_present = add_entries.iter().all(|added| {
-                                landed
-                                    .entries
-                                    .iter()
-                                    .any(|e| e.file_path == added.file_path)
-                            });
-                            let size_matches = landed.entries.len()
-                                == current_manifest.entries.len() + add_entries.len();
-                            if adds_present && size_matches {
+                            // The append-only path leaves `Manifest::entries`
+                            // empty and references shards through the manifest
+                            // list, so the JSON vectors say nothing about what
+                            // landed. Compare the expanded state on both sides,
+                            // and require the landed manifest to descend from the
+                            // base this attempt read: a matching count alone is
+                            // not proof of identity.
+                            let landed_entries = self.load_all_entries(&landed).await.ok();
+                            // `current_manifest` is partially moved by this point,
+                            // so re-read the base by version rather than borrowing it.
+                            let base_count = match self.load_version(current_ver).await {
+                                Ok(base) => {
+                                    self.load_all_entries(&base).await.map(|e| e.len()).ok()
+                                }
+                                Err(_) => None,
+                            };
+                            let adds_present =
+                                landed_entries.as_ref().is_some_and(|landed_entries| {
+                                    add_entries.iter().all(|added| {
+                                        landed_entries
+                                            .iter()
+                                            .any(|e| e.file_path == added.file_path)
+                                    })
+                                });
+                            let size_matches = match (&landed_entries, base_count) {
+                                (Some(landed_entries), Some(base_count)) => {
+                                    landed_entries.len() == base_count + add_entries.len()
+                                }
+                                _ => false,
+                            };
+                            let descends_from_base = landed.prev_version == Some(current_ver);
+                            if descends_from_base && adds_present && size_matches {
                                 tracing::info!(
                                     version = new_ver,
                                     "Manifest PUT reported an error but landed; treating the commit as successful"

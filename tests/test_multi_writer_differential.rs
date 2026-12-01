@@ -188,11 +188,24 @@ async fn assert_union_model_agrees(
 ) -> Result<()> {
     let all_got_raw = query_ids_raw(table, None).await?;
     let all_got_set: HashSet<i32> = all_got_raw.iter().copied().collect();
+    let duplicate_ids: Vec<i32> = {
+        let mut seen = HashSet::new();
+        let mut dupes = Vec::new();
+        for id in &all_got_raw {
+            if !seen.insert(*id) {
+                dupes.push(*id);
+            }
+        }
+        dupes.sort_unstable();
+        dupes.dedup();
+        dupes
+    };
     anyhow::ensure!(
         all_got_set.len() == all_got_raw.len(),
-        "{label}: duplicate rows observed in full scan (raw={}, unique={})",
+        "{label}: duplicate rows observed in full scan (raw={}, unique={}, dupes={:?})",
         all_got_raw.len(),
-        all_got_set.len()
+        all_got_set.len(),
+        duplicate_ids
     );
     let mut all_got = all_got_raw;
     all_got.sort_unstable();

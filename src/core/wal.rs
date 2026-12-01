@@ -6,7 +6,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -113,6 +113,15 @@ pub(crate) struct WalMirror {
     /// is cached here because uploads and compaction both run on the WAL worker.
     generation: AtomicU64,
     next_part: AtomicU64,
+    /// Staging instance this mirror belongs to; every key is scoped to it.
+    instance: String,
+    /// Transactions carried by each part this process uploaded.
+    ///
+    /// A part can only be reclaimed once every transaction it carries is
+    /// committed. Reclaiming at commit time — rather than when the local segment
+    /// happens to be pruned — is what keeps a committed batch from being
+    /// downloaded and replayed by a process that starts afterwards.
+    part_txs: parking_lot::Mutex<HashMap<object_store::path::Path, HashSet<uuid::Uuid>>>,
 }
 
 /// One uploaded part: its sequence number and its object key.
@@ -121,14 +130,34 @@ type MirroredPart = (u64, object_store::path::Path);
 /// Key holding the published generation.
 const CURRENT_GENERATION_OBJECT: &str = "CURRENT";
 
+/// Stable identifier for one staging directory.
+///
+/// The mirror is scoped to the *staging instance*, not to the table. Two
+/// processes writing the same table each have their own staging directory, and
+/// neither may recover the other's in-flight work: doing so replays a live
+/// writer's uncommitted batches here, and they get committed twice. A restart on
+/// the same staging path keeps the same identifier, which is exactly the case
+/// recovery exists for. FNV-1a keeps it deterministic and filesystem-safe.
+pub fn instance_id_for_staging(dir: &Path) -> String {
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canonical.to_string_lossy().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("i{hash:016x}")
+}
+
 impl WalMirror {
     pub(crate) fn new(
         store: Arc<dyn object_store::ObjectStore>,
         prefix: object_store::path::Path,
+        instance: String,
     ) -> Self {
         Self {
             store,
             prefix,
+            instance,
             generation: AtomicU64::new(0),
             // Seed from the clock so parts written by successive processes into
             // the same generation never collide, and still sort in write order.
@@ -138,6 +167,7 @@ impl WalMirror {
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0),
             ),
+            part_txs: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -145,8 +175,13 @@ impl WalMirror {
         self.prefix.child(format!("g{generation:012}"))
     }
 
-    fn part_key(&self, generation: u64, segment_name: &str, seq: u64) -> object_store::path::Path {
+    fn instance_root(&self, generation: u64) -> object_store::path::Path {
         self.generation_root(generation)
+            .child(self.instance.as_str())
+    }
+
+    fn part_key(&self, generation: u64, segment_name: &str, seq: u64) -> object_store::path::Path {
+        self.instance_root(generation)
             .child(segment_name)
             .child(format!("part-{seq:020}.arrow"))
     }
@@ -165,11 +200,19 @@ impl WalMirror {
             .ok_or_else(|| anyhow::anyhow!("WAL segment path has no file name"))?;
         let generation = self.generation.load(Ordering::Relaxed);
         let seq = self.next_part.fetch_add(1, Ordering::Relaxed);
+        let key = self.part_key(generation, name, seq);
         let bytes = encode_wal_part(batches)?;
         self.store
-            .put(&self.part_key(generation, name, seq), bytes.into())
+            .put(&key, bytes.into())
             .await
             .with_context(|| format!("upload WAL part for segment '{name}'"))?;
+        let txs: HashSet<uuid::Uuid> = batches
+            .iter()
+            .filter_map(|b| extract_wal_tx(b).map(|hdr| hdr.tx_id))
+            .collect();
+        if !txs.is_empty() {
+            self.part_txs.lock().insert(key, txs);
+        }
         Ok(())
     }
 
@@ -178,7 +221,7 @@ impl WalMirror {
         &self,
         generation: u64,
     ) -> Result<std::collections::BTreeMap<String, Vec<MirroredPart>>> {
-        self.group_parts(Some(&self.generation_root(generation)))
+        self.group_parts(Some(&self.instance_root(generation)))
             .await
     }
 
@@ -238,6 +281,18 @@ impl WalMirror {
     /// highest numbered generation is the best available: uploads never delete
     /// anything, so the newest one is whole. With neither, fall back to the flat
     /// layout that predates generations.
+    /// Adopt the published generation before the first upload.
+    ///
+    /// A new mirror starts at generation 0, but `CURRENT` may point at 5 after a
+    /// compaction by an earlier process. Uploading into 0 while recovery reads 5
+    /// makes every post-restart acknowledged write invisible, so initialization
+    /// has to happen before the worker accepts a write.
+    pub(crate) async fn adopt_published_generation(&self) -> Result<u64> {
+        let generation = self.readable_generation().await?.unwrap_or(0);
+        self.generation.store(generation, Ordering::Relaxed);
+        Ok(generation)
+    }
+
     async fn readable_generation(&self) -> Result<Option<u64>> {
         let current = self.prefix.child(CURRENT_GENERATION_OBJECT);
         match self.store.get(&current).await {
@@ -262,7 +317,14 @@ impl WalMirror {
                         if let Some(digits) = name.strip_prefix('g') {
                             if digits.len() == 12 {
                                 if let Ok(gen) = digits.parse::<u64>() {
-                                    highest = Some(highest.map_or(gen, |h: u64| h.max(gen)));
+                                    // The *lowest* generation is the live one when
+                                    // nothing was published yet: uploads only ever
+                                    // target the generation `CURRENT` names, and
+                                    // without `CURRENT` that is 0. The highest can
+                                    // be a replacement that a crash interrupted
+                                    // before publication, and is therefore the one
+                                    // generation that must not be chosen.
+                                    highest = Some(highest.map_or(gen, |h: u64| h.min(gen)));
                                 }
                             }
                         }
@@ -284,7 +346,8 @@ impl WalMirror {
     async fn restore(&self, dir: &Path) -> Result<usize> {
         let grouped = match self.readable_generation().await? {
             Some(generation) => self.list_parts_of(generation).await?,
-            // No CURRENT and no generation directories: the flat layout.
+            // No CURRENT and no generation directories: the flat layout, still
+            // scoped to this instance so another writer's parts stay untouched.
             None => self.group_parts(Some(&self.prefix)).await?,
         };
         let mut restored = 0usize;
@@ -292,18 +355,20 @@ impl WalMirror {
         for (name, parts) in grouped {
             let local = dir.join(&name);
             if local.exists() {
-                // A crash can truncate a staging segment to zero bytes; that one
-                // is replaced from the mirror, whose parts are immutable and
-                // therefore complete. Anything with bytes in it is left alone:
-                // a segment being appended to by a live writer also fails to
-                // parse, and replacing it would resurrect batches the writer has
-                // already committed, which surfaces as duplicate rows. The
-                // repair is therefore deliberately narrow — zero length only.
-                let empty = std::fs::metadata(&local)
-                    .map(|m| m.len() == 0)
-                    .unwrap_or(false);
-                if !empty {
-                    continue;
+                // A crash can truncate a staging segment at any offset, so a
+                // segment that does not parse is replaced from the mirror, whose
+                // parts are immutable and therefore complete. A segment that does
+                // parse is never replaced.
+                //
+                // This is safe because the mirror is scoped to *this staging
+                // instance*: no other live writer's parts are visible here, and
+                // restore runs at open, before this process accepts a write, so a
+                // segment that fails to parse is genuinely damaged rather than
+                // being appended to right now. Batches the mirror does not hold
+                // were never acknowledged and are owned by nobody.
+                match open_wal_segment(&local) {
+                    Ok(OpenedWalSegment::Reader(_)) => continue,
+                    Ok(OpenedWalSegment::Vanished) | Ok(OpenedWalSegment::Empty) | Err(_) => {}
                 }
             }
             let mut batches = Vec::new();
@@ -349,6 +414,38 @@ impl WalMirror {
             restored += 1;
         }
         Ok(restored)
+    }
+
+    /// Delete the parts whose transactions are all committed.
+    ///
+    /// The mirror is the durable copy, so a committed part is dead weight that is
+    /// also a hazard: a process that opens the table later would restore it, and
+    /// the replay filter that drops committed transactions is a bounded window.
+    /// Reclaiming at commit time closes the window instead of relying on it.
+    /// Parts written by another process are left to that process.
+    async fn prune_committed_parts(&self, committed: &HashSet<uuid::Uuid>) -> Result<usize> {
+        let victims: Vec<object_store::path::Path> = {
+            let parts = self.part_txs.lock();
+            parts
+                .iter()
+                .filter(|(_, txs)| !txs.is_empty() && txs.is_subset(committed))
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        let mut removed = 0usize;
+        for key in victims {
+            match self.store.delete(&key).await {
+                Ok(()) => {}
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    tracing::warn!(part = %key, error = %e, "Failed to reclaim a committed WAL part");
+                    continue;
+                }
+            }
+            self.part_txs.lock().remove(&key);
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     /// Delete every uploaded part of one segment in the readable generation.
@@ -466,7 +563,9 @@ impl WalMirror {
 
     async fn delete_generation(&self, generation: u64) -> Result<()> {
         let mut keys = Vec::new();
-        let mut stream = self.store.list(Some(&self.generation_root(generation)));
+        // Only this instance's subtree: another writer may still own parts in the
+        // same generation, and its recovery depends on them.
+        let mut stream = self.store.list(Some(&self.instance_root(generation)));
         loop {
             match futures::TryStreamExt::try_next(&mut stream).await {
                 Ok(Some(meta)) => keys.push(meta.location.clone()),
@@ -489,7 +588,8 @@ impl WalMirror {
     /// acknowledged is outstanding at that point.
     async fn delete_all(&self) -> Result<()> {
         let mut keys = Vec::new();
-        let mut stream = self.store.list(Some(&self.prefix));
+        let generation = self.generation.load(Ordering::Relaxed);
+        let mut stream = self.store.list(Some(&self.instance_root(generation)));
         loop {
             match futures::TryStreamExt::try_next(&mut stream).await {
                 Ok(Some(meta)) => keys.push(meta.location.clone()),
@@ -803,8 +903,21 @@ impl WriteAheadLog {
         store: Arc<dyn object_store::ObjectStore>,
         prefix: object_store::path::Path,
     ) -> Self {
-        self.mirror = Some(Arc::new(WalMirror::new(store, prefix)));
+        let instance = instance_id_for_staging(&self.dir);
+        self.mirror = Some(Arc::new(WalMirror::new(store, prefix, instance)));
         self
+    }
+
+    /// Adopt the published mirror generation before the worker accepts a write.
+    ///
+    /// Returns the generation in force (0 for a local table). Must run before
+    /// `spawn_worker`: an upload that ignores `_wal/CURRENT` writes into a
+    /// generation recovery never reads.
+    pub async fn adopt_published_generation(&self) -> Result<u64> {
+        match &self.mirror {
+            Some(mirror) => mirror.adopt_published_generation().await,
+            None => Ok(0),
+        }
     }
 
     /// Restore segments that exist only in the mirror into the local staging
@@ -815,6 +928,17 @@ impl WriteAheadLog {
     pub async fn restore_from_mirror(&self) -> Result<usize> {
         match &self.mirror {
             Some(mirror) => mirror.restore(&self.dir).await,
+            None => Ok(0),
+        }
+    }
+
+    /// Reclaim the mirror parts whose transactions have all committed.
+    ///
+    /// Returns the number of parts removed. A local table has no mirror, so this
+    /// is a no-op for it.
+    pub async fn prune_mirror_committed(&self, committed: &HashSet<uuid::Uuid>) -> Result<usize> {
+        match &self.mirror {
+            Some(mirror) => mirror.prune_committed_parts(committed).await,
             None => Ok(0),
         }
     }
@@ -2585,9 +2709,9 @@ mod tests {
         );
 
         // Host loss: new staging, same bucket.
-        let staging_b = tempdir()?;
+        wipe_staging(staging_a.path())?;
         let recovered =
-            WriteAheadLog::new(staging_b.path()).with_object_store_mirror(store.clone(), prefix);
+            WriteAheadLog::new(staging_a.path()).with_object_store_mirror(store.clone(), prefix);
         assert_eq!(
             recovered.restore_from_mirror().await?,
             1,
@@ -2742,8 +2866,8 @@ mod tests {
 
         // Host loss: staging is gone, the bucket is the only copy. The second WAL
         // is a separate process-equivalent with its own staging directory.
-        let staging_b = tempdir()?;
-        let recovered = WriteAheadLog::new(staging_b.path())
+        wipe_staging(staging_a.path())?;
+        let recovered = WriteAheadLog::new(staging_a.path())
             .with_object_store_mirror(store.clone(), table_prefix.clone());
         assert_eq!(
             recovered.restore_from_mirror().await?,
@@ -2847,6 +2971,24 @@ mod tests {
         }
     }
 
+    /// Empties a staging directory without changing its path.
+    ///
+    /// Host loss destroys the contents of the staging volume, not the mount
+    /// point: the mirror's instance id is derived from the path, so recovery is
+    /// scoped to it. A test that used a *different* directory would be modelling
+    /// a different deployment, not a restart.
+    fn wipe_staging(dir: &Path) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     fn filtered_store(
         inner: Arc<dyn object_store::ObjectStore>,
         reject: impl Fn(&object_store::path::Path) -> bool + Send + Sync + 'static,
@@ -2890,9 +3032,9 @@ mod tests {
 
         // Host loss after the failed compaction: staging is gone, and the
         // published generation must still hold both acknowledged batches.
-        let staging_b = tempdir()?;
+        wipe_staging(staging_a.path())?;
         let recovered =
-            WriteAheadLog::new(staging_b.path()).with_object_store_mirror(bucket, prefix);
+            WriteAheadLog::new(staging_a.path()).with_object_store_mirror(bucket, prefix);
         recovered.restore_from_mirror().await?;
         let (batches, _) = recovered.replay_with_segments()?;
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -2937,6 +3079,164 @@ mod tests {
         let (batches, _) = reopened.replay_with_segments()?;
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 6);
+        Ok(())
+    }
+
+    /// A restart must adopt the published generation before uploading.
+    ///
+    /// A mirror that starts at generation 0 while `_wal/CURRENT` names 1 writes
+    /// post-restart acknowledgements into a generation recovery never reads.
+    #[tokio::test]
+    async fn restart_adopts_the_published_generation() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+
+        let staging_a = tempdir()?;
+        let mut first = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        first.adopt_published_generation().await?;
+        first.spawn_worker()?;
+        first
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(0, 4),
+                uuid::Uuid::new_v4(),
+                0,
+            )?)
+            .await?;
+        first.compact_async().await?;
+
+        // Restart.
+        wipe_staging(staging_a.path())?;
+        let mut second = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        assert_eq!(
+            second.adopt_published_generation().await?,
+            1,
+            "the mirror must adopt the published generation, not restart at 0"
+        );
+        second.spawn_worker()?;
+        second
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(4, 4),
+                uuid::Uuid::new_v4(),
+                0,
+            )?)
+            .await?;
+
+        // Lose staging for both processes; the bucket has to hold both writes.
+        wipe_staging(staging_a.path())?;
+        let recovered =
+            WriteAheadLog::new(staging_a.path()).with_object_store_mirror(bucket, prefix);
+        recovered.restore_from_mirror().await?;
+        let (batches, _) = recovered.replay_with_segments()?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            rows, 8,
+            "both the pre-restart and the post-restart acknowledged batch must recover"
+        );
+        Ok(())
+    }
+
+    /// An unpublished replacement generation is never selected.
+    ///
+    /// The first compaction uploads generation 1 and then publishes `CURRENT`.
+    /// A crash in between leaves a partial generation 1 and a complete
+    /// generation 0; recovery must read 0.
+    #[tokio::test]
+    async fn unpublished_generation_is_never_preferred() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+
+        let staging_a = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal.adopt_published_generation().await?;
+        wal.spawn_worker()?;
+        wal.append_sync(tag_batch_with_wal_tx(
+            &create_test_batch(0, 3),
+            uuid::Uuid::new_v4(),
+            0,
+        )?)
+        .await?;
+
+        // Simulate an interrupted replacement: a partial generation 1, no CURRENT.
+        let partial = object_store::path::Path::from(
+            "_wal/g000000000001/log_partial/part-00000000000000000001.arrow",
+        );
+        let bytes = encode_wal_part(&[create_test_batch(90, 1)])?;
+        bucket.put(&partial, bytes.into()).await?;
+
+        wipe_staging(staging_a.path())?;
+        let recovered =
+            WriteAheadLog::new(staging_a.path()).with_object_store_mirror(bucket, prefix);
+        recovered.restore_from_mirror().await?;
+        let (batches, _) = recovered.replay_with_segments()?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            rows, 3,
+            "recovery must read the complete generation 0, not the partial generation 1"
+        );
+        Ok(())
+    }
+
+    /// A committed part is reclaimed at commit time.
+    ///
+    /// Leaving it behind makes committed rows restorable by a process that opens
+    /// the table later, and the replay filter that would drop them is a bounded
+    /// window — which is how a committed batch gets applied twice.
+    #[tokio::test]
+    async fn committed_parts_are_reclaimed_at_commit_time() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal.adopt_published_generation().await?;
+        wal.spawn_worker()?;
+
+        let committed_tx = uuid::Uuid::new_v4();
+        let pending_tx = uuid::Uuid::new_v4();
+        wal.append_sync(tag_batch_with_wal_tx(
+            &create_test_batch(0, 2),
+            committed_tx,
+            0,
+        )?)
+        .await?;
+        wal.append_sync(tag_batch_with_wal_tx(
+            &create_test_batch(2, 2),
+            pending_tx,
+            0,
+        )?)
+        .await?;
+
+        let committed: HashSet<uuid::Uuid> = std::iter::once(committed_tx).collect();
+        assert_eq!(
+            wal.prune_mirror_committed(&committed).await?,
+            1,
+            "the part carrying only the committed transaction must be reclaimed"
+        );
+
+        wipe_staging(staging.path())?;
+        let recovered = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
+        recovered.restore_from_mirror().await?;
+        let (batches, _) = recovered.replay_with_segments()?;
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(
+                |b| match b.column(0).as_any().downcast_ref::<Int32Array>() {
+                    Some(col) => col.values().to_vec(),
+                    None => Vec::new(),
+                },
+            )
+            .collect();
+        assert_eq!(
+            ids,
+            vec![2, 3],
+            "only the uncommitted transaction may be restorable"
+        );
         Ok(())
     }
 }

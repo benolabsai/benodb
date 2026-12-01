@@ -398,6 +398,16 @@ impl TableBuilder {
             wal =
                 wal.with_object_store_mirror(store.clone(), object_store::path::Path::from("_wal"));
         }
+        // Adopt the published generation before any upload can target the wrong
+        // one. Recovery reads `_wal/CURRENT`; an upload that ignored it would be
+        // written into a generation recovery never looks at, losing acknowledged
+        // writes across a restart.
+        wal.adopt_published_generation().await.map_err(|e| {
+            anyhow::anyhow!(
+                "WAL mirror initialization failed; refusing startup rather than \
+                 accepting writes a restart could not see: {e}"
+            )
+        })?;
         let _ = wal.spawn_worker();
 
         // Restore segments the bucket has and staging does not, which is the

@@ -1966,6 +1966,14 @@ impl Table {
         }
         let pruned_paths = {
             let wal = self.wal_state.wal.lock().await;
+            // Reclaim the mirror parts whose transactions just committed. A part
+            // left behind is restorable by a process that opens the table later,
+            // and the replay filter that would drop it is a bounded window, so
+            // deleting at commit time is what keeps committed rows out of a
+            // second process's replay.
+            if let Err(e) = wal.prune_mirror_committed(&committed_set).await {
+                tracing::warn!(error = %e, "Failed to reclaim committed WAL mirror parts");
+            }
             // The async variant also drops the object-store copy of each pruned
             // segment. For a remote table the bucket holds the durable WAL, so
             // pruning only staging would keep every acknowledged write forever.
