@@ -171,17 +171,25 @@ impl WalMirror {
         }
     }
 
-    fn generation_root(&self, generation: u64) -> object_store::path::Path {
-        self.prefix.child(format!("g{generation:012}"))
+    /// Root of one staging instance's mirror state.
+    ///
+    /// The pointer and every generation live under it, so a compaction by one
+    /// writer cannot move another writer's recovery namespace: three identities
+    /// (table, instance, generation) nest instead of sharing a global pointer.
+    fn instance_base(&self) -> object_store::path::Path {
+        self.prefix.child("instances").child(self.instance.as_str())
     }
 
-    fn instance_root(&self, generation: u64) -> object_store::path::Path {
-        self.generation_root(generation)
-            .child(self.instance.as_str())
+    fn generation_root(&self, generation: u64) -> object_store::path::Path {
+        self.instance_base().child(format!("g{generation:012}"))
+    }
+
+    fn current_key(&self) -> object_store::path::Path {
+        self.instance_base().child(CURRENT_GENERATION_OBJECT)
     }
 
     fn part_key(&self, generation: u64, segment_name: &str, seq: u64) -> object_store::path::Path {
-        self.instance_root(generation)
+        self.generation_root(generation)
             .child(segment_name)
             .child(format!("part-{seq:020}.arrow"))
     }
@@ -206,6 +214,16 @@ impl WalMirror {
             .put(&key, bytes.into())
             .await
             .with_context(|| format!("upload WAL part for segment '{name}'"))?;
+        // A per-part summary of the transaction identities the part carries.
+        // Recovery compares it against the local segment without downloading
+        // the parts themselves; a part whose summary is missing or unparseable
+        // is decoded in full instead. A failed summary upload fails the whole
+        // upload, so an acknowledged part always has its summary.
+        let summary_key = sidecar_key(&key);
+        self.store
+            .put(&summary_key, encode_part_summary(batches).into())
+            .await
+            .with_context(|| format!("upload WAL part summary for segment '{name}'"))?;
         let txs: HashSet<uuid::Uuid> = batches
             .iter()
             .filter_map(|b| extract_wal_tx(b).map(|hdr| hdr.tx_id))
@@ -221,7 +239,7 @@ impl WalMirror {
         &self,
         generation: u64,
     ) -> Result<std::collections::BTreeMap<String, Vec<MirroredPart>>> {
-        self.group_parts(Some(&self.instance_root(generation)))
+        self.group_parts(Some(&self.generation_root(generation)))
             .await
     }
 
@@ -274,6 +292,134 @@ impl WalMirror {
         Ok(grouped)
     }
 
+    /// Transaction identities one segment's mirror parts represent, read from
+    /// the small per-part summary objects.
+    ///
+    /// A part whose summary is missing (written before summaries existed) or
+    /// unparseable is downloaded and decoded in full instead. Untagged batches
+    /// carry no identity, so they are reported separately and the caller keeps
+    /// the local copy rather than guessing.
+    async fn mirror_part_tx_keys(
+        &self,
+        parts: &[MirroredPart],
+    ) -> Result<(HashSet<(uuid::Uuid, u64)>, bool)> {
+        let mut keys: HashSet<(uuid::Uuid, u64)> = HashSet::new();
+        let mut untagged = false;
+        for (_, key) in parts {
+            let summary_key = sidecar_key(key);
+            let summary = match self.store.get(&summary_key).await {
+                Ok(result) => Some(result.bytes().await?),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(e) => return Err(e.into()),
+            };
+            let parsed = match summary {
+                Some(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let mut part_keys: HashSet<(uuid::Uuid, u64)> = HashSet::new();
+                    let mut part_untagged = false;
+                    let mut parse_failed = false;
+                    for line in text.lines() {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let mut fields = line.split_whitespace();
+                        match (fields.next(), fields.next()) {
+                            (Some("u"), _) => part_untagged = true,
+                            (Some(tx), Some(seq)) => {
+                                match (uuid::Uuid::parse_str(tx), seq.parse::<u64>()) {
+                                    (Ok(tx), Ok(seq)) => {
+                                        part_keys.insert((tx, seq));
+                                    }
+                                    _ => parse_failed = true,
+                                }
+                            }
+                            _ => parse_failed = true,
+                        }
+                    }
+                    if parse_failed {
+                        None
+                    } else {
+                        Some((part_keys, part_untagged))
+                    }
+                }
+                None => None,
+            };
+            match parsed {
+                Some((part_keys, part_untagged)) => {
+                    keys.extend(part_keys);
+                    untagged |= part_untagged;
+                }
+                None => {
+                    let bytes = self.store.get(key).await?.bytes().await?;
+                    for batch in decode_wal_part(&bytes)? {
+                        match extract_wal_tx(&batch) {
+                            Some(hdr) => {
+                                keys.insert((hdr.tx_id, hdr.sequence_number));
+                            }
+                            None => untagged = true,
+                        }
+                    }
+                }
+            }
+        }
+        Ok((keys, untagged))
+    }
+
+    /// Parts written by the flat layout that predates generations and
+    /// instance namespaces: `<prefix>/<segment>/part-<seq>.arrow`.
+    ///
+    /// The scan accepts only that exact two-component shape under the mirror
+    /// prefix. [`Self::group_parts`] cannot be reused here: it keys off the
+    /// last two path components, which also parses
+    /// `<prefix>/instances/<id>/g…/<segment>/part-…` as a flat part and would
+    /// let one writer read or delete another writer's mirror.
+    async fn legacy_flat_parts(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Vec<MirroredPart>>> {
+        let prefix_parts: Vec<String> = self
+            .prefix
+            .parts()
+            .map(|p| p.as_ref().to_string())
+            .collect();
+        let mut grouped: std::collections::BTreeMap<String, Vec<MirroredPart>> =
+            std::collections::BTreeMap::new();
+        let mut stream = self.store.list(Some(&self.prefix));
+        loop {
+            match futures::TryStreamExt::try_next(&mut stream).await {
+                Ok(Some(meta)) => {
+                    let parts: Vec<String> = meta
+                        .location
+                        .parts()
+                        .map(|p| p.as_ref().to_string())
+                        .collect();
+                    if parts.len() != prefix_parts.len() + 2 || !parts.starts_with(&prefix_parts) {
+                        continue;
+                    }
+                    let segment = parts[prefix_parts.len()].clone();
+                    let file = parts[prefix_parts.len() + 1].clone();
+                    let Some(seq) = file
+                        .strip_prefix("part-")
+                        .and_then(|s| s.strip_suffix(".arrow"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                    else {
+                        continue;
+                    };
+                    grouped
+                        .entry(segment)
+                        .or_default()
+                        .push((seq, meta.location.clone()));
+                }
+                Ok(None) => break,
+                Err(object_store::Error::NotFound { .. }) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        for parts in grouped.values_mut() {
+            parts.sort_by_key(|(seq, _)| *seq);
+        }
+        Ok(grouped)
+    }
+
     /// The generation a reader should trust.
     ///
     /// `CURRENT` is written only after a replacement generation is verified
@@ -294,37 +440,43 @@ impl WalMirror {
     }
 
     async fn readable_generation(&self) -> Result<Option<u64>> {
-        let current = self.prefix.child(CURRENT_GENERATION_OBJECT);
+        let current = self.current_key();
         match self.store.get(&current).await {
             Ok(result) => {
+                // A pointer that exists but cannot be parsed is corruption of
+                // durable recovery metadata, not an empty WAL. Falling back to
+                // generation discovery here would silently recover a stale
+                // generation and lose every acknowledged write since; startup
+                // fails closed instead.
                 let bytes = result.bytes().await?;
-                return Ok(String::from_utf8_lossy(&bytes).trim().parse::<u64>().ok());
+                let text = std::str::from_utf8(&bytes).with_context(|| {
+                    format!("WAL CURRENT pointer at '{current}' is not valid UTF-8")
+                })?;
+                let generation = text.trim().parse::<u64>().with_context(|| {
+                    format!("WAL CURRENT pointer at '{current}' holds an invalid generation")
+                })?;
+                return Ok(Some(generation));
             }
             Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(e.into()),
         }
 
-        let mut highest: Option<u64> = None;
-        let mut stream = self.store.list(Some(&self.prefix));
+        // No pointer: this instance has never compacted. Its live generation is
+        // the lowest one present (uploads only ever target the generation the
+        // pointer names, so without a pointer that is 0). A higher generation can
+        // only be a replacement a crash interrupted before publication, and is
+        // therefore the one generation that must not be chosen.
+        let mut lowest: Option<u64> = None;
+        let mut stream = self.store.list(Some(&self.instance_base()));
         loop {
             match futures::TryStreamExt::try_next(&mut stream).await {
                 Ok(Some(meta)) => {
-                    // The generation component follows the mirror prefix, which
-                    // itself can be several components deep (`<table>/_wal`), so
-                    // look for the `g<12 digits>` part rather than the first one.
                     for part in meta.location.parts() {
                         let name = part.as_ref();
                         if let Some(digits) = name.strip_prefix('g') {
                             if digits.len() == 12 {
                                 if let Ok(gen) = digits.parse::<u64>() {
-                                    // The *lowest* generation is the live one when
-                                    // nothing was published yet: uploads only ever
-                                    // target the generation `CURRENT` names, and
-                                    // without `CURRENT` that is 0. The highest can
-                                    // be a replacement that a crash interrupted
-                                    // before publication, and is therefore the one
-                                    // generation that must not be chosen.
-                                    highest = Some(highest.map_or(gen, |h: u64| h.min(gen)));
+                                    lowest = Some(lowest.map_or(gen, |l: u64| l.min(gen)));
                                 }
                             }
                         }
@@ -335,40 +487,82 @@ impl WalMirror {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(highest)
+        Ok(lowest)
     }
 
     /// Download every segment of the readable generation into `dir`.
     ///
-    /// Batches are deduplicated by `(tx_id, sequence)` because a compaction
-    /// rewrites a segment under a new name while the parts of the segments it
-    /// replaced can still be present until the previous generation is dropped.
+    /// A local segment is trusted only after a strict decode confirms it is
+    /// complete and holds every transaction identity the mirror's parts
+    /// represent; anything else is replaced from the mirror. Batches are
+    /// deduplicated by `(tx_id, sequence)` because a compaction rewrites a
+    /// segment under a new name while the parts of the segments it replaced
+    /// can still be present until the previous generation is dropped.
     async fn restore(&self, dir: &Path) -> Result<usize> {
         let grouped = match self.readable_generation().await? {
             Some(generation) => self.list_parts_of(generation).await?,
-            // No CURRENT and no generation directories: the flat layout, still
-            // scoped to this instance so another writer's parts stay untouched.
-            None => self.group_parts(Some(&self.prefix)).await?,
+            // No CURRENT and no generation directories: the flat layout that
+            // predates both, matched by its exact key shape so another
+            // instance's parts are never picked up.
+            None => self.legacy_flat_parts().await?,
         };
         let mut restored = 0usize;
         let mut seen: HashSet<(uuid::Uuid, u64)> = HashSet::new();
         for (name, parts) in grouped {
             let local = dir.join(&name);
             if local.exists() {
-                // A crash can truncate a staging segment at any offset, so a
-                // segment that does not parse is replaced from the mirror, whose
-                // parts are immutable and therefore complete. A segment that does
-                // parse is never replaced.
+                // A crash can damage a staging segment in two ways: bytes that
+                // do not parse at all, and a trailing frame cut mid-write. The
+                // tolerant replay path treats both as "stop at the last
+                // complete batch", which is right for replay but not for
+                // recovery: a segment whose header parses can still have lost
+                // its trailing acknowledged records, and the mirror — whose
+                // parts are immutable and complete — is the authority on what
+                // was acknowledged.
                 //
-                // This is safe because the mirror is scoped to *this staging
-                // instance*: no other live writer's parts are visible here, and
-                // restore runs at open, before this process accepts a write, so a
-                // segment that fails to parse is genuinely damaged rather than
-                // being appended to right now. Batches the mirror does not hold
-                // were never acknowledged and are owned by nobody.
-                match open_wal_segment(&local) {
-                    Ok(OpenedWalSegment::Reader(_)) => continue,
-                    Ok(OpenedWalSegment::Vanished) | Ok(OpenedWalSegment::Empty) | Err(_) => {}
+                // So a local segment is kept only when a strict decode shows a
+                // clean tail, no repeated transaction sequence, and every
+                // transaction identity the mirror's summaries represent.
+                // Untagged batches carry no identity to compare, so a segment
+                // holding any is kept as-is. This is safe because the mirror
+                // is scoped to *this staging instance*: no other live writer's
+                // parts are visible here, and restore runs at open, before
+                // this process accepts a write. Batches the mirror does not
+                // hold were never acknowledged and are owned by nobody.
+                match validate_wal_segment_for_recovery(&local) {
+                    Ok(strict) if !strict.torn_tail && !strict.duplicate_keys => {
+                        let (mirror_keys, mirror_untagged) =
+                            self.mirror_part_tx_keys(&parts).await?;
+                        if mirror_untagged || mirror_keys.is_subset(&strict.tx_keys) {
+                            continue;
+                        }
+                        tracing::warn!(
+                            segment = %name,
+                            missing = mirror_keys.difference(&strict.tx_keys).count(),
+                            "Local WAL segment is missing acknowledged transactions; repairing it from the mirror"
+                        );
+                    }
+                    // Torn tail: the mirror may hold the completed frame the
+                    // local copy lost.
+                    Ok(strict) if strict.torn_tail => {
+                        tracing::warn!(
+                            segment = %name,
+                            "Local WAL segment ends in a torn frame; repairing it from the mirror"
+                        );
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            segment = %name,
+                            "Local WAL segment repeats a transaction sequence; repairing it from the mirror"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            segment = %name,
+                            error = %e,
+                            "Local WAL segment failed strict validation; repairing it from the mirror"
+                        );
+                    }
                 }
             }
             let mut batches = Vec::new();
@@ -442,6 +636,18 @@ impl WalMirror {
                     continue;
                 }
             }
+            let summary = sidecar_key(&key);
+            match self.store.delete(&summary).await {
+                Ok(()) => {}
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        part = %summary,
+                        error = %e,
+                        "Failed to reclaim a committed WAL part summary"
+                    );
+                }
+            }
             self.part_txs.lock().remove(&key);
             removed += 1;
         }
@@ -459,8 +665,10 @@ impl WalMirror {
                 Some(parts) => parts.iter().map(|(_, k)| k.clone()).collect(),
                 None => Vec::new(),
             };
-        // Also drop a flat-layout copy left by a pre-generation release.
-        if let Some(parts) = self.group_parts(Some(&self.prefix)).await?.get(name) {
+        // Also drop a flat-layout copy left by a pre-generation release. The
+        // scan accepts only the exact legacy key shape, so it can never match
+        // another instance's parts or another generation's parts.
+        if let Some(parts) = self.legacy_flat_parts().await?.get(name) {
             keys.extend(parts.iter().map(|(_, k)| k.clone()));
         }
         for key in keys {
@@ -468,6 +676,18 @@ impl WalMirror {
                 Ok(()) => {}
                 Err(object_store::Error::NotFound { .. }) => {}
                 Err(e) => return Err(e.into()),
+            }
+            let summary = sidecar_key(&key);
+            match self.store.delete(&summary).await {
+                Ok(()) => {}
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        part = %summary,
+                        error = %e,
+                        "Failed to delete a WAL part summary"
+                    );
+                }
             }
         }
         Ok(())
@@ -540,7 +760,7 @@ impl WalMirror {
             );
         }
 
-        let current = self.prefix.child(CURRENT_GENERATION_OBJECT);
+        let current = self.current_key();
         self.store
             .put(&current, to.to_string().into_bytes().into())
             .await
@@ -565,7 +785,7 @@ impl WalMirror {
         let mut keys = Vec::new();
         // Only this instance's subtree: another writer may still own parts in the
         // same generation, and its recovery depends on them.
-        let mut stream = self.store.list(Some(&self.instance_root(generation)));
+        let mut stream = self.store.list(Some(&self.generation_root(generation)));
         loop {
             match futures::TryStreamExt::try_next(&mut stream).await {
                 Ok(Some(meta)) => keys.push(meta.location.clone()),
@@ -587,12 +807,26 @@ impl WalMirror {
     /// Delete every uploaded part. Safe only after a commit: nothing
     /// acknowledged is outstanding at that point.
     async fn delete_all(&self) -> Result<()> {
+        // Clear every generation of *this instance* and leave `CURRENT` alone.
+        // Resetting the in-memory generation while the pointer still named the old
+        // one sent later uploads into a generation recovery never reads; keeping
+        // both aligned means the next write lands where the next restart looks.
         let mut keys = Vec::new();
-        let generation = self.generation.load(Ordering::Relaxed);
-        let mut stream = self.store.list(Some(&self.instance_root(generation)));
+        let mut stream = self.store.list(Some(&self.instance_base()));
         loop {
             match futures::TryStreamExt::try_next(&mut stream).await {
-                Ok(Some(meta)) => keys.push(meta.location.clone()),
+                Ok(Some(meta)) => {
+                    if meta
+                        .location
+                        .parts()
+                        .last()
+                        .map(|p| p.as_ref() == CURRENT_GENERATION_OBJECT)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    keys.push(meta.location.clone());
+                }
                 Ok(None) => break,
                 Err(object_store::Error::NotFound { .. }) => break,
                 Err(e) => return Err(e.into()),
@@ -605,7 +839,6 @@ impl WalMirror {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.generation.store(0, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -637,6 +870,27 @@ fn decode_wal_part(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
         out.push(b?);
     }
     Ok(out)
+}
+
+/// Object key of a part's transaction-identity summary.
+fn sidecar_key(key: &object_store::path::Path) -> object_store::path::Path {
+    object_store::path::Path::from(format!("{}.sum", key.as_ref()))
+}
+
+/// Serialize the transaction identities of one part's batches.
+///
+/// One `tx_id sequence` pair per tagged batch, `u -` for an untagged batch.
+/// The summary is what recovery compares against a local segment without
+/// downloading the parts themselves.
+fn encode_part_summary(batches: &[RecordBatch]) -> Vec<u8> {
+    let mut summary = String::new();
+    for batch in batches {
+        match extract_wal_tx(batch) {
+            Some(hdr) => summary.push_str(&format!("{} {}\n", hdr.tx_id, hdr.sequence_number)),
+            None => summary.push_str("u -\n"),
+        }
+    }
+    summary.into_bytes()
 }
 
 /// Recovered batches grouped by source WAL segment file.
@@ -790,6 +1044,69 @@ fn open_wal_reader<R: std::io::Read>(
         }
         Err(e) => Err(anyhow::Error::from(e)),
     }
+}
+
+/// Strict decode of a staging segment for recovery.
+struct StrictSegmentRead {
+    batches: Vec<RecordBatch>,
+    tx_keys: HashSet<(uuid::Uuid, u64)>,
+    /// The same `(tx_id, sequence)` appears twice, which the write path never
+    /// produces: every batch of one transaction carries a distinct sequence.
+    duplicate_keys: bool,
+    /// The stream ended in a truncated frame. [`SafeIpcStreamIter`] tolerates
+    /// this for replay; recovery must not, because the mirror may hold the
+    /// completed frame the local copy lost.
+    torn_tail: bool,
+}
+
+/// Decode a staging segment strictly for recovery.
+///
+/// Unlike [`open_wal_segment`], this consumes the whole stream: a valid IPC
+/// header alone does not establish that the segment is intact, and a trailing
+/// frame cut by a crash is reported through `torn_tail` instead of being
+/// silently swallowed.
+fn validate_wal_segment_for_recovery(path: &Path) -> Result<StrictSegmentRead> {
+    let file = File::open(path)?;
+    let length = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut out = StrictSegmentRead {
+        batches: Vec::new(),
+        tx_keys: HashSet::new(),
+        duplicate_keys: false,
+        torn_tail: false,
+    };
+    if length == 0 {
+        return Ok(out);
+    }
+    let mut reader = match StreamReader::try_new(BufReader::new(file), None) {
+        Ok(reader) => reader,
+        Err(arrow::error::ArrowError::IoError(_, ref io_err))
+            if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+        {
+            out.torn_tail = true;
+            return Ok(out);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    for item in reader.by_ref() {
+        match item {
+            Ok(batch) => {
+                if let Some(hdr) = extract_wal_tx(&batch) {
+                    if !out.tx_keys.insert((hdr.tx_id, hdr.sequence_number)) {
+                        out.duplicate_keys = true;
+                    }
+                }
+                out.batches.push(batch);
+            }
+            Err(arrow::error::ArrowError::IoError(_, ref io_err))
+                if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                out.torn_tail = true;
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
 }
 
 fn open_wal_segment(path: &Path) -> Result<OpenedWalSegment> {
@@ -3161,10 +3478,13 @@ mod tests {
         )?)
         .await?;
 
-        // Simulate an interrupted replacement: a partial generation 1, no CURRENT.
-        let partial = object_store::path::Path::from(
-            "_wal/g000000000001/log_partial/part-00000000000000000001.arrow",
-        );
+        // Simulate an interrupted replacement: a partial generation 1, no
+        // CURRENT. The partial generation lives in this instance's namespace,
+        // which is where this instance's own compaction would have written it.
+        let instance = instance_id_for_staging(staging_a.path());
+        let partial = object_store::path::Path::from(format!(
+            "_wal/instances/{instance}/g000000000001/log_partial/part-00000000000000000001.arrow"
+        ));
         let bytes = encode_wal_part(&[create_test_batch(90, 1)])?;
         bucket.put(&partial, bytes.into()).await?;
 
@@ -3236,6 +3556,291 @@ mod tests {
             ids,
             vec![2, 3],
             "only the uncommitted transaction may be restorable"
+        );
+        Ok(())
+    }
+
+    /// Add one mirror part (and its summary) under `segment` in generation 0
+    /// of the staging directory's instance namespace, as if it had been
+    /// acknowledged by the upload barrier.
+    async fn add_mirror_part(
+        bucket: &Arc<dyn object_store::ObjectStore>,
+        staging: &std::path::Path,
+        segment_name: &str,
+        seq: u64,
+        batches: &[RecordBatch],
+    ) -> Result<object_store::path::Path> {
+        let instance = instance_id_for_staging(staging);
+        let key = object_store::path::Path::from(format!(
+            "_wal/instances/{instance}/g000000000000/{segment_name}/part-{seq:020}.arrow"
+        ));
+        bucket.put(&key, encode_wal_part(batches)?.into()).await?;
+        let summary = object_store::path::Path::from(format!("{}.sum", key));
+        bucket
+            .put(&summary, encode_part_summary(batches).into())
+            .await?;
+        Ok(key)
+    }
+
+    fn staging_segment_path(dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::read_dir(dir)
+            .expect("staging directory")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("arrow"))
+            .expect("a staging segment")
+    }
+
+    /// A local segment that parses but lost its trailing acknowledged records
+    /// is repaired from the mirror.
+    ///
+    /// A valid IPC header does not establish that a segment is intact: the
+    /// tolerant replay path stops at the last complete batch, so a torn tail
+    /// parses fine and would silently drop the acknowledged batch the mirror
+    /// holds. Recovery compares transaction identities instead.
+    #[tokio::test]
+    async fn torn_tail_local_segment_is_repaired_even_though_it_parses() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal.spawn_worker()?;
+        let tx = uuid::Uuid::new_v4();
+        let batch1 = tag_batch_with_wal_tx(&create_test_batch(0, 5), tx, 0)?;
+        let batch2 = tag_batch_with_wal_tx(&create_test_batch(5, 5), tx, 1)?;
+        wal.append_sync(batch1.clone()).await?;
+
+        let segment = staging_segment_path(staging.path());
+        let name = segment.file_name().unwrap().to_string_lossy().to_string();
+        // The mirror holds a second acknowledged batch for the same segment
+        // that the local copy no longer has.
+        add_mirror_part(&bucket, staging.path(), &name, 1, &[batch2]).await?;
+
+        // Tear the local tail: a frame header with no body after the last
+        // complete batch. The tolerant replay path would keep batch1 and stop;
+        // recovery must repair the segment from the mirror instead.
+        let mut bytes = std::fs::read(&segment)?;
+        bytes.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        std::fs::write(&segment, &bytes)?;
+
+        let reopened = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
+        reopened.restore_from_mirror().await?;
+        let (batches, _) = reopened.replay_with_segments()?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(
+            rows, 10,
+            "both acknowledged batches must be recovered, not just the prefix the torn local copy holds"
+        );
+        Ok(())
+    }
+
+    /// A local segment with a clean tail that is nonetheless missing
+    /// acknowledged transactions is repaired from the mirror.
+    ///
+    /// This is the silent-loss case: the file parses end to end, so only the
+    /// comparison against the mirror's transaction identities can catch it.
+    #[tokio::test]
+    async fn clean_local_segment_missing_mirror_transactions_is_repaired() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal.spawn_worker()?;
+        let tx = uuid::Uuid::new_v4();
+        let batch1 = tag_batch_with_wal_tx(&create_test_batch(0, 5), tx, 0)?;
+        let batch2 = tag_batch_with_wal_tx(&create_test_batch(5, 5), tx, 1)?;
+        wal.append_sync(batch1.clone()).await?;
+
+        let segment = staging_segment_path(staging.path());
+        let name = segment.file_name().unwrap().to_string_lossy().to_string();
+        add_mirror_part(&bucket, staging.path(), &name, 1, &[batch2]).await?;
+
+        // Rewrite the local segment as a clean stream holding only the first
+        // batch, as if the trailing acknowledged records had vanished without
+        // leaving a torn frame behind.
+        let mut truncated = Vec::new();
+        {
+            let mut w = StreamWriter::try_new(&mut truncated, batch1.schema().as_ref())?;
+            w.write(&batch1)?;
+            w.finish()?;
+        }
+        std::fs::write(&segment, &truncated)?;
+
+        let reopened = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
+        reopened.restore_from_mirror().await?;
+        let (batches, _) = reopened.replay_with_segments()?;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 10, "the acknowledged trailing batch must be restored");
+        Ok(())
+    }
+
+    /// Pruning one instance's segment never touches another instance's part
+    /// with the same segment filename.
+    ///
+    /// The legacy-layout cleanup used to scan the whole mirror prefix and key
+    /// off the last two path components, which matched generation-scoped parts
+    /// of other instances as if they were flat-layout objects.
+    #[tokio::test]
+    async fn segment_pruning_never_touches_another_instance() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+
+        let staging_a = tempdir()?;
+        let mut wal_a = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal_a.spawn_worker()?;
+        let tx_a = uuid::Uuid::new_v4();
+        wal_a
+            .append_sync(tag_batch_with_wal_tx(&create_test_batch(0, 3), tx_a, 0)?)
+            .await?;
+        wal_a.rotate_async().await?;
+
+        let staging_b = tempdir()?;
+        let mut wal_b = WriteAheadLog::new(staging_b.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal_b.spawn_worker()?;
+        wal_b
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(0, 4),
+                uuid::Uuid::new_v4(),
+                0,
+            )?)
+            .await?;
+
+        // Force the filename collision the timestamp/PID naming makes unlikely
+        // but the deletion scope must not depend on: copy B's part under A's
+        // segment name, inside B's own namespace.
+        let instance_b = instance_id_for_staging(staging_b.path());
+        let gen_root_b =
+            object_store::path::Path::from(format!("_wal/instances/{instance_b}/g000000000000"));
+        let mut stream = bucket.list(Some(&gen_root_b));
+        let mut b_parts = Vec::new();
+        while let Some(meta) = futures::TryStreamExt::try_next(&mut stream).await? {
+            if meta.location.to_string().ends_with(".arrow") {
+                b_parts.push(meta.location.clone());
+            }
+        }
+        assert_eq!(b_parts.len(), 1);
+        let src = b_parts.pop().unwrap();
+        let name_a = std::fs::read_dir(staging_a.path())?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("arrow"))
+            .expect("a staging segment")
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let dst = object_store::path::Path::from(format!(
+            "_wal/instances/{instance_b}/g000000000000/{name_a}/{}",
+            src.filename().unwrap()
+        ));
+        let part_bytes = bucket.get(&src).await?.bytes().await?;
+        bucket.put(&dst, part_bytes.into()).await?;
+        let summary_src = object_store::path::Path::from(format!("{}.sum", src));
+        let summary_dst = object_store::path::Path::from(format!("{}.sum", dst));
+        let summary_bytes = bucket.get(&summary_src).await?.bytes().await?;
+        bucket.put(&summary_dst, summary_bytes.into()).await?;
+
+        // Prune A's committed segment.
+        let committed: HashSet<uuid::Uuid> = std::iter::once(tx_a).collect();
+        let removed = wal_a.prune_committed_segments_async(&committed).await?;
+        assert_eq!(removed.len(), 1, "A's committed segment must be pruned");
+
+        assert!(
+            bucket.head(&dst).await.is_ok(),
+            "another instance's part with the same segment filename must survive the prune"
+        );
+        assert!(
+            bucket.head(&summary_dst).await.is_ok(),
+            "another instance's part summary must survive the prune"
+        );
+        Ok(())
+    }
+
+    /// A full table truncate keeps the published generation aligned with new
+    /// writes.
+    ///
+    /// Truncate clears every part of this instance's mirror but leaves the
+    /// `CURRENT` pointer alone: resetting the in-memory generation while the
+    /// pointer still named the old one sent post-truncate writes into a
+    /// generation recovery never reads.
+    #[tokio::test]
+    async fn truncate_keeps_new_writes_recoverable() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging = tempdir()?;
+        let mut wal = WriteAheadLog::new(staging.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal.adopt_published_generation().await?;
+        wal.spawn_worker()?;
+        wal.append_sync(tag_batch_with_wal_tx(
+            &create_test_batch(0, 5),
+            uuid::Uuid::new_v4(),
+            0,
+        )?)
+        .await?;
+        wal.compact_async().await?;
+
+        // Full table truncate, then a new acknowledged batch.
+        wal.truncate_all_async().await?;
+        wal.append_sync(tag_batch_with_wal_tx(
+            &create_test_batch(100, 5),
+            uuid::Uuid::new_v4(),
+            0,
+        )?)
+        .await?;
+
+        // Restart on a wiped staging directory: the pre-truncate data is gone
+        // by design, and the post-truncate batch must be the only thing left.
+        wipe_staging(staging.path())?;
+        let recovered = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
+        recovered.adopt_published_generation().await?;
+        recovered.restore_from_mirror().await?;
+        let (batches, _) = recovered.replay_with_segments()?;
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(
+                |b| match b.column(0).as_any().downcast_ref::<Int32Array>() {
+                    Some(col) => col.values().to_vec(),
+                    None => Vec::new(),
+                },
+            )
+            .collect();
+        assert_eq!(
+            ids,
+            vec![100, 101, 102, 103, 104],
+            "the post-truncate batch must recover and pre-truncate data must stay absent"
+        );
+        Ok(())
+    }
+
+    /// A corrupt `CURRENT` pointer fails startup instead of falling back.
+    ///
+    /// Corruption of durable recovery metadata is not an empty WAL: silently
+    /// recovering a stale generation would lose every acknowledged write since.
+    #[tokio::test]
+    async fn corrupt_current_pointer_fails_startup() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let staging = tempdir()?;
+        let instance = instance_id_for_staging(staging.path());
+        let current = object_store::path::Path::from(format!("_wal/instances/{instance}/CURRENT"));
+        bucket
+            .put(&current, b"not-a-generation".to_vec().into())
+            .await?;
+
+        let wal = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
+        assert!(
+            wal.adopt_published_generation().await.is_err(),
+            "a corrupt CURRENT pointer must fail startup, not fall back to generation discovery"
         );
         Ok(())
     }

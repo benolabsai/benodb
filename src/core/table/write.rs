@@ -1671,6 +1671,10 @@ impl Table {
             };
 
             let commit_metadata = crate::core::manifest::CommitMetadata {
+                // The flush's pending-commit identity doubles as the manifest
+                // commit's durable identity, so an ambiguous publication can
+                // be recognized on retry instead of re-applied.
+                commit_id: Some(commit_id),
                 updated_schemas: final_schemas,
                 updated_schema_id: final_schema_id,
                 updated_partition_specs: None,

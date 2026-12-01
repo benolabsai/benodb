@@ -1064,11 +1064,11 @@ async fn pillar1_scripted_store_metadata_cas_version_hint_and_ambiguous_manifest
     table.write_async(vec![make_scalar_batch(1, 5)?]).await?;
     store.add_put_rule("_manifest/v2.json", 1, PutAction::AmbiguousAckAfterInnerPut);
 
-    let err1 = table.commit_async().await;
-    assert!(
-        err1.is_err(),
-        "simulated timeout must surface as commit Err"
-    );
+    // The PUT lands and then reports an error. The durable commit identity
+    // recorded in v2.json lets the commit recognize its own landed version
+    // and report success directly, instead of leaving the caller to
+    // reconcile an ambiguous state.
+    table.commit_async().await?;
 
     let mm = ManifestManager::new(store.clone(), "", &uri);
     let (m2, v2) = mm.load_latest_direct().await?;
@@ -1084,12 +1084,12 @@ async fn pillar1_scripted_store_metadata_cas_version_hint_and_ambiguous_manifest
     );
     assert_eq!(
         table.write_buffer_row_count(),
-        5,
-        "buffer must stay restored until retry converges"
+        0,
+        "the recognized commit clears the buffer like any success"
     );
 
-    // Retry must detect `benodb.committed_wal_tx` on v2.json and converge cleanly
-    // without creating `_manifest/v3.json` or writing duplicate Parquet files.
+    // A retry is a no-op: the transaction is already durable under its
+    // identity, so no `_manifest/v3.json` appears and no Parquet is rewritten.
     table.commit_async().await?;
     assert!(
         !dir.path().join("_manifest/v3.json").exists(),

@@ -29,6 +29,47 @@ fn max_manifest_files_before_consolidation() -> usize {
     crate::core::config::manifest_max_files_before_consolidation()
 }
 
+/// Deterministic digest of one logical commit's intended effect.
+///
+/// Covers the added file identities (path, row count, byte size) and the
+/// removed paths, sorted for canonical ordering, keyed by the commit's UUID.
+/// The base version is deliberately excluded: a rebase onto a newer snapshot
+/// is the same logical transaction, and the digest must stay comparable across
+/// OCC retries. Delete files and metadata mutations are not covered — the
+/// digest is an audit guard, and commit identity is the UUID alone.
+fn commit_digest(
+    commit_id: &uuid::Uuid,
+    add_entries: &[ManifestEntry],
+    remove_paths: &[String],
+) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+    let mut hash = FNV_OFFSET;
+    mix(&mut hash, commit_id.as_bytes());
+    let mut adds: Vec<(&str, i64, i64)> = add_entries
+        .iter()
+        .map(|e| (e.file_path.as_str(), e.record_count, e.file_size_bytes))
+        .collect();
+    adds.sort_unstable();
+    for (path, rows, size) in adds {
+        mix(&mut hash, path.as_bytes());
+        mix(&mut hash, &rows.to_le_bytes());
+        mix(&mut hash, &size.to_le_bytes());
+    }
+    let mut removes: Vec<&str> = remove_paths.iter().map(|s| s.as_str()).collect();
+    removes.sort_unstable();
+    for path in removes {
+        mix(&mut hash, path.as_bytes());
+    }
+    format!("{hash:016x}")
+}
+
 /// Convert an engine manifest entry into the spec-shaped entry the
 /// `benodb-iceberg` writer consumes. Partition values are ordered by the
 /// partition spec's fields — the same order the Avro partition record is
@@ -280,6 +321,25 @@ impl ManifestManager {
         failures
     }
 
+    /// Return `true` if `commit_id` is durably recorded in `manifest`'s inline
+    /// `benodb.commit_ids` receipt or its rolled archive chain.
+    ///
+    /// This is the retry side of durable transaction identity: a commit that
+    /// landed under this UUID is complete, whether the head has advanced past
+    /// it or not, so a retry converges instead of re-applying the transaction.
+    pub(crate) async fn is_commit_id_recorded(&self, manifest: &Manifest, commit_id: &str) -> bool {
+        if let Some(inline) = manifest.properties.get(super::COMMIT_IDS_KEY) {
+            if inline.split(',').any(|t| t.trim() == commit_id) {
+                return true;
+            }
+        }
+        let mut needed = HashSet::new();
+        needed.insert(commit_id.to_string());
+        self.resolve_archived_tokens(manifest, super::COMMIT_ID_ARCHIVE_KEY, &needed)
+            .await
+            .contains(commit_id)
+    }
+
     /// Commit a change to the timeline.
     /// Uses optimistic concurrency control with retries and PutMode::Create
     /// to ensure atomicity under high concurrency.
@@ -291,6 +351,13 @@ impl ManifestManager {
         metadata: CommitMetadata,
     ) -> Result<Manifest> {
         let max_retries = 100;
+        // The identity is generated once per logical commit and reused across
+        // every retry of this invocation. A caller retrying a whole operation
+        // after an ambiguous object-store response passes the same identifier
+        // in `metadata.commit_id`, which also turns the first attempt into a
+        // receipt check.
+        let commit_id = metadata.commit_id.unwrap_or_else(uuid::Uuid::new_v4);
+        let commit_id_str = commit_id.to_string();
         for attempt in 0..max_retries {
             // Use the version cache (load_latest) on the first attempt unless an exact
             // expected_version or work_unit_id precondition requires reading the latest durable head directly.
@@ -303,27 +370,33 @@ impl ManifestManager {
                 self.load_latest_direct().await?
             };
 
-            // A retry must not re-apply entries that a previous attempt of *this*
-            // commit already published. An ambiguous ack leaves the manifest
-            // written and the caller retrying: the retry re-reads the head, which
-            // is already ours, and appends the same entries at the next version —
-            // duplicate rows, with no `AlreadyExists` anywhere to signal it.
-            if attempt > 0 && !add_entries.is_empty() {
-                if let Ok(expanded) = self.load_all_entries(&current_manifest).await {
-                    if add_entries
-                        .iter()
-                        .all(|added| expanded.iter().any(|e| e.file_path == added.file_path))
-                    {
-                        tracing::info!(
-                            version = current_ver,
-                            "Entries from a previous attempt are already committed; not re-applying"
-                        );
-                        self.update_version_cache_monotonic(&current_manifest, current_ver)
-                            .await;
-                        return Ok(current_manifest);
-                    }
-                }
+            // A retry must not re-apply a transaction that a previous attempt
+            // already published. An ambiguous ack leaves the manifest written
+            // and the caller retrying: the retry re-reads the head, which may
+            // already carry this commit's receipt (directly or after other
+            // writers advanced past it), and re-applying would duplicate rows
+            // with no `AlreadyExists` anywhere to signal it. The durable
+            // receipt decides, not file-path comparisons: a transaction can
+            // add files, remove files, and change metadata, and only its
+            // identity says the complete transaction landed.
+            if (attempt > 0 || metadata.commit_id.is_some())
+                && self
+                    .is_commit_id_recorded(&current_manifest, &commit_id_str)
+                    .await
+            {
+                tracing::info!(
+                    version = current_ver,
+                    commit = %commit_id,
+                    "This commit already landed under its durable identity; converging idempotently"
+                );
+                self.update_version_cache_monotonic(&current_manifest, current_ver)
+                    .await;
+                return Ok(current_manifest);
             }
+
+            // Digest of this attempt's intended effect, recorded in the
+            // published version for reconciliation and audit.
+            let digest = commit_digest(&commit_id, add_entries, remove_paths);
 
             if let Some(expected) = metadata.expected_version {
                 if current_ver != expected {
@@ -803,6 +876,33 @@ impl ManifestManager {
                 }
             }
 
+            // Durable transaction identity: record this commit's UUID (and the
+            // digest of its intended effect) inside the version being
+            // published. The receipt rides in the same atomic object as the
+            // snapshot, so a landed version is always identifiable as a
+            // complete commit, and a retry can converge on it instead of
+            // re-applying the transaction.
+            let commit_id_token = commit_id.to_string();
+            if let Some(p) = self
+                .append_bounded_property_tokens(
+                    &mut new_manifest,
+                    new_ver,
+                    super::COMMIT_IDS_KEY,
+                    super::COMMIT_ID_ARCHIVE_KEY,
+                    "commit_id_archive",
+                    super::MAX_TRACKED_COMMIT_IDS,
+                    super::COMMIT_ID_ARCHIVE_BATCH,
+                    std::slice::from_ref(&commit_id_token),
+                    &[],
+                )
+                .await?
+            {
+                pending_archive_paths.push(p);
+            }
+            new_manifest
+                .properties
+                .insert(super::COMMIT_DIGEST_KEY.to_string(), digest.clone());
+
             // Fill in the dimension from a known model id, then enforce the
             // embedding-space contract on the exact map being committed. This
             // is the path used by the Iceberg REST catalog (Spark/Trino) and by
@@ -886,52 +986,37 @@ impl ManifestManager {
                 }
                 Err(e) if is_already_exists(&e) => {
                     // Ambiguous ack: the PUT can land and still return an error
-                    // (a proxy timeout, a retried request). If v{new_ver} holds
-                    // exactly the entries this attempt tried to add on top of the
-                    // base it read, the commit already succeeded — retrying would
-                    // append them again at the next version and duplicate rows in
-                    // every later full scan.
-                    if !add_entries.is_empty() {
-                        if let Ok(landed) = self.load_version(new_ver).await {
-                            // The append-only path leaves `Manifest::entries`
-                            // empty and references shards through the manifest
-                            // list, so the JSON vectors say nothing about what
-                            // landed. Compare the expanded state on both sides,
-                            // and require the landed manifest to descend from the
-                            // base this attempt read: a matching count alone is
-                            // not proof of identity.
-                            let landed_entries = self.load_all_entries(&landed).await.ok();
-                            // `current_manifest` is partially moved by this point,
-                            // so re-read the base by version rather than borrowing it.
-                            let base_count = match self.load_version(current_ver).await {
-                                Ok(base) => {
-                                    self.load_all_entries(&base).await.map(|e| e.len()).ok()
-                                }
-                                Err(_) => None,
-                            };
-                            let adds_present =
-                                landed_entries.as_ref().is_some_and(|landed_entries| {
-                                    add_entries.iter().all(|added| {
-                                        landed_entries
-                                            .iter()
-                                            .any(|e| e.file_path == added.file_path)
-                                    })
-                                });
-                            let size_matches = match (&landed_entries, base_count) {
-                                (Some(landed_entries), Some(base_count)) => {
-                                    landed_entries.len() == base_count + add_entries.len()
-                                }
-                                _ => false,
-                            };
-                            let descends_from_base = landed.prev_version == Some(current_ver);
-                            if descends_from_base && adds_present && size_matches {
-                                tracing::info!(
+                    // (a proxy timeout, a retried request). The landed version
+                    // records the transaction identity this attempt stamped, so
+                    // success is decided by identity, not by comparing file
+                    // paths and entry counts — a transaction can add files,
+                    // remove files, and change metadata, and only its identity
+                    // says the complete transaction landed.
+                    if let Ok(landed) = self.load_version(new_ver).await {
+                        let landed_records_commit = landed
+                            .properties
+                            .get(super::COMMIT_IDS_KEY)
+                            .map(|s| s.split(',').any(|t| t.trim() == commit_id_str.as_str()))
+                            .unwrap_or(false);
+                        if landed_records_commit {
+                            if landed
+                                .properties
+                                .get(super::COMMIT_DIGEST_KEY)
+                                .map(String::as_str)
+                                != Some(digest.as_str())
+                            {
+                                tracing::warn!(
                                     version = new_ver,
-                                    "Manifest PUT reported an error but landed; treating the commit as successful"
+                                    commit = %commit_id,
+                                    "Landed manifest records this commit id with a different digest"
                                 );
-                                self.update_version_cache_monotonic(&landed, new_ver).await;
-                                return Ok(landed);
                             }
+                            tracing::info!(
+                                version = new_ver,
+                                "Manifest PUT reported an error but landed; treating the commit as successful"
+                            );
+                            self.update_version_cache_monotonic(&landed, new_ver).await;
+                            return Ok(landed);
                         }
                     }
                     for arch_path in pending_archive_paths.drain(..) {
@@ -954,7 +1039,27 @@ impl ManifestManager {
                     continue;
                 }
                 Err(e) => {
-                    // Ambiguous ack: put may have succeeded remotely even though an error returned.
+                    // A timeout can return after the object store published
+                    // the version. If v{new_ver} carries this commit's
+                    // identity, the commit landed and must be reported as
+                    // success; a caller that retries with the same
+                    // `commit_id` would also converge, but reporting success
+                    // directly saves the retry.
+                    if let Ok(landed) = self.load_version(new_ver).await {
+                        if landed
+                            .properties
+                            .get(super::COMMIT_IDS_KEY)
+                            .map(|s| s.split(',').any(|t| t.trim() == commit_id_str.as_str()))
+                            .unwrap_or(false)
+                        {
+                            tracing::info!(
+                                version = new_ver,
+                                "Manifest PUT failed but the version landed; treating the commit as successful"
+                            );
+                            self.update_version_cache_monotonic(&landed, new_ver).await;
+                            return Ok(landed);
+                        }
+                    }
                     self.invalidate_latest_version_cache().await;
                     return Err(e.into());
                 }
@@ -2320,6 +2425,200 @@ mod tests {
         let err = manager.vacuum(2).await.unwrap_err();
         assert!(err.to_string().contains("Vacuum aborted"));
 
+        Ok(())
+    }
+
+    /// Writes every `put_opts` through to the inner store and then reports
+    /// `AlreadyExists` anyway, modelling a proxy that published the request
+    /// and returned an error to the client.
+    #[derive(Debug)]
+    struct PutLandsThenErrorsStore {
+        inner: InMemory,
+    }
+
+    impl std::fmt::Display for PutLandsThenErrorsStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "put-lands-then-errors")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for PutLandsThenErrorsStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await?;
+            // Only the version publication is ambiguous: the manifest Avro
+            // artifacts are written with plain puts and must succeed.
+            let name = location.filename().unwrap_or("");
+            let digits = name
+                .strip_prefix('v')
+                .and_then(|s| s.strip_suffix(".json"))
+                .unwrap_or("");
+            let is_version_put = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit());
+            if is_version_put {
+                Err(object_store::Error::AlreadyExists {
+                    path: location.to_string(),
+                    source: Box::new(std::io::Error::other("injected ambiguous ack")),
+                })
+            } else {
+                Ok(object_store::PutResult {
+                    e_tag: None,
+                    version: None,
+                })
+            }
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// A caller retrying a whole operation with the same durable commit id
+    /// converges instead of publishing the transaction twice.
+    #[tokio::test]
+    async fn commit_id_makes_a_retry_idempotent_across_invocations() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store, "", "memory:///commit_id_retry");
+
+        let entry = ManifestEntry {
+            file_path: "data.parquet".to_string(),
+            file_size_bytes: 100,
+            ..Default::default()
+        };
+        let commit_id = uuid::Uuid::new_v4();
+        let metadata = CommitMetadata {
+            commit_id: Some(commit_id),
+            ..Default::default()
+        };
+
+        let first = manager
+            .commit(std::slice::from_ref(&entry), &[], metadata.clone())
+            .await?;
+        assert_eq!(first.version, 1);
+        assert!(
+            first
+                .properties
+                .get(crate::core::manifest::COMMIT_IDS_KEY)
+                .is_some_and(|s| s.contains(&commit_id.to_string())),
+            "the committed version must record the commit's durable identity"
+        );
+        assert!(
+            first
+                .properties
+                .contains_key(crate::core::manifest::COMMIT_DIGEST_KEY),
+            "the committed version must record the commit digest"
+        );
+
+        let retry = manager
+            .commit(std::slice::from_ref(&entry), &[], metadata)
+            .await?;
+        assert_eq!(
+            retry.version, 1,
+            "the retry must converge on the landed version, not publish a second one"
+        );
+        let (_, head_ver) = manager.load_latest_direct().await?;
+        assert_eq!(head_ver, 1, "no duplicate version may appear");
+        Ok(())
+    }
+
+    /// An ambiguous ack of a transaction that both adds and removes files is
+    /// recognized by its durable identity.
+    ///
+    /// The previous file-path/count heuristic required the landed entry count
+    /// to equal base + additions, which a transaction containing removals
+    /// never satisfies; the retry then re-applied the whole transaction.
+    #[tokio::test]
+    async fn ambiguous_ack_with_additions_and_removals_is_recognized() -> Result<()> {
+        let store = Arc::new(PutLandsThenErrorsStore {
+            inner: InMemory::new(),
+        });
+        let manager = ManifestManager::new(store, "", "memory:///ambiguous_ack");
+
+        let a = ManifestEntry {
+            file_path: "a.parquet".to_string(),
+            file_size_bytes: 10,
+            ..Default::default()
+        };
+        let b = ManifestEntry {
+            file_path: "b.parquet".to_string(),
+            file_size_bytes: 20,
+            ..Default::default()
+        };
+        // The seeding commit also lands and then reports AlreadyExists; the
+        // identity check recognizes it the same way.
+        manager
+            .commit(&[a, b.clone()], &[], CommitMetadata::default())
+            .await?;
+
+        let c = ManifestEntry {
+            file_path: "c.parquet".to_string(),
+            file_size_bytes: 30,
+            ..Default::default()
+        };
+        let landed = manager
+            .commit(
+                &[c],
+                std::slice::from_ref(&b.file_path),
+                CommitMetadata::default(),
+            )
+            .await?;
+
+        assert_eq!(landed.version, 2);
+        let entries = manager.load_all_entries(&landed).await?;
+        let paths: HashSet<String> = entries.iter().map(|e| e.file_path.clone()).collect();
+        assert!(paths.contains("c.parquet"), "the addition must have landed");
+        assert!(
+            !paths.contains("b.parquet"),
+            "the removal must be part of the recognized transaction"
+        );
+        assert!(
+            paths.contains("a.parquet"),
+            "the untouched file must survive"
+        );
         Ok(())
     }
 }

@@ -41,6 +41,23 @@ pub(crate) const WORK_UNITS_ARCHIVE_KEY: &str = "benodb.work_units_archive";
 pub(crate) const MAX_TRACKED_WORK_UNITS: usize = 512;
 pub(crate) const WORK_UNITS_ARCHIVE_BATCH: usize = 256;
 
+/// Durable transaction identity for manifest commits.
+///
+/// Every logical commit carries a UUID that is generated once, before the OCC
+/// retry loop starts, and recorded in the committed manifest version. Retry
+/// handling consults the recorded identity instead of inferring transaction
+/// identity from file paths and entry counts: a transaction can add files,
+/// remove files, and change metadata, and only its identity says whether the
+/// complete transaction already landed.
+pub(crate) const COMMIT_IDS_KEY: &str = "benodb.commit_ids";
+pub(crate) const COMMIT_ID_ARCHIVE_KEY: &str = "benodb.commit_id_archive";
+pub(crate) const MAX_TRACKED_COMMIT_IDS: usize = 256;
+pub(crate) const COMMIT_ID_ARCHIVE_BATCH: usize = 256;
+/// Digest of the last commit's intended effect (added file identities and
+/// removed paths). Recorded for reconciliation and audit; commit identity is
+/// the UUID above, not the digest.
+pub(crate) const COMMIT_DIGEST_KEY: &str = "benodb.commit_digest";
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WalTxArchive {
     pub prev: Option<String>,
@@ -114,6 +131,16 @@ pub struct CommitMetadata {
     /// segments on this writer; `commit()` retains them in
     /// `benodb.committed_wal_tx` even if total history exceeds `MAX_TRACKED_WAL_TX`.
     pub pinned_wal_tx: Vec<String>,
+    /// Durable identity of this logical commit.
+    ///
+    /// `commit()` generates one when this is `None` and reuses it across every
+    /// OCC retry of the invocation. A caller retrying a whole operation after
+    /// an ambiguous object-store response MUST pass the same identifier here:
+    /// a fresh identifier would let the same logical transaction publish
+    /// twice. When an identifier is supplied, `commit()` also checks the
+    /// durable receipt on the first attempt and converges idempotently if the
+    /// transaction already landed under it.
+    pub commit_id: Option<uuid::Uuid>,
     /// Optional coordinated ingest work-unit identifier (`WorkUnit::slug()`).
     /// When set, `commit()` checks `benodb.committed_work_units` (and any rolled
     /// archive) inside the OCC loop and converges idempotently if already
