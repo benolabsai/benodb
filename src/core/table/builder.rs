@@ -441,11 +441,30 @@ impl TableBuilder {
                  without its acknowledged writes: {e}"
             )
         })?;
-        if recovered_abandoned > 0 {
+        if recovered_abandoned.segments > 0 {
             tracing::info!(
-                recovered_abandoned,
+                segments = recovered_abandoned.segments,
                 "Recovered WAL segments from abandoned writer namespaces"
             );
+        }
+
+        // Publish the fencing epochs of the namespaces claimed during
+        // recovery into the manifest. This is what fences the previous owner
+        // at the publication boundary: its next commit validates its lease
+        // epoch against this map inside the OCC loop and refuses to publish
+        // if the takeover was recorded. A metadata-only commit; if it races
+        // with a data commit, the OCC retry merges the fences monotonically.
+        if !recovered_abandoned.claims.is_empty() {
+            manifest_manager
+                .commit(
+                    &[],
+                    &[],
+                    crate::core::manifest::CommitMetadata {
+                        advance_wal_fences: recovered_abandoned.claims,
+                        ..Default::default()
+                    },
+                )
+                .await?;
         }
 
         // Replay WAL (Recovery) - single pass to avoid double reads while preserving

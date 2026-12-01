@@ -136,6 +136,31 @@ pub(crate) struct WalMirror {
     /// Unix-second timestamp of the last successful lease renewal, used to
     /// throttle the worker's periodic heartbeat for an idle writer.
     last_lease_refresh: AtomicU64,
+    /// Leases this writer claimed from abandoned namespaces during recovery,
+    /// keyed by instance id. The worker heartbeats them alongside its own:
+    /// without that, a claimed namespace's lease would expire while the
+    /// claimant is still alive, and another writer would re-claim and
+    /// re-recover it.
+    claimed_leases: parking_lot::Mutex<HashMap<String, ClaimedLease>>,
+}
+
+/// One claimed abandoned namespace's lease state.
+#[derive(Debug, Clone)]
+struct ClaimedLease {
+    etag: Option<String>,
+    epoch: u64,
+}
+
+/// The outcome of one abandoned-writer recovery pass.
+#[derive(Debug, Default)]
+pub struct AbandonedRecovery {
+    /// Segments materialized into this writer's staging.
+    pub segments: usize,
+    /// The namespaces claimed during the pass, with the fencing epochs their
+    /// leases now hold. The caller publishes these into the manifest's
+    /// `benodb.wal_fences` map, which is what fences the previous owner at
+    /// the publication boundary.
+    pub claims: Vec<(String, u64)>,
 }
 
 /// One uploaded part: its sequence number and its object key.
@@ -224,6 +249,7 @@ impl WalMirror {
             lease_etag: parking_lot::Mutex::new(None),
             fenced: AtomicBool::new(false),
             last_lease_refresh: AtomicU64::new(0),
+            claimed_leases: parking_lot::Mutex::new(HashMap::new()),
             part_txs: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -892,10 +918,123 @@ impl WalMirror {
             .put_opts(&key, serde_json::to_vec(&lease)?.into(), opts)
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(result) => {
+                // Track the claimed lease so this writer's heartbeat keeps it
+                // alive, and record the recovery ownership for observability:
+                // the record makes the handoff restartable and shows which
+                // writer owns the source namespace and where its transactions
+                // went.
+                self.claimed_leases.lock().insert(
+                    base.to_string(),
+                    ClaimedLease {
+                        etag: result.e_tag,
+                        epoch: lease.epoch,
+                    },
+                );
+                let recovery = serde_json::json!({
+                    "claimant": self.owner_token,
+                    "epoch": lease.epoch,
+                    "destination": self.instance.as_str(),
+                    "heartbeat": unix_secs(),
+                });
+                if let Err(e) = self
+                    .store
+                    .put(
+                        &base.child("RECOVERY"),
+                        serde_json::to_vec(&recovery)?.into(),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        namespace = %base,
+                        error = %e,
+                        "Failed to write the recovery ownership record"
+                    );
+                }
+                Ok(true)
+            }
             // Raced with another claimant or the owner's own renewal.
             Err(_) => Ok(false),
         }
+    }
+
+    /// Heartbeat the leases of namespaces this writer claimed during
+    /// recovery, alongside its own.
+    ///
+    /// A claimed namespace whose lease expired would be claimed again by
+    /// another writer even though this writer already recovered its
+    /// transactions; re-recovery is safe (the copies deduplicate) but
+    /// wasteful, and for legacy untagged records it can duplicate rows. The
+    /// heartbeat keeps the claim alive while this writer runs. A claim lost
+    /// to another writer's takeover is dropped from the set.
+    async fn heartbeat_claimed_leases(&self) -> Result<()> {
+        let claims = self.claimed_leases.lock().clone();
+        for (base, claimed) in claims {
+            let key = object_store::path::Path::from(format!("{base}/LEASE"));
+            let Some(etag) = claimed.etag else { continue };
+            let lease = WalLease {
+                owner: self.owner_token.clone(),
+                epoch: claimed.epoch,
+                heartbeat: unix_secs(),
+            };
+            let opts = object_store::PutOptions {
+                mode: object_store::PutMode::Update(object_store::UpdateVersion {
+                    e_tag: Some(etag.clone()),
+                    version: None,
+                }),
+                ..Default::default()
+            };
+            match self
+                .store
+                .put_opts(&key, serde_json::to_vec(&lease)?.into(), opts)
+                .await
+            {
+                Ok(result) => {
+                    if let Some(claimed) = self.claimed_leases.lock().get_mut(&base) {
+                        claimed.etag = result.e_tag;
+                    }
+                    // Refresh the recovery ownership record's heartbeat too:
+                    // it is the observable marker of who owns the source
+                    // namespace and where its transactions went.
+                    let recovery = serde_json::json!({
+                        "claimant": self.owner_token,
+                        "epoch": claimed.epoch,
+                        "destination": self.instance.as_str(),
+                        "heartbeat": unix_secs(),
+                    });
+                    if let Err(e) = self
+                        .store
+                        .put(
+                            &object_store::path::Path::from(format!("{base}/RECOVERY")),
+                            serde_json::to_vec(&recovery)?.into(),
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            namespace = %base,
+                            error = %e,
+                            "Failed to refresh the recovery ownership record"
+                        );
+                    }
+                }
+                Err(e) => {
+                    // Lost the claim to another writer's takeover: stop
+                    // heartbeating it. Re-recovery of the namespace is safe.
+                    if matches!(
+                        e,
+                        object_store::Error::Precondition { .. }
+                            | object_store::Error::AlreadyExists { .. }
+                    ) {
+                        tracing::warn!(
+                            namespace = %base,
+                            "Lost a claimed namespace's lease to another writer; dropping it"
+                        );
+                        self.claimed_leases.lock().remove(&base);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Recover the mirror parts of abandoned writer namespaces into `dir`.
@@ -918,15 +1057,18 @@ impl WalMirror {
     ///
     /// Namespaces with an unexpired lease are never touched.
     ///
-    /// Returns the number of segments restored.
-    async fn recover_abandoned_writers(&self, dir: &Path) -> Result<usize> {
+    /// Returns the segments restored and the namespaces claimed, with the
+    /// fencing epochs their leases now hold; the caller publishes the claims
+    /// into the manifest's `benodb.wal_fences` map, which is what fences the
+    /// previous owner at the publication boundary.
+    async fn recover_abandoned_writers(&self, dir: &Path) -> Result<AbandonedRecovery> {
         let instances_root = self.prefix.child("instances");
         let listing = match self.store.list_with_delimiter(Some(&instances_root)).await {
             Ok(listing) => listing,
-            Err(object_store::Error::NotFound { .. }) => return Ok(0),
+            Err(object_store::Error::NotFound { .. }) => return Ok(AbandonedRecovery::default()),
             Err(e) => return Err(e.into()),
         };
-        let mut recovered = 0usize;
+        let mut recovery = AbandonedRecovery::default();
         let mut seen: HashSet<(uuid::Uuid, u64)> = HashSet::new();
         for prefix in listing.common_prefixes {
             let Some(instance_id) = prefix.parts().last() else {
@@ -940,6 +1082,15 @@ impl WalMirror {
             if !self.claim_abandoned(&base).await? {
                 continue;
             }
+            let claimed_epoch = self
+                .claimed_leases
+                .lock()
+                .get(&base.to_string())
+                .map(|c| c.epoch)
+                .unwrap_or(0);
+            recovery
+                .claims
+                .push((instance_id.to_string(), claimed_epoch));
             tracing::warn!(
                 instance = %instance_id,
                 "Claimed an abandoned writer namespace; copying its acknowledged transactions"
@@ -998,11 +1149,11 @@ impl WalMirror {
                     .materialize_segment(dir, &name, &copied, &mut seen)
                     .await?
                 {
-                    recovered += 1;
+                    recovery.segments += 1;
                 }
             }
         }
-        Ok(recovered)
+        Ok(recovery)
     }
 
     /// Download one segment's mirror parts and write them into `dir` as a
@@ -1821,13 +1972,23 @@ impl WriteAheadLog {
     /// transactions are restored here and committed by this writer; live
     /// writers (unexpired lease) are never touched.
     ///
-    /// Returns the number of segments restored. A local table has no mirror,
-    /// so this is a no-op for it.
-    pub async fn recover_abandoned_writers(&self) -> Result<usize> {
+    /// Returns the segments restored and the namespaces claimed. A local table
+    /// has no mirror, so this is a no-op for it.
+    pub async fn recover_abandoned_writers(&self) -> Result<crate::core::wal::AbandonedRecovery> {
         match &self.mirror {
             Some(mirror) => mirror.recover_abandoned_writers(&self.dir).await,
-            None => Ok(0),
+            None => Ok(crate::core::wal::AbandonedRecovery::default()),
         }
+    }
+
+    /// This writer's staging-namespace identity and the fencing epoch its
+    /// lease currently holds, for the manifest publication fence.
+    pub fn fence_identity(&self) -> Option<(String, u64)> {
+        let mirror = self.mirror.as_ref()?;
+        Some((
+            mirror.instance.clone(),
+            mirror.lease_epoch.load(Ordering::Relaxed),
+        ))
     }
 
     /// Reclaim the mirror parts whose transactions have all committed.
@@ -2576,7 +2737,9 @@ impl WriteAheadLog {
                        // Lease heartbeat independent of write traffic: an
                        // idle writer must keep its lease fresh, or another
                        // writer would declare its namespace abandoned and
-                       // recover its acknowledged transactions.
+                       // recover its acknowledged transactions. Claimed
+                       // abandoned namespaces are heartbeated too, so a
+                       // live claimant is not re-taken-over.
                        if let Some(mirror) = mirror.as_ref() {
                            let now = unix_secs();
                            let last = mirror.last_lease_refresh.load(Ordering::Relaxed);
@@ -2587,9 +2750,15 @@ impl WriteAheadLog {
                                        "WAL writer lease renewal failed; the writer is fenced"
                                    );
                                }
+                               if let Err(e) = mirror.heartbeat_claimed_leases().await {
+                                   tracing::warn!(
+                                       error = %e,
+                                       "Failed to heartbeat a claimed namespace's lease"
+                                   );
+                               }
                            }
                        }
-                    }
+                   }
                 }
             }
 
@@ -4746,10 +4915,15 @@ mod tests {
         let wal_b = WriteAheadLog::new(staging_b.path())
             .with_object_store_mirror(bucket.clone(), prefix.clone());
         wal_b.adopt_published_generation().await?;
+        let recovery = wal_b.recover_abandoned_writers().await?;
         assert_eq!(
-            wal_b.recover_abandoned_writers().await?,
-            1,
+            recovery.segments, 1,
             "the abandoned writer's acknowledged segment must be recovered"
+        );
+        assert_eq!(
+            recovery.claims.len(),
+            1,
+            "the claim must be reported for publication"
         );
         let (batches, _) = wal_b.replay_with_segments()?;
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
@@ -4759,7 +4933,7 @@ mod tests {
         );
 
         // The reclaimed namespace is gone; a second recovery pass is a no-op.
-        assert_eq!(wal_b.recover_abandoned_writers().await?, 0);
+        assert_eq!(wal_b.recover_abandoned_writers().await?.segments, 0);
         Ok(())
     }
 
@@ -4789,7 +4963,7 @@ mod tests {
         let wal_b = WriteAheadLog::new(staging_b.path()).with_object_store_mirror(bucket, prefix);
         wal_b.adopt_published_generation().await?;
         assert_eq!(
-            wal_b.recover_abandoned_writers().await?,
+            wal_b.recover_abandoned_writers().await?.segments,
             0,
             "a live writer's namespace must not be recovered"
         );
@@ -4841,7 +5015,7 @@ mod tests {
             .with_object_store_mirror(bucket.clone(), prefix.clone());
         wal_b.adopt_published_generation().await?;
         assert_eq!(
-            wal_b.recover_abandoned_writers().await?,
+            wal_b.recover_abandoned_writers().await?.segments,
             1,
             "the expired namespace must be claimable"
         );
@@ -4916,7 +5090,7 @@ mod tests {
         let wal = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
         wal.adopt_published_generation().await?;
         assert_eq!(
-            wal.recover_abandoned_writers().await?,
+            wal.recover_abandoned_writers().await?.segments,
             0,
             "a namespace without a lease must not be taken over"
         );
@@ -4959,7 +5133,7 @@ mod tests {
         let wal = WriteAheadLog::new(staging.path()).with_object_store_mirror(bucket, prefix);
         wal.adopt_published_generation().await?;
         assert_eq!(
-            wal.recover_abandoned_writers().await?,
+            wal.recover_abandoned_writers().await?.segments,
             2,
             "both abandoned namespaces must be recovered"
         );
@@ -5005,7 +5179,7 @@ mod tests {
         let wal_b = WriteAheadLog::new(staging_b.path())
             .with_object_store_mirror(bucket.clone(), prefix.clone());
         wal_b.adopt_published_generation().await?;
-        assert_eq!(wal_b.recover_abandoned_writers().await?, 1);
+        assert_eq!(wal_b.recover_abandoned_writers().await?.segments, 1);
         drop(wal_b);
         wipe_staging(staging_b.path())?;
 
@@ -5020,13 +5194,137 @@ mod tests {
         let wal_c = WriteAheadLog::new(staging_c.path()).with_object_store_mirror(bucket, prefix);
         wal_c.adopt_published_generation().await?;
         assert_eq!(
-            wal_c.recover_abandoned_writers().await?,
+            wal_c.recover_abandoned_writers().await?.segments,
             1,
             "the source namespace must remain recoverable after the replacement died"
         );
         let (batches, _) = wal_c.replay_with_segments()?;
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(rows, 5, "the acknowledged transaction must not be lost");
+        Ok(())
+    }
+
+    /// A live claimant keeps a claimed namespace's lease alive: another
+    /// writer cannot re-claim and re-recover it while the claimant runs.
+    #[tokio::test]
+    async fn live_claimant_prevents_repeated_takeover() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+
+        // Writer A acknowledges a write; its host dies.
+        let staging_a = tempdir()?;
+        let mut wal_a = WriteAheadLog::new(staging_a.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal_a.adopt_published_generation().await?;
+        wal_a.spawn_worker()?;
+        wal_a
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(0, 5),
+                uuid::Uuid::new_v4(),
+                0,
+            )?)
+            .await?;
+        let instance_a = instance_id_for_staging(staging_a.path());
+        let lease_key =
+            object_store::path::Path::from(format!("_wal/instances/{instance_a}/LEASE"));
+        let expired = serde_json::json!({ "owner": "dead-writer", "epoch": 3, "heartbeat": 0 });
+        bucket
+            .put(&lease_key, serde_json::to_vec(&expired)?.into())
+            .await?;
+
+        // Writer B claims the namespace and stays alive; its worker
+        // heartbeats the claimed lease.
+        let staging_b = tempdir()?;
+        let wal_b = WriteAheadLog::new(staging_b.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        wal_b.adopt_published_generation().await?;
+        assert_eq!(wal_b.recover_abandoned_writers().await?.segments, 1);
+
+        // Model TTL passage with a real time gap, then run B's claimed-lease
+        // heartbeat directly (the worker runs it on its TTL/3 throttle). The
+        // recovery record's heartbeat is the observable marker of the
+        // claimant keeping its ownership alive.
+        let claimed_at: serde_json::Value = serde_json::from_slice(
+            &bucket
+                .get(&object_store::path::Path::from(format!(
+                    "_wal/instances/{instance_a}/RECOVERY"
+                )))
+                .await?
+                .bytes()
+                .await?,
+        )?;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let mirror_b = wal_b.mirror.as_ref().unwrap();
+        mirror_b.heartbeat_claimed_leases().await?;
+        let heartbeated: serde_json::Value = serde_json::from_slice(
+            &bucket
+                .get(&object_store::path::Path::from(format!(
+                    "_wal/instances/{instance_a}/RECOVERY"
+                )))
+                .await?
+                .bytes()
+                .await?,
+        )?;
+        assert!(
+            heartbeated["heartbeat"].as_u64().unwrap_or(0)
+                > claimed_at["heartbeat"].as_u64().unwrap_or(0),
+            "the claimant must keep the claimed namespace's ownership alive"
+        );
+
+        // Writer C: the claimed lease is fresh again under B's ownership, so
+        // the namespace is not re-claimed.
+        let staging_c = tempdir()?;
+        let wal_c = WriteAheadLog::new(staging_c.path()).with_object_store_mirror(bucket, prefix);
+        wal_c.adopt_published_generation().await?;
+        assert_eq!(
+            wal_c.recover_abandoned_writers().await?.segments,
+            0,
+            "a live claimant's namespace must not be re-taken-over"
+        );
+        Ok(())
+    }
+
+    /// Two writers on one staging path: the staging namespace has exactly one
+    /// active writer. The newest incarnation acquires the lease and the
+    /// previous one is fenced on its next ownership check — enforced, not
+    /// silent concurrent writing.
+    #[tokio::test]
+    async fn two_writers_on_one_staging_path_fence_the_older_one() -> Result<()> {
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let prefix = object_store::path::Path::from("_wal");
+        let shared = tempdir()?;
+
+        let mut first = WriteAheadLog::new(shared.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        first.adopt_published_generation().await?;
+        first.spawn_worker()?;
+        first
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(0, 3),
+                uuid::Uuid::new_v4(),
+                0,
+            )?)
+            .await?;
+
+        // A second incarnation on the same staging path takes the lease over.
+        let second = WriteAheadLog::new(shared.path())
+            .with_object_store_mirror(bucket.clone(), prefix.clone());
+        second.adopt_published_generation().await?;
+
+        // The first incarnation's next upload fails the ownership check.
+        let outcome = first
+            .append_sync(tag_batch_with_wal_tx(
+                &create_test_batch(3, 3),
+                uuid::Uuid::new_v4(),
+                1,
+            )?)
+            .await;
+        assert!(
+            outcome.is_err(),
+            "the older incarnation must be fenced once the newer one holds the lease"
+        );
         Ok(())
     }
 

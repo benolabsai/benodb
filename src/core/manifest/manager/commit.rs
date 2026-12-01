@@ -75,7 +75,7 @@ fn commit_digest(
     add_entries: &[ManifestEntry],
     remove_paths: &[String],
     metadata: &CommitMetadata,
-) -> String {
+) -> Result<String> {
     use sha2::Digest;
 
     fn field(hash: &mut sha2::Sha256, bytes: &[u8]) {
@@ -109,12 +109,18 @@ fn commit_digest(
             None => hash.update([0u8]),
         }
     }
-    fn json_field(hash: &mut sha2::Sha256, value: &impl serde::Serialize) {
+    fn json_field(
+        hash: &mut sha2::Sha256,
+        value: &impl serde::Serialize,
+    ) -> Result<(), anyhow::Error> {
         // `serde_json` serializes structs in declaration order and maps in
-        // sorted order, so the encoding of one value is stable.
-        let bytes = serde_json::to_vec(value).unwrap_or_default();
+        // sorted order, so the encoding of one value is stable. A
+        // serialization failure is propagated, never silently hashed as an
+        // empty representation.
+        let bytes = serde_json::to_vec(value)?;
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
+        Ok(())
     }
 
     let mut hash = sha2::Sha256::new();
@@ -152,7 +158,7 @@ fn commit_digest(
             match bounds {
                 Some(values) => {
                     hash.update([1u8]);
-                    json_field(&mut hash, values);
+                    json_field(&mut hash, values)?;
                 }
                 None => hash.update([0u8]),
             }
@@ -163,7 +169,7 @@ fn commit_digest(
         deletes.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         hash.update((deletes.len() as u64).to_le_bytes());
         for delete in deletes {
-            json_field(&mut hash, delete);
+            json_field(&mut hash, delete)?;
         }
 
         let mut indexes: Vec<&crate::core::manifest::IndexFile> =
@@ -171,7 +177,7 @@ fn commit_digest(
         indexes.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         hash.update((indexes.len() as u64).to_le_bytes());
         for index in indexes {
-            json_field(&mut hash, index);
+            json_field(&mut hash, index)?;
         }
 
         let mut partitions: Vec<(&String, &serde_json::Value)> =
@@ -180,7 +186,7 @@ fn commit_digest(
         hash.update((partitions.len() as u64).to_le_bytes());
         for (key, value) in partitions {
             field(&mut hash, key.as_bytes());
-            json_field(&mut hash, value);
+            json_field(&mut hash, value)?;
         }
 
         let mut stats: Vec<(&String, &crate::core::manifest::ColumnStats)> =
@@ -189,7 +195,7 @@ fn commit_digest(
         hash.update((stats.len() as u64).to_le_bytes());
         for (key, value) in stats {
             field(&mut hash, key.as_bytes());
-            json_field(&mut hash, value);
+            json_field(&mut hash, value)?;
         }
     }
 
@@ -231,21 +237,21 @@ fn commit_digest(
     match &metadata.updated_schemas {
         Some(schemas) => {
             hash.update([1u8]);
-            json_field(&mut hash, schemas);
+            json_field(&mut hash, schemas)?;
         }
         None => hash.update([0u8]),
     }
     match &metadata.updated_partition_specs {
         Some(specs) => {
             hash.update([1u8]);
-            json_field(&mut hash, specs);
+            json_field(&mut hash, specs)?;
         }
         None => hash.update([0u8]),
     }
     match &metadata.updated_sort_orders {
         Some(orders) => {
             hash.update([1u8]);
-            json_field(&mut hash, orders);
+            json_field(&mut hash, orders)?;
         }
         None => hash.update([0u8]),
     }
@@ -260,6 +266,21 @@ fn commit_digest(
     hash.update([u8::from(metadata.skip_missing_remove_paths)]);
     hash.update([u8::from(metadata.discard_add_on_missing_remove)]);
     hash.update([u8::from(metadata.truncate_table)]);
+    match &metadata.wal_fence {
+        Some((instance, epoch)) => {
+            hash.update([1u8]);
+            field(&mut hash, instance.as_bytes());
+            hash.update(epoch.to_le_bytes());
+        }
+        None => hash.update([0u8]),
+    }
+    hash.update((metadata.advance_wal_fences.len() as u64).to_le_bytes());
+    let mut fences: Vec<&(String, u64)> = metadata.advance_wal_fences.iter().collect();
+    fences.sort();
+    for (instance, epoch) in fences {
+        field(&mut hash, instance.as_bytes());
+        hash.update(epoch.to_le_bytes());
+    }
     match metadata.expected_version {
         Some(v) => {
             hash.update([1u8]);
@@ -272,7 +293,7 @@ fn commit_digest(
         None => hash.update([0u8]),
     }
 
-    hex::encode(hash.finalize())
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// Convert an engine manifest entry into the spec-shaped entry the
@@ -562,6 +583,7 @@ impl ManifestManager {
         else {
             return Ok(None);
         };
+        let mut depth_exhausted = true;
         for _ in 0..super::MAX_WAL_TX_ARCHIVE_DEPTH {
             let path = if cursor.contains('/') {
                 object_store::path::Path::from(cursor.as_str())
@@ -588,8 +610,21 @@ impl ManifestManager {
             }
             match archive.prev {
                 Some(prev) => cursor = prev,
-                None => break,
+                None => {
+                    // The chain ended: the receipt genuinely is not recorded.
+                    depth_exhausted = false;
+                    break;
+                }
             }
+        }
+        if depth_exhausted {
+            // The walk hit the depth bound while a previous archive still
+            // existed: the chain is longer than the bound, and the receipt's
+            // existence is unknown. Fail closed rather than reporting absent.
+            anyhow::bail!(
+                "Commit-id archive chain exceeds the maximum depth of {} while resolving a receipt",
+                super::MAX_WAL_TX_ARCHIVE_DEPTH
+            );
         }
         Ok(None)
     }
@@ -614,7 +649,7 @@ impl ManifestManager {
         let commit_id_str = commit_id.to_string();
         // The digest is a property of the logical transaction, not of any
         // attempt: it is computed once and stays comparable across retries.
-        let digest = commit_digest(&commit_id, add_entries, remove_paths, &metadata);
+        let digest = commit_digest(&commit_id, add_entries, remove_paths, &metadata)?;
         for attempt in 0..max_retries {
             // Use the version cache (load_latest) on the first attempt unless an exact
             // expected_version or work_unit_id precondition requires reading the latest durable head directly.
@@ -725,6 +760,26 @@ impl ManifestManager {
             };
             if metadata.truncate_table {
                 active_map.clear();
+            }
+
+            // Publication fencing, part of the OCC state itself: a head that
+            // already records a higher fencing epoch for this writer's
+            // namespace means its lease was taken over and the takeover was
+            // published — the writer must not publish. Because the check
+            // reads the same head the version is published against, and a
+            // losing race retries against the newer head, the ownership check
+            // and the publication are one atomic operation per manifest
+            // version.
+            if let Some((instance, epoch)) = &metadata.wal_fence {
+                let fences = super::wal_fences(&current_manifest)?;
+                if let Some(recorded) = fences.get(instance) {
+                    if *recorded > *epoch {
+                        return Err(anyhow::anyhow!(
+                            "WAL writer namespace '{instance}' was fenced at epoch {recorded} by a \
+                             lease takeover; refusing publication at epoch {epoch}"
+                        ));
+                    }
+                }
             }
 
             // The writer must stamp the *table's* Iceberg format version into the
@@ -840,6 +895,11 @@ impl ManifestManager {
                         global_delete_files.push(df.clone());
                     }
                 }
+            }
+            // A truncate empties the table: delete files reference removed
+            // data, so the resulting snapshot carries none.
+            if metadata.truncate_table {
+                global_delete_files.clear();
             }
             // Drop file-scoped deletion vectors whose target data file is no
             // longer in the live manifest so compaction/CoW rewrites can be GC'd.
@@ -1135,6 +1195,37 @@ impl ManifestManager {
                 new_manifest
                     .properties
                     .insert(super::TABLE_EPOCH_KEY.to_string(), new_epoch.to_string());
+            }
+
+            // Publish fencing epochs: the writer's own namespace identity, and
+            // the takeovers this writer performed during abandoned-writer
+            // recovery. Merged monotonically into the head's map, so a fence
+            // can never regress.
+            {
+                let mut fences = super::wal_fences(&new_manifest)?;
+                let mut changed = false;
+                let record = |fences: &mut HashMap<String, u64>,
+                              instance: &str,
+                              epoch: u64,
+                              changed: &mut bool| {
+                    let entry = fences.entry(instance.to_string()).or_insert(0);
+                    if *entry < epoch {
+                        *entry = epoch;
+                        *changed = true;
+                    }
+                };
+                if let Some((instance, epoch)) = &metadata.wal_fence {
+                    record(&mut fences, instance, *epoch, &mut changed);
+                }
+                for (instance, epoch) in &metadata.advance_wal_fences {
+                    record(&mut fences, instance, *epoch, &mut changed);
+                }
+                if changed {
+                    new_manifest.properties.insert(
+                        super::WAL_FENCES_KEY.to_string(),
+                        serde_json::to_string(&fences)?,
+                    );
+                }
             }
             let mut pending_archive_paths: Vec<object_store::path::Path> = Vec::new();
             if !metadata.append_committed_wal_tx.is_empty() || !metadata.pinned_wal_tx.is_empty() {
@@ -3247,6 +3338,167 @@ mod tests {
             crate::core::manifest::table_epoch(&landed)?,
             1,
             "the truncate advances the epoch in the same version"
+        );
+        Ok(())
+    }
+
+    /// The manifest-visible fencing epoch closes the publication TOCTOU: a
+    /// writer whose namespace was fenced at a higher epoch cannot publish,
+    /// because the check reads the same head the version is published
+    /// against and a losing race retries against the newer head.
+    #[tokio::test]
+    async fn publication_fence_rejects_a_fenced_writer() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store, "", "memory:///publication_fence");
+
+        // Writer A (namespace "inst-a", lease epoch 1) commits; its identity
+        // is stamped into the published version.
+        manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    wal_fence: Some(("inst-a".to_string(), 1)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // The lease is taken over and the takeover is published at epoch 2.
+        manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    advance_wal_fences: vec![("inst-a".to_string(), 2)],
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // A resumes and tries to publish at its old epoch: refused.
+        let err = manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    wal_fence: Some(("inst-a".to_string(), 1)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("was fenced"),
+            "unexpected error: {err}"
+        );
+
+        // The new owner at epoch 2 publishes fine, and the head records it.
+        let landed = manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    wal_fence: Some(("inst-a".to_string(), 2)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let fences = crate::core::manifest::wal_fences(&landed)?;
+        assert_eq!(fences.get("inst-a"), Some(&2));
+        Ok(())
+    }
+
+    /// A truncate empties the delete-file metadata too: delete files
+    /// reference removed data, so the resulting snapshot carries none.
+    #[tokio::test]
+    async fn truncate_clears_delete_file_metadata() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store, "", "memory:///truncate_deletes");
+
+        let mut entry = ManifestEntry {
+            file_path: "data.parquet".to_string(),
+            file_size_bytes: 10,
+            ..Default::default()
+        };
+        entry.delete_files.push(crate::core::manifest::DeleteFile {
+            file_path: "del.parquet".to_string(),
+            content: crate::core::manifest::DeleteContent::Position,
+            file_size_bytes: 16,
+            record_count: 1,
+            partition_values: HashMap::new(),
+        });
+        manager
+            .commit(std::slice::from_ref(&entry), &[], CommitMetadata::default())
+            .await?;
+
+        let landed = manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    truncate_table: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert!(
+            landed.delete_files.is_empty(),
+            "a truncated table carries no delete files"
+        );
+        Ok(())
+    }
+
+    /// An archive chain longer than the walk bound fails closed instead of
+    /// reporting the receipt as absent.
+    #[tokio::test]
+    async fn archive_chain_beyond_maximum_depth_fails_closed() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store.clone(), "", "memory:///archive_depth");
+
+        // Build a manifest whose archive chain is longer than the walk bound.
+        let depth = crate::core::manifest::MAX_WAL_TX_ARCHIVE_DEPTH + 1;
+        let mut prev = None;
+        for i in (1..=depth).rev() {
+            let archive = super::WalTxArchive {
+                prev,
+                tx_ids: Vec::new(),
+                depth: (depth - i + 1) as u32,
+            };
+            let name = format!("arch_{i}.json");
+            store
+                .put(
+                    &manager.manifest_dir.child(name.as_str()),
+                    serde_json::to_vec(&archive)?.into(),
+                )
+                .await?;
+            prev = Some(name);
+        }
+        let mut manifest = crate::core::manifest::Manifest::new(1, Vec::new(), None);
+        manifest.properties.insert(
+            crate::core::manifest::COMMIT_ID_ARCHIVE_KEY.to_string(),
+            prev.unwrap(),
+        );
+        let path = manager.manifest_dir.child("v1.json");
+        store
+            .put(&path, serde_json::to_vec(&manifest)?.into())
+            .await?;
+        manager.invalidate_latest_version_cache().await;
+
+        let err = manager
+            .commit(
+                &[],
+                &[],
+                CommitMetadata {
+                    commit_id: Some(uuid::Uuid::new_v4()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("maximum depth"),
+            "the retry must fail closed on an over-deep archive chain: {err}"
         );
         Ok(())
     }

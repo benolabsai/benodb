@@ -1773,6 +1773,18 @@ impl Table {
                 } else {
                     None
                 },
+                // The writer's lease identity is validated and stamped inside
+                // the OCC loop: a head that already records a higher fencing
+                // epoch for this namespace means the lease was taken over and
+                // the takeover published, so this writer must not publish.
+                // Because the check reads the same head the version is
+                // published against, and a losing race retries against the
+                // newer head, the ownership check and the publication are one
+                // atomic operation per manifest version.
+                wal_fence: {
+                    let wal = self.wal_state.wal.lock().await;
+                    wal.fence_identity()
+                },
                 // The WAL writer's lease fence runs at the publication
                 // boundary: a writer that lost its namespace to a takeover
                 // must not publish, because the takeover may have recovered

@@ -63,6 +63,27 @@ pub(crate) const COMMIT_ID_ARCHIVE_BATCH: usize = 256;
 /// rows in the next snapshot.
 pub(crate) const TABLE_EPOCH_KEY: &str = "benodb.table_epoch";
 
+/// Per-writer-namespace fencing epochs, published in the manifest.
+///
+/// When a writer's lease is taken over, the claimant records the namespace's
+/// new fencing epoch here. Every manifest writer validates its own epoch
+/// against this map inside the OCC loop, and the published version carries
+/// the validated state — so the ownership check and the publication are one
+/// atomic operation per manifest version, closing the time-of-check-to-time-
+/// of-use window a lease read alone leaves open.
+pub(crate) const WAL_FENCES_KEY: &str = "benodb.wal_fences";
+
+/// Read a manifest's per-namespace fencing epochs. An absent property means
+/// no namespace has ever been taken over; a malformed value is corruption of
+/// durable fencing metadata and fails closed.
+pub(crate) fn wal_fences(manifest: &Manifest) -> Result<HashMap<String, u64>> {
+    match manifest.properties.get(WAL_FENCES_KEY) {
+        None => Ok(HashMap::new()),
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| anyhow::anyhow!("Manifest property '{WAL_FENCES_KEY}' is corrupt: {e}")),
+    }
+}
+
 /// Read a manifest's logical table epoch. An absent property (a table that
 /// was never truncated) means epoch 0; a present but malformed value is
 /// corruption of durable fencing metadata and fails closed — silently reading
@@ -176,6 +197,20 @@ pub struct CommitMetadata {
     /// table epoch is advanced in the same manifest version, fencing writers
     /// that buffered batches before the truncate.
     pub truncate_table: bool,
+    /// This writer's staging-namespace identity and the fencing epoch its
+    /// lease currently holds.
+    ///
+    /// Validated inside the OCC loop against the head's `benodb.wal_fences`
+    /// map — a head that already records a higher epoch for this namespace
+    /// means the lease was taken over and the writer must not publish — and
+    /// stamped into the published version, making the ownership check and the
+    /// publication one atomic operation per manifest version.
+    pub wal_fence: Option<(String, u64)>,
+    /// Fencing epochs for namespaces this writer claimed during abandoned-
+    /// writer recovery, merged monotonically into the head's
+    /// `benodb.wal_fences` map. Publishing these is what fences the previous
+    /// owner at the manifest, not just at the lease.
+    pub advance_wal_fences: Vec<(String, u64)>,
     /// Optional publication fencing validator invoked immediately before writing
     /// `v{N+1}.json` to storage. In an OCC retry loop, this validator runs on every
     /// attempt, ensuring that any lease, fencing token, or external invariant is
