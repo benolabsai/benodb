@@ -90,6 +90,16 @@ pub enum BenoDbError {
     /// Manifest commit failed after all retries.
     ManifestCommitFailed { reason: String },
 
+    /// A durable commit receipt records the presented commit id with a
+    /// different transaction digest. The same durable identity cannot carry
+    /// two different transactions: the caller must use a fresh commit id for
+    /// the new operation instead of expecting the old one to be re-applied.
+    CommitIdConflict {
+        commit_id: String,
+        recorded_digest: String,
+        presented_digest: String,
+    },
+
     /// Manifest rollback failed.
     ManifestRollbackFailed { reason: String },
 
@@ -248,6 +258,18 @@ impl fmt::Display for BenoDbError {
             }
             Self::ManifestCommitFailed { reason } => {
                 write!(f, "Manifest commit failed: {reason}")
+            }
+            Self::CommitIdConflict {
+                commit_id,
+                recorded_digest,
+                presented_digest,
+            } => {
+                write!(
+                    f,
+                    "Idempotency-key conflict: commit {commit_id} is already durably recorded \
+                     with digest {recorded_digest}, but this call presents digest {presented_digest}; \
+                     use a fresh commit id for the new transaction"
+                )
             }
             Self::ManifestRollbackFailed { reason } => {
                 write!(f, "Manifest rollback failed: {reason}")

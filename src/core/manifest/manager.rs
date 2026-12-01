@@ -53,10 +53,25 @@ pub(crate) const COMMIT_IDS_KEY: &str = "benodb.commit_ids";
 pub(crate) const COMMIT_ID_ARCHIVE_KEY: &str = "benodb.commit_id_archive";
 pub(crate) const MAX_TRACKED_COMMIT_IDS: usize = 256;
 pub(crate) const COMMIT_ID_ARCHIVE_BATCH: usize = 256;
-/// Digest of the last commit's intended effect (added file identities and
-/// removed paths). Recorded for reconciliation and audit; commit identity is
-/// the UUID above, not the digest.
-pub(crate) const COMMIT_DIGEST_KEY: &str = "benodb.commit_digest";
+
+/// Logical table epoch, advanced by every full truncate.
+///
+/// A truncate commits the empty snapshot and the incremented epoch in one
+/// manifest version. Writers stamp every buffered batch with the epoch they
+/// observe and verify it against the head before publishing, so a concurrent
+/// writer holding pre-truncate batches is fenced from resurrecting truncated
+/// rows in the next snapshot.
+pub(crate) const TABLE_EPOCH_KEY: &str = "benodb.table_epoch";
+
+/// Read a manifest's logical table epoch. An absent property (a table that
+/// was never truncated) means epoch 0.
+pub(crate) fn table_epoch(manifest: &Manifest) -> u64 {
+    manifest
+        .properties
+        .get(TABLE_EPOCH_KEY)
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WalTxArchive {

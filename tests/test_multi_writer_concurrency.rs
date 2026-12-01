@@ -843,3 +843,68 @@ async fn s3_full_lifecycle_round_trip() -> Result<()> {
 
     Ok(())
 }
+
+/// Append, commit, compact, truncate, flush, and restart, against an
+/// independent transaction ledger.
+///
+/// The ledger: writer A commits A1; writer B buffers B1 (acknowledged,
+/// uncommitted); writer A compacts its WAL and truncates the table; writer B's
+/// flush must fence B1 instead of resurrecting it; writer B appends and
+/// commits B2. After a restart with a fresh handle, exactly the ledger's
+/// surviving transaction (B2) is present, once.
+#[tokio::test]
+async fn append_commit_compact_truncate_restart_state_machine() -> Result<()> {
+    let uri = "memory://ws3-state-machine";
+    let tmp = tempfile::tempdir()?;
+
+    // Writer A: append A1, commit.
+    let a = open_shared(uri, &tmp.path().join("a")).await?;
+    a.write_async(vec![batch(1, 1)]).await?;
+    a.commit_async().await?;
+
+    // Writer B: append B1 (acknowledged, uncommitted).
+    let b = open_shared(uri, &tmp.path().join("b")).await?;
+    b.write_async(vec![batch(2, 1)]).await?;
+
+    // Writer A: compact its WAL, then truncate the table.
+    a.checkpoint_async().await?;
+    a.truncate_async().await?;
+
+    // Writer B flushes: its pre-truncate batch must be fenced, not published.
+    b.commit_async().await?;
+    assert_eq!(
+        count_rows(&b).await?,
+        0,
+        "B1 was buffered before the truncate and must be fenced"
+    );
+
+    // Writer B: append B2 and commit.
+    b.write_async(vec![batch(3, 1)]).await?;
+    b.commit_async().await?;
+
+    // Restart: a fresh handle must see exactly the ledger's surviving rows.
+    drop(a);
+    drop(b);
+    let c = open_shared(uri, &tmp.path().join("c")).await?;
+    let mut ids: Vec<i32> = c
+        .read_async(None, None, None)
+        .await?
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![3],
+        "the ledger's surviving transaction must be present exactly once"
+    );
+    Ok(())
+}

@@ -58,6 +58,42 @@ impl ManifestManager {
         Ok(max_ver)
     }
 
+    /// Resolve the durable head version by probing forward from `base` with
+    /// point lookups, and return that version's table epoch.
+    ///
+    /// Linearizable like [`Self::load_latest_direct`], but O(1) metadata
+    /// requests on the common path where the head has not moved: one `head`
+    /// on `v{base+1}.json` proves the head is still `base`. The write path
+    /// uses this to stamp every buffered batch with the table's current epoch
+    /// without paying a directory list per write.
+    pub async fn head_epoch_from(&self, base: u64) -> Result<(u64, u64)> {
+        let mut ver = base;
+        loop {
+            let path = self.manifest_dir.child(format!("v{}.json", ver + 1));
+            match self.store.head(&path).await {
+                Ok(_) => ver += 1,
+                Err(object_store::Error::NotFound { .. }) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if ver == 0 {
+            return Ok((0, 0));
+        }
+        let manifest = match self.load_version(ver).await {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                // The probed version can disappear under a concurrent vacuum
+                // (retention deletes an old prefix of manifest files once the
+                // head advances), and a vacuumed-away `base` makes the probe
+                // stop short of the real head. Re-resolve the head the
+                // linearizable way; the head itself is never vacuumed.
+                let (manifest, head) = self.load_latest_direct_arc().await?;
+                return Ok((head, super::table_epoch(&manifest)));
+            }
+        };
+        Ok((ver, super::table_epoch(&manifest)))
+    }
+
     /// Load the latest manifest bypassing `LATEST_VERSION_CACHE`, while still
     /// reusing the immutable `v{N}.json` content from `MANIFEST_CACHE`.
     pub async fn load_latest_direct(&self) -> Result<(Manifest, u64)> {

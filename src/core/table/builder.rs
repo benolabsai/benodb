@@ -431,6 +431,23 @@ impl TableBuilder {
             );
         }
 
+        // Recover the acknowledged writes of abandoned writer namespaces: a
+        // replacement host stages under a fresh path and therefore a fresh
+        // instance identity, so the previous writer's namespace is reachable
+        // only through lease expiry. This fails closed like the restore above.
+        let recovered_abandoned = wal.recover_abandoned_writers().await.map_err(|e| {
+            anyhow::anyhow!(
+                "Abandoned-writer WAL recovery failed; refusing startup rather than serving a table \
+                 without its acknowledged writes: {e}"
+            )
+        })?;
+        if recovered_abandoned > 0 {
+            tracing::info!(
+                recovered_abandoned,
+                "Recovered WAL segments from abandoned writer namespaces"
+            );
+        }
+
         // Replay WAL (Recovery) - single pass to avoid double reads while preserving
         // segment membership for safe watermark pruning after commit.
         let (_, recovered_segments) = wal.replay_with_segments().map_err(|e| {
@@ -475,12 +492,23 @@ impl TableBuilder {
         let mut recovered_paths = Vec::new();
         let mut skipped_committed = 0usize;
 
+        // Epoch fencing on replay: a truncate by any writer advanced the table
+        // epoch in the manifest. Batches stamped before that advance belong to
+        // a truncated table and are never re-buffered, or a restart would
+        // resurrect truncated rows the same way an unfenced flush would.
+        let head_epoch = crate::core::manifest::table_epoch(&manifest);
+        let mut skipped_fenced = 0usize;
         for seg in recovered_segments {
             if let Some(p) = seg.path.to_str() {
                 recovered_paths.push(p.to_string());
             }
             let mut seg_txs = std::collections::HashSet::new();
             for b in seg.batches {
+                let batch_epoch = crate::core::wal::extract_wal_epoch(&b).unwrap_or(0);
+                if batch_epoch < head_epoch {
+                    skipped_fenced += 1;
+                    continue;
+                }
                 let tx_id = crate::core::wal::extract_wal_tx(&b)
                     .map(|h| h.tx_id)
                     .unwrap_or_else(uuid::Uuid::new_v4);
@@ -493,6 +521,15 @@ impl TableBuilder {
                 }
             }
             wal.register_recovered_segment(seg.path, seg_txs);
+        }
+
+        if skipped_fenced > 0 {
+            tracing::info!(
+                head_epoch,
+                skipped_fenced,
+                "WAL recovery: skipped {} record(s) stamped before the current table epoch (table was truncated)",
+                skipped_fenced
+            );
         }
 
         if skipped_committed > 0 {
@@ -587,7 +624,14 @@ impl TableBuilder {
                     initial_buffer
                         .into_iter()
                         .zip(recovered_tx_ids)
-                        .map(|(batch, tx_id)| crate::core::table::PendingWrite { batch, tx_id })
+                        .map(|(batch, tx_id)| {
+                            let epoch = crate::core::wal::extract_wal_epoch(&batch).unwrap_or(0);
+                            crate::core::table::PendingWrite {
+                                batch,
+                                tx_id,
+                                epoch,
+                            }
+                        })
                         .collect(),
                 )),
                 pending_commit: Arc::new(parking_lot::Mutex::new(None)),
@@ -603,6 +647,7 @@ impl TableBuilder {
                 wal: Arc::new(Mutex::new(wal)),
                 durability: self.durability,
                 recovered_wal_paths: Arc::new(parking_lot::Mutex::new(recovered_paths)),
+                last_seen_head: Arc::new(std::sync::atomic::AtomicU64::new(version)),
             },
             background_tasks: Arc::new(Mutex::new(Vec::new())),
             daemon_tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),

@@ -627,3 +627,70 @@ async fn test_wal_metadata_failure_propagates_and_rejects_write() -> Result<()> 
 
     Ok(())
 }
+
+/// A truncate by one writer fences a concurrent writer's pre-truncate batches.
+///
+/// Writer B buffers acknowledged rows without committing; writer A truncates
+/// the table. B's next flush must drop those batches instead of publishing
+/// them, or the truncated rows would be resurrected in a new snapshot. B's
+/// post-truncate writes publish normally.
+#[tokio::test]
+async fn epoch_fencing_prevents_resurrection_after_concurrent_truncate() -> Result<()> {
+    let dir = tempdir()?;
+    let uri = format!("file://{}", dir.path().to_str().unwrap());
+
+    // Writer A creates the table and commits a first snapshot.
+    let a = Table::new_async(uri.clone()).await?;
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let batch = |start: i32| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(
+                (start..start + 3).collect::<Vec<i32>>(),
+            ))],
+        )
+    };
+    a.write_async(vec![batch(1)?]).await?;
+    a.commit_async().await?;
+
+    // Writer B opens the same table and buffers rows without committing.
+    let b = Table::new_async(uri.clone()).await?;
+    b.write_async(vec![batch(4)?]).await?;
+
+    // Writer A truncates: the empty snapshot and the epoch advance land in
+    // one manifest version.
+    a.truncate_async().await?;
+
+    // Writer B's flush must fence its pre-truncate batches.
+    b.commit_async().await?;
+    let total: usize = b
+        .read_async(None, None, None)
+        .await?
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum();
+    assert_eq!(
+        total, 0,
+        "pre-truncate batches must be fenced, not published"
+    );
+
+    // B's post-truncate writes publish normally.
+    b.write_async(vec![batch(7)?]).await?;
+    b.commit_async().await?;
+    let ids: Vec<i32> = b
+        .read_async(None, None, None)
+        .await?
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, vec![7, 8, 9], "post-truncate writes must publish");
+    Ok(())
+}

@@ -81,16 +81,29 @@ impl Table {
 
         // Step 1: Get all current entry paths
         // We must load THE WHOLE current manifest to know what to remove.
-        let (_, entries, _) = manifest_manager.load_latest_full().await?;
+        let (current, entries, _) = manifest_manager.load_latest_full().await?;
         let remove_paths: Vec<String> = entries.iter().map(|e| e.file_path.clone()).collect();
 
-        // Step 2: Commit with all paths in remove_paths and empty add_entries
-        // This is a single atomic snapshot swap that points to an empty segment set.
+        // Step 2: Commit with all paths in remove_paths and empty add_entries.
+        // This is a single atomic snapshot swap that points to an empty segment
+        // set and advances the table epoch in the same version: concurrent
+        // writers holding pre-truncate batches are fenced from publishing them,
+        // so a truncate by one writer cannot be undone by another writer's
+        // next flush.
+        let new_epoch = crate::core::manifest::table_epoch(&current) + 1;
+        let mut epoch_properties = HashMap::new();
+        epoch_properties.insert(
+            crate::core::manifest::TABLE_EPOCH_KEY.to_string(),
+            new_epoch.to_string(),
+        );
         let new_manifest = manifest_manager
             .commit(
                 &[],
                 &remove_paths,
-                crate::core::manifest::CommitMetadata::default(),
+                crate::core::manifest::CommitMetadata {
+                    updated_properties: Some(epoch_properties),
+                    ..Default::default()
+                },
             )
             .await?;
 
@@ -188,6 +201,28 @@ impl Table {
     pub async fn flush_wal_async(&self) -> Result<()> {
         let wal = self.wal_state.wal.lock().await;
         wal.flush_async().await
+    }
+
+    /// The table's current epoch, observed linearizably.
+    ///
+    /// A truncate by any writer advances `benodb.table_epoch` in the manifest.
+    /// Batches buffered before that advance belong to a truncated table and
+    /// are fenced from publication at flush time, so the stamp has to be at
+    /// least as new as the head: the head version is resolved by probing
+    /// forward from the last version this handle saw (one point lookup on the
+    /// common path), and the epoch comes from that version's manifest content,
+    /// which is immutable and cached.
+    async fn current_table_epoch(&self) -> Result<u64> {
+        let manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let base = self
+            .wal_state
+            .last_seen_head
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let (version, epoch) = manager.head_epoch_from(base).await?;
+        self.wal_state
+            .last_seen_head
+            .store(version, std::sync::atomic::Ordering::Relaxed);
+        Ok(epoch)
     }
 
     /// Internal write implementation with explicit durability specification.
@@ -733,9 +768,15 @@ impl Table {
 
         // 2. WAL Append Task — appends according to durability configuration (Sync waits for disk sync, Async batches)
         let tx_id = uuid::Uuid::new_v4();
+        // Stamp every batch with the table epoch it was buffered under. A
+        // truncate by any writer advances the epoch in the manifest; the flush
+        // fences batches stamped below the head's epoch, so a concurrent
+        // writer cannot resurrect truncated rows.
+        let write_epoch = self.current_table_epoch().await?;
         let mut batches_for_wal: Vec<RecordBatch> = Vec::with_capacity(batches.len());
         for (i, b) in batches.iter().enumerate() {
-            batches_for_wal.push(crate::core::wal::tag_batch_with_wal_tx(b, tx_id, i as u64)?);
+            let tagged = crate::core::wal::tag_batch_with_wal_tx(b, tx_id, i as u64)?;
+            batches_for_wal.push(crate::core::wal::with_wal_epoch(&tagged, write_epoch)?);
         }
 
         let t_wal_task = std::time::Instant::now();
@@ -798,11 +839,11 @@ impl Table {
                     }
                 }
             }
-            pending.extend(
-                batches
-                    .into_iter()
-                    .map(|batch| PendingWrite { batch, tx_id }),
-            );
+            pending.extend(batches.into_iter().map(|batch| PendingWrite {
+                batch,
+                tx_id,
+                epoch: write_epoch,
+            }));
         }
         drop(_pk_validation_guard);
         self.bump_buffer_epoch();
@@ -873,7 +914,11 @@ impl Table {
 
         let commit_id = uuid::Uuid::new_v4();
         // Canonical sync lock order: pending_commit -> pending_writes -> indexing.memory_index.
-        let (batches_to_write, wal_tx_ids): (Vec<RecordBatch>, Vec<uuid::Uuid>) = {
+        let (batches_to_write, wal_tx_ids, write_epochs): (
+            Vec<RecordBatch>,
+            Vec<uuid::Uuid>,
+            Vec<u64>,
+        ) = {
             let mut pc_guard = self.commit_buffer.pending_commit.lock();
             let mut pending = self.commit_buffer.pending_writes.write();
             let mut mem_idx_guard = self.indexing.memory_index.write();
@@ -886,7 +931,9 @@ impl Table {
             let frozen_memory_index = mem_idx_guard.take();
             let mut batches = Vec::with_capacity(taken.len());
             let mut tx_ids = Vec::with_capacity(taken.len());
+            let mut epochs = Vec::with_capacity(taken.len());
             for p in taken {
+                epochs.push(p.epoch);
                 batches.push(p.batch);
                 tx_ids.push(p.tx_id);
             }
@@ -894,6 +941,7 @@ impl Table {
             *pc_guard = Some(PendingCommit {
                 id: commit_id,
                 phase: CommitPhase::Staging,
+                epochs: epochs.clone(),
                 batches: batches.clone(),
                 wal_tx_ids: tx_ids.clone(),
                 frozen_memory_index,
@@ -908,7 +956,7 @@ impl Table {
                 subscribers_notified: false,
             });
 
-            (batches, tx_ids)
+            (batches, tx_ids, epochs)
         };
         self.bump_buffer_epoch();
 
@@ -932,7 +980,12 @@ impl Table {
         // Stage Parquet files and atomically commit the manifest. On pre-manifest failure,
         // restore the Staging buffer so in-memory visibility and retryability remain intact.
         let staged = match self
-            .stage_and_commit_manifest_async(&batches_to_write, &wal_tx_ids, commit_id)
+            .stage_and_commit_manifest_async(
+                &batches_to_write,
+                &wal_tx_ids,
+                &write_epochs,
+                commit_id,
+            )
             .await
         {
             Ok(res) => res,
@@ -998,7 +1051,12 @@ impl Table {
                     .batches
                     .into_iter()
                     .zip(pc.wal_tx_ids)
-                    .map(|(batch, tx_id)| PendingWrite { batch, tx_id })
+                    .zip(pc.epochs)
+                    .map(|((batch, tx_id), epoch)| PendingWrite {
+                        batch,
+                        tx_id,
+                        epoch,
+                    })
                     .collect();
                 let current_pending = std::mem::take(&mut *pending);
                 restored.extend(current_pending);
@@ -1209,6 +1267,7 @@ impl Table {
         &self,
         batches_to_write: &[RecordBatch],
         wal_tx_ids: &[uuid::Uuid],
+        write_epochs: &[u64],
         commit_id: uuid::Uuid,
     ) -> Result<StagedManifestResult> {
         type PartitionSegment = (
@@ -1271,17 +1330,46 @@ impl Table {
             // Idempotency guard: if every WAL tx in this Staging commit is already
             // recorded in the durable manifest head (e.g., retry after an ambiguous
             // commit ack), converge on head_manifest without writing duplicate files.
+            // Epoch fencing (multi-writer truncate): a truncate by any writer
+            // advances `benodb.table_epoch` in the manifest atomically with
+            // the empty snapshot. Batches stamped before that advance belong
+            // to a truncated table and must never be published, or a
+            // concurrent writer would resurrect truncated rows in the next
+            // snapshot. Fenced batches are dropped here; the caller marks
+            // their WAL transactions committed, so watermark pruning reclaims
+            // them and replay never re-applies them.
+            let head_epoch = crate::core::manifest::table_epoch(&head_manifest);
+            let mut fenced = 0usize;
+            let epoch_aligned = write_epochs.len() == batches_to_write.len();
             let uncommitted_batches: Vec<RecordBatch> =
                 if !wal_tx_ids.is_empty() && wal_tx_ids.len() == batches_to_write.len() {
                     batches_to_write
                         .iter()
                         .zip(wal_tx_ids.iter())
-                        .filter(|(_, tx)| !head_committed.contains(tx))
-                        .map(|(b, _)| b.clone())
+                        .enumerate()
+                        .filter(|(i, (_, tx))| {
+                            !head_committed.contains(tx)
+                                && (!epoch_aligned || {
+                                    let stale = write_epochs[*i] < head_epoch;
+                                    if stale {
+                                        fenced += 1;
+                                    }
+                                    !stale
+                                })
+                        })
+                        .map(|(_, (b, _))| b.clone())
                         .collect()
                 } else {
                     batches_to_write.to_vec()
                 };
+            if fenced > 0 {
+                tracing::warn!(
+                    head_version = head_ver,
+                    head_epoch,
+                    fenced,
+                    "Fenced batch group(s) stamped before the current table epoch; the table was truncated"
+                );
+            }
 
             if !wal_tx_ids.is_empty() && uncommitted_batches.is_empty() {
                 tracing::debug!(

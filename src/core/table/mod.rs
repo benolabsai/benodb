@@ -180,6 +180,11 @@ pub async fn drain_background_tasks(budget: std::time::Duration) {
 pub(crate) struct PendingWrite {
     pub(crate) batch: RecordBatch,
     pub(crate) tx_id: uuid::Uuid,
+    /// The table epoch the batch was buffered under. A truncate by any writer
+    /// advances the epoch in the manifest; the flush fences batches stamped
+    /// below the head's epoch so a concurrent writer cannot resurrect
+    /// truncated rows.
+    pub(crate) epoch: u64,
 }
 
 /// The write path's shared buffer state: pending batches, the in flight
@@ -224,6 +229,13 @@ pub(crate) struct WalState {
     pub(crate) wal: Arc<Mutex<WriteAheadLog>>,
     pub(crate) durability: WalDurability,
     pub(crate) recovered_wal_paths: Arc<parking_lot::Mutex<Vec<String>>>,
+    /// The newest manifest version this handle has observed.
+    ///
+    /// The write path stamps every buffered batch with the table's current
+    /// epoch, which requires a linearizable head observation: probing forward
+    /// from this version costs one point lookup on the common path instead of
+    /// a directory list per write.
+    pub(crate) last_seen_head: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Resource governance: the ingest RAM cap and its wake signal, the caller
@@ -325,6 +337,10 @@ pub(crate) struct PendingCommit {
     pub(crate) phase: CommitPhase,
     pub(crate) batches: Vec<RecordBatch>,
     pub(crate) wal_tx_ids: Vec<uuid::Uuid>,
+    /// The table epoch each batch was buffered under, parallel to `batches`.
+    /// Restored alongside them so a pre-manifest failure re-fences correctly
+    /// against a head that advanced meanwhile.
+    pub(crate) epochs: Vec<u64>,
     pub(crate) frozen_memory_index: Option<crate::core::index::memory::InMemoryVectorIndex>,
     pub(crate) segment_entries: Vec<crate::core::manifest::ManifestEntry>,
     pub(crate) v3_row_id_base: i64,

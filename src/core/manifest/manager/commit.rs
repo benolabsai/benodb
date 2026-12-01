@@ -29,45 +29,145 @@ fn max_manifest_files_before_consolidation() -> usize {
     crate::core::config::manifest_max_files_before_consolidation()
 }
 
-/// Deterministic digest of one logical commit's intended effect.
+/// The digest recorded alongside a commit id in the durable receipt.
 ///
-/// Covers the added file identities (path, row count, byte size) and the
-/// removed paths, sorted for canonical ordering, keyed by the commit's UUID.
-/// The base version is deliberately excluded: a rebase onto a newer snapshot
-/// is the same logical transaction, and the digest must stay comparable across
-/// OCC retries. Delete files and metadata mutations are not covered — the
-/// digest is an audit guard, and commit identity is the UUID alone.
+/// `Bound` receipts carry an `id:digest` pair and verify the payload on
+/// retry. `Unbound` receipts were written before digest binding existed and
+/// record the bare id; their payload cannot be verified, so a retry under
+/// one converges with a warning instead of proving identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReceiptDigest {
+    Unbound,
+    Bound(String),
+}
+
+/// Parse one receipt token against `commit_id`.
+///
+/// Tokens are `{uuid}` (legacy) or `{uuid}:{digest}`. Returns `None` when the
+/// token belongs to a different commit.
+fn receipt_token_digest(token: &str, commit_id: &str) -> Option<ReceiptDigest> {
+    let token = token.trim();
+    if token == commit_id {
+        return Some(ReceiptDigest::Unbound);
+    }
+    token
+        .strip_prefix(commit_id)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .map(|digest| ReceiptDigest::Bound(digest.trim().to_string()))
+}
+
+/// SHA-256 digest of one logical commit's intended effect, over a canonical
+/// length-prefixed serialization.
+///
+/// Covered: the commit id; every added file (path, row count, byte size, and
+/// the delete files attached to it); every removed path; the property
+/// mutations; the schema/spec/sort-order ids; the format version; the
+/// work-unit id; the expected-version guard; and the rebase policy flags —
+/// all sorted for canonical ordering. The base version is deliberately
+/// excluded: a rebase onto a newer snapshot is the same logical transaction,
+/// and the digest must stay comparable across OCC retries. The nested
+/// `updated_schemas`, `updated_partition_specs`, and `updated_sort_orders`
+/// vectors are excluded because no canonical encoding of them is guaranteed
+/// across caller rebuilds; their identity fields above are covered instead.
 fn commit_digest(
     commit_id: &uuid::Uuid,
     add_entries: &[ManifestEntry],
     remove_paths: &[String],
+    metadata: &CommitMetadata,
 ) -> String {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mix = |hash: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *hash ^= b as u64;
-            *hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    };
-    let mut hash = FNV_OFFSET;
-    mix(&mut hash, commit_id.as_bytes());
-    let mut adds: Vec<(&str, i64, i64)> = add_entries
-        .iter()
-        .map(|e| (e.file_path.as_str(), e.record_count, e.file_size_bytes))
-        .collect();
-    adds.sort_unstable();
-    for (path, rows, size) in adds {
-        mix(&mut hash, path.as_bytes());
-        mix(&mut hash, &rows.to_le_bytes());
-        mix(&mut hash, &size.to_le_bytes());
+    use sha2::Digest;
+
+    fn field(hash: &mut sha2::Sha256, bytes: &[u8]) {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
     }
+    fn opt_i32(hash: &mut sha2::Sha256, value: Option<i32>) {
+        match value {
+            Some(v) => {
+                hash.update([1u8]);
+                hash.update(v.to_le_bytes());
+            }
+            None => hash.update([0u8]),
+        }
+    }
+
+    let mut hash = sha2::Sha256::new();
+    field(&mut hash, commit_id.as_bytes());
+
+    let mut adds: Vec<&ManifestEntry> = add_entries.iter().collect();
+    adds.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    hash.update((adds.len() as u64).to_le_bytes());
+    for entry in adds {
+        field(&mut hash, entry.file_path.as_bytes());
+        hash.update(entry.record_count.to_le_bytes());
+        hash.update(entry.file_size_bytes.to_le_bytes());
+        let mut deletes: Vec<&str> = entry
+            .delete_files
+            .iter()
+            .map(|d| d.file_path.as_str())
+            .collect();
+        deletes.sort_unstable();
+        hash.update((deletes.len() as u64).to_le_bytes());
+        for path in deletes {
+            field(&mut hash, path.as_bytes());
+        }
+    }
+
     let mut removes: Vec<&str> = remove_paths.iter().map(|s| s.as_str()).collect();
     removes.sort_unstable();
+    hash.update((removes.len() as u64).to_le_bytes());
     for path in removes {
-        mix(&mut hash, path.as_bytes());
+        field(&mut hash, path.as_bytes());
     }
-    format!("{hash:016x}")
+
+    match &metadata.updated_properties {
+        Some(props) => {
+            hash.update([1u8]);
+            let mut kvs: Vec<(&String, &String)> = props.iter().collect();
+            kvs.sort();
+            hash.update((kvs.len() as u64).to_le_bytes());
+            for (key, value) in kvs {
+                field(&mut hash, key.as_bytes());
+                field(&mut hash, value.as_bytes());
+            }
+        }
+        None => hash.update([0u8]),
+    }
+    match &metadata.removed_properties {
+        Some(keys) => {
+            hash.update([1u8]);
+            let mut sorted: Vec<&String> = keys.iter().collect();
+            sorted.sort();
+            hash.update((sorted.len() as u64).to_le_bytes());
+            for key in sorted {
+                field(&mut hash, key.as_bytes());
+            }
+        }
+        None => hash.update([0u8]),
+    }
+
+    opt_i32(&mut hash, metadata.updated_schema_id);
+    opt_i32(&mut hash, metadata.updated_default_spec_id);
+    opt_i32(&mut hash, metadata.updated_default_sort_order_id);
+    opt_i32(&mut hash, metadata.updated_last_column_id);
+    opt_i32(&mut hash, metadata.format_version);
+    hash.update([u8::from(metadata.is_fast_append)]);
+    hash.update([u8::from(metadata.require_remove_paths_exist)]);
+    hash.update([u8::from(metadata.skip_missing_remove_paths)]);
+    hash.update([u8::from(metadata.discard_add_on_missing_remove)]);
+    match metadata.expected_version {
+        Some(v) => {
+            hash.update([1u8]);
+            hash.update(v.to_le_bytes());
+        }
+        None => hash.update([0u8]),
+    }
+    match &metadata.work_unit_id {
+        Some(id) => field(&mut hash, id.as_bytes()),
+        None => hash.update([0u8]),
+    }
+
+    hex::encode(hash.finalize())
 }
 
 /// Convert an engine manifest entry into the spec-shaped entry the
@@ -321,23 +421,67 @@ impl ManifestManager {
         failures
     }
 
-    /// Return `true` if `commit_id` is durably recorded in `manifest`'s inline
-    /// `benodb.commit_ids` receipt or its rolled archive chain.
+    /// Look up the durable receipt for `commit_id`: the digest recorded
+    /// alongside it in `manifest`'s inline `benodb.commit_ids` property or its
+    /// rolled archive chain.
     ///
     /// This is the retry side of durable transaction identity: a commit that
     /// landed under this UUID is complete, whether the head has advanced past
-    /// it or not, so a retry converges instead of re-applying the transaction.
-    pub(crate) async fn is_commit_id_recorded(&self, manifest: &Manifest, commit_id: &str) -> bool {
+    /// it or not, so a retry converges instead of re-applying the transaction
+    /// — and a retry presenting a different payload under the same id is an
+    /// idempotency-key conflict, not a success.
+    pub(crate) async fn lookup_commit_receipt(
+        &self,
+        manifest: &Manifest,
+        commit_id: &str,
+    ) -> Result<Option<ReceiptDigest>> {
         if let Some(inline) = manifest.properties.get(super::COMMIT_IDS_KEY) {
-            if inline.split(',').any(|t| t.trim() == commit_id) {
-                return true;
+            for token in inline.split(',') {
+                if let Some(digest) = receipt_token_digest(token, commit_id) {
+                    return Ok(Some(digest));
+                }
             }
         }
-        let mut needed = HashSet::new();
-        needed.insert(commit_id.to_string());
-        self.resolve_archived_tokens(manifest, super::COMMIT_ID_ARCHIVE_KEY, &needed)
-            .await
-            .contains(commit_id)
+
+        // Walk the archive chain. `resolve_archived_tokens` matches whole
+        // tokens; receipts are `id:digest` pairs, so the match is by prefix.
+        let Some(mut cursor) = manifest
+            .properties
+            .get(super::COMMIT_ID_ARCHIVE_KEY)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        for _ in 0..super::MAX_WAL_TX_ARCHIVE_DEPTH {
+            let path = if cursor.contains('/') {
+                object_store::path::Path::from(cursor.as_str())
+            } else {
+                self.manifest_dir.child(cursor.as_str())
+            };
+            let bytes = match self.store.get(&path).await {
+                Ok(res) => res.bytes().await?,
+                Err(object_store::Error::NotFound { .. }) => break,
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path,
+                        error = %e,
+                        "Failed to load a commit-id archive while resolving a receipt"
+                    );
+                    break;
+                }
+            };
+            let archive: super::WalTxArchive = serde_json::from_slice(&bytes)?;
+            for token in &archive.tx_ids {
+                if let Some(digest) = receipt_token_digest(token, commit_id) {
+                    return Ok(Some(digest));
+                }
+            }
+            match archive.prev {
+                Some(prev) => cursor = prev,
+                None => break,
+            }
+        }
+        Ok(None)
     }
 
     /// Commit a change to the timeline.
@@ -358,6 +502,9 @@ impl ManifestManager {
         // receipt check.
         let commit_id = metadata.commit_id.unwrap_or_else(uuid::Uuid::new_v4);
         let commit_id_str = commit_id.to_string();
+        // The digest is a property of the logical transaction, not of any
+        // attempt: it is computed once and stays comparable across retries.
+        let digest = commit_digest(&commit_id, add_entries, remove_paths, &metadata);
         for attempt in 0..max_retries {
             // Use the version cache (load_latest) on the first attempt unless an exact
             // expected_version or work_unit_id precondition requires reading the latest durable head directly.
@@ -379,24 +526,45 @@ impl ManifestManager {
             // receipt decides, not file-path comparisons: a transaction can
             // add files, remove files, and change metadata, and only its
             // identity says the complete transaction landed.
-            if (attempt > 0 || metadata.commit_id.is_some())
-                && self
-                    .is_commit_id_recorded(&current_manifest, &commit_id_str)
-                    .await
-            {
-                tracing::info!(
-                    version = current_ver,
-                    commit = %commit_id,
-                    "This commit already landed under its durable identity; converging idempotently"
-                );
-                self.update_version_cache_monotonic(&current_manifest, current_ver)
-                    .await;
-                return Ok(current_manifest);
+            if attempt > 0 || metadata.commit_id.is_some() {
+                match self
+                    .lookup_commit_receipt(&current_manifest, &commit_id_str)
+                    .await?
+                {
+                    Some(ReceiptDigest::Bound(recorded)) if recorded == digest => {
+                        tracing::info!(
+                            version = current_ver,
+                            commit = %commit_id,
+                            "This commit already landed under its durable identity; converging idempotently"
+                        );
+                        self.update_version_cache_monotonic(&current_manifest, current_ver)
+                            .await;
+                        return Ok(current_manifest);
+                    }
+                    Some(ReceiptDigest::Bound(recorded)) => {
+                        return Err(anyhow::Error::new(
+                            crate::core::error::BenoDbError::CommitIdConflict {
+                                commit_id: commit_id_str.clone(),
+                                recorded_digest: recorded,
+                                presented_digest: digest.clone(),
+                            },
+                        ));
+                    }
+                    Some(ReceiptDigest::Unbound) => {
+                        // A receipt written before digest binding: the payload
+                        // cannot be verified, so converge with a warning.
+                        tracing::warn!(
+                            version = current_ver,
+                            commit = %commit_id,
+                            "Converging on an unbound commit receipt; the recorded payload could not be verified"
+                        );
+                        self.update_version_cache_monotonic(&current_manifest, current_ver)
+                            .await;
+                        return Ok(current_manifest);
+                    }
+                    None => {}
+                }
             }
-
-            // Digest of this attempt's intended effect, recorded in the
-            // published version for reconciliation and audit.
-            let digest = commit_digest(&commit_id, add_entries, remove_paths);
 
             if let Some(expected) = metadata.expected_version {
                 if current_ver != expected {
@@ -882,7 +1050,7 @@ impl ManifestManager {
             // snapshot, so a landed version is always identifiable as a
             // complete commit, and a retry can converge on it instead of
             // re-applying the transaction.
-            let commit_id_token = commit_id.to_string();
+            let receipt_token = format!("{commit_id_str}:{digest}");
             if let Some(p) = self
                 .append_bounded_property_tokens(
                     &mut new_manifest,
@@ -892,16 +1060,13 @@ impl ManifestManager {
                     "commit_id_archive",
                     super::MAX_TRACKED_COMMIT_IDS,
                     super::COMMIT_ID_ARCHIVE_BATCH,
-                    std::slice::from_ref(&commit_id_token),
+                    std::slice::from_ref(&receipt_token),
                     &[],
                 )
                 .await?
             {
                 pending_archive_paths.push(p);
             }
-            new_manifest
-                .properties
-                .insert(super::COMMIT_DIGEST_KEY.to_string(), digest.clone());
 
             // Fill in the dimension from a known model id, then enforce the
             // embedding-space contract on the exact map being committed. This
@@ -993,30 +1158,34 @@ impl ManifestManager {
                     // remove files, and change metadata, and only its identity
                     // says the complete transaction landed.
                     if let Ok(landed) = self.load_version(new_ver).await {
-                        let landed_records_commit = landed
-                            .properties
-                            .get(super::COMMIT_IDS_KEY)
-                            .map(|s| s.split(',').any(|t| t.trim() == commit_id_str.as_str()))
-                            .unwrap_or(false);
-                        if landed_records_commit {
-                            if landed
-                                .properties
-                                .get(super::COMMIT_DIGEST_KEY)
-                                .map(String::as_str)
-                                != Some(digest.as_str())
-                            {
+                        match self.lookup_commit_receipt(&landed, &commit_id_str).await? {
+                            Some(ReceiptDigest::Bound(recorded)) if recorded == digest => {
+                                tracing::info!(
+                                    version = new_ver,
+                                    "Manifest PUT reported an error but landed; treating the commit as successful"
+                                );
+                                self.update_version_cache_monotonic(&landed, new_ver).await;
+                                return Ok(landed);
+                            }
+                            Some(ReceiptDigest::Bound(recorded)) => {
+                                return Err(anyhow::Error::new(
+                                    crate::core::error::BenoDbError::CommitIdConflict {
+                                        commit_id: commit_id_str.clone(),
+                                        recorded_digest: recorded,
+                                        presented_digest: digest.clone(),
+                                    },
+                                ));
+                            }
+                            Some(ReceiptDigest::Unbound) => {
                                 tracing::warn!(
                                     version = new_ver,
                                     commit = %commit_id,
-                                    "Landed manifest records this commit id with a different digest"
+                                    "Landed manifest records this commit id without a digest; treating the commit as successful"
                                 );
+                                self.update_version_cache_monotonic(&landed, new_ver).await;
+                                return Ok(landed);
                             }
-                            tracing::info!(
-                                version = new_ver,
-                                "Manifest PUT reported an error but landed; treating the commit as successful"
-                            );
-                            self.update_version_cache_monotonic(&landed, new_ver).await;
-                            return Ok(landed);
+                            None => {}
                         }
                     }
                     for arch_path in pending_archive_paths.drain(..) {
@@ -1046,18 +1215,34 @@ impl ManifestManager {
                     // `commit_id` would also converge, but reporting success
                     // directly saves the retry.
                     if let Ok(landed) = self.load_version(new_ver).await {
-                        if landed
-                            .properties
-                            .get(super::COMMIT_IDS_KEY)
-                            .map(|s| s.split(',').any(|t| t.trim() == commit_id_str.as_str()))
-                            .unwrap_or(false)
-                        {
-                            tracing::info!(
-                                version = new_ver,
-                                "Manifest PUT failed but the version landed; treating the commit as successful"
-                            );
-                            self.update_version_cache_monotonic(&landed, new_ver).await;
-                            return Ok(landed);
+                        match self.lookup_commit_receipt(&landed, &commit_id_str).await? {
+                            Some(ReceiptDigest::Bound(recorded)) if recorded == digest => {
+                                tracing::info!(
+                                    version = new_ver,
+                                    "Manifest PUT failed but the version landed; treating the commit as successful"
+                                );
+                                self.update_version_cache_monotonic(&landed, new_ver).await;
+                                return Ok(landed);
+                            }
+                            Some(ReceiptDigest::Bound(recorded)) => {
+                                return Err(anyhow::Error::new(
+                                    crate::core::error::BenoDbError::CommitIdConflict {
+                                        commit_id: commit_id_str.clone(),
+                                        recorded_digest: recorded,
+                                        presented_digest: digest.clone(),
+                                    },
+                                ));
+                            }
+                            Some(ReceiptDigest::Unbound) => {
+                                tracing::warn!(
+                                    version = new_ver,
+                                    commit = %commit_id,
+                                    "Landed manifest records this commit id without a digest; treating the commit as successful"
+                                );
+                                self.update_version_cache_monotonic(&landed, new_ver).await;
+                                return Ok(landed);
+                            }
+                            None => {}
                         }
                     }
                     self.invalidate_latest_version_cache().await;
@@ -2539,18 +2724,18 @@ mod tests {
             .commit(std::slice::from_ref(&entry), &[], metadata.clone())
             .await?;
         assert_eq!(first.version, 1);
+        let receipt = first
+            .properties
+            .get(crate::core::manifest::COMMIT_IDS_KEY)
+            .cloned()
+            .unwrap_or_default();
         assert!(
-            first
-                .properties
-                .get(crate::core::manifest::COMMIT_IDS_KEY)
-                .is_some_and(|s| s.contains(&commit_id.to_string())),
+            receipt.contains(&commit_id.to_string()),
             "the committed version must record the commit's durable identity"
         );
         assert!(
-            first
-                .properties
-                .contains_key(crate::core::manifest::COMMIT_DIGEST_KEY),
-            "the committed version must record the commit digest"
+            receipt.contains(&format!("{commit_id}:")),
+            "the receipt must bind the commit id to its payload digest"
         );
 
         let retry = manager
@@ -2618,6 +2803,93 @@ mod tests {
         assert!(
             paths.contains("a.parquet"),
             "the untouched file must survive"
+        );
+        Ok(())
+    }
+
+    /// Reusing a durable commit id for a different transaction is an explicit
+    /// idempotency-key conflict, not a silent success.
+    #[tokio::test]
+    async fn commit_id_reuse_with_a_different_payload_conflicts() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store, "", "memory:///commit_id_conflict");
+
+        let entry_a = ManifestEntry {
+            file_path: "a.parquet".to_string(),
+            file_size_bytes: 10,
+            ..Default::default()
+        };
+        let entry_b = ManifestEntry {
+            file_path: "b.parquet".to_string(),
+            file_size_bytes: 20,
+            ..Default::default()
+        };
+        let commit_id = uuid::Uuid::new_v4();
+        manager
+            .commit(
+                std::slice::from_ref(&entry_a),
+                &[],
+                CommitMetadata {
+                    commit_id: Some(commit_id),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // Same durable identity, different payload: the receipt binds the id
+        // to the first transaction's digest, so this must be rejected instead
+        // of being treated as already committed.
+        let err = manager
+            .commit(
+                std::slice::from_ref(&entry_b),
+                &[],
+                CommitMetadata {
+                    commit_id: Some(commit_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Idempotency-key conflict"),
+            "unexpected error: {msg}"
+        );
+
+        // The head must be untouched by the conflicting call.
+        let (_, head_ver) = manager.load_latest_direct().await?;
+        assert_eq!(head_ver, 1);
+        Ok(())
+    }
+
+    /// A commit receipt survives archive rollover and still resolves.
+    #[tokio::test]
+    async fn commit_receipt_survives_archive_rollover() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let manager = ManifestManager::new(store, "", "memory:///commit_receipt_archive");
+
+        let commit_id = uuid::Uuid::new_v4();
+        let metadata = CommitMetadata {
+            commit_id: Some(commit_id),
+            ..Default::default()
+        };
+        manager.commit(&[], &[], metadata.clone()).await?;
+
+        // Push enough commits to roll the inline receipt window.
+        for _ in 0..(crate::core::manifest::MAX_TRACKED_COMMIT_IDS
+            + crate::core::manifest::COMMIT_ID_ARCHIVE_BATCH)
+        {
+            manager.commit(&[], &[], CommitMetadata::default()).await?;
+        }
+
+        // The retried transaction is far outside the inline window; the
+        // archive chain must still resolve its receipt and converge.
+        let retry = manager.commit(&[], &[], metadata).await?;
+        assert!(
+            retry
+                .properties
+                .contains_key(crate::core::manifest::COMMIT_IDS_KEY),
+            "the converged head must carry a receipt window"
         );
         Ok(())
     }
