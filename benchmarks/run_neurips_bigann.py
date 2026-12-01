@@ -660,15 +660,20 @@ def reindex_and_preload(bdb, args, mode: str):
                 "metric": getattr(args, "metric", "l2"),
             },
         )
-        table.rebuild_index("embedding")
-        table.wait_for_background_tasks()
-        if hasattr(table, "compact_indexes"):
-            print("    -> Compacting index sidecars into Voronoi shards ...", flush=True)
-            try:
-                cstats = table.compact_indexes("embedding")
-                print(f"    -> Compaction complete: {cstats}", flush=True)
-            except Exception as e:
-                print(f"    [!] compaction note: {e}", flush=True)
+        if os.environ.get("BDB_BENCH_CLUSTER_ONLY", "").strip() == "1" and getattr(
+            args, "index_compaction", False
+        ):
+            print("    -> Skipping per-segment HNSW rebuild (cluster-index-only build)", flush=True)
+        else:
+            table.rebuild_index("embedding")
+            table.wait_for_background_tasks()
+            if hasattr(table, "compact_indexes"):
+                print("    -> Compacting index sidecars into Voronoi shards ...", flush=True)
+                try:
+                    cstats = table.compact_indexes("embedding")
+                    print(f"    -> Compaction complete: {cstats}", flush=True)
+                except Exception as e:
+                    print(f"    [!] compaction note: {e}", flush=True)
         reindex_s = time.time() - t_idx
         write_index_mode(db_path, mode, idx_type, args)
 
@@ -812,8 +817,9 @@ def search_pass(table, args, queries, gt_indices, ef_search: int, n_probe: int, 
 
         hit = None
         if gt_indices is not None:
-            truth = set(int(x) for x in gt_indices[idx][: args.k])
-            hit = len(set(ids) & truth) / args.k
+            gt_k = getattr(args, "gt_k", None) or args.k
+            truth = set(int(x) for x in gt_indices[idx][:gt_k])
+            hit = len(set(ids) & truth) / gt_k
         return lat, hit
 
     io_before = io_snapshot()
@@ -1600,6 +1606,10 @@ def main():
                         help="Vectors to index; 0 (default) = the whole selected dataset")
     parser.add_argument("--queries", type=int, default=10_000)
     parser.add_argument("--k", type=int, default=10)
+    parser.add_argument("--gt-k", type=int, default=None,
+                        help="Ground-truth cutoff for recall (defaults to --k; e.g. --k 40 --gt-k 10)")
+    parser.add_argument("--threads", type=int, default=None,
+                        help="Concurrent query threads (overrides profile default)")
     parser.add_argument("--m", type=int, default=16)
     parser.add_argument("--ef-construction", type=int, default=200)
     parser.add_argument("--modes", type=str, default=None,

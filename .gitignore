@@ -151,3 +151,9 @@ benchmarks/competitors/results/stale/
 
 # Local notebook scratch data
 notebooks/benolabs_howto/
+
+# Competitor index artifacts: reproducible from the harness, and tens of GB
+# (diskann_100m alone is 71 GB). Only the JSON/Markdown summaries are tracked.
+benchmarks/competitors/results/diskann_100m/
+benchmarks/competitors/results/lancedb_10m_hnswflat/
+benchmarks/competitors/results/lancedb_smoke/

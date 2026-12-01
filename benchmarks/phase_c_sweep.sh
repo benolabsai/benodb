@@ -6,13 +6,15 @@
 # makes the physical read counters flat and hides the page skip.
 #
 # Arms:
-#   coarse   128 MB pages, default row groups. Page skipping cannot help, so
-#            this is the control that still rescores.
-#   fine     32 KB pages, default row groups. The claim under test.
-#   smallrg  32 KB pages, 960,000 row groups, about 128 MB at 136 B per row.
-#   full     32 KB pages, selection disabled. Byte control only: without a
-#            compacted candidate array the rescore returns graph order, so its
-#            recall is recorded but never compared.
+#   coarse     128 MB pages, default row groups. Page skipping cannot help, so
+#              this is the control that still rescores.
+#   default1m  1 MB pages (parquet-rs default), default row groups. Realistic
+#              baseline against the 32 KB sparse-page configuration.
+#   fine       32 KB pages, default row groups. The claim under test.
+#   smallrg    32 KB pages, 960,000 row groups, about 128 MB at 136 B per row.
+#   full       32 KB pages, selection disabled. Byte control only: without a
+#              compacted candidate array the rescore returns graph order, so its
+#              recall is recorded but never compared.
 #
 # Candidate counts come from --refine-factor: k=10 at 1, 4, and 16 gives 10,
 # 40, and 160 candidates per query.
@@ -67,6 +69,7 @@ query_only() {
 }
 
 FINE_PAGE=32768
+DEFAULT_PAGE=1048576
 COARSE_PAGE=134217728
 DEFAULT_RG=1048576
 SMALL_RG=983040
@@ -81,6 +84,15 @@ else
 fi
 query_only fine benchmarks/scratch_phasec/arms/fine "$FINE_PAGE" "$DEFAULT_RG" 1 1
 query_only fine benchmarks/scratch_phasec/arms/fine "$FINE_PAGE" "$DEFAULT_RG" 16 1
+
+# default1m: 1 MB parquet-rs default page size baseline
+if [ "${REUSE:-0}" = "1" ]; then
+  query_only default1m benchmarks/scratch_phasec/arms/default1m "$DEFAULT_PAGE" "$DEFAULT_RG" 4 1
+else
+  build_and_measure default1m benchmarks/scratch_phasec/arms/default1m "$DEFAULT_PAGE" "$DEFAULT_RG" 4
+fi
+query_only default1m benchmarks/scratch_phasec/arms/default1m "$DEFAULT_PAGE" "$DEFAULT_RG" 1 1
+query_only default1m benchmarks/scratch_phasec/arms/default1m "$DEFAULT_PAGE" "$DEFAULT_RG" 16 1
 
 # coarse: control that still rescores
 if [ "${REUSE:-0}" = "1" ]; then
