@@ -1327,9 +1327,6 @@ def generate_summary(
                 return "f32"
 
             def _cell(r):
-                if ds == "bigann-10M":
-                    ef = r.get("index", {}).get("ef_search") if isinstance(r.get("index"), dict) else r.get("ef_search")
-                    return (_eng_label(r.get("engine")), _get_idx_prec(r), ef)
                 return (_eng_label(r.get("engine")), _get_idx_prec(r))
 
             def _rank(r):

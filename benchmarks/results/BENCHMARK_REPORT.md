@@ -442,16 +442,12 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from sto
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| diskann (ef=64) | pq-128 | 0.7881 | 201.8 | 4.892 | 6.741 | 201.8 | 4.892 | 6.738 | 1261.73 | 6584.0 |
-| diskann (ef=128) | pq-128 | 0.7987 | 109.2 | 9.105 | 11.457 | 109.2 | 9.107 | 11.454 | 1261.73 | 6584.0 |
 | diskann (ef=256) | pq-128 | 0.8002 | 54.4 | 17.802 | 26.565 | 54.4 | 17.824 | 26.664 | 1261.73 | 6584.0 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb (ef=64)** | **sq** | **0.7438** | **147.0** | **53.6** | **68.21** | **147.0** | **53.6** | **68.21** | **675.1** | **4030.0** |
-| **benodb (ef=128)** | **sq** | **0.7538** | **146.0** | **53.88** | **68.5** | **146.0** | **53.88** | **68.5** | **675.1** | **4030.0** |
 | **benodb (ef=256)** | **sq** | **0.9449** | **60.9** | **130.07** | **166.1** | **60.9** | **130.07** | **166.1** | **675.1** | **4030.0** |
 
 #### TurboQuant, 4-bit polar lattice (`tq4`)
@@ -464,7 +460,6 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from sto
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb (ef=64)** | **tq8** | **0.7451** | **163.6** | **48.28** | **62.15** | **163.6** | **48.28** | **62.15** | **682.4** | **4130.0** |
 | **benodb (ef=256)** | **tq8** | **0.9455** | **61.4** | **129.75** | **165.2** | **61.4** | **129.75** | **165.2** | **682.4** | **4130.0** |
 
 ### Vector — `fashion-mnist-784-euclidean`
