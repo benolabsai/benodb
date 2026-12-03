@@ -297,6 +297,10 @@ Themes are ordered by priority.
 ### Theme 6: AI Agent Tools & Client Ecosystem
 *Native interfaces for AI frameworks and autonomous agent runtimes.* — 🟠 **Medium**
 
+- [ ] **Native Torch & Tensor Interoperability (Arrow/DLPack Core + Optional `tch-rs` & `candle`) (#138)** — 🟠 **Medium**:
+  - **Rust + Python API parity without coupling default builds to `libtorch`:** Keep core retrieval (`ClusterIndex`, Parquet rerank, DataFusion) strictly on Arrow `Buffer`s / `memmap2`. Expose zero-copy tensor interchange behind a small C-ABI `DLManagedTensor` <-> Arrow `Buffer` layer (`src/core/dlpack.rs`) and contiguous `(B, d)` `Table::vector_search_batch_async`.
+  - **Optional Rust feature gates:** `--features candle` (`candle-core 0.11.0`, promoting pure-Rust tensor inference from `contrib/benodb-mcp`) for `write_candle_tensor_async` / `vector_search_candle_async` / `to_candle_tensors_async`, and `--features torch` (`tch` / `tch-rs`, using fallible `Tensor::f_*` constructors per `NO_PANIC_POLICY.md`) for `write_tensor_async`, `vector_search_tensor_async`, `to_tensors_async` (`Tensor::f_from_blob` on CPU + pinned CUDA staging), and snapshot-pinned `tensor_stream_async`.
+  - **Python PyTorch parity:** Replace the `.numpy() -> pandas` copy in `Table.write()`, accept 1-D/2-D `torch.Tensor` directly in `Table.search()` / `Table.search_batch()` via PyBuffer/`__dlpack__`, export `Table.to_torch()` (`Dict[str, torch.Tensor]`) without bundling `libtorch` in wheels, and add `benodb.torch.IcebergIterableDataset` for multi-worker snapshot-pinned `DataLoader` training/inference.
 - [ ] **LangChain & LlamaIndex Partner Integrations** — 🟢 **Deferred**:
   - `langchain-benodb`: LangChain-compatible `VectorStore` and `Retriever` implementations with metadata filtering.
   - `llama-index-vector-stores-benodb`: LlamaIndex vector store index adapter.
