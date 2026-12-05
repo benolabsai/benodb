@@ -115,3 +115,15 @@ Every word of prose committed to this repository follows the authorial voice of 
 ### 6.4 Scope Discipline for Release Text
 
 State what a release does and does not contain before describing what it improves. Name the boundary explicitly, for example that the engine is single node with no distributed consensus, no cross-table multi statement transactions, and no automated failover, and that 100M vectors is the empirical single node boundary at a 4.8 times working set to RAM ratio. A preview note that hides its own scope is worse than no note.
+
+## 7. Upstream Engagement Policy (Public Posting)
+
+Rules for any public posting outside BenoLabs-owned repositories (GitHub issues, comments, pull requests, mailing lists, forums):
+
+1. **Explicit approval per post.** Agents must never post to a repository, issue, or mailing list outside BenoLabs-owned properties without the user's explicit approval of that specific post. Draft the text, present it, and wait. A general instruction to "read the issues" or "track upstream" is not posting approval.
+2. **The human owns the words.** Agent-drafted text must be reviewed and edited by the user before it is posted. Never post raw agent output upstream. The account owner takes full responsibility for everything posted under their name; unreviewed AI-generated text reads as slop to maintainers and damages the project's standing.
+3. **Authorial voice required.** All upstream comments are written in the authorial voice defined in this repository's steering documents (empirical, systems-first, finding first, exact numbers and conditions, no marketing framing, no invented labels, no rhetorical scaffolding). An upstream comment that could not appear verbatim in a BenoDB paper or article is not ready to post.
+4. **First-hand and short.** Upstream comments state measured behavior from our own implementation and stay short. No speculation about maintainer intent, no hedging stacks, no filler.
+5. **Right venue.** Design and policy discussion belongs on the project's dev mailing list (archived and searchable). GitHub comments are for concrete, reproducible facts. Check whether a project has a published AI or contribution policy before engaging; if none is published, assume the conservative norm above.
+6. **Passive visibility is the default.** Track upstream work through issues in our own repositories. Any `org/repo#N` reference or plain URL to an upstream issue in an issue body creates a passive "mentioned this issue" event on the upstream timeline automatically; editing the source text later does not remove the event, only deleting the source issue does. Do not farm mentions with repeated posts; one tracking issue per upstream item.
+7. **Mistake protocol.** If an unapproved post goes out, delete it immediately, verify deletion (re-fetch returns 404), and report. Do not replace it with an apology post unless the user asks; clean removal is the remediation.
