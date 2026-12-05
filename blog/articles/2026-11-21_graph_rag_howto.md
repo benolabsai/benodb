@@ -1202,7 +1202,7 @@ Benchmarks published in the project repository ([`benchmarks/results/BENCHMARK_R
 
 ## Architecture Flow
 
-![BenoDB Graph RAG Architecture Flow](architecture_flow.svg)
+![BenoDB Graph RAG Architecture Flow](graph_rag_howto_architecture_flow.svg)
 
 <details>
 <summary>View Mermaid Flowchart Source</summary>
@@ -1257,13 +1257,13 @@ flowchart TD
 Continue exploring the architecture, systems mechanics, and connectors of BenoDB:
 
 - **Article 1 (Current):** *Building Hybrid Retrieval on Your Existing Iceberg Data* — End-to-end vector, keyword, and graph traversal in a single in process engine.
-- **Article 2 (Upcoming):** *Bring Your Own Iceberg: Zero-ETL Lakehouse Search over Existing Tables* — Layer secondary vector, BM25, and CSR indexes onto existing Iceberg tables in detached overlay mode with zero upstream writes.
+- **Article 2 (Published):** *Bring Your Own Iceberg: Zero-ETL Lakehouse Search over Existing Tables* — Layer secondary vector, BM25, and CSR indexes onto existing Iceberg tables in detached overlay mode with zero upstream writes. [Read it here](https://www.benolabsai.com/blog/bring-your-own-iceberg/).
 - **Article 3 (Upcoming):** *Out of Core Scale: Why Codes-First SIMD Streaming Dominates Disk Graphs at 100M* — Systems architecture and verified benchmarks under strict memory limits.
 - **The Connector Series:**
   - *Tier 1: Native Embedded Protocols* — Arrow Flight SQL, Search REST Gateway, Model Context Protocol (MCP), and `dbt-benodb`.
   - *Tier 2: External Enterprise Federation Bridges* — Apache Spark DSv2 and Trino federation bridge for brownfield enterprise lakehouses.
 
-> 📬 **Get Notified:** Article 2 is currently in preparation. To be notified when it drops, subscribe to updates on the [BenoLabs landing page](https://www.benolabsai.com/#contact) or star the repository on [GitHub](https://github.com/benolabsai/benodb).
+> 📬 **Get Notified:** Article 3 is currently in preparation. To be notified when it drops, subscribe to updates on the [BenoLabs landing page](https://www.benolabsai.com/#contact) or star the repository on [GitHub](https://github.com/benolabsai/benodb).
 
 ---
 
