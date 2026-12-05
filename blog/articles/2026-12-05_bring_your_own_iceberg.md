@@ -11,6 +11,11 @@ S3-compatible RustFS bucket, mount it strictly read-only with
 <summary>View Mermaid Flowchart Source</summary>
 
 ```mermaid
+---
+config:
+  themeVariables:
+    fontSize: "18px"
+---
 flowchart TB
     subgraph UP["Upstream Lakehouse: Apache Spark"]
         direction LR
