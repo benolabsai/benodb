@@ -23,6 +23,7 @@
 //!   intended solely for local development and single-node integration testing.
 
 use anyhow::Result;
+use object_store::ObjectStoreExt as _;
 use object_store::{path::Path, ObjectStore, PutMode, PutOptions, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -240,7 +241,7 @@ impl LockGuard {
                                 Ok(_) => {
                                     // Successfully updated to released tombstone without unconditional delete.
                                 }
-                                Err(object_store::Error::NotImplemented)
+                                Err(object_store::Error::NotImplemented { .. })
                                 | Err(object_store::Error::NotSupported { .. }) => {
                                     // Fallback for stores lacking conditional update (e.g. local FS).
                                     // Instead of deleting the lock and resetting generation history to 1,
@@ -378,7 +379,7 @@ impl FileBasedLock {
                                 .await
                             {
                                 Ok(_) => return Ok(Some(self.spawn_heartbeat(next_generation))),
-                                Err(object_store::Error::NotImplemented)
+                                Err(object_store::Error::NotImplemented { .. })
                                 | Err(object_store::Error::NotSupported { .. }) => {
                                     tracing::warn!("Lock steal using non-atomic fallback (TOCTOU risk). Consider using S3/GCS/Azure for production locking.");
                                     let _ = self.store.delete(&self.path).await;
@@ -494,7 +495,7 @@ impl FileBasedLock {
                                     };
                                     match store.put_opts(&path, bytes.clone().into(), update_opts).await {
                                         Ok(_) => {}
-                                        Err(object_store::Error::NotImplemented)
+                                        Err(object_store::Error::NotImplemented { .. })
                                         | Err(object_store::Error::NotSupported { .. }) => {
                                             if let Err(e) = store.put(&path, bytes.into()).await {
                                                 tracing::warn!("Failed to renew lock heartbeat: {}", e);

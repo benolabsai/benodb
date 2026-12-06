@@ -77,6 +77,15 @@ ignore = [
     # Pinned by datafusion 52.5.0 which requires arrow/parquet 57.3.1.
     # Unexploitable: BenoDB does not write encrypted Parquet files.
     "RUSTSEC-2026-0595",
+    # RUSTSEC-2023-0071 (rsa: Marvin timing attack). Pinned transitively by
+    # hudi-core's opendal Azure/GCS storage services (reqsign-azure-storage /
+    # reqsign-google sign requests with rsa 0.9.10; the fix is the 0.10 line).
+    # Unexploitable: BenoDB does not use Azure Blob or GCS signed-URL auth
+    # through hudi's opendal services; the crate is compiled in because
+    # hudi-core enables its opendal storage backends unconditionally.
+    # Tracked in docs/governance/DEPENDENCY_RISK.md; drop when hudi-rs moves
+    # to reqsign with the patched rsa.
+    "RUSTSEC-2023-0071",
 ]
 
 [bans]

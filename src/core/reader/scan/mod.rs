@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::core::index::hnsw_ivf::HnswIvfIndex;
 use crate::core::index::VectorMetric;
 use crate::core::planner::FilterExpr;
+use crate::core::reader::object_store_reader::ObjectStoreReader;
 use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
@@ -17,7 +18,7 @@ use object_store::{path::Path, ObjectMeta, ObjectStore};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
 };
-use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::file::statistics::Statistics as ParquetStats;
 
@@ -31,6 +32,32 @@ mod deletes;
 mod reader_factory;
 mod stats_prune;
 mod vector_helpers;
+
+/// Heuristic selectivity rank for AND-conjunct ordering (issue #95).
+///
+/// Lower ranks are materialized first. Equality and IN predicates pin the
+/// bitmap to a handful of keys; a two-sided range is narrower than a
+/// one-sided one; negation is the least selective because its bitmap is the
+/// complement of everything else.
+pub(crate) fn selectivity_rank(f: &crate::core::planner::QueryFilter) -> u8 {
+    if f.negated {
+        return 4;
+    }
+    if f.values.is_some() {
+        return 0;
+    }
+    match (f.min.is_some(), f.max.is_some()) {
+        (true, true) => {
+            if f.min == f.max {
+                0 // equality expressed as a point range
+            } else {
+                1
+            }
+        }
+        (true, false) | (false, true) => 2,
+        (false, false) => 3,
+    }
+}
 
 impl HybridReader {
     pub(crate) async fn pad_missing_schema_columns(
@@ -96,14 +123,21 @@ impl HybridReader {
         Ok(bytes)
     }
 
-    async fn resolve_scalar_filter_bitmap_with_exactness(
+    pub(crate) async fn resolve_scalar_filter_bitmap_with_exactness(
         &self,
         filter: Option<&FilterExpr>,
     ) -> (Option<RoaringBitmap>, bool) {
         let Some(expr) = filter else {
             return (None, true);
         };
-        let sub_filters = self.rewrite_composite_filters(expr.extract_and_conditions());
+        // Issue #95: intersect the most selective predicates first. Equality
+        // and IN filters produce exact, narrow bitmaps; a range on a wide
+        // domain produces a superset. Ordering is a heuristic rank, not a
+        // full cost model — the intersection is commutative, so this only
+        // decides which bitmap is materialized first and gives the early
+        // exit on an empty intersection the cheapest shot.
+        let mut sub_filters = self.rewrite_composite_filters(expr.extract_and_conditions());
+        sub_filters.sort_by_key(selectivity_rank);
         let mut combined_bitmap: Option<RoaringBitmap> = None;
         let mut all_exact = expr.is_fully_covered_by_and_filters() && !sub_filters.is_empty();
 
@@ -313,8 +347,9 @@ impl HybridReader {
             };
 
             let size = object_meta.size;
-            let mut reader = ParquetObjectReader::new(store.clone(), object_meta.location);
-            let options = ArrowReaderOptions::new().with_page_index(true);
+            let mut reader = ObjectStoreReader::new(store.clone(), object_meta.location);
+            let options = ArrowReaderOptions::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
             let arrow_meta = match ArrowReaderMetadata::load_async(&mut reader, options).await {
                 Ok(m) => m,
                 Err(e) if e.to_string().contains("not found") || e.to_string().contains("404") => {
@@ -851,9 +886,21 @@ impl HybridReader {
 
         // Handle keyword search regardless of filter path
         if let crate::core::index::VectorValue::Keyword(ref q) = query {
-            let results = self
+            let results = match self
                 .keyword_search_index(column, q, k, &Bm25Params::default(), None, filter)
-                .await?;
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    // Issue #100: a segment without the index — a newly
+                    // appended file before the background build catches up —
+                    // must still contribute matches via the Parquet scan.
+                    if !e.to_string().contains("No keyword/inverted index found") {
+                        return Err(e);
+                    }
+                    self.keyword_scan_fallback(column, q, filter).await?
+                }
+            };
             if results.is_empty() {
                 return Ok(vec![]);
             }
@@ -1011,6 +1058,62 @@ impl HybridReader {
     ///
     /// Returns `(row_id, raw_bm25_score)` pairs sorted by score descending
     /// (best first). Callers needing a distance-like metric convert with
+    /// Issue #100 fallback: scan this segment's Parquet for rows whose
+    /// tokenized `column` text contains any query token, returning
+    /// `(row_id, 1.0)`. Used when the segment carries no BM25/inverted
+    /// index (a newly appended file before the background build catches
+    /// up) so keyword queries never miss rows from out-of-band appends.
+    pub(crate) async fn keyword_scan_fallback(
+        &self,
+        column: &str,
+        query: &str,
+        filter: Option<&FilterExpr>,
+    ) -> Result<Vec<(usize, f32)>> {
+        let (allowed, _) = self
+            .resolve_scalar_filter_bitmap_with_exactness(filter)
+            .await;
+        let tokens: std::collections::HashSet<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect();
+        if tokens.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut matches = Vec::new();
+        let mut batches = self.stream_all(None).await?;
+        let mut row_id = 0usize;
+        while let Some(batch) = batches.next().await {
+            let batch = batch?;
+            let Ok(col_idx) = batch.schema().index_of(column) else {
+                row_id += batch.num_rows();
+                continue;
+            };
+            let col = batch.column(col_idx);
+            let Some(strings) = col.as_any().downcast_ref::<arrow::array::StringArray>() else {
+                row_id += batch.num_rows();
+                continue;
+            };
+            for i in 0..strings.len() {
+                let id = row_id + i;
+                let in_allowed = allowed.as_ref().is_none_or(|bm| bm.contains(id as u32));
+                if in_allowed && strings.is_valid(i) {
+                    let text = strings.value(i).to_lowercase();
+                    if tokens
+                        .iter()
+                        .any(|t| text.split(|c: char| !c.is_alphanumeric()).any(|w| w == t))
+                    {
+                        matches.push((id, 1.0));
+                    }
+                }
+            }
+            row_id += strings.len();
+        }
+        Ok(matches)
+    }
+
     /// `1/(1+score)` at the boundary so row order stays aligned with scores.
     pub async fn keyword_search_index(
         &self,
@@ -1869,7 +1972,7 @@ impl HybridReader {
 
             // Miss: Read the entire file from data_store and cache it
             if cached_batch_opt.is_none() {
-                let reader = ParquetObjectReader::new(data_store.clone(), pq_path.clone());
+                let reader = ObjectStoreReader::new(data_store.clone(), pq_path.clone());
                 let arrow_meta = (*meta).clone();
                 let builder =
                     ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);
@@ -2028,7 +2131,7 @@ impl HybridReader {
         }
 
         // 3. --- STANDARD ROW SELECTION FETCH (For large files > 500MB) ---
-        let reader = ParquetObjectReader::new(data_store.clone(), pq_path.clone());
+        let reader = ObjectStoreReader::new(data_store.clone(), pq_path.clone());
         let arrow_meta = (*meta).clone();
         let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);
 
@@ -2446,7 +2549,7 @@ impl HybridReader {
             return Ok(None);
         }
 
-        let reader = ParquetObjectReader::new(self.data_store().clone(), pq_path);
+        let reader = ObjectStoreReader::new(self.data_store().clone(), pq_path);
         let arrow_meta = (*meta).clone();
         let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);
 

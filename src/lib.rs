@@ -411,6 +411,23 @@ impl SegmentConfig {
             }
         }
 
+        // 4. Sidecar format version negotiation. `format_version` records the
+        // on-disk layout of the sidecar artifact: 1 is the legacy loose-file
+        // layout, 2 is the tightened Puffin-container layout this reader
+        // decodes. A sidecar written by a newer engine may carry a layout this
+        // binary cannot parse; decoding it blind would return garbage, so the
+        // index is rejected and the query falls back to a Parquet scan. The
+        // result stays correct at flat-scan speed until the host upgrades.
+        if idx.format_version > 2 {
+            tracing::warn!(
+                "Index {} rejected: sidecar format_version {} is newer than the \
+                 supported maximum 2; falling back to a scan for this segment",
+                idx.file_path,
+                idx.format_version
+            );
+            return false;
+        }
+
         true
     }
 
@@ -448,5 +465,37 @@ impl SegmentConfig {
     ) -> Self {
         self.column_algorithms = algos;
         self
+    }
+}
+
+#[cfg(test)]
+mod sidecar_version_tests {
+    use super::*;
+
+    fn index_file(format_version: u32) -> crate::core::manifest::IndexFile {
+        crate::core::manifest::IndexFile {
+            format_version,
+            ..Default::default()
+        }
+    }
+
+    /// Embedded readiness gap 4: a sidecar written by a newer engine carries a
+    /// format version this binary cannot decode. The reader must reject it and
+    /// fall back to a Parquet scan, never decode it blind.
+    #[test]
+    fn unknown_sidecar_format_version_falls_back_to_scan() {
+        let config = SegmentConfig::new("seg", "s1");
+        assert!(
+            config.is_index_valid(&index_file(1)),
+            "legacy layout stays valid"
+        );
+        assert!(
+            config.is_index_valid(&index_file(2)),
+            "tightened Puffin layout stays valid"
+        );
+        assert!(
+            !config.is_index_valid(&index_file(3)),
+            "a future sidecar layout must be rejected so the query scans Parquet"
+        );
     }
 }

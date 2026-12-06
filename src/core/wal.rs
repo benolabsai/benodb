@@ -6,6 +6,7 @@ use arrow::datatypes::SchemaRef;
 use arrow::ipc::reader::StreamReader;
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
+use object_store::ObjectStoreExt as _;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
@@ -185,8 +186,10 @@ fn recovery_record_key(
     claimant: &str,
     epoch: u64,
 ) -> object_store::path::Path {
-    base.child(RECOVERY_RECORDS_DIR)
-        .child(format!("{claimant}-{epoch}.json"))
+    base.clone()
+        .join(RECOVERY_RECORDS_DIR)
+        .clone()
+        .join(format!("{claimant}-{epoch}.json"))
 }
 
 /// A writer namespace's lease.
@@ -276,21 +279,29 @@ impl WalMirror {
     /// writer cannot move another writer's recovery namespace: three identities
     /// (table, instance, generation) nest instead of sharing a global pointer.
     fn instance_base(&self) -> object_store::path::Path {
-        self.prefix.child("instances").child(self.instance.as_str())
+        self.prefix
+            .clone()
+            .join("instances")
+            .clone()
+            .join(self.instance.as_str())
     }
 
     fn generation_root(&self, generation: u64) -> object_store::path::Path {
-        self.instance_base().child(format!("g{generation:012}"))
+        self.instance_base()
+            .clone()
+            .join(format!("g{generation:012}"))
     }
 
     fn current_key(&self) -> object_store::path::Path {
-        self.instance_base().child(CURRENT_GENERATION_OBJECT)
+        self.instance_base().clone().join(CURRENT_GENERATION_OBJECT)
     }
 
     fn part_key(&self, generation: u64, segment_name: &str, seq: u64) -> object_store::path::Path {
         self.generation_root(generation)
-            .child(segment_name)
-            .child(format!("part-{seq:020}.arrow"))
+            .clone()
+            .join(segment_name)
+            .clone()
+            .join(format!("part-{seq:020}.arrow"))
     }
 
     /// Upload `batches` as immutable parts of their owning segments in the
@@ -598,21 +609,21 @@ impl WalMirror {
     /// writer had claimed, identified by the `destination` field of their
     /// RECOVERY records.
     async fn reclaim_owned_recoveries(&self) -> Result<()> {
-        let instances_root = self.prefix.child("instances");
+        let instances_root = self.prefix.clone().join("instances");
         let listing = match self.store.list_with_delimiter(Some(&instances_root)).await {
             Ok(listing) => listing,
             Err(object_store::Error::NotFound { .. }) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
         for prefix in listing.common_prefixes {
-            let Some(instance_id) = prefix.parts().last() else {
+            let Some(instance_id) = prefix.parts().next_back() else {
                 continue;
             };
             let instance_id = instance_id.as_ref();
             if instance_id == self.instance.as_str() {
                 continue;
             }
-            let base = instances_root.child(instance_id);
+            let base = instances_root.clone().join(instance_id);
             // Recovery-intent records are immutable and keyed per claimant
             // and epoch, so concurrent claimants never overwrite one
             // another's durable state. Every record naming this writer is
@@ -620,7 +631,9 @@ impl WalMirror {
             // claimant and epoch match the lease's owner and epoch
             // authorizes a reclaim — a record from a claimant that lost the
             // lease CAS, or that the lease has since moved past, is ignored.
-            let mut record_stream = self.store.list(Some(&base.child(RECOVERY_RECORDS_DIR)));
+            let mut record_stream = self
+                .store
+                .list(Some(&base.clone().join(RECOVERY_RECORDS_DIR)));
             let mut records = Vec::new();
             loop {
                 match futures::TryStreamExt::try_next(&mut record_stream).await {
@@ -659,7 +672,11 @@ impl WalMirror {
                     );
                     continue;
                 };
-                let (etag, lease) = match self.store.get(&base.child(WRITER_LEASE_OBJECT)).await {
+                let (etag, lease) = match self
+                    .store
+                    .get(&base.clone().join(WRITER_LEASE_OBJECT))
+                    .await
+                {
                     Ok(result) => {
                         let etag = result.meta.e_tag.clone();
                         let bytes = result.bytes().await?;
@@ -706,7 +723,7 @@ impl WalMirror {
     /// The generation the namespace at `base` should trust, using the same
     /// rules as [`Self::readable_generation`].
     async fn readable_generation_at(&self, base: &object_store::path::Path) -> Result<Option<u64>> {
-        let current = base.child(CURRENT_GENERATION_OBJECT);
+        let current = base.clone().join(CURRENT_GENERATION_OBJECT);
         match self.store.get(&current).await {
             Ok(result) => {
                 // A pointer that exists but cannot be parsed is corruption of
@@ -852,7 +869,7 @@ impl WalMirror {
     /// it: a writer that was paused past the lease TTL cannot resume writing
     /// after another writer took over.
     async fn acquire_lease(&self) -> Result<()> {
-        let key = self.instance_base().child(WRITER_LEASE_OBJECT);
+        let key = self.instance_base().clone().join(WRITER_LEASE_OBJECT);
         for _ in 0..3 {
             let (etag, existing) = match self.store.get(&key).await {
                 Ok(result) => {
@@ -918,7 +935,7 @@ impl WalMirror {
         if self.fenced.load(Ordering::Relaxed) {
             anyhow::bail!("WAL writer is fenced: the namespace lease was taken over");
         }
-        let key = self.instance_base().child(WRITER_LEASE_OBJECT);
+        let key = self.instance_base().clone().join(WRITER_LEASE_OBJECT);
         let etag = self.lease_etag.lock().clone();
         let Some(etag) = etag else {
             // Never acquired (a mirror that uploads without adoption):
@@ -983,7 +1000,7 @@ impl WalMirror {
         if self.fenced.load(Ordering::Relaxed) {
             anyhow::bail!("WAL writer is fenced: the namespace lease was taken over");
         }
-        let key = self.instance_base().child(WRITER_LEASE_OBJECT);
+        let key = self.instance_base().clone().join(WRITER_LEASE_OBJECT);
         let bytes = match self.store.get(&key).await {
             Ok(result) => result.bytes().await?,
             // A writer that uploads without having adopted (no lease yet)
@@ -1021,7 +1038,7 @@ impl WalMirror {
     /// (another recoverer, or the owner's own renewal) loses and reports the
     /// namespace as not abandoned.
     async fn claim_abandoned(&self, base: &object_store::path::Path) -> Result<bool> {
-        let key = base.child(WRITER_LEASE_OBJECT);
+        let key = base.clone().join(WRITER_LEASE_OBJECT);
         let (etag, lease) = match self.store.get(&key).await {
             Ok(result) => {
                 let etag = result.meta.e_tag.clone();
@@ -1060,7 +1077,7 @@ impl WalMirror {
         let Some(etag) = etag else {
             return Ok(false);
         };
-        let key = base.child(WRITER_LEASE_OBJECT);
+        let key = base.clone().join(WRITER_LEASE_OBJECT);
         let epoch = previous_epoch
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("WAL writer lease fencing epoch overflow"))?;
@@ -1222,7 +1239,7 @@ impl WalMirror {
     /// into the manifest's `benodb.wal_fences` map, which is what fences the
     /// previous owner at the publication boundary.
     async fn recover_abandoned_writers(&self, dir: &Path) -> Result<AbandonedRecovery> {
-        let instances_root = self.prefix.child("instances");
+        let instances_root = self.prefix.clone().join("instances");
         let listing = match self.store.list_with_delimiter(Some(&instances_root)).await {
             Ok(listing) => listing,
             Err(object_store::Error::NotFound { .. }) => return Ok(AbandonedRecovery::default()),
@@ -1231,14 +1248,14 @@ impl WalMirror {
         let mut recovery = AbandonedRecovery::default();
         let mut seen: HashSet<(uuid::Uuid, u64)> = HashSet::new();
         for prefix in listing.common_prefixes {
-            let Some(instance_id) = prefix.parts().last() else {
+            let Some(instance_id) = prefix.parts().next_back() else {
                 continue;
             };
             let instance_id = instance_id.as_ref();
             if instance_id == self.instance.as_str() {
                 continue;
             }
-            let base = instances_root.child(instance_id);
+            let base = instances_root.clone().join(instance_id);
             if !self.claim_abandoned(&base).await? {
                 continue;
             }
@@ -1259,7 +1276,7 @@ impl WalMirror {
                 continue;
             };
             let grouped = self
-                .group_parts(Some(&base.child(format!("g{generation:012}"))))
+                .group_parts(Some(&base.clone().join(format!("g{generation:012}"))))
                 .await?;
             for (name, parts) in grouped {
                 // Copy every part into this writer's namespace, verified, and
@@ -1671,7 +1688,7 @@ impl WalMirror {
                     if meta
                         .location
                         .parts()
-                        .last()
+                        .next_back()
                         .map(|p| {
                             p.as_ref() == CURRENT_GENERATION_OBJECT
                                 || p.as_ref() == WRITER_LEASE_OBJECT
@@ -4067,6 +4084,33 @@ mod tests {
 
         #[async_trait::async_trait]
         impl object_store::ObjectStore for PutFailingStore {
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                use futures::StreamExt;
+                Box::pin(locations.map(|loc| {
+                    let _ = loc;
+                    Err(object_store::Error::NotSupported {
+                        source: "delete not supported".into(),
+                    })
+                }))
+            }
+
+            async fn copy_opts(
+                &self,
+                _from: &object_store::path::Path,
+                _to: &object_store::path::Path,
+                _options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                Err(object_store::Error::NotSupported {
+                    source: "copy not supported".into(),
+                })
+            }
             async fn put_opts(
                 &self,
                 _location: &object_store::path::Path,
@@ -4098,12 +4142,6 @@ mod tests {
                     source: Box::new(std::io::Error::other("not found")),
                 })
             }
-            async fn delete(
-                &self,
-                _location: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                Ok(())
-            }
             fn list(
                 &self,
                 _prefix: Option<&object_store::path::Path>,
@@ -4119,20 +4157,6 @@ mod tests {
                     common_prefixes: Vec::new(),
                     objects: Vec::new(),
                 })
-            }
-            async fn copy(
-                &self,
-                _from: &object_store::path::Path,
-                _to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                Ok(())
-            }
-            async fn copy_if_not_exists(
-                &self,
-                _from: &object_store::path::Path,
-                _to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                Ok(())
             }
         }
 
@@ -4236,6 +4260,25 @@ mod tests {
 
     #[async_trait::async_trait]
     impl object_store::ObjectStore for PutFilterStore {
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
         async fn put_opts(
             &self,
             location: &object_store::path::Path,
@@ -4264,9 +4307,6 @@ mod tests {
         ) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(location, options).await
         }
-        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
-        }
         fn list(
             &self,
             prefix: Option<&object_store::path::Path>,
@@ -4279,20 +4319,6 @@ mod tests {
             prefix: Option<&object_store::path::Path>,
         ) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-        async fn copy_if_not_exists(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
         }
     }
 
@@ -4939,6 +4965,25 @@ mod tests {
 
     #[async_trait::async_trait]
     impl object_store::ObjectStore for TruncatingStore {
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
         async fn put_opts(
             &self,
             location: &object_store::path::Path,
@@ -4968,9 +5013,6 @@ mod tests {
         ) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(location, options).await
         }
-        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
-        }
         fn list(
             &self,
             prefix: Option<&object_store::path::Path>,
@@ -4983,20 +5025,6 @@ mod tests {
             prefix: Option<&object_store::path::Path>,
         ) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-        async fn copy_if_not_exists(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
         }
     }
 
@@ -5516,6 +5544,25 @@ mod tests {
 
         #[async_trait::async_trait]
         impl object_store::ObjectStore for TakeoverDuringPutStore {
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
             async fn put_opts(
                 &self,
                 location: &object_store::path::Path,
@@ -5563,12 +5610,6 @@ mod tests {
             ) -> object_store::Result<object_store::GetResult> {
                 self.inner.get_opts(location, options).await
             }
-            async fn delete(
-                &self,
-                location: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.delete(location).await
-            }
             fn list(
                 &self,
                 prefix: Option<&object_store::path::Path>,
@@ -5581,20 +5622,6 @@ mod tests {
                 prefix: Option<&object_store::path::Path>,
             ) -> object_store::Result<object_store::ListResult> {
                 self.inner.list_with_delimiter(prefix).await
-            }
-            async fn copy(
-                &self,
-                from: &object_store::path::Path,
-                to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.copy(from, to).await
-            }
-            async fn copy_if_not_exists(
-                &self,
-                from: &object_store::path::Path,
-                to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.copy_if_not_exists(from, to).await
             }
         }
 
@@ -5867,6 +5894,25 @@ mod tests {
 
         #[async_trait::async_trait]
         impl object_store::ObjectStore for RecoveryPutFailingStore {
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
             async fn put_opts(
                 &self,
                 location: &object_store::path::Path,
@@ -5897,12 +5943,6 @@ mod tests {
             ) -> object_store::Result<object_store::GetResult> {
                 self.inner.get_opts(location, options).await
             }
-            async fn delete(
-                &self,
-                location: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.delete(location).await
-            }
             fn list(
                 &self,
                 prefix: Option<&object_store::path::Path>,
@@ -5915,20 +5955,6 @@ mod tests {
                 prefix: Option<&object_store::path::Path>,
             ) -> object_store::Result<object_store::ListResult> {
                 self.inner.list_with_delimiter(prefix).await
-            }
-            async fn copy(
-                &self,
-                from: &object_store::path::Path,
-                to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.copy(from, to).await
-            }
-            async fn copy_if_not_exists(
-                &self,
-                from: &object_store::path::Path,
-                to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.copy_if_not_exists(from, to).await
             }
         }
 
@@ -6035,6 +6061,25 @@ mod tests {
 
         #[async_trait::async_trait]
         impl object_store::ObjectStore for IntentBarrierStore {
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
             async fn put_opts(
                 &self,
                 location: &object_store::path::Path,
@@ -6064,12 +6109,6 @@ mod tests {
             ) -> object_store::Result<object_store::GetResult> {
                 self.inner.get_opts(location, options).await
             }
-            async fn delete(
-                &self,
-                location: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.delete(location).await
-            }
             fn list(
                 &self,
                 prefix: Option<&object_store::path::Path>,
@@ -6082,20 +6121,6 @@ mod tests {
                 prefix: Option<&object_store::path::Path>,
             ) -> object_store::Result<object_store::ListResult> {
                 self.inner.list_with_delimiter(prefix).await
-            }
-            async fn copy(
-                &self,
-                from: &object_store::path::Path,
-                to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.copy(from, to).await
-            }
-            async fn copy_if_not_exists(
-                &self,
-                from: &object_store::path::Path,
-                to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.copy_if_not_exists(from, to).await
             }
         }
         let inner: Arc<dyn object_store::ObjectStore> =
@@ -6125,7 +6150,7 @@ mod tests {
             .await?;
         let instance_a = instance_id_for_staging(staging_a.path());
         let base = object_store::path::Path::from(format!("_wal/instances/{instance_a}"));
-        let lease_key = base.child(WRITER_LEASE_OBJECT);
+        let lease_key = base.clone().join(WRITER_LEASE_OBJECT);
         let expired = serde_json::json!({ "owner": "dead-writer", "epoch": 3, "heartbeat": 0 });
         bucket
             .put(&lease_key, serde_json::to_vec(&expired)?.into())

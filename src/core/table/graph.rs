@@ -17,6 +17,7 @@ use crate::core::cache::{CacheExt, DiskCache};
 use crate::core::index::csr_graph::{MmapCsrGraph, MultiSegmentCsrGraph};
 use crate::core::manifest::ManifestManager;
 use crate::core::table::Table;
+use object_store::ObjectStoreExt as _;
 
 /// Configuration options for graph neighborhood traversal.
 #[derive(Debug, Clone, Default)]

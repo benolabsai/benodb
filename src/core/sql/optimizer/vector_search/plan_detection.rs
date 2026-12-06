@@ -71,12 +71,12 @@ impl BenoDbExecRef {
 /// Returns `Some(DetectedKnnPattern)` if the pattern is found, `None` otherwise.
 pub fn detect_knn_pattern(plan: &dyn ExecutionPlan) -> Option<DetectedKnnPattern> {
     // Step 1: Check for GlobalLimitExec
-    let limit_exec = plan.as_any().downcast_ref::<GlobalLimitExec>()?;
+    let limit_exec = plan.downcast_ref::<GlobalLimitExec>()?;
     let limit = limit_exec.fetch()?;
     let offset = limit_exec.skip();
 
     // Step 2: Check child is SortExec
-    let sort_exec = limit_exec.input().as_any().downcast_ref::<SortExec>()?;
+    let sort_exec = limit_exec.input().downcast_ref::<SortExec>()?;
     let sort_exprs: Vec<(Arc<dyn PhysicalExpr>, bool)> = sort_exec
         .expr()
         .iter()
@@ -91,13 +91,13 @@ pub fn detect_knn_pattern(plan: &dyn ExecutionPlan) -> Option<DetectedKnnPattern
     let mut current = sort_exec.input().clone();
     let mut filter = None;
 
-    while let Some(filter_child) = current.as_any().downcast_ref::<FilterExec>() {
+    while let Some(filter_child) = current.downcast_ref::<FilterExec>() {
         filter = Some(filter_child.predicate().clone());
         current = filter_child.input().clone();
     }
 
     // Step 4: Check for BenoDbExec
-    let hs_exec = current.as_any().downcast_ref::<BenoDbExec>()?;
+    let hs_exec = current.downcast_ref::<BenoDbExec>()?;
 
     Some(DetectedKnnPattern {
         limit,

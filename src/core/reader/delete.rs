@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
-use object_store::{path::Path, ObjectStore};
+use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::*;
@@ -177,14 +177,21 @@ impl HybridReader {
                     .with_label_values(&["position"])
                     .inc();
                 let path_str = delete_file.file_path.clone();
-                let store = self.store.clone();
+                // External-table overlays carry upstream-absolute delete
+                // paths, so fetch through `data_store` (rooted to resolve
+                // absolute paths); it falls back to the table store for
+                // native tables.
+                let store = self.data_store().clone();
                 let root_uri = self.root_uri.clone();
                 let seg_dir = self.segment_dir_prefix();
 
                 futures.push(async move {
                     // Relativize the delete-file URI against the table root so
-                    // the object store (rooted at the table URI) can resolve it.
-                    // Works for `file://` and remote schemes (s3://, gs://, …).
+                    // the object store can resolve it. Works for `file://` and
+                    // remote schemes (s3://, gs://, …). External-table overlays
+                    // carry upstream-absolute delete paths, so fetch through
+                    // `data_store` (rooted to resolve absolute paths) with the
+                    // table store as the fallback.
                     let resolved_path =
                         crate::core::segment::relativize_against(&root_uri, &path_str);
 
@@ -307,12 +314,15 @@ impl HybridReader {
                 let primary_path = Path::from(rel_dv.as_str());
                 let range =
                     (*content_offset as u64)..((*content_offset + *content_size_in_bytes) as u64);
-                let range_res = match self.store.get_range(&primary_path, range.clone()).await {
+                // Same store choice as the position-delete fetch: external
+                // overlays need `data_store` to resolve upstream paths.
+                let dv_store = self.data_store().clone();
+                let range_res = match dv_store.get_range(&primary_path, range.clone()).await {
                     Ok(bytes) => Ok(bytes),
                     Err(first_err) if !rel_dv.contains('/') => {
                         let fallback_dv = self.resolve_index_path(puffin_file_path);
                         if fallback_dv != rel_dv {
-                            self.store
+                            dv_store
                                 .get_range(&Path::from(fallback_dv.as_str()), range)
                                 .await
                         } else {
@@ -328,12 +338,26 @@ impl HybridReader {
                             Ok(dv_bitmap) => {
                                 deleted_bitmap |= dv_bitmap;
                             }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to deserialize deletion vector from {}: {}",
-                                    puffin_file_path,
-                                    e
-                                );
+                            Err(puffin_err) => {
+                                // Delta Lake deletion vectors are raw portable
+                                // Roaring bitmaps in `.bin` sidecars with no
+                                // Puffin framing. Fall back to a direct
+                                // deserialization so Delta DVs apply without a
+                                // second fetch.
+                                match RoaringBitmap::deserialize_from(&bytes[..]) {
+                                    Ok(bm) => {
+                                        deleted_bitmap |= bm;
+                                    }
+                                    Err(raw_err) => {
+                                        tracing::warn!(
+                                            "Failed to deserialize deletion vector from {}: \
+                                             puffin: {}; raw roaring: {}",
+                                            puffin_file_path,
+                                            puffin_err,
+                                            raw_err
+                                        );
+                                    }
+                                }
                             }
                         }
                     }

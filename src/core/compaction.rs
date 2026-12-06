@@ -10,10 +10,56 @@ use anyhow::{Context, Result};
 use futures::StreamExt;
 use object_store::path::Path;
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::fs;
 use tracing;
+
+/// Removes its directory when dropped, on every return path.
+///
+/// Compaction stages rewritten segments under `<temp>/benodb_compact_<uuid>`.
+/// The success path used to delete the directory explicitly, but an injected
+/// crash, an error, or a panic unwinding out of the job skipped the cleanup and
+/// leaked the staging tree. The guard makes removal unconditional; a `SIGKILL`
+/// still bypasses `Drop`, which is what the startup sweep
+/// (`crate::core::staging_sweep`) exists for.
+struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(path: &std::path::Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod temp_dir_guard_tests {
+    use super::*;
+
+    #[test]
+    fn guard_removes_the_directory_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "benodb_compact_guard_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("staged.parquet"), b"x").unwrap();
+        {
+            let _guard = TempDirGuard::new(&dir);
+        }
+        assert!(!dir.exists(), "drop must remove the staging directory");
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ClusteringOptions {
@@ -321,6 +367,11 @@ impl Compactor {
         let temp_id = uuid::Uuid::new_v4();
         let temp_dir_path = std::env::temp_dir().join(format!("benodb_compact_{}", temp_id));
         fs::create_dir_all(&temp_dir_path).await?;
+        // Embedded readiness gap 3: the staging directory must disappear on
+        // every return path, including an injected crash, an error, or a panic
+        // unwinding out of this job. A SIGKILL bypasses Drop; the startup
+        // sweep (`staging_sweep`) reclaims the directory on the next open.
+        let _temp_dir_guard = TempDirGuard::new(&temp_dir_path);
         let temp_dir_str = temp_dir_path
             .to_str()
             .ok_or_else(|| {
@@ -374,7 +425,6 @@ impl Compactor {
         // dead segments without writing empty replacement files.
         let total_rows: usize = all_batches.iter().map(|b| b.num_rows()).sum();
         if all_batches.is_empty() || total_rows == 0 {
-            let _ = fs::remove_dir_all(&temp_dir_path).await;
             let old_paths: Vec<String> = bin.iter().map(|e| e.file_path.clone()).collect();
             tracing::info!(
                 "Compacted bin of {} files had 0 surviving rows; retiring inputs",
@@ -635,8 +685,7 @@ impl Compactor {
             new_entries.push(entry);
         }
 
-        // e. Cleanup Local
-        fs::remove_dir_all(&temp_dir_path).await?;
+        // e. Cleanup Local happens when `_temp_dir_guard` drops.
 
         let mut old_paths = Vec::new();
         for entry in &bin {

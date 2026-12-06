@@ -2,6 +2,8 @@
 
 #![allow(clippy::chunks_exact_to_as_chunks, unknown_lints)]
 
+use simsimd::{BinarySimilarity, SpatialSimilarity};
+
 /// Optimized distance functions for vector search
 ///
 /// This module provides SIMD-accelerated distance metrics.
@@ -48,76 +50,17 @@ pub fn l2_distance_squared(a: &[f32], b: &[f32]) -> f32 {
         b.len(),
         "Vector lengths must match in l2_distance_squared"
     );
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory baseline on aarch64.
-        return unsafe { l2_distance_squared_neon(a, b) };
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                return unsafe { l2_distance_squared_avx2(a, b) };
-            }
-        }
-
-        // Fallback to portable unrolled implementation
-        l2_distance_squared_portable(a, b)
-    }
-}
-
-/// ARM64 NEON squared L2 distance (Apple M-series / AWS Graviton).
-/// Processes 16 floats per iteration across 4 independent FMA accumulators.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn l2_distance_squared_neon(a: &[f32], b: &[f32]) -> f32 {
-    use std::arch::aarch64::*;
-    let n = a.len().min(b.len());
-    let mut i = 0usize;
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut sum2 = vdupq_n_f32(0.0);
-    let mut sum3 = vdupq_n_f32(0.0);
-
-    while i + 16 <= n {
-        let d0 = vsubq_f32(vld1q_f32(a_ptr.add(i)), vld1q_f32(b_ptr.add(i)));
-        sum0 = vfmaq_f32(sum0, d0, d0);
-
-        let d1 = vsubq_f32(vld1q_f32(a_ptr.add(i + 4)), vld1q_f32(b_ptr.add(i + 4)));
-        sum1 = vfmaq_f32(sum1, d1, d1);
-
-        let d2 = vsubq_f32(vld1q_f32(a_ptr.add(i + 8)), vld1q_f32(b_ptr.add(i + 8)));
-        sum2 = vfmaq_f32(sum2, d2, d2);
-
-        let d3 = vsubq_f32(vld1q_f32(a_ptr.add(i + 12)), vld1q_f32(b_ptr.add(i + 12)));
-        sum3 = vfmaq_f32(sum3, d3, d3);
-
-        i += 16;
-    }
-
-    sum0 = vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3));
-
-    while i + 4 <= n {
-        let d0 = vsubq_f32(vld1q_f32(a_ptr.add(i)), vld1q_f32(b_ptr.add(i)));
-        sum0 = vfmaq_f32(sum0, d0, d0);
-        i += 4;
-    }
-
-    let mut total = vaddvq_f32(sum0);
-    while i < n {
-        let d = *a_ptr.add(i) - *b_ptr.add(i);
-        total += d * d;
-        i += 1;
-    }
-    total
+    // SimSIMD (issue #103) performs its own runtime feature detection and
+    // dispatches to the best compiled kernel for this CPU: AVX2/AVX-512 on
+    // x86, NEON/SVE on ARM. The portable loop below is both the fallback for
+    // a `None` dispatch and the scalar reference the parity tests compare
+    // against.
+    f32::l2sq(a, b)
+        .map(|d| d as f32)
+        .unwrap_or_else(|| l2_distance_squared_portable(a, b))
 }
 
 /// Portable, manually unrolled L2 distance implementation (works on all CPUs)
-#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn l2_distance_squared_portable(a: &[f32], b: &[f32]) -> f32 {
     let _n = a.len();
@@ -144,76 +87,6 @@ fn l2_distance_squared_portable(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn l2_distance_squared_avx2(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    debug_assert_eq!(
-        a.len(),
-        b.len(),
-        "Vector lengths must match in l2_distance_squared_avx2"
-    );
-    let n = a.len().min(b.len());
-    let mut i = 0;
-
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
-    let mut sum2 = _mm256_setzero_ps();
-    let mut sum3 = _mm256_setzero_ps();
-
-    while i + 31 < n {
-        let a0 = _mm256_loadu_ps(a.as_ptr().add(i));
-        let b0 = _mm256_loadu_ps(b.as_ptr().add(i));
-        let diff0 = _mm256_sub_ps(a0, b0);
-        sum0 = _mm256_fmadd_ps(diff0, diff0, sum0);
-
-        let a1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
-        let b1 = _mm256_loadu_ps(b.as_ptr().add(i + 8));
-        let diff1 = _mm256_sub_ps(a1, b1);
-        sum1 = _mm256_fmadd_ps(diff1, diff1, sum1);
-
-        let a2 = _mm256_loadu_ps(a.as_ptr().add(i + 16));
-        let b2 = _mm256_loadu_ps(b.as_ptr().add(i + 16));
-        let diff2 = _mm256_sub_ps(a2, b2);
-        sum2 = _mm256_fmadd_ps(diff2, diff2, sum2);
-
-        let a3 = _mm256_loadu_ps(a.as_ptr().add(i + 24));
-        let b3 = _mm256_loadu_ps(b.as_ptr().add(i + 24));
-        let diff3 = _mm256_sub_ps(a3, b3);
-        sum3 = _mm256_fmadd_ps(diff3, diff3, sum3);
-
-        i += 32;
-    }
-
-    sum0 = _mm256_add_ps(sum0, sum1);
-    sum2 = _mm256_add_ps(sum2, sum3);
-    sum0 = _mm256_add_ps(sum0, sum2);
-
-    while i + 7 < n {
-        let a0 = _mm256_loadu_ps(a.as_ptr().add(i));
-        let b0 = _mm256_loadu_ps(b.as_ptr().add(i));
-        let diff0 = _mm256_sub_ps(a0, b0);
-        sum0 = _mm256_fmadd_ps(diff0, diff0, sum0);
-        i += 8;
-    }
-
-    let mut sum_array = [0.0f32; 8];
-    _mm256_storeu_ps(sum_array.as_mut_ptr(), sum0);
-    let mut total = sum_array.iter().sum::<f32>();
-
-    while i < n {
-        let diff = a[i] - b[i];
-        total += diff * diff;
-        i += 1;
-    }
-
-    total
-}
-
 #[inline(always)]
 pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
     (1.0 - cosine_similarity(a, b)).max(0.0)
@@ -235,74 +108,13 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 #[inline(always)]
 pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "Vector lengths must match in dot_product");
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory baseline on aarch64.
-        return unsafe { dot_product_neon(a, b) };
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        {
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-                return unsafe { dot_product_avx2(a, b) };
-            }
-        }
-        dot_product_portable(a, b)
-    }
+    // SimSIMD runtime dispatch (issue #103); the portable loop is the
+    // fallback and the parity reference.
+    f32::dot(a, b)
+        .map(|d| d as f32)
+        .unwrap_or_else(|| dot_product_portable(a, b))
 }
 
-/// ARM64 NEON dot product (Apple M-series / AWS Graviton).
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn dot_product_neon(a: &[f32], b: &[f32]) -> f32 {
-    use std::arch::aarch64::*;
-    let n = a.len().min(b.len());
-    let mut i = 0usize;
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut sum2 = vdupq_n_f32(0.0);
-    let mut sum3 = vdupq_n_f32(0.0);
-
-    while i + 16 <= n {
-        sum0 = vfmaq_f32(sum0, vld1q_f32(a_ptr.add(i)), vld1q_f32(b_ptr.add(i)));
-        sum1 = vfmaq_f32(
-            sum1,
-            vld1q_f32(a_ptr.add(i + 4)),
-            vld1q_f32(b_ptr.add(i + 4)),
-        );
-        sum2 = vfmaq_f32(
-            sum2,
-            vld1q_f32(a_ptr.add(i + 8)),
-            vld1q_f32(b_ptr.add(i + 8)),
-        );
-        sum3 = vfmaq_f32(
-            sum3,
-            vld1q_f32(a_ptr.add(i + 12)),
-            vld1q_f32(b_ptr.add(i + 12)),
-        );
-        i += 16;
-    }
-
-    sum0 = vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3));
-
-    while i + 4 <= n {
-        sum0 = vfmaq_f32(sum0, vld1q_f32(a_ptr.add(i)), vld1q_f32(b_ptr.add(i)));
-        i += 4;
-    }
-
-    let mut total = vaddvq_f32(sum0);
-    while i < n {
-        total += *a_ptr.add(i) * *b_ptr.add(i);
-        i += 1;
-    }
-    total
-}
-
-#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn dot_product_portable(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len();
@@ -327,70 +139,6 @@ fn dot_product_portable(a: &[f32], b: &[f32]) -> f32 {
     }
 
     sum
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_product_avx2(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    debug_assert_eq!(
-        a.len(),
-        b.len(),
-        "Vector lengths must match in dot_product_avx2"
-    );
-    let n = a.len().min(b.len());
-    let mut i = 0;
-
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
-    let mut sum2 = _mm256_setzero_ps();
-    let mut sum3 = _mm256_setzero_ps();
-
-    while i + 31 < n {
-        let a0 = _mm256_loadu_ps(a.as_ptr().add(i));
-        let b0 = _mm256_loadu_ps(b.as_ptr().add(i));
-        sum0 = _mm256_fmadd_ps(a0, b0, sum0);
-
-        let a1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
-        let b1 = _mm256_loadu_ps(b.as_ptr().add(i + 8));
-        sum1 = _mm256_fmadd_ps(a1, b1, sum1);
-
-        let a2 = _mm256_loadu_ps(a.as_ptr().add(i + 16));
-        let b2 = _mm256_loadu_ps(b.as_ptr().add(i + 16));
-        sum2 = _mm256_fmadd_ps(a2, b2, sum2);
-
-        let a3 = _mm256_loadu_ps(a.as_ptr().add(i + 24));
-        let b3 = _mm256_loadu_ps(b.as_ptr().add(i + 24));
-        sum3 = _mm256_fmadd_ps(a3, b3, sum3);
-
-        i += 32;
-    }
-
-    sum0 = _mm256_add_ps(sum0, sum1);
-    sum2 = _mm256_add_ps(sum2, sum3);
-    sum0 = _mm256_add_ps(sum0, sum2);
-
-    while i + 7 < n {
-        let a0 = _mm256_loadu_ps(a.as_ptr().add(i));
-        let b0 = _mm256_loadu_ps(b.as_ptr().add(i));
-        sum0 = _mm256_fmadd_ps(a0, b0, sum0);
-        i += 8;
-    }
-
-    let mut sum_array = [0.0f32; 8];
-    _mm256_storeu_ps(sum_array.as_mut_ptr(), sum0);
-    let mut total = sum_array.iter().sum::<f32>();
-
-    while i < n {
-        total += a[i] * b[i];
-        i += 1;
-    }
-
-    total
 }
 
 /// Vectorized batch L2 distance calculation
@@ -524,20 +272,37 @@ pub fn hamming_distance_packed(a: &[u8], b: &[u8]) -> u32 {
         b.len(),
         "Vector lengths must match in hamming_distance_packed"
     );
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if is_x86_feature_detected!("popcnt") {
-            return unsafe { hamming_distance_packed_popcnt(a, b) };
-        }
-    }
-    hamming_distance_packed_portable(a, b)
+    // SimSIMD's `hamming_b8` counts differing bits across the byte words with
+    // runtime-detected popcount/NEON kernels (issue #103). The portable
+    // popcount loop is the fallback and the parity reference.
+    u8::hamming(a, b)
+        .map(|d| d as u32)
+        .unwrap_or_else(|| hamming_distance_packed_portable(a, b))
 }
 
 /// Jaccard distance for bit-packed binary vectors (1 bit per element).
 ///
-/// `1 - |A ∩ B| / |A ∪ B|` over the set bits, computed with popcount. Returns
-/// `0.0` when the union is empty (matching the dense definition).
+/// `1 - |A ∩ B| / |A ∪ B|` over the set bits. Returns `0.0` when the union is
+/// empty (matching the dense definition).
 pub fn jaccard_distance_packed(a: &[u8], b: &[u8]) -> f32 {
+    // SimSIMD's `jaccard_b8` computes the same set-bit ratio with
+    // runtime-detected kernels (issue #103); the popcount loop is the
+    // fallback and the parity reference.
+    u8::jaccard(a, b)
+        .map(|d| d as f32)
+        .unwrap_or_else(|| jaccard_distance_packed_portable(a, b))
+}
+
+#[inline(always)]
+fn hamming_distance_packed_portable(a: &[u8], b: &[u8]) -> u32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x ^ y).count_ones())
+        .sum()
+}
+
+#[inline(always)]
+fn jaccard_distance_packed_portable(a: &[u8], b: &[u8]) -> f32 {
     let mut intersection: u32 = 0;
     let mut union: u32 = 0;
     for (&x, &y) in a.iter().zip(b.iter()) {
@@ -549,52 +314,6 @@ pub fn jaccard_distance_packed(a: &[u8], b: &[u8]) -> f32 {
     } else {
         1.0 - (intersection as f32 / union as f32)
     }
-}
-
-#[inline(always)]
-fn hamming_distance_packed_portable(a: &[u8], b: &[u8]) -> u32 {
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| (x ^ y).count_ones())
-        .sum()
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "popcnt")]
-unsafe fn hamming_distance_packed_popcnt(a: &[u8], b: &[u8]) -> u32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
-    debug_assert_eq!(
-        a.len(),
-        b.len(),
-        "Vector lengths must match in hamming_distance_packed_popcnt"
-    );
-    let n = a.len().min(b.len());
-    let mut i = 0;
-    let mut sum = 0;
-
-    let a_ptr = a.as_ptr();
-    let b_ptr = b.as_ptr();
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        while i + 7 < n {
-            let a_val = std::ptr::read_unaligned(a_ptr.add(i) as *const u64);
-            let b_val = std::ptr::read_unaligned(b_ptr.add(i) as *const u64);
-            sum += _popcnt64((a_val ^ b_val) as i64) as u32;
-            i += 8;
-        }
-    }
-
-    while i < n {
-        sum += (a[i] ^ b[i]).count_ones();
-        i += 1;
-    }
-
-    sum
 }
 
 /// Sparse dot product: intersection of two sorted index/value pairs
@@ -1022,38 +741,66 @@ mod early_exit_tests {
     }
 
     #[test]
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    #[should_panic(expected = "Vector lengths must match in l2_distance_squared_avx2")]
+    #[should_panic(expected = "Vector lengths must match in l2_distance_squared")]
     fn simd_distance_dimension_mismatch_panics() {
         let a = vec![1.0f32; 64];
         let b = vec![1.0f32; 32];
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            let _ = unsafe { l2_distance_squared_avx2(&a, &b) };
-        } else {
-            panic!("Vector lengths must match in l2_distance_squared_avx2");
-        }
+        let _ = l2_distance_squared(&a, &b);
     }
 
+    /// Issue #103 acceptance: the SimSIMD-dispatched kernels agree with the
+    /// scalar reference. SimSIMD accumulates in a different order than the
+    /// portable loop, so the comparison carries a relative tolerance instead
+    /// of exact equality; identical inputs (zero distance, integer dot) stay
+    /// exact.
     #[test]
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    fn simd_distance_matching_lengths() {
-        let a = vec![1.0f32; 64];
-        let b = vec![1.0f32; 64];
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            let d2 = unsafe { l2_distance_squared_avx2(&a, &b) };
-            assert_eq!(d2, 0.0);
-            let dot = unsafe { dot_product_avx2(&a, &b) };
-            assert_eq!(dot, 64.0);
-        }
-        let au8 = vec![5u8; 64];
-        let bu8 = vec![5u8; 64];
-        if is_x86_feature_detected!("avx2") {
-            let d2_u8 = unsafe { l2_distance_u8_avx2(&au8, &bu8) };
-            assert_eq!(d2_u8, 0.0);
-        }
-        if is_x86_feature_detected!("popcnt") {
-            let h = unsafe { hamming_distance_packed_popcnt(&au8, &bu8) };
-            assert_eq!(h, 0);
-        }
+    fn simsimd_dispatch_matches_scalar_reference() {
+        // Deterministic pseudo-random vectors of a length that exercises
+        // every kernel's unrolled body plus a remainder.
+        let n = 137;
+        let a: Vec<f32> = (0..n)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        let b: Vec<f32> = (0..n)
+            .map(|i| ((i * 53 % 97) as f32 - 48.0) / 24.0)
+            .collect();
+
+        let l2_ref = l2_distance_squared_portable(&a, &b);
+        let l2 = l2_distance_squared(&a, &b);
+        assert!(
+            (l2 - l2_ref).abs() <= 1e-3 * l2_ref.max(1.0),
+            "L2 dispatch {l2} vs scalar {l2_ref}"
+        );
+
+        let dot_ref = dot_product_portable(&a, &b);
+        let dot = dot_product(&a, &b);
+        assert!(
+            (dot - dot_ref).abs() <= 1e-3 * dot_ref.abs().max(1.0),
+            "dot dispatch {dot} vs scalar {dot_ref}"
+        );
+
+        // Identical inputs: L2 is exactly zero regardless of accumulation
+        // order; the self dot product agrees to accumulation-order precision.
+        assert_eq!(l2_distance_squared(&a, &a), 0.0);
+        let self_dot_ref = dot_product_portable(&a, &a);
+        let self_dot = dot_product(&a, &a);
+        assert!(
+            (self_dot - self_dot_ref).abs() <= 1e-3 * self_dot_ref.abs().max(1.0),
+            "self dot dispatch {self_dot} vs scalar {self_dot_ref}"
+        );
+
+        // Packed binary: SimSIMD's hamming counts differing bits, exactly
+        // like the portable popcount loop, so parity is exact.
+        let au8: Vec<u8> = (0..n).map(|i| (i * 89 % 256) as u8).collect();
+        let bu8: Vec<u8> = (0..n).map(|i| (i * 61 % 256) as u8).collect();
+        let h_ref = hamming_distance_packed_portable(&au8, &bu8);
+        assert_eq!(hamming_distance_packed(&au8, &bu8), h_ref);
+
+        let j_ref = jaccard_distance_packed_portable(&au8, &bu8);
+        let j = jaccard_distance_packed(&au8, &bu8);
+        assert!(
+            (j - j_ref).abs() <= 1e-6,
+            "jaccard dispatch {j} vs scalar {j_ref}"
+        );
     }
 }

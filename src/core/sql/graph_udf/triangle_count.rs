@@ -7,7 +7,6 @@ use arrow::datatypes::{DataType, Field};
 use datafusion::error::Result;
 use datafusion::logical_expr::{Accumulator, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
-use std::any::Any;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -42,9 +41,6 @@ impl TriangleCountUDF {
 }
 
 impl datafusion::logical_expr::AggregateUDFImpl for TriangleCountUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "graph_triangle_count"
     }

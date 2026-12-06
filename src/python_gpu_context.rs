@@ -197,10 +197,8 @@ impl PyDevice {
         seed: Option<u64>,
     ) -> PyResult<(Vec<Vec<f32>>, Vec<usize>)> {
         #[allow(deprecated)]
-        py.allow_threads(|| {
-            crate::core::index::ivf::simple_kmeans_with_seed(&vectors, k, max_iters, seed)
-        })
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| crate::core::index::ivf::simple_kmeans_with_seed(&vectors, k, max_iters, seed))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 }
 

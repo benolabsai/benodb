@@ -64,3 +64,60 @@ BenoDB decouples I/O stream concurrency from CPU compute parallelism:
 | **Production Server** | 16 Cores, 32 GB RAM | `8` – `14` | `16` – `32` | High-throughput mixed analytics and hybrid search. |
 | **Cloud Object Store (S3/GCS)** | 8 Cores, 32 GB RAM | `6` | `32` – `48` | High I/O concurrency to hide cloud network latency. |
 
+## Embedded Thread-Safety Contract
+
+When BenoDB runs in process inside a host application, the concurrency surface
+is threads and tasks in your process, not network clients. The contract:
+
+### Handle sharing
+
+`Table` is `Send + Sync` (asserted at compile time in
+`tests/test_embedded_concurrency.rs`). Clone the handle and move clones to
+other threads or tokio tasks freely. All handles on one table share the same
+in-process lock set: `maintenance_lock` (a `tokio::sync::RwLock`) serializes
+maintenance against writes, and `commit_lock` serializes manifest-advancing
+commits per handle. Cross-process writers coordinate through the manifest CAS
+protocol described above, not through these in-process locks.
+
+### What blocks what
+
+| Operation | Lock taken | Effect while compaction runs |
+|:---|:---|:---|
+| Query / scan / vector search | none | Never blocked. Bounded-latency proof: `queries_proceed_with_bounded_latency_during_compaction`. |
+| `write_async` / flush | `maintenance_lock.read()` | Queues behind the compaction's write window, then proceeds. |
+| `commit_async` | `maintenance_lock.read()` + `commit_lock` | Same queueing; conflict retries re-read the merged head. |
+| `compact` / `vacuum` / schema change | `maintenance_lock.write()` | Exclusive against writes and other maintenance. |
+
+The design goal is that background maintenance costs the host throughput, not
+availability: reads proceed during compaction, writes pause for the duration
+of one compaction job, and nothing deadlocks
+(`write_during_compaction_completes_after_it` proves the write completes).
+
+### Python embedding (GIL)
+
+Python bindings release the GIL around every blocking call
+(`py.detach(...)` in `src/python/table.rs`), so a long compaction or query on
+one thread does not hold the interpreter hostage. Two Python threads may hold
+`Table` handles to the same table; the same in-process lock set applies. Do
+not fork a process that holds open handles: the WAL and lock files are not
+fork-safe.
+
+### Concurrent-writer conflict semantics
+
+Two writers that read the same head and both commit hit the manifest CAS
+conflict. The loser retries automatically: it re-reads the new head, merges
+its changes, and writes the next version, with randomized backoff, up to 64
+attempts on strict V3 row-lineage conflicts. Hosts do not need their own retry
+loop for ordinary appends; hosts that need compare-and-swap semantics on
+table state should use the coordinator work leases
+(`ObjectStoreCoordinator`) rather than hand-rolled retries.
+
+### Scheduling maintenance in an embedded host
+
+Run compaction and index builds on a background task of your own runtime, not
+on a request thread. `Table::wait_for_background_tasks_async()` joins the
+library's own background work; call it before process exit or before dropping
+the last handle so `DaemonShutdownGuard` drains cleanly. The durability
+implications of skipping that drain are in
+[`DURABILITY_CONTRACT.md`](DURABILITY_CONTRACT.md).
+

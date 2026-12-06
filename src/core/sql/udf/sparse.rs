@@ -9,7 +9,6 @@ use arrow::datatypes::DataType;
 use datafusion::error::Result;
 use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
-use std::any::Any;
 use std::sync::Arc;
 
 /// Read a dense vector column as `Vec<Vec<f32>>`, accepting both `List` and
@@ -86,9 +85,6 @@ impl VectorToSparseUDF {
     }
 }
 impl ScalarUDFImpl for VectorToSparseUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "vector_to_sparse"
     }
@@ -219,9 +215,6 @@ impl SparseToVectorUDF {
     }
 }
 impl ScalarUDFImpl for SparseToVectorUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "sparse_to_vector"
     }

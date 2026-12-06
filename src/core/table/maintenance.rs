@@ -22,6 +22,7 @@ use crate::core::planner::{FilterExpr, QueryPlanner};
 use crate::core::reader::HybridReader;
 use crate::SegmentConfig;
 
+use object_store::ObjectStoreExt as _;
 use rayon::ThreadPool;
 use std::sync::OnceLock;
 

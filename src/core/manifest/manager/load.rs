@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use super::super::types::*;
 use super::ManifestManager;
+use object_store::ObjectStoreExt as _;
 
 /// Convert an absolute data/delete-file URI (as Iceberg manifests store it) back
 /// to a store-relative path. A path that is already relative, or that is not
@@ -69,7 +70,7 @@ impl ManifestManager {
     pub async fn head_epoch_from(&self, base: u64) -> Result<(u64, u64)> {
         let mut ver = base;
         loop {
-            let path = self.manifest_dir.child(format!("v{}.json", ver + 1));
+            let path = self.manifest_dir.clone().join(format!("v{}.json", ver + 1));
             match self.store.head(&path).await {
                 Ok(_) => ver += 1,
                 Err(object_store::Error::NotFound { .. }) => break,
@@ -286,7 +287,7 @@ impl ManifestManager {
         u64,
     )> {
         let filename = format!("v{}.json", version);
-        let path = self.manifest_dir.child(filename);
+        let path = self.manifest_dir.clone().join(filename);
         let cache_key = self.get_cache_key(&path);
 
         if let Some(cached) = crate::core::cache::MANIFEST_FULL_CACHE
@@ -330,7 +331,7 @@ impl ManifestManager {
     /// simultaneously re-parsing multi-megabyte JSON manifests on cold start).
     pub async fn load_version_arc(&self, version: u64) -> Result<std::sync::Arc<Manifest>> {
         let filename = format!("v{}.json", version);
-        let path = self.manifest_dir.child(filename);
+        let path = self.manifest_dir.clone().join(filename);
         let cache_key = self.get_cache_key(&path);
 
         if let Some(manifest) = crate::core::cache::MANIFEST_CACHE
@@ -354,7 +355,7 @@ impl ManifestManager {
     /// Load a manifest list from a specific path
     pub async fn load_manifest_list(&self, path_str: &str) -> Result<ManifestList> {
         let filename = path_str.split('/').next_back().unwrap_or(path_str);
-        let path = self.manifest_dir.child(filename);
+        let path = self.manifest_dir.clone().join(filename);
         let cache_key = format!("{}/{}", self.root_uri, path);
 
         if let Some(list) = crate::core::cache::MANIFEST_LIST_CACHE
@@ -431,7 +432,7 @@ impl ManifestManager {
                     .split('/')
                     .next_back()
                     .unwrap_or(&entry.manifest_path);
-                let entry_path = self.manifest_dir.child(filename).to_string();
+                let entry_path = self.manifest_dir.clone().join(filename).to_string();
                 let table_spec = manifest.partition_spec.clone();
                 let table_schema = schema.clone();
                 let store = self.store.clone();
@@ -693,7 +694,7 @@ impl ManifestManager {
             let path = if cursor.contains('/') {
                 Path::from(cursor.as_str())
             } else {
-                self.manifest_dir.child(cursor.as_str())
+                self.manifest_dir.clone().join(cursor.as_str())
             };
             let bytes = match self.store.get(&path).await {
                 Ok(res) => match res.bytes().await {

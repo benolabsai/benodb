@@ -37,6 +37,7 @@ use anyhow::{bail, Context, Result};
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use datafusion::common::TableReference;
 use datafusion::prelude::*;
 use datafusion::sql::parser::{DFParserBuilder, Statement as DFStatement};
 use datafusion::sql::sqlparser::ast::{
@@ -44,7 +45,6 @@ use datafusion::sql::sqlparser::ast::{
     MergeClauseKind, MergeInsertExpr, MergeInsertKind, Statement, TableFactor,
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
-use datafusion::sql::TableReference;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -81,16 +81,10 @@ pub async fn try_execute_merge(
     ctx: &SessionContext,
     stmt: &Statement,
 ) -> Result<Option<RecordBatch>> {
-    let Statement::Merge {
-        table,
-        source,
-        on,
-        clauses,
-        ..
-    } = stmt
-    else {
+    let Statement::Merge(merge) = stmt else {
         return Ok(None);
     };
+    let (table, source, on, clauses) = (&merge.table, &merge.source, &merge.on, &merge.clauses);
     Ok(Some(execute_merge(ctx, table, source, on, clauses).await?))
 }
 
@@ -113,7 +107,6 @@ async fn execute_merge(
         .await
         .with_context(|| format!("MERGE target table '{target_name}' is not registered"))?;
     let provider = provider
-        .as_any()
         .downcast_ref::<BenoDbTableProvider>()
         .context("MERGE target is not a BenoDB table")?;
     let target_table: Arc<Table> = provider.table.clone();
@@ -177,7 +170,8 @@ async fn execute_merge(
     for (i, clause) in matched.iter().enumerate() {
         let where_clause = clause_where(&matched, i);
         match &clause.action {
-            MergeAction::Update { assignments } => {
+            MergeAction::Update(update) => {
+                let assignments = &update.assignments;
                 let select = matched_select_list(&target_schema, assignments, &target_ref);
                 let sql = format!(
                     "SELECT {select} FROM {target_sql} JOIN {source_sql} ON {on_sql} \
@@ -186,7 +180,7 @@ async fn execute_merge(
                 let batches = run_sql(ctx, &sql).await?;
                 upsert_batches.extend(cast_to_schema(batches, &target_schema)?);
             }
-            MergeAction::Delete => {
+            MergeAction::Delete { .. } => {
                 let select = key_select_list(&keys, &target_ref);
                 let sql = format!(
                     "SELECT {select} FROM {target_sql} JOIN {source_sql} ON {on_sql} \
@@ -233,7 +227,7 @@ async fn execute_merge(
             quote_ident(key0)
         );
         match &clause.action {
-            MergeAction::Delete => {
+            MergeAction::Delete { .. } => {
                 let select = key_select_list(&keys, &target_ref);
                 let sql = format!("SELECT {select} {anti_join}");
                 let batches = run_sql(ctx, &sql).await?;
@@ -243,7 +237,8 @@ async fn execute_merge(
                     delete_filters.push(f);
                 }
             }
-            MergeAction::Update { assignments } => {
+            MergeAction::Update(update) => {
+                let assignments = &update.assignments;
                 let select = matched_select_list(&target_schema, assignments, &target_ref);
                 let sql = format!("SELECT {select} {anti_join}");
                 let batches = run_sql(ctx, &sql).await?;
@@ -400,7 +395,7 @@ fn insert_select_list(
                     );
                 }
                 for (c, v) in ins.columns.iter().zip(row.iter()) {
-                    map.insert(c.value.clone(), v.to_string());
+                    map.insert(c.to_string(), v.to_string());
                 }
             }
 

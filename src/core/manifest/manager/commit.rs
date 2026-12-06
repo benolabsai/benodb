@@ -15,6 +15,7 @@ use super::{
     WAL_TX_ARCHIVE_KEY,
 };
 use crate::core::storage::is_already_exists;
+use object_store::ObjectStoreExt as _;
 
 /// Minimum age (seconds) before vacuum will delete an unreferenced file.
 /// Resolved once per process; the parser and its documentation live in
@@ -428,7 +429,7 @@ impl ManifestManager {
         for (chunk_idx, (bytes, file_count, row_count)) in chunks.into_iter().enumerate() {
             let uuid = uuid::Uuid::new_v4();
             let filename = format!("{}-m{}.avro", uuid, chunk_idx);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
             written_paths.push(path.clone());
             let store = store.clone();
             let partition_spec_id = table_spec.spec_id;
@@ -474,7 +475,7 @@ impl ManifestManager {
             new_ver_i64,
         )? {
             let uuid = uuid::Uuid::new_v4();
-            let path = self.manifest_dir.child(format!("{}-d0.avro", uuid));
+            let path = self.manifest_dir.clone().join(format!("{}-d0.avro", uuid));
             let manifest_path_abs = format!(
                 "{}/{}",
                 root_uri.trim_end_matches('/'),
@@ -504,7 +505,7 @@ impl ManifestManager {
 
         let list_uuid = uuid::Uuid::new_v4();
         let list_filename = format!("snap-{}-{}.avro", new_ver, list_uuid);
-        let list_path_loc = self.manifest_dir.child(list_filename);
+        let list_path_loc = self.manifest_dir.clone().join(list_filename);
 
         let writer =
             crate::core::iceberg::IcebergWriter::with_format_version(effective_format_version);
@@ -588,7 +589,7 @@ impl ManifestManager {
             let path = if cursor.contains('/') {
                 object_store::path::Path::from(cursor.as_str())
             } else {
-                self.manifest_dir.child(cursor.as_str())
+                self.manifest_dir.clone().join(cursor.as_str())
             };
             let bytes = self
                 .store
@@ -983,7 +984,7 @@ impl ManifestManager {
                     {
                         let uuid = uuid::Uuid::new_v4();
                         let filename = format!("{}-m{}.avro", uuid, chunk_idx);
-                        let path = self.manifest_dir.child(filename);
+                        let path = self.manifest_dir.clone().join(filename);
                         written_avro_paths.push(path.clone());
                         let store = store.clone();
                         let partition_spec_id = table_spec.spec_id;
@@ -1031,7 +1032,7 @@ impl ManifestManager {
                         )?
                     {
                         let uuid = uuid::Uuid::new_v4();
-                        let path = self.manifest_dir.child(format!("{}-d0.avro", uuid));
+                        let path = self.manifest_dir.clone().join(format!("{}-d0.avro", uuid));
                         let manifest_path_abs = format!(
                             "{}/{}",
                             root_uri.trim_end_matches('/'),
@@ -1072,7 +1073,7 @@ impl ManifestManager {
 
                     let list_uuid = uuid::Uuid::new_v4();
                     let list_filename = format!("snap-{}-{}.avro", new_ver, list_uuid);
-                    let list_path_loc = self.manifest_dir.child(list_filename);
+                    let list_path_loc = self.manifest_dir.clone().join(list_filename);
                     let writer = crate::core::iceberg::IcebergWriter::with_format_version(
                         effective_format_version,
                     );
@@ -1335,7 +1336,7 @@ impl ManifestManager {
 
             // 4. Write v{N+1}.json with PutMode::Create (Atomic)
             let filename = format!("v{}.json", new_ver);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
 
             let bytes = serde_json::to_vec_pretty(&new_manifest)?;
 
@@ -1572,7 +1573,7 @@ impl ManifestManager {
 
             // Write to storage with conflict detection
             let filename = format!("v{}.json", new_ver);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
             let bytes = serde_json::to_vec_pretty(&new_manifest)?;
 
             use object_store::{PutMode, PutOptions};
@@ -1717,7 +1718,7 @@ impl ManifestManager {
                 .collect();
 
             let filename = format!("v{}.json", new_ver);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
             let bytes = serde_json::to_vec_pretty(&new_manifest)?;
 
             use object_store::{PutMode, PutOptions};
@@ -1780,7 +1781,7 @@ impl ManifestManager {
             }
 
             let filename = format!("v{}.json", manifest.version);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
             let bytes = serde_json::to_vec_pretty(&manifest)?;
 
             use object_store::{PutMode, PutOptions};
@@ -1844,7 +1845,7 @@ impl ManifestManager {
             new_manifest.timestamp_ms = Utc::now().timestamp_millis();
 
             let filename = format!("v{}.json", new_ver);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
             let bytes = serde_json::to_vec_pretty(&new_manifest)?;
 
             use object_store::{PutMode, PutOptions};
@@ -1955,7 +1956,7 @@ impl ManifestManager {
                     new_ver,
                     uuid::Uuid::new_v4()
                 );
-                let archive_obj_path = self.manifest_dir.child(archive_filename.as_str());
+                let archive_obj_path = self.manifest_dir.clone().join(archive_filename.as_str());
                 self.store
                     .put(&archive_obj_path, archive_bytes.into())
                     .await?;
@@ -1986,7 +1987,7 @@ impl ManifestManager {
         let path = if filename.contains('/') {
             object_store::path::Path::from(filename)
         } else {
-            self.manifest_dir.child(filename)
+            self.manifest_dir.clone().join(filename)
         };
         let bytes = self.store.get(&path).await.ok()?.bytes().await.ok()?;
         let archive: WalTxArchive = serde_json::from_slice(&bytes).ok()?;
@@ -2039,7 +2040,7 @@ impl ManifestManager {
                 // stripping `object_store::Error::NotFound`. Probe the underlying object
                 // directly so genuine version gaps still skip while corrupt manifests
                 // fail closed.
-                let m_path = self.manifest_dir.child(format!("v{}.json", v));
+                let m_path = self.manifest_dir.clone().join(format!("v{}.json", v));
                 match self.store.head(&m_path).await {
                     Err(object_store::Error::NotFound { .. }) => Ok(None),
                     Ok(_) => Err(anyhow::anyhow!(
@@ -2097,7 +2098,7 @@ impl ManifestManager {
 
             // Keep the manifest file itself and its manifest list (if tiered)
             let m_name = format!("v{}.json", v);
-            let m_path = self.manifest_dir.child(m_name);
+            let m_path = self.manifest_dir.clone().join(m_name);
             manifest_files_to_keep.insert(m_path.to_string());
             if let Some(ref mlp) = m.manifest_list_path {
                 manifest_files_to_keep.insert(self.relativize_path(mlp));
@@ -2172,7 +2173,7 @@ impl ManifestManager {
             .saturating_sub(retention_versions as u64 - 1)
             .max(1);
         for v in start_ver_now..=latest_ver_now {
-            let m_path = self.manifest_dir.child(format!("v{}.json", v));
+            let m_path = self.manifest_dir.clone().join(format!("v{}.json", v));
             manifest_files_to_keep.insert(m_path.to_string());
             if v > latest_ver && v < latest_ver_now {
                 if let Some(mid_m) = self.load_version_skipping_missing(v).await? {
@@ -2261,6 +2262,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for DeleteFailingStore {
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
         async fn put_opts(
             &self,
             location: &object_store::path::Path,
@@ -2283,11 +2292,21 @@ mod tests {
         ) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(location, options).await
         }
-        async fn delete(&self, _location: &object_store::path::Path) -> object_store::Result<()> {
-            Err(object_store::Error::Generic {
-                store: "delete-failing",
-                source: Box::new(std::io::Error::other("AccessDenied")),
-            })
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            use futures::StreamExt;
+            Box::pin(locations.map(|_| {
+                Err(object_store::Error::Generic {
+                    store: "delete-failing",
+                    source: Box::new(std::io::Error::other("AccessDenied")),
+                })
+            }))
         }
         fn list(
             &self,
@@ -2301,20 +2320,6 @@ mod tests {
             prefix: Option<&object_store::path::Path>,
         ) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-        async fn copy_if_not_exists(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
         }
     }
 
@@ -2854,6 +2859,25 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for PutLandsThenErrorsStore {
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
         async fn put_opts(
             &self,
             location: &object_store::path::Path,
@@ -2895,9 +2919,6 @@ mod tests {
         ) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(location, options).await
         }
-        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
-        }
         fn list(
             &self,
             prefix: Option<&object_store::path::Path>,
@@ -2910,20 +2931,6 @@ mod tests {
             prefix: Option<&object_store::path::Path>,
         ) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-        async fn copy_if_not_exists(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
         }
     }
 
@@ -3184,7 +3191,7 @@ mod tests {
             .cloned()
             .expect("the head must reference a receipt archive after rollover");
         store
-            .delete(&manager.manifest_dir.child(archive.as_str()))
+            .delete(&manager.manifest_dir.clone().join(archive.as_str()))
             .await?;
 
         let err = manager
@@ -3222,6 +3229,25 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for RejectOnceStore {
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
         async fn put_opts(
             &self,
             location: &object_store::path::Path,
@@ -3252,9 +3278,6 @@ mod tests {
         ) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(location, options).await
         }
-        async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
-        }
         fn list(
             &self,
             prefix: Option<&object_store::path::Path>,
@@ -3267,20 +3290,6 @@ mod tests {
             prefix: Option<&object_store::path::Path>,
         ) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-        async fn copy_if_not_exists(
-            &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-        ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
         }
     }
 
@@ -3468,7 +3477,7 @@ mod tests {
             let name = format!("arch_{i}.json");
             store
                 .put(
-                    &manager.manifest_dir.child(name.as_str()),
+                    &manager.manifest_dir.clone().join(name.as_str()),
                     serde_json::to_vec(&archive)?.into(),
                 )
                 .await?;
@@ -3479,7 +3488,7 @@ mod tests {
             crate::core::manifest::COMMIT_ID_ARCHIVE_KEY.to_string(),
             prev.unwrap(),
         );
-        let path = manager.manifest_dir.child("v1.json");
+        let path = manager.manifest_dir.clone().join("v1.json");
         store
             .put(&path, serde_json::to_vec(&manifest)?.into())
             .await?;

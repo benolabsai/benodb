@@ -12,6 +12,7 @@ use rayon::prelude::*; // used in join
 use crate::core::index::gpu::{set_global_gpu_context, ComputeContext};
 use crate::core::manifest::{ColumnStats, ManifestEntry, ManifestValue, VectorStats};
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
 use parquet::file::statistics::Statistics as ParquetStats;
 use rayon::ThreadPool;
 use std::collections::HashMap;
@@ -879,7 +880,7 @@ impl HybridSegmentWriter {
             // group changes how much a single candidate costs when the reader
             // cannot skip. The default matches arrow-rs, so an unset
             // environment produces byte identical output to before.
-            .set_max_row_group_size(row_group_rows())
+            .set_max_row_group_row_count(Some(row_group_rows()))
             // 32 KB pages hold 64 rows at 128 dims x f32. Small enough that a
             // 40-candidate rerank touches ~40 pages (~1.3 MB) instead of a whole
             // row group, large enough that the page index stays ~3 MB/segment

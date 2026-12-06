@@ -1,6 +1,7 @@
 # BenoDB — Compliance, Gateway Security & Single-Tenant Plan
 
-**Status:** Highest-Priority Plan (`priority: highest`)  
+**Status:** Highest-Priority Plan (`priority: highest`)
+**Edition split (decided against `benodb-enterprise/SECURITY_AND_COMPLIANCE.md`):** Gap 6 ([`#133`](https://github.com/benolabsai/benodb/issues/133)) and the community portion of Gap 7 ([`#134`](https://github.com/benolabsai/benodb/issues/134)) land in the open-source core: GDPR physical erasure-to-`vacuum()` is an embedded-library control in the enterprise doc's own taxonomy, and the unified JWT/API-key RBAC vocabulary with verified-principal propagation is the community gateways' shared contract. Gaps 8-10 ([`#135`](https://github.com/benolabsai/benodb/issues/135), [`#136`](https://github.com/benolabsai/benodb/issues/136), [`#137`](https://github.com/benolabsai/benodb/issues/137)) and the OIDC/SAML/mTLS middleware half of Gap 7 are the enterprise planned column (TLS 1.3/mTLS, CMEK, sidecar RLS, column masking, hash-chained audit, SBOM/cosign, BYOC/SOC 2/BAA) and belong in `benodb-enterprise`.
 **Scope:** Regulated enterprise compliance (`SOC 2`, `HIPAA`, `GDPR`), server-gateway security (`benodb-flight` Port 50051, `bdb-search` Ports 9200/6333), and single-tenant / BYOC isolation (`benodb` + `benodb-enterprise`).  
 **Companion Plans:**  
 - [`embedded_production_readiness_plan.md`](embedded_production_readiness_plan.md) (Track A: Embedded Library Production Readiness, `#128`–`#132`)  

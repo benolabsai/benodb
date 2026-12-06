@@ -261,7 +261,7 @@ impl ManifestManager {
 
     /// Construct a full object store path for a file within the manifest directory.
     pub fn manifest_path(&self, filename: &str) -> Path {
-        self.manifest_dir.child(filename)
+        self.manifest_dir.clone().join(filename)
     }
 
     fn get_cache_key(&self, path: &Path) -> String {
@@ -311,7 +311,7 @@ impl ManifestManager {
             return;
         }
         let filename = format!("v{}.json", version);
-        let path = self.manifest_dir.child(filename);
+        let path = self.manifest_dir.clone().join(filename);
         let file_key = self.get_cache_key(&path);
         crate::core::cache::MANIFEST_CACHE
             .insert(file_key, Arc::new(manifest.clone()))

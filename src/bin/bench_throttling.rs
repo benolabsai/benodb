@@ -14,7 +14,6 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -26,7 +25,6 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use benodb::core::table::builder::TableBuilder;
 use benodb::Table;
-use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use object_store::memory::InMemory;
@@ -91,15 +89,24 @@ impl ThrottledStore {
 
 #[async_trait::async_trait]
 impl ObjectStore for ThrottledStore {
-    async fn put(
+    fn delete_stream(
         &self,
-        location: &ObjPath,
-        payload: PutPayload,
-    ) -> object_store::Result<PutResult> {
-        self.inject_delay().await;
-        self.inner.put(location, payload).await
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
     }
 
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
     async fn put_opts(
         &self,
         location: &ObjPath,
@@ -144,25 +151,6 @@ impl ObjectStore for ThrottledStore {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    async fn get_range(
-        &self,
-        location: &ObjPath,
-        range: Range<u64>,
-    ) -> object_store::Result<Bytes> {
-        self.inject_delay().await;
-        self.inner.get_range(location, range).await
-    }
-
-    async fn head(&self, location: &ObjPath) -> object_store::Result<ObjectMeta> {
-        self.inject_delay().await;
-        self.inner.head(location).await
-    }
-
-    async fn delete(&self, location: &ObjPath) -> object_store::Result<()> {
-        self.inject_delay().await;
-        self.inner.delete(location).await
-    }
-
     fn list(
         &self,
         prefix: Option<&ObjPath>,
@@ -188,16 +176,6 @@ impl ObjectStore for ThrottledStore {
     ) -> object_store::Result<ListResult> {
         self.inject_delay().await;
         self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy(&self, from: &ObjPath, to: &ObjPath) -> object_store::Result<()> {
-        self.inject_delay().await;
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(&self, from: &ObjPath, to: &ObjPath) -> object_store::Result<()> {
-        self.inject_delay().await;
-        self.inner.copy_if_not_exists(from, to).await
     }
 }
 

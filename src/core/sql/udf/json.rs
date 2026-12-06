@@ -34,7 +34,6 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 use serde_json::Value;
-use std::any::Any;
 use std::sync::Arc;
 
 macro_rules! impl_dyn_traits {
@@ -244,9 +243,6 @@ impl Default for JsonExtractPathUDF {
     }
 }
 impl ScalarUDFImpl for JsonExtractPathUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         self.name
     }
@@ -320,9 +316,6 @@ impl JsonContainsUDF {
     }
 }
 impl ScalarUDFImpl for JsonContainsUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "json_contains"
     }
@@ -380,9 +373,6 @@ impl JsonExistsUDF {
     }
 }
 impl ScalarUDFImpl for JsonExistsUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "json_exists"
     }
@@ -433,9 +423,6 @@ impl JsonTypeofUDF {
     }
 }
 impl ScalarUDFImpl for JsonTypeofUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "json_typeof"
     }
@@ -485,9 +472,6 @@ impl JsonPathExistsUDF {
     }
 }
 impl ScalarUDFImpl for JsonPathExistsUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "json_path_exists"
     }
@@ -538,9 +522,6 @@ impl JsonPathQueryUDF {
     }
 }
 impl ScalarUDFImpl for JsonPathQueryUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "json_path_query"
     }

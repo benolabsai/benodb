@@ -21,8 +21,8 @@ serde_json = "1.0"
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-arrow = "57.2.0"
-arrow-json = "57.2.0"
+arrow = "59.2.0"
+arrow-json = "59.2.0"
 # HTTP + SSE transport (`--transport sse`). stdio stays the default so a local
 # IDE/agent spawn needs no network listener.
 axum = "0.8"

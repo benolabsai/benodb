@@ -1,6 +1,7 @@
 # BenoDB — Embedded Production-Readiness Gaps Plan
 
-**Status:** Highest-Priority Gap Remediation Plan (`priority: highest`)  
+**Status:** Highest-Priority Gap Remediation Plan (`priority: highest`)
+**Progress (this branch):** Gap 1 crash sweeps for compaction/vacuum/index build plus the subprocess `SIGKILL` test already existed; this branch adds the orphan-sweep-after-crash assertion (`tests/test_crash_injection_workload.rs`) and [`docs/DURABILITY_CONTRACT.md`](../docs/DURABILITY_CONTRACT.md). Gap 2 adds the embedded thread-safety contract in [`docs/CONCURRENCY.md`](../docs/CONCURRENCY.md) and the bounded-latency regression tests (`tests/test_embedded_concurrency.rs`). Gap 3 adds the startup staging sweep (`src/core/staging_sweep.rs`), the compaction `TempDirGuard`, the mmap page-cache accounting and shutdown sections in [`docs/RESOURCE_LIMITS.md`](../docs/RESOURCE_LIMITS.md), and the leak-free open/close test. Gap 4 adds sidecar format-version negotiation with Parquet-scan fallback (`is_index_valid`, `unknown_sidecar_format_version_falls_back_to_scan`) and [`docs/SEMVER.md`](../docs/SEMVER.md). Gap 5 adds redacting `Debug` for catalog auth state (`debug_format_redacts_catalog_secrets`) and [`docs/EMBEDDED_SECURITY.md`](../docs/EMBEDDED_SECURITY.md).
 **Scope:** Bridges Developer Preview (`v0.17.x`) to production readiness as an **in-process, scale-to-zero embedded library** (Rust and Python).  
 **Companion Plans:**  
 - [`compliance_and_gateway_security_plan.md`](compliance_and_gateway_security_plan.md) (Track B: Compliance, Gateway Security & Single-Tenant Isolation, `#133`–`#137`)  

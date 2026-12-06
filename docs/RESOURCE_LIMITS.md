@@ -179,6 +179,44 @@ runtime's worker count:
 | `BDB_VACUUM_MIN_FILE_AGE_SECS` | `60` | Grace period before vacuum may delete an unreferenced file; closes the GC-vs-writer race. `0` disables the grace period. |
 | `BDB_NVRTC_PATH` | auto-discovered | Explicit path (file or directory) to the CUDA NVRTC library for GPU index builds. |
 
+## Memory-mapped sidecars and the page cache
+
+`BDB_CACHE_GB` bounds the decoded caches the engine owns: Moka entries for
+inverted postings, cluster graphs, and node metadata. It does not bound the
+OS page cache. The cluster index memory-maps `.codes` shards and
+`graph_v2` CSR sidecars (`DiskCache::get_mmap`), and resident pages of those
+mappings count against the container memory limit without appearing in any
+`BDB_*` budget. Two mechanisms keep that footprint predictable:
+
+- **Advisory eviction.** The engine issues `madv_dontneed`-style advice
+  (`advise_shard_spans`) on shard ranges it no longer probes, so the kernel
+  reclaims cold pages instead of waiting for memory pressure.
+- **Readahead instead of fault storms.** `MADV_WILLNEED` issues one bulk
+  readahead per mapping, converting per-page faults into sequential reads.
+
+The accounting rule for a host: budget `BDB_CACHE_GB` for the decoded heap
+caches, plus the working set of the sidecar shards your query mix actually
+touches. A query that probes 4 clusters of a 2 GB shard touches megabytes of
+the mapping, not the whole file; a full-scan fallback touches all of it. When
+the container limit is tight, size `BDB_CACHE_GB` to leave headroom for the
+mmap working set rather than assuming the two are the same pool.
+
+## Scratch directories and shutdown
+
+Segment builds and compaction stage artifacts under the system temp directory
+(`benodb_staging/<uuid>`, `benodb_compact_<uuid>`). The compaction staging
+directory is removed by a drop guard on every error or panic path; the startup
+sweep (`core::staging_sweep`, run once on the first table open) reclaims
+directories a `SIGKILL` bypassed once they are older than six hours. The
+sweep never touches `benodb_wal_staging`, which holds the durable WAL mirror
+for remote tables.
+
+`shutdown_async()` (or dropping the last `Table` handle) signals
+`DaemonShutdownGuard`, which drains background daemons. Repeated open/close
+cycles must not leak file descriptors or worker tasks; the drain is verified
+by the lifecycle tests, and the staging sweep bounds whatever a hard kill
+left behind.
+
 ## Containers
 
 The engine reads the container's cgroup limit directly, so no configuration is

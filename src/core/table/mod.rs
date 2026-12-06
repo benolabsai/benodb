@@ -29,6 +29,8 @@ pub use coordinator::{ClaimOutcome, Lease, ObjectStoreCoordinator, WorkCoordinat
 pub use detached::DetachedOverlayCatalog;
 pub mod fluent;
 pub use fluent::TableQuery;
+pub mod erasure;
+pub use erasure::ErasureReport;
 pub mod graph;
 pub use graph::GraphNeighborhoodOptions;
 pub mod graph_metadata;

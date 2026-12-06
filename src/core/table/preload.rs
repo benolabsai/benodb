@@ -33,6 +33,7 @@ use std::time::Instant;
 use super::Table;
 use crate::core::cache::{DiskCache, INVERTED_INDEX_CACHE};
 use crate::core::manifest::IndexFile;
+use object_store::ObjectStoreExt as _;
 
 /// Options controlling an index preload pass.
 #[derive(Debug, Clone)]

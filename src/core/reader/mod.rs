@@ -1,10 +1,11 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
+use crate::core::reader::object_store_reader::ObjectStoreReader;
 use crate::SegmentConfig;
 use anyhow::Result;
+use object_store::ObjectStoreExt as _;
 use object_store::{path::Path, ObjectStore};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
-use parquet::arrow::async_reader::ParquetObjectReader;
 use parquet::file::metadata::ParquetMetaData;
 use std::sync::Arc;
 
@@ -220,6 +221,7 @@ pub(crate) fn check_is_in(
 }
 pub mod delete;
 pub mod filter;
+pub mod object_store_reader;
 pub mod scan;
 pub mod stats;
 
@@ -278,8 +280,9 @@ impl HybridReader {
 
     pub async fn get_parquet_metadata(&self) -> Result<Arc<ParquetMetaData>> {
         let path = self.resolve_object_path("parquet");
-        let options = ArrowReaderOptions::new().with_page_index(true);
-        let mut reader = ParquetObjectReader::new(self.data_store().clone(), path);
+        let options = ArrowReaderOptions::new()
+            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+        let mut reader = ObjectStoreReader::new(self.data_store().clone(), path);
         let metadata = ArrowReaderMetadata::load_async(&mut reader, options).await?;
         Ok(metadata.metadata().clone())
     }
@@ -465,7 +468,7 @@ mod tests {
         let path = Path::from("seg_rg.parquet");
         let mut buf = Vec::new();
         let props = parquet::file::properties::WriterProperties::builder()
-            .set_max_row_group_size(5)
+            .set_max_row_group_row_count(Some(5))
             .build();
 
         let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props))?;

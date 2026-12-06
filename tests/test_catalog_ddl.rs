@@ -5,7 +5,7 @@
 
 use benodb::core::sql::session::BenoDbSession;
 use benodb::core::sql::BenoDbTableProvider;
-use datafusion::sql::TableReference;
+use datafusion::common::TableReference;
 use tempfile::tempdir;
 
 fn session_with_warehouse(warehouse: &str) -> BenoDbSession {
@@ -25,7 +25,6 @@ async fn table_of(
         .table_provider(TableReference::full(db, schema, table))
         .await?;
     let provider = provider
-        .as_any()
         .downcast_ref::<BenoDbTableProvider>()
         .expect("BenoDbTableProvider");
     Ok(provider.table.clone())

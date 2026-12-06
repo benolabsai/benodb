@@ -40,7 +40,7 @@ impl ManifestManager {
             new_manifest.default_spec_id = new_spec.spec_id;
 
             let filename = format!("v{}.json", new_ver);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
             let bytes = serde_json::to_vec_pretty(&new_manifest)?;
 
             use object_store::{PutMode, PutOptions};

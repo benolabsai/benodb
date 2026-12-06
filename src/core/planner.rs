@@ -255,11 +255,11 @@ fn coerce_expr_literals(expr: Expr, schema: &SchemaRef) -> Expr {
         Expr::Not(e) => Expr::Not(Box::new(coerce_expr_literals(*e, schema))),
         Expr::Cast(c) => Expr::Cast(Cast {
             expr: Box::new(coerce_expr_literals(*c.expr, schema)),
-            data_type: c.data_type,
+            field: c.field.clone(),
         }),
         Expr::TryCast(c) => Expr::TryCast(datafusion::logical_expr::TryCast {
             expr: Box::new(coerce_expr_literals(*c.expr, schema)),
-            data_type: c.data_type,
+            field: c.field.clone(),
         }),
         Expr::Between(bw) => {
             let expr = coerce_expr_literals(*bw.expr, schema);
@@ -283,10 +283,10 @@ fn coerce_expr_literals(expr: Expr, schema: &SchemaRef) -> Expr {
                             if is_numeric_type(&lit_val.data_type())
                                 && lit_val.data_type() != *field.data_type()
                             {
-                                target_expr = Expr::Cast(Cast {
-                                    expr: Box::new(target_expr),
-                                    data_type: lit_val.data_type(),
-                                });
+                                target_expr = Expr::Cast(Cast::new(
+                                    Box::new(target_expr),
+                                    lit_val.data_type().clone(),
+                                ));
                             }
                         }
                     }
@@ -319,10 +319,10 @@ fn coerce_comparison(left: Expr, right: Expr, schema: &SchemaRef) -> (Expr, Expr
             && is_numeric_type(&lit_val.data_type())
             && lit_val.data_type() != *field.data_type()
         {
-            Some(Expr::Cast(Cast {
-                expr: Box::new(col.clone()),
-                data_type: lit_val.data_type(),
-            }))
+            Some(Expr::Cast(Cast::new(
+                Box::new(col.clone()),
+                lit_val.data_type().clone(),
+            )))
         } else {
             None
         }
@@ -362,7 +362,7 @@ impl FilterExpr {
     }
 
     async fn parse_sql_inner(filter: String, schema: SchemaRef) -> anyhow::Result<Self> {
-        use datafusion::sql::TableReference;
+        use datafusion::common::TableReference;
 
         let sql = format!("SELECT * FROM t WHERE {}", filter);
 
@@ -1538,7 +1538,12 @@ impl QueryPlanner {
         let phys_expr = match cached {
             Some(e) => e,
             None => {
-                let compiled = create_physical_expr(df_expr, &df_schema, state.execution_props())
+                let compiled = create_physical_expr(
+                    df_expr,
+                    &df_schema,
+                    state.execution_props(),
+                    &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default(),
+                )
                     .map_err(|e| {
                     anyhow::anyhow!(
                         "Failed to create physical expression: {}. Expression: {:?}, Schema: {:?}",

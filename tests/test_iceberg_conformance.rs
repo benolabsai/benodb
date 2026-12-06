@@ -23,6 +23,7 @@ use benodb::Table;
 use futures::StreamExt;
 use object_store::path::Path as ObjPath;
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
 use tempfile::tempdir;
 
 fn int_batch(start: i32, n: i32) -> RecordBatch {

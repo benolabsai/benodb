@@ -16,7 +16,6 @@ use datafusion::logical_expr::{AggregateUDFImpl, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_functions_aggregate_common::accumulator::{AccumulatorArgs, StateFieldsArgs};
-use std::any::Any;
 use std::sync::Arc;
 
 macro_rules! impl_dyn_traits {
@@ -179,9 +178,6 @@ macro_rules! elementwise_extreme_udf {
             }
         }
         impl AggregateUDFImpl for $udf {
-            fn as_any(&self) -> &dyn Any {
-                self
-            }
             fn name(&self) -> &str {
                 $name
             }
@@ -293,9 +289,6 @@ impl CentroidUDF {
     }
 }
 impl AggregateUDFImpl for CentroidUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "centroid"
     }
@@ -410,9 +403,6 @@ impl VectorStddevUDF {
     }
 }
 impl AggregateUDFImpl for VectorStddevUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "vector_stddev"
     }
@@ -560,9 +550,6 @@ impl VectorMedianUDF {
     }
 }
 impl AggregateUDFImpl for VectorMedianUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "vector_median"
     }
