@@ -429,6 +429,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
+      - uses: ./.github/actions/protoc-setup
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
@@ -580,6 +581,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
+      - uses: ./.github/actions/protoc-setup
       - name: Update version from tag
         shell: bash
         run: |

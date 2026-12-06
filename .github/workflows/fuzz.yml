@@ -55,6 +55,7 @@ jobs:
 
       - name: Install nightly Rust
         uses: dtolnay/rust-toolchain@nightly
+      - uses: ./.github/actions/protoc-setup
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked

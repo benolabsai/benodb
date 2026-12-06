@@ -31,6 +31,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview, rustfmt, clippy
+      - uses: ./.github/actions/protoc-setup
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
