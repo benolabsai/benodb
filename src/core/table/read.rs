@@ -1818,17 +1818,29 @@ impl Table {
     /// matrix (issue #138).
     ///
     /// `queries` holds `batch` rows of `d` floats each, back to back; `d` is
-    /// derived as `queries.len() / batch`. Each row is dispatched through the
-    /// ordinary single-query scored search, with at most `max_concurrent`
-    /// queries in flight so a large batch cannot fan out one full index load
-    /// per row at once. Results are returned in query order: element `i` is
-    /// the top-`k` for row `i`.
+    /// derived as `queries.len() / batch`. Results are returned in query
+    /// order: element `i` is the top-`k` for row `i`, in ascending score
+    /// order.
     ///
-    /// The batch shape removes the per-query `Vec<f32>` clone and the
-    /// single-query orchestration overhead a caller would pay by looping
-    /// `execute_vector_search_as_scored_filtered` itself; the per-query
-    /// search semantics (metric resolution, cluster-index fast path, delete
-    /// awareness) are identical.
+    /// The batch shape amortizes the orchestration a caller would pay by
+    /// looping `execute_vector_search_as_scored_filtered` itself:
+    ///
+    /// - The manifest snapshot and the table-level cluster index are resolved
+    ///   once per batch, not once per row. The single-query path re-loads the
+    ///   (cached) manifest and re-validates the index artifact on every call.
+    /// - A row that qualifies for the cluster-index fast path (no filter, no
+    ///   delete state, index available) is searched through a borrowed
+    ///   `&[f32]` slice: no per-row `Vec<f32>` clone and no
+    ///   `VectorSearchParams` construction. The borrow lives only inside this
+    ///   call, so the search engine's `VectorValue` ownership is untouched.
+    /// - A row that does not qualify (filtered, delete state present, or no
+    ///   cluster index) falls back to the ordinary single-query path, which
+    ///   copies the row into an owned `VectorValue` because the fallback
+    ///   pipeline requires `'static` query ownership for its spawned segment
+    ///   readers.
+    ///
+    /// Per-query search semantics (metric resolution, delete awareness,
+    /// delta-segment merge) are identical to the single-query path.
     pub async fn vector_search_batch_async(
         &self,
         column: &str,
@@ -1838,6 +1850,8 @@ impl Table {
         filter: Option<FilterExpr>,
         max_concurrent: usize,
     ) -> Result<Vec<Vec<crate::core::search::rrf::ScoredResult>>> {
+        use futures::StreamExt;
+
         if batch == 0 {
             return Ok(Vec::new());
         }
@@ -1850,28 +1864,84 @@ impl Table {
         }
         let dim = queries.len() / batch;
         let max_concurrent = max_concurrent.max(1);
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
-        let mut handles = Vec::with_capacity(batch);
-        for b in 0..batch {
-            let query = queries[b * dim..(b + 1) * dim].to_vec();
-            let params = crate::core::planner::VectorSearchParams::new(
-                column,
-                crate::core::index::VectorValue::Float32(query),
-                k,
-            );
-            let filter = filter.clone();
-            let permit = semaphore.clone().acquire_owned().await?;
-            let table = self.clone();
-            handles.push(tokio::spawn(async move {
-                let _permit = permit;
-                table
-                    .execute_vector_search_as_scored_filtered(params, filter)
-                    .await
-            }));
+
+        // Resolve the shared fast-path context once for the whole batch. The
+        // eligibility conditions mirror the single-query fast path: no filter
+        // and no delete state anywhere in the manifest.
+        struct BatchFastPath {
+            index: Arc<crate::core::index::ClusterIndex>,
+            entries: Arc<Vec<ManifestEntry>>,
+            iceberg_schema: Option<crate::core::manifest::Schema>,
         }
+        let mut fast: Option<BatchFastPath> = None;
+        if filter.is_none() {
+            let (manifest, all_entries, version) =
+                self.manifest_manager().load_latest_full_arc().await?;
+            let has_deletes = !manifest.delete_files.is_empty()
+                || all_entries.iter().any(|e| !e.delete_files.is_empty());
+            if !has_deletes {
+                if let Ok(Some(index)) = self
+                    .ensure_cluster_index_for(column, &manifest, &all_entries, version)
+                    .await
+                {
+                    let iceberg_schema = manifest
+                        .schemas
+                        .iter()
+                        .find(|s| s.schema_id == manifest.current_schema_id)
+                        .or_else(|| manifest.schemas.last())
+                        .cloned();
+                    fast = Some(BatchFastPath {
+                        index,
+                        entries: all_entries,
+                        iceberg_schema,
+                    });
+                }
+            }
+        }
+        let fast = &fast;
+        let filter = &filter;
+
+        // Drive the rows concurrently without `tokio::spawn`: the fast path
+        // borrows the row slice, so the futures stay scoped to this call.
+        let mut results: Vec<Option<Vec<crate::core::search::rrf::ScoredResult>>> =
+            (0..batch).map(|_| None).collect();
+        let mut stream = futures::stream::iter((0..batch).map(|b| async move {
+            let row = &queries[b * dim..(b + 1) * dim];
+            let res = if let Some(fast) = fast.as_ref() {
+                let probes = default_probes(fast.index.centroids.len());
+                self.search_cluster_index_with_rerank(
+                    &fast.index,
+                    column,
+                    row,
+                    k,
+                    probes,
+                    None,
+                    None,
+                    true,
+                    &fast.entries,
+                    fast.iceberg_schema.clone(),
+                    self.query_config.clone(),
+                )
+                .await
+            } else {
+                let params = crate::core::planner::VectorSearchParams::new(
+                    column,
+                    crate::core::index::VectorValue::Float32(row.to_vec()),
+                    k,
+                );
+                self.execute_vector_search_as_scored_filtered(params, filter.clone())
+                    .await
+            };
+            (b, res)
+        }))
+        .buffer_unordered(max_concurrent);
+        while let Some((b, res)) = stream.next().await {
+            results[b] = Some(res?);
+        }
+
         let mut out = Vec::with_capacity(batch);
-        for handle in handles {
-            let mut results = handle.await.map_err(|e| anyhow::anyhow!(e.to_string()))??;
+        for r in results {
+            let mut results = r.expect("every row produced a result");
             // Present each query's top-k in deterministic ascending-score
             // order (distance for L2/HNSW). The single-query path inherits
             // whatever order the index traversal produced, which is not

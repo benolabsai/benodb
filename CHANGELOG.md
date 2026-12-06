@@ -124,6 +124,42 @@ Five contracts an embedding host can rely on, each with the test that holds it:
   the fallback and the parity reference, and the parity test holds the
   dispatched result against them.
 
+### Torch CPU Tensor Interoperability (#138)
+
+- **Tensors cross into the engine through Arrow, not through a copy chain.**
+  `Table.write()` accepts a 1-D or 2-D `torch.Tensor` directly. For an
+  eligible input (contiguous, CPU, dtype mapping onto an Arrow type) the
+  tensor's memory becomes the Arrow `FixedSizeListArray` buffer without a
+  copy; the old path round-tripped through a wide pandas DataFrame, which
+  copied the payload twice and produced `d` scalar columns instead of one
+  vector column. Every copying path is documented at the call site: `.cpu()`
+  copies GPU tensors, `.contiguous()` copies non-contiguous tensors, and
+  persistence to Parquet is not part of the guarantee.
+- **Batch search over one query matrix.** `Table::vector_search_batch_async`
+  takes a contiguous row-major `(B, d)` matrix and resolves the manifest
+  snapshot and the table-level cluster index once for the whole batch. Rows
+  that qualify for the cluster-index fast path are searched through a
+  borrowed `&[f32]` slice with no per-row `Vec<f32>` clone; rows that do not
+  qualify fall back to the single-query path, which copies the row because
+  its segment readers require owned query memory.
+- **DLPack is the interchange boundary, in native Rust.**
+  `src/core/dlpack.rs` defines the `DLManagedTensor` C ABI with no external
+  dependency and works in both directions: an Arrow `Float32` buffer exports
+  as a DLPack tensor whose deleter is anchored to the buffer's reference
+  count, and a foreign CPU float32 tensor imports as a validated, read only
+  `&[f32]` view whose producer deleter runs exactly once when the guard
+  drops. Device, dtype, shape, element count, and alignment are validated
+  before any pointer is dereferenced; malformed tensors are rejected rather
+  than viewed. The `tch-rs` and Candle adapters build on this boundary in the
+  next release; they are not part of this one.
+- **`Table.to_torch()` exports columns as CPU tensors.** The export is not
+  unconditionally zero copy: vector columns pass through `combine_chunks()`
+  and a writable copy (Arrow-backed numpy arrays are read only, and
+  `torch.from_numpy` refuses read-only memory), and the docstring says so.
+- **The default build stays free of LibTorch.** The Python API requires no
+  Rust `torch` feature, no wheel bundles `libtorch`, and Python Torch
+  support says nothing about GPU tensors.
+
 ### Boundaries
 
 Single node. No distributed consensus, no cross table multi statement

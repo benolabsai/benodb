@@ -3363,9 +3363,13 @@ class Table:
                 
                 import torch
                 if isinstance(data, torch.Tensor):
-                    # Zero copy ingestion (issue #138): the tensor's numpy
-                    # view shares the tensor's own allocation, and the Arrow
-                    # FixedSizeListArray wraps that buffer directly. The old
+                    # Tensor to Arrow interchange (issue #138). Zero copy for
+                    # an eligible input: a contiguous CPU tensor whose dtype
+                    # maps directly onto an Arrow type. Every other path
+                    # copies, and this documents them rather than assuming
+                    # them away: `.cpu()` copies GPU tensors, `.contiguous()`
+                    # copies non-contiguous tensors, and persistence to
+                    # Parquet is not part of any zero copy guarantee. The old
                     # path round-tripped through a wide pandas DataFrame,
                     # which copied the payload twice and produced d scalar
                     # columns instead of one vector column.
@@ -3781,10 +3785,16 @@ class Table:
     def to_torch(self, filter: Optional[str] = None, columns: Optional[List[str]] = None):
         """Export columns as a dict of CPU torch tensors (issue #138).
 
-        Primitive columns convert through pyarrow's zero-copy numpy view;
-        vector columns (FixedSizeList) flatten to an ``(n, d)`` tensor that
-        shares the Arrow buffer. Call ``.to(device)`` on the result to move
-        tensors onto a torch device.
+        Not unconditionally zero copy. Primitive columns convert through
+        pyarrow's numpy view, which is zero copy when the column's memory is
+        compatible and falls back to a copy otherwise. Vector columns
+        (FixedSizeList) go through ``combine_chunks()`` and
+        ``to_numpy(zero_copy_only=False)``, either of which may allocate, and
+        Arrow-backed numpy arrays are read only, so ``_writable`` copies them
+        before ``torch.from_numpy`` accepts the memory. The returned tensors
+        are ordinary writable CPU tensors that own their memory; they stay
+        valid independently of this table. Call ``.to(device)`` on the result
+        to move tensors onto a torch device.
         """
         import numpy as np
         import torch
