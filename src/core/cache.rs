@@ -10,6 +10,7 @@ use arrow::record_batch::RecordBatch;
 use dashmap::DashMap;
 use moka::future::Cache;
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
 use once_cell::sync::Lazy;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::bloom_filter::Sbbf;
@@ -121,6 +122,21 @@ fn sweep_disk_cache(dir: &Path, budget: u64, remove_temp: bool) -> u64 {
         }
     }
     total
+}
+
+/// Remove every decoded object from the secondary disk cache.
+///
+/// GDPR physical erasure (issue #133) requires that a purged byte is not
+/// recoverable from any cache the engine owns. The Moka caches are invalidated
+/// per key by [`invalidate_table_caches`]; the disk cache is keyed by content
+/// hash, so a whole-directory sweep is the only complete answer. The next
+/// reader repopulates it from storage.
+pub fn purge_disk_cache() {
+    let Some(dir) = DISK_CACHE_DIR.clone() else {
+        return;
+    };
+    let remaining = sweep_disk_cache(&dir, 0, true);
+    DISK_CACHE_BYTES.store(remaining, Ordering::Relaxed);
 }
 
 /// Account for `bytes` just written into `dir` and evict if over budget.
@@ -1307,7 +1323,6 @@ mod tests {
     async fn test_local_store_bypasses_disk_cache() {
         use object_store::local::LocalFileSystem;
         use object_store::path::Path;
-        use object_store::ObjectStore;
 
         let dir = tempfile::tempdir().unwrap();
         let rel = "seg.embedding.cluster_0.hnsw.graph";
@@ -1367,7 +1382,6 @@ mod tests {
     async fn test_disk_cache_namespaces_by_qualified_key() {
         use object_store::memory::InMemory;
         use object_store::path::Path;
-        use object_store::ObjectStore;
 
         let store_a = Arc::new(InMemory::new());
         let store_b = Arc::new(InMemory::new());

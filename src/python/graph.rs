@@ -53,7 +53,7 @@ impl PyGraphAPI {
         let dst = target_col.to_string();
 
         #[allow(deprecated)]
-        let (batches, schema) = py.allow_threads(|| {
+        let (batches, schema) = py.detach(|| {
             TOKIO_RUNTIME.block_on(async {
                 let session = BenoDbSession::new(None);
                 session.register_table("edges", Arc::new(table_clone))?;
@@ -133,7 +133,7 @@ impl PyGraphAPI {
         use std::collections::{HashMap, VecDeque};
         let graph = self.load_multi_graph(graph_column)?;
 
-        py.allow_threads(|| {
+        py.detach(|| {
             let mut queue = VecDeque::new();
             let mut visited = HashMap::new();
 
@@ -185,7 +185,7 @@ impl PyGraphAPI {
     pub fn neighbors(&self, py: Python<'_>, graph_column: &str, node: u64) -> PyResult<Vec<u64>> {
         use crate::core::sql::graph_udf::graph_view::GraphView;
         let graph = self.load_multi_graph(graph_column)?;
-        py.allow_threads(|| Ok(graph.get_neighbors(node)))
+        py.detach(|| Ok(graph.get_neighbors(node)))
     }
 
     #[pyo3(signature = (graph_column, nodes))]
@@ -197,7 +197,7 @@ impl PyGraphAPI {
     ) -> PyResult<Vec<(u64, u64)>> {
         use crate::core::sql::graph_udf::graph_view::GraphView;
         let graph = self.load_multi_graph(graph_column)?;
-        py.allow_threads(|| {
+        py.detach(|| {
             let mut edges = Vec::new();
             use std::collections::HashSet;
             let node_set: HashSet<u64> = nodes.into_iter().collect();
@@ -223,7 +223,7 @@ impl PyGraphAPI {
         use std::collections::{HashMap, HashSet, VecDeque};
         let graph = self.load_multi_graph(graph_column)?;
 
-        py.allow_threads(|| {
+        py.detach(|| {
             let mut unique_seeds = seeds.clone();
             unique_seeds.sort_unstable();
             unique_seeds.dedup();

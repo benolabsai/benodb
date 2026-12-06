@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-#[pyclass(eq, eq_int)]
+#[pyclass(from_py_object, eq, eq_int)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PyMergeMode {
     MergeOnRead,
@@ -18,7 +18,7 @@ impl From<PyMergeMode> for crate::core::table::MergeMode {
     }
 }
 
-#[pyclass]
+#[pyclass(skip_from_py_object)]
 pub struct PyDataFileInfo {
     #[pyo3(get)]
     pub file_path: String,
@@ -38,7 +38,7 @@ pub struct PyDataFileInfo {
     pub indexed_columns: Vec<String>,
 }
 
-#[pyclass]
+#[pyclass(skip_from_py_object)]
 pub struct PySplit {
     #[pyo3(get)]
     pub file_path: String,
@@ -77,7 +77,7 @@ impl PySplit {
     }
 }
 
-#[pyclass]
+#[pyclass(skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyIndexCoverage {
     #[pyo3(get)]
@@ -90,7 +90,7 @@ pub struct PyIndexCoverage {
     pub total_index_size_bytes: u64,
 }
 
-#[pyclass]
+#[pyclass(skip_from_py_object)]
 pub struct PyTableStatistics {
     #[pyo3(get)]
     pub row_count: u64,

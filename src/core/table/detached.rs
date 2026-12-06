@@ -19,7 +19,7 @@
 //! only governs *when* the overlay is refreshed, never whether a stale index may
 //! be trusted.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -30,10 +30,15 @@ use crate::core::iceberg::IcebergTableMetadata;
 use crate::core::manifest::ManifestManager;
 use crate::core::storage::create_object_store;
 use crate::core::table::builder::TableBuilder;
+use object_store::ObjectStoreExt as _;
 
 /// Filename of the detached overlay catalog sidecar, written at the root of the
 /// overlay storage prefix.
 pub const DETACHED_CATALOG_FILENAME: &str = "detached_catalog.json";
+
+fn default_catalog_format() -> String {
+    "iceberg".to_string()
+}
 
 fn default_catalog_format_version() -> u32 {
     1
@@ -49,7 +54,12 @@ pub struct DetachedOverlayCatalog {
     #[serde(default = "default_catalog_format_version")]
     pub format_version: u32,
 
-    /// Upstream Iceberg table location (e.g. `s3://enterprise-data/warehouse/`).
+    /// Upstream table format: `iceberg` (default for sidecars written before
+    /// multi-format mounts), `delta`, or `hudi`.
+    #[serde(default = "default_catalog_format")]
+    pub format: String,
+
+    /// Upstream table location (e.g. `s3://enterprise-data/warehouse/`).
     pub upstream_table_uri: String,
 
     /// Resolved upstream metadata file URI the overlay was mounted from.
@@ -309,6 +319,7 @@ impl Table {
 
             let catalog = DetachedOverlayCatalog {
                 format_version: default_catalog_format_version(),
+                format: "iceberg".to_string(),
                 upstream_table_uri: table_uri.clone(),
                 upstream_metadata_uri: metadata_uri,
                 overlay_storage_uri: overlay_storage_uri.clone(),
@@ -338,6 +349,122 @@ impl Table {
     }
 
     /// Load this table's detached overlay catalog, if it is one.
+    /// Mount a detached overlay over an external table of any supported
+    /// format.
+    ///
+    /// `format` is optional and sits last so callers can omit it:
+    /// `None` (or `"auto"`) probes the upstream layout — `_delta_log/`,
+    /// `.hoodie/`, then Iceberg metadata — while `Some("iceberg")`,
+    /// `Some("delta")`, or `Some("hudi")` pins the translator. The overlay
+    /// prefix is writable BenoDB-owned storage; the upstream table is never
+    /// modified.
+    pub async fn mount_external_table(
+        table_uri: String,
+        overlay_storage_uri: String,
+        format: Option<&str>,
+    ) -> Result<Self> {
+        let format = format.unwrap_or("auto").to_ascii_lowercase();
+        match format.as_str() {
+            "iceberg" => Self::mount_external_iceberg(table_uri, overlay_storage_uri).await,
+            "delta" => Self::mount_external_delta(table_uri, overlay_storage_uri).await,
+            "hudi" => Self::mount_external_hudi(table_uri, overlay_storage_uri).await,
+            "auto" => {
+                if Self::upstream_is_delta(&table_uri).await? {
+                    Self::mount_external_delta(table_uri, overlay_storage_uri).await
+                } else if Self::upstream_is_hudi(&table_uri).await? {
+                    Self::mount_external_hudi(table_uri, overlay_storage_uri).await
+                } else {
+                    Self::mount_external_iceberg(table_uri, overlay_storage_uri).await
+                }
+            }
+            other => bail!("unsupported external table format '{}'", other),
+        }
+    }
+
+    /// Mount a detached overlay over an external Delta Lake table.
+    pub async fn mount_external_delta(
+        table_uri: String,
+        overlay_storage_uri: String,
+    ) -> Result<Self> {
+        let table_uri = normalize_uri(&table_uri);
+        let overlay_storage_uri = normalize_uri(&overlay_storage_uri);
+
+        let table = Self::register_delta(overlay_storage_uri.clone(), &table_uri, None).await?;
+        // A mounted table is read-only: BenoDB owns only the overlay prefix.
+        table
+            .read_only
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let overlay_store = create_object_store(&overlay_storage_uri)?;
+        let manager = ManifestManager::new(overlay_store.clone(), "", &overlay_storage_uri);
+        let (manifest, _) = manager.load_latest().await?;
+        let catalog = DetachedOverlayCatalog {
+            format_version: default_catalog_format_version(),
+            format: "delta".to_string(),
+            upstream_table_uri: table_uri.clone(),
+            upstream_metadata_uri: format!("{}/_delta_log", table_uri.trim_end_matches('/')),
+            overlay_storage_uri: overlay_storage_uri.clone(),
+            upstream_snapshot_id: manifest
+                .properties
+                .get("delta.version")
+                .and_then(|v| v.parse().ok()),
+            upstream_schema_id: 0,
+            last_synced_at_ms: Utc::now().timestamp_millis(),
+            last_synced_manifest_version: table.snapshot_version().await.unwrap_or(0),
+        };
+        catalog.save(&overlay_store).await?;
+
+        tracing::info!(
+            upstream = %catalog.upstream_table_uri,
+            overlay = %overlay_storage_uri,
+            version = ?catalog.upstream_snapshot_id,
+            "Mounted detached overlay catalog (delta)"
+        );
+        Ok(table)
+    }
+
+    /// Mount a detached overlay over an external Hudi COW table.
+    pub async fn mount_external_hudi(
+        table_uri: String,
+        overlay_storage_uri: String,
+    ) -> Result<Self> {
+        let table_uri = normalize_uri(&table_uri);
+        let overlay_storage_uri = normalize_uri(&overlay_storage_uri);
+
+        let table = Self::register_hudi(overlay_storage_uri.clone(), &table_uri, None).await?;
+        // A mounted table is read-only: BenoDB owns only the overlay prefix.
+        table
+            .read_only
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let overlay_store = create_object_store(&overlay_storage_uri)?;
+        let manager = ManifestManager::new(overlay_store.clone(), "", &overlay_storage_uri);
+        let (manifest, _) = manager.load_latest().await?;
+        let catalog = DetachedOverlayCatalog {
+            format_version: default_catalog_format_version(),
+            format: "hudi".to_string(),
+            upstream_table_uri: table_uri.clone(),
+            upstream_metadata_uri: format!("{}/.hoodie", table_uri.trim_end_matches('/')),
+            overlay_storage_uri: overlay_storage_uri.clone(),
+            upstream_snapshot_id: manifest
+                .properties
+                .get("hudi.version")
+                .and_then(|v| v.parse().ok()),
+            upstream_schema_id: 0,
+            last_synced_at_ms: Utc::now().timestamp_millis(),
+            last_synced_manifest_version: table.snapshot_version().await.unwrap_or(0),
+        };
+        catalog.save(&overlay_store).await?;
+
+        tracing::info!(
+            upstream = %catalog.upstream_table_uri,
+            overlay = %overlay_storage_uri,
+            version = ?catalog.upstream_snapshot_id,
+            "Mounted detached overlay catalog (hudi)"
+        );
+        Ok(table)
+    }
+
     pub async fn detached_catalog(&self) -> Result<Option<DetachedOverlayCatalog>> {
         DetachedOverlayCatalog::load(&self.store).await
     }
@@ -399,16 +526,29 @@ impl Table {
     }
 
     /// Start a background worker that periodically synchronizes the detached
-    /// overlay with the upstream Iceberg table.
+    /// overlay with the upstream table.
     ///
-    /// The worker stops when all external references to the table are dropped
-    /// (via [`DaemonShutdownGuard`](crate::core::table::DaemonShutdownGuard)) or
+    /// The sync dispatch follows the mounted format recorded in the sidecar
+    /// catalog: Iceberg overlays re-import the upstream snapshot, Delta and
+    /// Hudi overlays run the format's incremental poll (one small request
+    /// per tick, no bucket listing). The worker stops when all external
+    /// references to the table are dropped (via
+    /// [`DaemonShutdownGuard`](crate::core::table::DaemonShutdownGuard)) or
     /// when [`Table::shutdown_async`] is called, mirroring
     /// [`Table::start_streaming_flush_task`].
     pub fn start_detached_sync_worker(&self, interval: std::time::Duration) {
         let bg_table = self.clone_for_background();
         let mut shutdown_rx = self.subscribe_daemon_shutdown();
         self.spawn_daemon_loop(async move {
+            // The mounted format is fixed for the life of the overlay; read
+            // it (and the upstream URI) once from the sidecar catalog.
+            let (format, upstream_uri) = match create_object_store(&bg_table.uri) {
+                Ok(store) => match DetachedOverlayCatalog::load(&store).await {
+                    Ok(Some(catalog)) => (catalog.format, catalog.upstream_table_uri),
+                    _ => ("iceberg".to_string(), bg_table.uri.clone()),
+                },
+                Err(_) => ("iceberg".to_string(), bg_table.uri.clone()),
+            };
             let mut ticker = tokio::time::interval(interval);
             loop {
                 tokio::select! {
@@ -424,8 +564,22 @@ impl Table {
                             tracing::debug!("Shutdown requested, stopping detached sync worker");
                             break;
                         }
-                        match bg_table.sync_detached_overlay_async().await {
-                            Ok(true) => tracing::info!("Detached overlay sync imported a new snapshot"),
+                        let result = match format.as_str() {
+                            "delta" | "hudi" => {
+                                match bg_table.poll_external_table(&upstream_uri).await {
+                                    Ok(crate::core::table_format::PollOutcome::Imported(_)) => {
+                                        Ok(true)
+                                    }
+                                    Ok(crate::core::table_format::PollOutcome::Quiet) => Ok(false),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            _ => bg_table.sync_detached_overlay_async().await,
+                        };
+                        match result {
+                            Ok(true) => {
+                                tracing::info!("Detached overlay sync imported a new snapshot")
+                            }
                             Ok(false) => {}
                             Err(e) => tracing::error!("Detached overlay sync failed: {}", e),
                         }
@@ -453,6 +607,7 @@ mod tests {
     fn catalog_round_trips_through_json() {
         let catalog = DetachedOverlayCatalog {
             format_version: 1,
+            format: "iceberg".to_string(),
             upstream_table_uri: "s3://enterprise-data/warehouse/".to_string(),
             upstream_metadata_uri: "s3://enterprise-data/warehouse/metadata/v104.metadata.json"
                 .to_string(),

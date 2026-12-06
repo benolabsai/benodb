@@ -19,6 +19,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::index_cache::{IndexFileCache, IndexFileKey};
+use object_store::ObjectStoreExt as _;
 
 /// Root storage URI for all search indexes.
 ///

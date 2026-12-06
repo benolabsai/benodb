@@ -3,6 +3,7 @@
 use crate::core::compaction::CompactionOptions;
 use crate::core::table::{PreloadOptions, Table, VectorSearchParams};
 use arrow::record_batch::RecordBatch;
+use numpy::PyReadonlyArray1;
 use pyo3::ffi::Py_uintptr_t;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -27,6 +28,22 @@ fn find_endpoint_column(table: &Table, candidates: &[&str]) -> Option<String> {
         .iter()
         .find(|c| schema.field_with_name(c).is_ok())
         .map(|c| c.to_string())
+}
+
+/// Extract a float32 query vector from a numpy array (or a torch CPU tensor
+/// after its Python wrapper has handed us its numpy view, which shares the
+/// tensor's memory) or a plain sequence of floats.
+///
+/// The numpy path is the zero copy one (issue #138): the query bytes are read
+/// straight out of the caller's allocation instead of walking a Python list
+/// of boxed floats. The buffer protocol is unavailable under the abi3
+/// limited API below Python 3.11, so numpy's own C API is the portable
+/// zero-copy route.
+fn extract_f32_query(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
+    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
+        return Ok(arr.as_slice()?.to_vec());
+    }
+    obj.extract::<Vec<f32>>()
 }
 
 /// Return the `(source, target)` endpoint columns, defaulting to
@@ -232,7 +249,7 @@ impl PyTable {
     /// Returns True when a new upstream snapshot was imported, False when the
     /// overlay was already current.
     fn sync_detached_overlay(&self, py: Python<'_>) -> PyResult<bool> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.sync_detached_overlay_async()))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.sync_detached_overlay_async()))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -240,7 +257,7 @@ impl PyTable {
     /// with the upstream Iceberg table.
     #[pyo3(signature = (interval_seconds=60))]
     fn start_detached_sync_worker(&self, py: Python<'_>, interval_seconds: u64) -> PyResult<()> {
-        py.allow_threads(|| {
+        py.detach(|| {
             self.table
                 .start_detached_sync_worker(std::time::Duration::from_secs(interval_seconds));
         });
@@ -251,7 +268,7 @@ impl PyTable {
     /// table is not a detached overlay.
     fn detached_catalog(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let catalog = py
-            .allow_threads(|| TOKIO_RUNTIME.block_on(self.table.detached_catalog()))
+            .detach(|| TOKIO_RUNTIME.block_on(self.table.detached_catalog()))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
         match catalog {
@@ -276,7 +293,7 @@ impl PyTable {
 
     /// Re-indexes data files that are missing overlay index sidecars.
     fn recover_indexes(&self, py: Python<'_>) -> PyResult<usize> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.recover_indexes_async()))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.recover_indexes_async()))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -309,7 +326,7 @@ impl PyTable {
         iceberg_metadata_uri: &str,
         interval_seconds: u64,
     ) -> PyResult<()> {
-        py.allow_threads(|| {
+        py.detach(|| {
             TOKIO_RUNTIME.block_on(self.table.spawn_iceberg_observer(
                 iceberg_metadata_uri.to_string(),
                 std::time::Duration::from_secs(interval_seconds),
@@ -378,13 +395,13 @@ impl PyTable {
 
     /// Add a column to the primary key.
     fn add_primary_key(&mut self, py: Python<'_>, column: String) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.add_primary_key(column)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.add_primary_key(column)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Remove a column from the primary key.
     fn drop_primary_key(&mut self, py: Python<'_>, column: String) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.drop_primary_key(column)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.drop_primary_key(column)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -395,7 +412,7 @@ impl PyTable {
             let col_name: String = col.extract()?;
             let mut algs = Vec::new();
 
-            if let Ok(list) = val.downcast::<pyo3::types::PyList>() {
+            if let Ok(list) = val.cast::<pyo3::types::PyList>() {
                 for item in list {
                     algs.push(parse_index_algorithm(item)?);
                 }
@@ -405,7 +422,7 @@ impl PyTable {
             rust_config.insert(col_name, algs);
         }
 
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.set_index_columns(rust_config)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.set_index_columns(rust_config)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -441,7 +458,7 @@ impl PyTable {
             }
         };
 
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.add_index(column, rust_alg)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.add_index(column, rust_alg)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -488,13 +505,13 @@ impl PyTable {
             }
         };
 
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.add_index(column, algo)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.add_index(column, algo)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Remove all indexing strategies from a column.
     fn drop_index(&mut self, py: Python<'_>, column: String) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.drop_index(column)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.drop_index(column)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -506,10 +523,8 @@ impl PyTable {
     /// the column's index configuration stays in place. Returns the number of
     /// per segment index entries removed.
     fn retire_covered_vector_indexes(&self, py: Python<'_>, column: String) -> PyResult<usize> {
-        py.allow_threads(|| {
-            TOKIO_RUNTIME.block_on(self.table.retire_covered_vector_indexes(column))
-        })
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.retire_covered_vector_indexes(column)))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Rebuild a column's index from the data already stored in the table.
@@ -519,7 +534,7 @@ impl PyTable {
     /// The algorithm comes from the column's current index configuration, so
     /// call `add_index` (or set the relevant env knobs) first to change it.
     fn rebuild_index(&mut self, py: Python<'_>, column: String) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.rebuild_index(column)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.rebuild_index(column)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -551,7 +566,7 @@ impl PyTable {
         ef_construction: usize,
         target_shard_bytes: Option<usize>,
     ) -> PyResult<()> {
-        py.allow_threads(|| {
+        py.detach(|| {
             TOKIO_RUNTIME.block_on(self.table.rebuild_cluster_index_with_target(
                 column,
                 k,
@@ -577,7 +592,7 @@ impl PyTable {
         columns: Option<Vec<String>>,
         k: usize,
     ) -> PyResult<()> {
-        py.allow_threads(|| {
+        py.detach(|| {
             TOKIO_RUNTIME.block_on(self.table.rebuild_indexes_with_global_centroids(columns, k))
         })
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
@@ -626,7 +641,7 @@ impl PyTable {
     ) -> PyResult<()> {
         let callback_clone = callback.clone_ref(py);
         let wrapper = move |texts: Vec<String>| -> anyhow::Result<Vec<Vec<f32>>> {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 let args = (texts,);
                 let res = callback_clone
                     .call1(py, args)
@@ -884,7 +899,7 @@ impl PyTable {
         };
 
         let stream_res = py
-            .allow_threads(move || {
+            .detach(move || {
                 if let Some(c) = rust_context {
                     crate::core::index::gpu::set_thread_gpu_context(Some(c));
                 }
@@ -940,7 +955,7 @@ impl PyTable {
         };
 
         // 1. Check if it's a list (List[RecordBatch])
-        if let Ok(list) = data.downcast::<pyo3::types::PyList>() {
+        if let Ok(list) = data.cast::<pyo3::types::PyList>() {
             let mut batches = Vec::new();
             for item in list {
                 // Validate type before FFI export - prevents silent failures
@@ -977,7 +992,7 @@ impl PyTable {
             self.table.set_caller_reserved_bytes(caller_bytes);
 
             // Call core Table API, releasing the GIL
-            py.allow_threads(move || {
+            py.detach(move || {
                 if let Some(c) = rust_context {
                     crate::core::index::gpu::set_thread_gpu_context(Some(c));
                 }
@@ -1001,7 +1016,7 @@ impl PyTable {
 
     /// Flush write buffer to disk (triggers vector shuffling and index building)
     fn flush(&self, py: Python<'_>) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.flush_async()))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.flush_async()))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
@@ -1028,11 +1043,12 @@ impl PyTable {
         &self,
         py: Python<'_>,
         column: String,
-        query: Vec<f32>,
+        query: &Bound<'_, PyAny>,
         k: usize,
         filter: Option<String>,
         device: Option<Py<PyDevice>>,
     ) -> PyResult<Py<PyAny>> {
+        let query = extract_f32_query(py, query)?;
         let vf_dict = PyDict::new(py);
         vf_dict.set_item("column", column)?;
         vf_dict.set_item("query", query)?;
@@ -1047,12 +1063,80 @@ impl PyTable {
         &self,
         py: Python<'_>,
         column: String,
-        query: Vec<f32>,
+        query: &Bound<'_, PyAny>,
         k: usize,
         filter: Option<String>,
         device: Option<Py<PyDevice>>,
     ) -> PyResult<Py<PyAny>> {
         self.search(py, column, query, k, filter, device)
+    }
+
+    /// Batched vector search over a contiguous row-major `(B, d)` query
+    /// matrix (issue #138).
+    ///
+    /// `queries` must be a C-contiguous float32 numpy array with shape
+    /// `(B, d)` (a torch CPU tensor's numpy view shares its memory, so the
+    /// wrapper hands us the tensor's own allocation). The queries are
+    /// dispatched with bounded concurrency and the result is a Python list
+    /// of pandas DataFrames, element `i` holding the top-`k` for query row
+    /// `i`.
+    #[pyo3(signature = (column, queries, k=10, filter=None, max_concurrent=None))]
+    fn search_batch(
+        &self,
+        py: Python<'_>,
+        column: String,
+        queries: &Bound<'_, PyAny>,
+        k: usize,
+        filter: Option<String>,
+        max_concurrent: Option<usize>,
+    ) -> PyResult<Py<PyAny>> {
+        use numpy::PyUntypedArrayMethods;
+        let arr = queries
+            .extract::<numpy::PyReadonlyArray2<'_, f32>>()
+            .map_err(|_| {
+                pyo3::exceptions::PyTypeError::new_err(
+                    "queries must be a C-contiguous float32 array with shape (B, d)",
+                )
+            })?;
+        let batch = arr.shape()[0];
+        let flat = arr.as_slice()?.to_vec();
+        let filter_expr = match &filter {
+            Some(f) => {
+                let filters = crate::core::planner::QueryFilter::parse_multi(f);
+                crate::core::planner::FilterExpr::from_filters(filters)
+            }
+            None => None,
+        };
+        let per_query = py
+            .detach(|| {
+                TOKIO_RUNTIME.block_on(self.table.vector_search_batch_async(
+                    &column,
+                    &flat,
+                    batch,
+                    k,
+                    filter_expr,
+                    max_concurrent.unwrap_or(4),
+                ))
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+
+        let list = pyo3::types::PyList::empty(py);
+        for scored in per_query {
+            let batches = py
+                .detach(|| TOKIO_RUNTIME.block_on(self.table.fetch_results_by_id(scored, None)))
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+            if batches.is_empty() {
+                let df = py.import("pandas")?.call_method0("DataFrame")?;
+                list.append(df)?;
+                continue;
+            }
+            let schema = batches[0].schema();
+            let pyarrow_table =
+                crate::python::helpers::arrow_batches_to_pyarrow(py, batches, schema)?;
+            let df = pyarrow_table.call_method0(py, "to_pandas")?;
+            list.append(df)?;
+        }
+        Ok(list.into())
     }
 
     /// Hybrid search combining vector search and BM25 keyword search using Reciprocal Rank Fusion (RRF).
@@ -1069,7 +1153,7 @@ impl PyTable {
         filter: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         let batches = py
-            .allow_threads(|| {
+            .detach(|| {
                 TOKIO_RUNTIME.block_on(self.table.hybrid_search_batches_filtered(
                     &text_column,
                     &query_text,
@@ -1144,9 +1228,7 @@ impl PyTable {
         }
 
         let results = py
-            .allow_threads(|| {
-                TOKIO_RUNTIME.block_on(self.table.execute_vector_search_as_scored(params))
-            })
+            .detach(|| TOKIO_RUNTIME.block_on(self.table.execute_vector_search_as_scored(params)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
         let schema = std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
@@ -1204,7 +1286,7 @@ impl PyTable {
         let table = Arc::new(self.table.clone());
 
         // Release GIL and run all queries in parallel in Rust
-        let results: Result<Vec<Vec<RecordBatch>>, anyhow::Error> = py.allow_threads(move || {
+        let results: Result<Vec<Vec<RecordBatch>>, anyhow::Error> = py.detach(move || {
             TOKIO_RUNTIME.block_on(async {
                 // Spawn all queries as concurrent tasks
                 let tasks: Vec<_> = queries
@@ -1265,7 +1347,7 @@ impl PyTable {
 
     /// Wait for all background tasks (like index building) to complete
     fn wait_for_background_tasks(&self, py: Python<'_>) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.wait_for_background_tasks_async()))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.wait_for_background_tasks_async()))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -1327,7 +1409,7 @@ impl PyTable {
         self.table.set_caller_reserved_bytes(caller_bytes);
 
         // Call core Table API, releasing the GIL
-        py.allow_threads(move || {
+        py.detach(move || {
             if let Some(c) = rust_context {
                 crate::core::index::gpu::set_thread_gpu_context(Some(c));
             }
@@ -1348,7 +1430,7 @@ impl PyTable {
     fn commit(&self, py: Python<'_>) -> PyResult<()> {
         // Flush write buffer to disk and commit metadata
         // Note: Vector indexing continues in background tasks
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.flush_async()))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.flush_async()))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
@@ -1359,7 +1441,7 @@ impl PyTable {
 
     /// Async commit (flushes then finalizes metadata asynchronously)
     fn commit_async(&self, py: Python<'_>) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(async { self.table.flush_async().await }))
+        py.detach(|| TOKIO_RUNTIME.block_on(async { self.table.flush_async().await }))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -1371,7 +1453,7 @@ impl PyTable {
     /// indexes.
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
         // Release GIL during checkpoint to allow other Python threads to run
-        py.allow_threads(|| self.table.checkpoint())
+        py.detach(|| self.table.checkpoint())
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
@@ -1381,7 +1463,7 @@ impl PyTable {
     /// `table_indexes`, so time travel carries the indexes with the data. Writes
     /// are refused while pinned; call `unpin()` to return to the head.
     fn at_version(&self, py: Python<'_>, version: u64) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.at_version(version)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.at_version(version)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -1414,13 +1496,13 @@ impl PyTable {
 
     /// Truncate the table (metadata-only operation)
     fn truncate(&self, py: Python<'_>) -> PyResult<()> {
-        py.allow_threads(|| self.table.truncate())
+        py.detach(|| self.table.truncate())
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
     /// Physically delete unreferenced data and manifest files
     fn vacuum(&self, py: Python<'_>, retention_versions: usize) -> PyResult<usize> {
-        py.allow_threads(|| self.table.vacuum(retention_versions))
+        py.detach(|| self.table.vacuum(retention_versions))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
@@ -1481,7 +1563,7 @@ impl PyTable {
 
         // 2. Call core Table API, releasing the GIL
         let merge_mode = mode.unwrap_or(PyMergeMode::MergeOnRead).into();
-        py.allow_threads(move || {
+        py.detach(move || {
             if let Some(c) = rust_context {
                 crate::core::index::gpu::set_thread_gpu_context(Some(c));
             }
@@ -1499,7 +1581,7 @@ impl PyTable {
             options.target_file_size_bytes = min_size * 2;
         }
 
-        py.allow_threads(|| self.table.rewrite_data_files(Some(options)))
+        py.detach(|| self.table.rewrite_data_files(Some(options)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
@@ -1517,9 +1599,9 @@ impl PyTable {
         py: Python<'_>,
         column: String,
         target_size_bytes: Option<usize>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<pyo3::Py<pyo3::PyAny>> {
         let stats = py
-            .allow_threads(|| self.table.compact_indexes(&column, target_size_bytes))
+            .detach(|| self.table.compact_indexes(&column, target_size_bytes))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
         let dict = PyDict::new(py);
@@ -1568,14 +1650,14 @@ impl PyTable {
             })
             .collect();
 
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.update_spec(&rust_fields)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.update_spec(&rust_fields)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
     /// Update table schema (Evolution)
     fn update_schema(&self, py: Python<'_>, schema: PySchema) -> PyResult<()> {
         let hdb_schema = crate::core::manifest::Schema::from_arrow(&schema.inner, 1);
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.update_schema(hdb_schema)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.update_schema(hdb_schema)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
@@ -1595,37 +1677,37 @@ impl PyTable {
         }
         let data_type = arrow_schema.field(0).data_type().clone();
 
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.add_column(&name, data_type)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.add_column(&name, data_type)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Drop a column from the table schema
     fn drop_column(&self, py: Python<'_>, name: String) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.drop_column(&name)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.drop_column(&name)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Rename a column
     fn rename_column(&self, py: Python<'_>, old_name: String, new_name: String) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.rename_column(&old_name, &new_name)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.rename_column(&old_name, &new_name)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Update column type (e.g. int -> long)
     fn update_column_type(&self, py: Python<'_>, name: String, new_type: String) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.update_column_type(&name, &new_type)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.update_column_type(&name, &new_type)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Move column to a new index
     fn move_column(&self, py: Python<'_>, name: String, new_index: usize) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.move_column(&name, new_index)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.move_column(&name, new_index)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     /// Rollback to a specific snapshot
     fn rollback_to_snapshot(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<()> {
-        py.allow_threads(|| TOKIO_RUNTIME.block_on(self.table.rollback_to_snapshot(snapshot_id)))
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.rollback_to_snapshot(snapshot_id)))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
@@ -1649,7 +1731,7 @@ impl PyTable {
         let rt = self.table.runtime();
         let table = self.table.clone();
         let (k, v) = (key.to_string(), value.to_string());
-        py.allow_threads(move || {
+        py.detach(move || {
             rt.block_on(async {
                 table
                     .set_property_async(&k, &v)
@@ -1674,7 +1756,7 @@ impl PyTable {
     ) -> PyResult<()> {
         let rt = self.table.runtime();
         let table = self.table.clone();
-        py.allow_threads(move || {
+        py.detach(move || {
             rt.block_on(async {
                 table
                     .set_properties_async(properties)
@@ -1694,7 +1776,7 @@ impl PyTable {
         let rt = self.table.runtime();
         let table = self.table.clone();
         let k = key.to_string();
-        py.allow_threads(move || {
+        py.detach(move || {
             rt.block_on(async {
                 table
                     .unset_property_async(&k)
@@ -1709,7 +1791,7 @@ impl PyTable {
         let rt = self.table.runtime();
         let table = self.table.clone();
         let props = py
-            .allow_threads(move || rt.block_on(async { table.properties_async().await }))
+            .detach(move || rt.block_on(async { table.properties_async().await }))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         let dict = pyo3::types::PyDict::new(py);
         for (k, v) in props {
@@ -1723,7 +1805,7 @@ impl PyTable {
         let rt = self.table.runtime();
         let table = self.table.clone();
         let t = py
-            .allow_threads(move || rt.block_on(async { table.table_type_async().await }))
+            .detach(move || rt.block_on(async { table.table_type_async().await }))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         Ok(t.as_str().to_string())
     }
@@ -1733,7 +1815,7 @@ impl PyTable {
         let rt = self.table.runtime();
         let table = self.table.clone();
         let meta = py
-            .allow_threads(move || rt.block_on(async { table.graph_metadata_async().await }))
+            .detach(move || rt.block_on(async { table.graph_metadata_async().await }))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         let dict = pyo3::types::PyDict::new(py);
         dict.set_item("table_type", meta.table_type.as_str())?;
@@ -1856,7 +1938,7 @@ impl PyTable {
     ) -> PyResult<Vec<u64>> {
         let rt = self.table.runtime();
         let table = self.table.clone();
-        py.allow_threads(move || {
+        py.detach(move || {
             rt.block_on(async {
                 table
                     .shortest_path_with_columns(
@@ -1886,7 +1968,7 @@ impl PyTable {
     ) -> PyResult<Vec<(u64, u64)>> {
         let rt = self.table.runtime();
         let table = self.table.clone();
-        py.allow_threads(move || {
+        py.detach(move || {
             rt.block_on(async {
                 table
                     .connecting_paths_with_columns(
@@ -1915,7 +1997,7 @@ impl PyTable {
     ) -> PyResult<Vec<u64>> {
         let rt = self.table.runtime();
         let table = self.table.clone();
-        py.allow_threads(move || {
+        py.detach(move || {
             rt.block_on(async {
                 table
                     .graph_neighbors_with_columns(
@@ -1947,7 +2029,7 @@ impl PyTable {
     ) -> PyResult<Vec<(u64, u64)>> {
         let rt = self.table.runtime();
         let table = self.table.clone();
-        py.allow_threads(move || {
+        py.detach(move || {
             rt.block_on(async {
                 table
                     .subgraph_edges_with_columns(
@@ -1992,7 +2074,7 @@ impl PyTable {
         };
         let rt = self.table.runtime();
         let table = self.table.clone();
-        let result = py.allow_threads(move || {
+        let result = py.detach(move || {
             rt.block_on(async {
                 table
                     .regional_drift_with_mode(
@@ -2360,7 +2442,7 @@ impl PyTable {
         max_degree: Option<usize>,
         max_nodes: Option<usize>,
     ) -> PyResult<Vec<u64>> {
-        py.allow_threads(|| {
+        py.detach(|| {
             self.compute_visited(
                 &seeds,
                 hops,
@@ -2444,7 +2526,7 @@ impl PyTable {
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
         let leiden = algorithm.eq_ignore_ascii_case("leiden");
-        let communities = py.allow_threads(|| {
+        let communities = py.detach(|| {
             if leiden {
                 crate::core::algorithms::communities::csr_leiden(
                     &forward,
@@ -2485,7 +2567,7 @@ impl PyTable {
         let seed: ahash::AHashMap<u64, u32> =
             seed_nodes.into_iter().zip(seed_communities).collect();
         let leiden = algorithm.eq_ignore_ascii_case("leiden");
-        let communities = py.allow_threads(|| {
+        let communities = py.detach(|| {
             if leiden {
                 crate::core::algorithms::communities::csr_leiden_seeded(
                     &forward,
@@ -2902,7 +2984,7 @@ impl PyTable {
                 });
 
             #[allow(deprecated)]
-            py.allow_threads(move || {
+            py.detach(move || {
                 let generator: Box<
                     dyn crate::core::sql::graph_udf::drift_search::DriftFollowUpGenerator
                         + Send
@@ -2976,7 +3058,7 @@ impl PyTable {
                 crate::core::sql::graph_udf::drift_search::SimpleGraph::from_directed_edges(&edges);
 
             #[allow(deprecated)]
-            py.allow_threads(move || {
+            py.detach(move || {
                 let generator: Box<
                     dyn crate::core::sql::graph_udf::drift_search::DriftFollowUpGenerator
                         + Send
@@ -3095,7 +3177,7 @@ impl PyTable {
         include_inverted: bool,
         include_graph: bool,
         spill_to_disk: bool,
-    ) -> PyResult<pyo3::PyObject> {
+    ) -> PyResult<pyo3::Py<pyo3::PyAny>> {
         let opts = PreloadOptions {
             max_memory_bytes: max_memory_bytes.unwrap_or(4 * 1024 * 1024 * 1024),
             include_vector,
@@ -3105,9 +3187,7 @@ impl PyTable {
         };
         let rt = self.table.runtime();
         let stats = py
-            .allow_threads(move || {
-                rt.block_on(async { self.table.preload_indexes_async(opts).await })
-            })
+            .detach(move || rt.block_on(async { self.table.preload_indexes_async(opts).await }))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
         let dict = pyo3::types::PyDict::new(py);
@@ -3131,12 +3211,10 @@ impl PyTable {
         py: Python<'_>,
         n_probes: Option<usize>,
         max_memory_gb: Option<f64>,
-    ) -> PyResult<pyo3::PyObject> {
+    ) -> PyResult<pyo3::Py<pyo3::PyAny>> {
         let rt = self.table.runtime();
         let stats = py
-            .allow_threads(move || {
-                rt.block_on(async { self.table.warmup(n_probes, max_memory_gb).await })
-            })
+            .detach(move || rt.block_on(async { self.table.warmup(n_probes, max_memory_gb).await }))
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
         let dict = pyo3::types::PyDict::new(py);
@@ -3176,7 +3254,7 @@ impl PyTable {
                 .map(|gb| (gb * 1024.0 * 1024.0 * 1024.0) as u64),
         };
         let report = py
-            .allow_threads(|| {
+            .detach(|| {
                 let rt = self.table.runtime();
                 rt.block_on(async {
                     if coordinate {

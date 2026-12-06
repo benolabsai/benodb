@@ -70,14 +70,13 @@ impl BenoDbSession {
     /// metadata (for example embedding-model provenance) without reaching into
     /// DataFusion's provider internals.
     pub async fn resolve_table(&self, name: &str) -> Result<Arc<Table>> {
-        let reference = datafusion::sql::TableReference::from(name.trim());
+        let reference = datafusion::common::TableReference::from(name.trim());
         let provider = self
             .get_ctx()
             .table_provider(reference)
             .await
             .map_err(|e| anyhow::anyhow!("table '{}' is not registered: {e}", name))?;
         let provider = provider
-            .as_any()
             .downcast_ref::<BenoDbTableProvider>()
             .ok_or_else(|| anyhow::anyhow!("table '{}' is not a BenoDB table", name))?;
         Ok(provider.table.clone())
@@ -329,7 +328,7 @@ impl BenoDbSession {
                     let Ok(Some(provider)) = sch.table(&tbl_name).await else {
                         continue;
                     };
-                    let Some(bs) = provider.as_any().downcast_ref::<BenoDbTableProvider>() else {
+                    let Some(bs) = provider.downcast_ref::<BenoDbTableProvider>() else {
                         continue;
                     };
                     let meta = bs.table.graph_metadata_async().await.unwrap_or_default();
@@ -363,7 +362,6 @@ impl BenoDbSession {
             return Vec::new();
         };
         provider
-            .as_any()
             .downcast_ref::<BenoDbTableProvider>()
             .map(|p| p.table.get_primary_key())
             .unwrap_or_default()

@@ -98,7 +98,7 @@ impl HybridReader {
                 }
             }
         }
-        Box::new(ParquetObjectReader::new(store.clone(), path.clone()))
+        Box::new(ObjectStoreReader::new(store.clone(), path.clone()))
     }
 
     pub(super) async fn load_cached_parquet_meta(
@@ -119,8 +119,9 @@ impl HybridReader {
                 .await
                 .context("Failed to get segment metadata")?;
             let size = object_meta.size as usize;
-            let mut reader = ParquetObjectReader::new(store.clone(), object_meta.location);
-            let options = ArrowReaderOptions::new().with_page_index(true);
+            let mut reader = ObjectStoreReader::new(store.clone(), object_meta.location);
+            let options = ArrowReaderOptions::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
             let arrow_meta = ArrowReaderMetadata::load_async(&mut reader, options).await?;
             let meta = Arc::new(arrow_meta);
             crate::core::cache::PARQUET_META_CACHE

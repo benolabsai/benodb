@@ -1,6 +1,5 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -33,7 +32,7 @@ pub struct BenoDbIndexJoinExec {
     pub left_on: Vec<Arc<dyn PhysicalExpr>>,
     pub right_cols: Vec<String>,
     pub schema: SchemaRef,
-    pub properties: PlanProperties,
+    pub properties: Arc<PlanProperties>,
 }
 
 impl BenoDbIndexJoinExec {
@@ -44,12 +43,12 @@ impl BenoDbIndexJoinExec {
         right_cols: Vec<String>,
         schema: SchemaRef,
     ) -> Self {
-        let properties = PlanProperties::new(
+        let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             datafusion::physical_plan::Partitioning::UnknownPartitioning(1),
             EmissionType::Incremental,
             Boundedness::Bounded,
-        );
+        ));
         Self {
             left,
             right_table,
@@ -83,16 +82,23 @@ impl ExecutionPlan for BenoDbIndexJoinExec {
         "BenoDbIndexJoinExec"
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
 
-    fn properties(&self) -> &PlanProperties {
+    fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> datafusion::common::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {

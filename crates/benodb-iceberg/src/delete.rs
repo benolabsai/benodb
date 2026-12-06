@@ -4,6 +4,7 @@ use anyhow::Context;
 use anyhow::Result;
 use apache_avro::types::Record;
 use arrow::array::Array;
+use object_store::ObjectStoreExt as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 

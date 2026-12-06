@@ -1,3 +1,10 @@
 [build]
 jobs = 4
 
+# DataFusion 55's query planner recurses deeper than DataFusion 52 and
+# overflows the default 2 MiB thread stack in connector test suites
+# (benodb-search, benodb-mcp). Give every spawned thread a 16 MiB stack;
+# the process main thread is unaffected.
+[env]
+RUST_MIN_STACK = "16777216"
+

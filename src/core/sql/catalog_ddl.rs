@@ -19,13 +19,13 @@ use anyhow::{bail, Context, Result};
 use arrow::array::{ArrayRef, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use datafusion::common::TableReference;
 use datafusion::sql::parser::{DFParserBuilder, Statement as DFStatement};
 use datafusion::sql::sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, ColumnDef, ColumnOption, CreateIndex, CreateTable,
     Expr, ObjectType, SchemaName, SqlOption, Statement, TableConstraint, Value,
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
-use datafusion::sql::TableReference;
 use futures::StreamExt;
 use std::sync::Arc;
 
@@ -33,6 +33,7 @@ use crate::core::manifest::IndexAlgorithm;
 use crate::core::sql::session::BenoDbSession;
 use crate::core::sql::BenoDbTableProvider;
 use crate::core::table::Table;
+use object_store::ObjectStoreExt as _;
 
 /// Collapse runs of whitespace outside quoted strings into single spaces, so
 /// the hand-rolled prefix matching is robust to extra spaces, tabs, and
@@ -273,10 +274,13 @@ pub async fn try_parse_and_execute(
             drop_objects(session, object_type, names, *if_exists).await?;
             Ok(Some(empty_batch()))
         }
-        Statement::AlterTable {
-            name, operations, ..
-        } => {
-            alter_table(session, &name.to_string(), operations).await?;
+        Statement::AlterTable(alter_table_stmt) => {
+            alter_table(
+                session,
+                &alter_table_stmt.name.to_string(),
+                &alter_table_stmt.operations,
+            )
+            .await?;
             Ok(Some(empty_batch()))
         }
         Statement::OptimizeTable { name, .. } => {
@@ -284,8 +288,8 @@ pub async fn try_parse_and_execute(
             table.rewrite_data_files_async(None).await?;
             Ok(Some(empty_batch()))
         }
-        Statement::Truncate { table_names, .. } => {
-            for target in table_names {
+        Statement::Truncate(truncate) => {
+            for target in &truncate.table_names {
                 let table = resolve_table(session, &target.name.to_string()).await?;
                 table.truncate_async().await?;
             }
@@ -1059,13 +1063,19 @@ async fn alter_table(
     for op in operations {
         match op {
             AlterTableOperation::AddConstraint { constraint, .. } => match constraint {
-                TableConstraint::PrimaryKey { columns, .. } => {
-                    let cols: Vec<String> = columns.iter().map(|c| c.column.to_string()).collect();
+                TableConstraint::PrimaryKey(pk) => {
+                    let cols: Vec<String> =
+                        pk.columns.iter().map(|c| c.column.to_string()).collect();
                     table.set_primary_key_async(cols).await?;
                 }
-                TableConstraint::Index { columns, .. }
-                | TableConstraint::Unique { columns, .. } => {
-                    let cols: Vec<String> = columns.iter().map(|c| c.column.to_string()).collect();
+                TableConstraint::Index(idx) => {
+                    let cols: Vec<String> =
+                        idx.columns.iter().map(|c| c.column.to_string()).collect();
+                    add_index_columns(&table, cols, IndexAlgorithm::Bitmap).await?;
+                }
+                TableConstraint::Unique(uq) => {
+                    let cols: Vec<String> =
+                        uq.columns.iter().map(|c| c.column.to_string()).collect();
                     add_index_columns(&table, cols, IndexAlgorithm::Bitmap).await?;
                 }
                 other => bail!("unsupported ADD constraint: {:?}", other),
@@ -1195,7 +1205,6 @@ async fn resolve_table(session: &BenoDbSession, name: &str) -> Result<Arc<Table>
         .await
         .with_context(|| format!("table '{}' is not registered", name))?;
     let provider = provider
-        .as_any()
         .downcast_ref::<BenoDbTableProvider>()
         .context("table is not a BenoDB table")?;
     Ok(provider.table.clone())

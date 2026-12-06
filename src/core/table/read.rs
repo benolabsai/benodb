@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
+use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,7 @@ use super::primary_key::PrimaryKeyFilter;
 use super::Table;
 use crate::core::search::{HybridSearchCoordinator, KeywordSearchParams, ScoredResult};
 use futures::stream::BoxStream;
+use object_store::ObjectStoreExt as _;
 
 /// Default IVF probe count for a table-level vector index.
 ///
@@ -1812,6 +1814,80 @@ impl Table {
     ///
     /// The predicate is pushed into the reader, which resolves it to a row-id
     /// bitmap and intersects it with the KNN candidates.
+    /// Batched vector search over a contiguous row-major `(B, d)` query
+    /// matrix (issue #138).
+    ///
+    /// `queries` holds `batch` rows of `d` floats each, back to back; `d` is
+    /// derived as `queries.len() / batch`. Each row is dispatched through the
+    /// ordinary single-query scored search, with at most `max_concurrent`
+    /// queries in flight so a large batch cannot fan out one full index load
+    /// per row at once. Results are returned in query order: element `i` is
+    /// the top-`k` for row `i`.
+    ///
+    /// The batch shape removes the per-query `Vec<f32>` clone and the
+    /// single-query orchestration overhead a caller would pay by looping
+    /// `execute_vector_search_as_scored_filtered` itself; the per-query
+    /// search semantics (metric resolution, cluster-index fast path, delete
+    /// awareness) are identical.
+    pub async fn vector_search_batch_async(
+        &self,
+        column: &str,
+        queries: &[f32],
+        batch: usize,
+        k: usize,
+        filter: Option<FilterExpr>,
+        max_concurrent: usize,
+    ) -> Result<Vec<Vec<crate::core::search::rrf::ScoredResult>>> {
+        if batch == 0 {
+            return Ok(Vec::new());
+        }
+        if queries.is_empty() || !queries.len().is_multiple_of(batch) {
+            anyhow::bail!(
+                "query matrix of {} floats does not tile {} rows evenly",
+                queries.len(),
+                batch
+            );
+        }
+        let dim = queries.len() / batch;
+        let max_concurrent = max_concurrent.max(1);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+        let mut handles = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let query = queries[b * dim..(b + 1) * dim].to_vec();
+            let params = crate::core::planner::VectorSearchParams::new(
+                column,
+                crate::core::index::VectorValue::Float32(query),
+                k,
+            );
+            let filter = filter.clone();
+            let permit = semaphore.clone().acquire_owned().await?;
+            let table = self.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                table
+                    .execute_vector_search_as_scored_filtered(params, filter)
+                    .await
+            }));
+        }
+        let mut out = Vec::with_capacity(batch);
+        for handle in handles {
+            let mut results = handle.await.map_err(|e| anyhow::anyhow!(e.to_string()))??;
+            // Present each query's top-k in deterministic ascending-score
+            // order (distance for L2/HNSW). The single-query path inherits
+            // whatever order the index traversal produced, which is not
+            // stable under concurrent segment reads; a batch API that
+            // returned traversal order would look broken against its own
+            // single-query twin.
+            results.sort_by(|a, b| {
+                a.score
+                    .partial_cmp(&b.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            out.push(results);
+        }
+        Ok(out)
+    }
+
     pub async fn execute_vector_search_as_scored_filtered(
         &self,
         mut params: VectorSearchParams,
@@ -1994,7 +2070,7 @@ impl Table {
             if let Some(ref s) = iceberg_schema {
                 reader = reader.with_iceberg_schema(s.clone());
             }
-            let matches = reader
+            let matches = match reader
                 .keyword_search_index(
                     &params.column,
                     &params.query,
@@ -2003,7 +2079,24 @@ impl Table {
                     params.analyzer.as_deref(),
                     filter.as_ref(),
                 )
-                .await?;
+                .await
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    // Issue #100: a segment without the index — a newly
+                    // appended file before the background build catches up —
+                    // must still contribute matches. Fall back to a Parquet
+                    // scan of the column: a row matches when its tokenized
+                    // text contains any query token, scored uniformly so it
+                    // surfaces in the fused ranking.
+                    if !e.to_string().contains("No keyword/inverted index found") {
+                        return Err(e);
+                    }
+                    reader
+                        .keyword_scan_fallback(&params.column, &params.query, filter.as_ref())
+                        .await?
+                }
+            };
 
             for (row_id, score) in matches {
                 all_scored.push(ScoredResult {

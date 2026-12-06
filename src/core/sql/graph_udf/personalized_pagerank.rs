@@ -13,7 +13,6 @@ use datafusion::logical_expr::{AggregateUDFImpl, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_functions_aggregate_common::accumulator::{AccumulatorArgs, StateFieldsArgs};
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -56,10 +55,6 @@ impl PersonalizedPageRankUDF {
 }
 
 impl AggregateUDFImpl for PersonalizedPageRankUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "graph_personalized_pagerank"
     }

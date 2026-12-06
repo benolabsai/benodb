@@ -316,6 +316,10 @@ impl TableBuilder {
 
     pub async fn build_async(self) -> Result<Table> {
         crate::core::memory::init_jemalloc();
+        // Embedded readiness gap 3: reclaim scratch staging directories an
+        // interrupted build or compaction left in the temp dir. Runs once per
+        // process, never blocks, and never touches the durable WAL staging.
+        crate::core::staging_sweep::sweep_stale_staging_dirs();
 
         // Normalize URI to absolute path if it is local
         let uri = if !self.uri.contains("://") || self.uri.starts_with("file://") {

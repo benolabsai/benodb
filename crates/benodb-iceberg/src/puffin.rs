@@ -73,6 +73,7 @@ pub const PUFFIN_BLOB_VECTOR_CLUSTER_CODES: &str = "org.apache.iceberg.vector.cl
 pub const PUFFIN_BLOB_VECTOR_CLUSTER_SEGMENTS: &str = "org.apache.iceberg.vector.cluster-segments";
 pub const PUFFIN_BLOB_VECTOR_CLUSTER_SHARDS: &str = "org.apache.iceberg.vector.cluster-shards";
 
+use object_store::ObjectStoreExt as _;
 use sha2::{Digest, Sha256};
 
 impl<W: Write + Seek> PuffinWriter<W> {
@@ -474,6 +475,32 @@ impl std::fmt::Debug for PuffinContainerStore {
 
 #[async_trait::async_trait]
 impl ObjectStore for PuffinContainerStore {
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        use futures::StreamExt;
+        Box::pin(locations.map(|loc| {
+            let _ = loc;
+            Err(object_store::Error::NotSupported {
+                source: "PuffinContainerStore is read-only (delete)".into(),
+            })
+        }))
+    }
+
+    async fn copy_opts(
+        &self,
+        _from: &object_store::path::Path,
+        _to: &object_store::path::Path,
+        _options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        Err(object_store::Error::NotSupported {
+            source: "copy not supported".into(),
+        })
+    }
     async fn put_opts(
         &self,
         location: &object_store::path::Path,
@@ -501,32 +528,6 @@ impl ObjectStore for PuffinContainerStore {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         self.inner.get_opts(location, options).await
-    }
-
-    async fn copy(
-        &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-    ) -> object_store::Result<()> {
-        Err(object_store::Error::NotSupported {
-            source: format!("PuffinContainerStore is read-only ({from} -> {to})").into(),
-        })
-    }
-
-    async fn copy_if_not_exists(
-        &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-    ) -> object_store::Result<()> {
-        Err(object_store::Error::NotSupported {
-            source: format!("PuffinContainerStore is read-only ({from} -> {to})").into(),
-        })
-    }
-
-    async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
-        Err(object_store::Error::NotSupported {
-            source: format!("PuffinContainerStore is read-only ({location})").into(),
-        })
     }
 
     fn list(

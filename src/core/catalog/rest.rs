@@ -23,7 +23,7 @@ use crate::core::error::BenoDbError;
 use arrow::datatypes::SchemaRef;
 
 /// Authentication method for REST Catalog
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RestCatalogAuth {
     /// Static Bearer Token
     BearerToken(String),
@@ -38,6 +38,34 @@ pub enum RestCatalogAuth {
     AwsSigV4 { region: String, service: String },
 }
 
+// Embedded readiness gap 5: the auth variants carry bearer tokens and OAuth2
+// client secrets. A derived `Debug` would print them verbatim into any
+// `tracing` field, error context, or panic message that formats the value with
+// `?`. The manual impl keeps the shape readable and redacts every secret.
+impl std::fmt::Debug for RestCatalogAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RestCatalogAuth::BearerToken(_) => f.write_str("BearerToken(<redacted>)"),
+            RestCatalogAuth::OAuth2 {
+                token_endpoint,
+                client_id,
+                ..
+            } => f
+                .debug_struct("OAuth2")
+                .field("token_endpoint", token_endpoint)
+                .field("client_id", client_id)
+                .field("client_secret", &"<redacted>")
+                .field("scope", &"...")
+                .finish(),
+            RestCatalogAuth::AwsSigV4 { region, service } => f
+                .debug_struct("AwsSigV4")
+                .field("region", region)
+                .field("service", service)
+                .finish(),
+        }
+    }
+}
+
 /// Iceberg `/v1/config` catalog discovery response
 #[derive(Deserialize, Debug, Clone, Default)]
 pub struct CatalogConfigResponse {
@@ -47,10 +75,21 @@ pub struct CatalogConfigResponse {
     pub defaults: HashMap<String, String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct CachedToken {
     token: String,
     expires_at: Instant,
+}
+
+// Same redaction rule as `RestCatalogAuth`: the cached bearer token must never
+// surface through a `?token` format site.
+impl std::fmt::Debug for CachedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedToken")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Update action that pins the table at a caller-written metadata file.
@@ -972,6 +1011,36 @@ impl Catalog for RestCatalogClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Embedded readiness gap 5: catalog credentials must never leak into a
+    /// `Debug` format site, because `tracing` fields, error contexts, and
+    /// panic messages all route through it.
+    #[test]
+    fn debug_format_redacts_catalog_secrets() {
+        let bearer = RestCatalogAuth::BearerToken("super-secret-token".to_string());
+        let rendered = format!("{bearer:?}");
+        assert!(!rendered.contains("super-secret-token"));
+        assert!(rendered.contains("<redacted>"));
+
+        let oauth = RestCatalogAuth::OAuth2 {
+            token_endpoint: "https://idp.example/v1/oauth/tokens".to_string(),
+            client_id: "client-1".to_string(),
+            client_secret: "super-secret-client-secret".to_string(),
+            scope: Some("PRINCIPAL_ROLE:ALL".to_string()),
+        };
+        let rendered = format!("{oauth:?}");
+        assert!(!rendered.contains("super-secret-client-secret"));
+        assert!(rendered.contains("client-1"), "client_id is not a secret");
+        assert!(rendered.contains("idp.example"));
+
+        let cached = CachedToken {
+            token: "cached-secret-token".to_string(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        let rendered = format!("{cached:?}");
+        assert!(!rendered.contains("cached-secret-token"));
+        assert!(rendered.contains("<redacted>"));
+    }
 
     #[tokio::test]
     async fn test_rest_catalog_bearer_token() -> Result<()> {

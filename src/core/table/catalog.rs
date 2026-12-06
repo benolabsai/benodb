@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
+use crate::core::table_format::PollOutcome;
 /// External catalog integrations and Iceberg table registration.
 ///
 /// Contains methods on `Table` for:
@@ -14,6 +15,7 @@ use super::Table;
 use crate::core::manifest::{Manifest, ManifestManager};
 use crate::core::storage::create_object_store;
 use crate::core::table::builder::TableBuilder;
+use object_store::ObjectStoreExt as _;
 
 impl Table {
     /// Load a table from Nessie Catalog at specific branch/tag/hash
@@ -94,6 +96,16 @@ impl Table {
     /// Register an existing Iceberg table for Layered Indexing
     pub async fn register_external(uri: String, iceberg_metadata_uri: &str) -> Result<Self> {
         create_object_store(&uri)?;
+
+        // Delta Lake tables carry their log under `<table>/_delta_log/` and
+        // Hudi tables their timeline under `<table>/.hoodie/`; an Iceberg
+        // metadata layout never does. Probe before assuming Iceberg.
+        if Self::upstream_is_delta(iceberg_metadata_uri).await? {
+            return Self::register_delta(uri, iceberg_metadata_uri, None).await;
+        }
+        if Self::upstream_is_hudi(iceberg_metadata_uri).await? {
+            return Self::register_hudi(uri, iceberg_metadata_uri, None).await;
+        }
 
         // Determine if iceberg_metadata_uri is a directory (table location) or a file (metadata file)
         let (meta_store_uri, filename) = {
@@ -197,6 +209,228 @@ impl Table {
                 .await?;
         }
 
+        Ok(table)
+    }
+
+    /// Manually poll the upstream Delta log and import new versions.
+    ///
+    /// This is the explicit poll call: one small `HEAD` for
+    /// `_delta_log/{last_seen+1:020}.json` — no bucket listing. On a hit the
+    /// new commit files are fetched directly and replayed on top of the
+    /// overlay's current file set, indexes are built for the newly appended
+    /// files only (the backfill skips entries that already carry the
+    /// required index types), and the imported version is recorded on the
+    /// overlay manifest so the next poll resumes without a full scan.
+    ///
+    /// Automatic polling (the scheduling loop, backoff cadence, and refresh
+    /// wiring) lives in the benodb-enterprise repo; this method is the
+    /// primitive it drives.
+    pub async fn poll_external_table(&self, upstream_uri: &str) -> Result<PollOutcome> {
+        let format = crate::core::table_format::DeltaFormat {
+            table_uri: upstream_uri.to_string(),
+            sidecar_store: None,
+            sidecar_uri: None,
+        };
+        let store = create_object_store(upstream_uri)?;
+        let manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+
+        // Seed `last_seen` and the base entry set from the overlay's latest
+        // manifest so a poll resumes from where the last import stopped.
+        let (manifest, _) = manager.load_latest().await?;
+        let last_seen: u64 = manifest
+            .properties
+            .get("delta.version")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let base_entries = manager.load_all_entries(&manifest).await?;
+
+        let Some((version, entries)) =
+            crate::core::table_format::poll_upstream(&format, &store, last_seen, base_entries)
+                .await?
+        else {
+            return Ok(PollOutcome::Quiet);
+        };
+
+        manager.commit_synced_snapshot(entries).await?;
+
+        // Index the newly appended files only: the backfill is idempotent
+        // and skips entries that already carry the required index types.
+        // It runs as a background task so the poll returns while the build
+        // catches up; until it finishes, queries search the existing
+        // indexes for old data and scan the newly appended files (issue
+        // #100's fallback window). `wait_for_background_tasks_async` joins
+        // it.
+        let cols = self.indexing.index_columns.read().clone();
+        if !cols.is_empty() {
+            let backfill_table = self.clone_for_background();
+            let handle = tokio::spawn(async move {
+                if let Err(e) = backfill_table.backfill_indexes_async(cols).await {
+                    tracing::error!("external table poll: index build failed: {}", e);
+                }
+            });
+            self.background_tasks.lock().await.push(handle);
+        }
+
+        // Record the imported version on the overlay manifest.
+        let mut props = std::collections::HashMap::new();
+        props.insert("delta.version".to_string(), version.to_string());
+        manager.update_properties(props).await?;
+
+        Ok(PollOutcome::Imported(version))
+    }
+
+    /// Probe whether an upstream table location is a Hudi table.
+    ///
+    /// Every Hudi table carries `.hoodie/hoodie.properties`. One cheap
+    /// `HEAD`, no listing.
+    pub(crate) async fn upstream_is_hudi(upstream_uri: &str) -> Result<bool> {
+        let store = create_object_store(upstream_uri)?;
+        store
+            .head(&object_store::path::Path::from(".hoodie/hoodie.properties"))
+            .await
+            .is_ok()
+            .then_some(true)
+            .ok_or_else(|| anyhow::anyhow!("not a Hudi table"))
+            .or(Ok(false))
+    }
+
+    /// Register an existing Hudi COW table for read-only overlay indexing.
+    ///
+    /// `version` pins a historical instant (time travel, the instant's
+    /// `yyyyMMddHHmmss` value as an integer); `None` materializes the
+    /// latest. The upstream table is never written. MOR tables are
+    /// rejected fail-closed (MOR log files are not supported yet).
+    pub async fn register_hudi(
+        uri: String,
+        upstream_uri: &str,
+        version: Option<i64>,
+    ) -> Result<Self> {
+        use crate::core::table_format::TableFormat;
+
+        let upstream_store = create_object_store(upstream_uri)?;
+        let format = crate::core::table_format::HudiFormat {
+            table_uri: upstream_uri.to_string(),
+        };
+        let snapshot = match version {
+            Some(v) => format.load_snapshot_at(upstream_store.clone(), v).await?,
+            None => format.load_snapshot(upstream_store).await?,
+        };
+        let arrow_schema = snapshot
+            .arrow_schema
+            .clone()
+            .context("Hudi snapshot carries no Arrow schema")?;
+
+        tracing::info!(
+            "Linking external Hudi table: {} (version {})",
+            upstream_uri,
+            snapshot.snapshot_id
+        );
+
+        let mut table = Self::create_async(uri.clone(), arrow_schema).await?;
+
+        // Root data_store so the qualified absolute data-file paths resolve
+        // (same convention as the Iceberg import path).
+        let data_store_uri = if upstream_uri.starts_with("file://")
+            || upstream_uri.starts_with("file:/")
+            || upstream_uri.starts_with('/')
+        {
+            "file:///".to_string()
+        } else if upstream_uri.starts_with("s3://") {
+            let url = url::Url::parse(upstream_uri)?;
+            format!("s3://{}/", url.host_str().unwrap_or(""))
+        } else {
+            upstream_uri.to_string()
+        };
+        table.data_store = Some(create_object_store(&data_store_uri)?);
+
+        let manifest_manager = ManifestManager::new(table.store.clone(), "", &table.uri);
+        manifest_manager
+            .commit_synced_snapshot(snapshot.data_entries)
+            .await?;
+        // Record the imported instant so polls and the detached sync worker
+        // resume from here.
+        let mut props = std::collections::HashMap::new();
+        props.insert("hudi.version".to_string(), snapshot.snapshot_id.to_string());
+        manifest_manager.update_properties(props).await?;
+
+        Ok(table)
+    }
+
+    /// Probe whether an upstream table location is a Delta Lake table.
+    ///
+    /// Every valid Delta table has a version-0 commit under `_delta_log/`,
+    /// and `_last_checkpoint` exists once any checkpoint has been written.
+    /// Two cheap `HEAD`s, no listing.
+    pub(crate) async fn upstream_is_delta(upstream_uri: &str) -> Result<bool> {
+        let store = create_object_store(upstream_uri)?;
+        for marker in [
+            "_delta_log/00000000000000000000.json",
+            "_delta_log/_last_checkpoint",
+        ] {
+            if store
+                .head(&object_store::path::Path::from(marker))
+                .await
+                .is_ok()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Register an existing Delta Lake table for read-only overlay indexing.
+    ///
+    /// `version` pins a historical Delta version (time travel); `None`
+    /// materializes the latest. The upstream table is never written.
+    pub async fn register_delta(
+        uri: String,
+        upstream_uri: &str,
+        version: Option<i64>,
+    ) -> Result<Self> {
+        use crate::core::table_format::{DeltaFormat, TableFormat};
+
+        let upstream_store = create_object_store(upstream_uri)?;
+        let format = DeltaFormat {
+            table_uri: upstream_uri.to_string(),
+            sidecar_store: Some(create_object_store(&uri)?),
+            sidecar_uri: Some(uri.clone()),
+        };
+        let snapshot = match version {
+            Some(v) => format.load_snapshot_at(upstream_store.clone(), v).await?,
+            None => format.load_snapshot(upstream_store).await?,
+        };
+        let arrow_schema = snapshot
+            .arrow_schema
+            .clone()
+            .context("Delta snapshot carries no Arrow schema")?;
+
+        tracing::info!(
+            "Linking external Delta table: {} (version {})",
+            upstream_uri,
+            snapshot.snapshot_id
+        );
+
+        let mut table = Self::create_async(uri.clone(), arrow_schema).await?;
+
+        // Root data_store so the qualified absolute data-file paths resolve
+        // (same convention as the Iceberg import path).
+        let data_store_uri = if upstream_uri.starts_with("file://")
+            || upstream_uri.starts_with("file:/")
+            || upstream_uri.starts_with('/')
+        {
+            "file:///".to_string()
+        } else if upstream_uri.starts_with("s3://") {
+            let url = url::Url::parse(upstream_uri)?;
+            format!("s3://{}/", url.host_str().unwrap_or(""))
+        } else {
+            upstream_uri.to_string()
+        };
+        table.data_store = Some(create_object_store(&data_store_uri)?);
+
+        let manifest_manager = ManifestManager::new(table.store.clone(), "", &table.uri);
+        manifest_manager
+            .commit_synced_snapshot(snapshot.data_entries)
+            .await?;
         Ok(table)
     }
 
@@ -449,217 +683,41 @@ impl Table {
         Ok(false)
     }
 
-    /// Read an Iceberg metadata artifact (manifest list or manifest Avro file)
-    /// that may live either under `<location>/metadata/` (standard Iceberg) or
-    /// outside it (such as BenoDB's `<location>/_manifest/`).
-    async fn read_iceberg_artifact(
-        &self,
-        artifact_uri: &str,
-        meta_location: &str,
-        meta_store: &Arc<dyn ObjectStore>,
-    ) -> Result<bytes::Bytes> {
-        if let Ok(url) = url::Url::parse(artifact_uri) {
-            let path = url.path();
-            if let Ok(loc_url) = url::Url::parse(meta_location) {
-                let meta_prefix = format!("{}/metadata/", loc_url.path().trim_end_matches('/'));
-                if let Some(rel) = path.strip_prefix(&meta_prefix) {
-                    let obj_path = object_store::path::Path::from(rel);
-                    return Ok(meta_store.get(&obj_path).await?.bytes().await?);
-                }
-            }
-            let obj_path = object_store::path::Path::from(path.trim_start_matches('/'));
-            if let Some(ref ds) = self.data_store {
-                return Ok(ds.get(&obj_path).await?.bytes().await?);
-            }
-            let root_uri = crate::core::table::detached::upstream_data_store_uri(artifact_uri)?;
-            let fallback = create_object_store(&root_uri)?;
-            return Ok(fallback.get(&obj_path).await?.bytes().await?);
-        }
-
-        let trimmed = artifact_uri.trim_start_matches("file://");
-        if trimmed.starts_with('/') {
-            let obj_path = object_store::path::Path::from(trimmed.trim_start_matches('/'));
-            if let Some(ref ds) = self.data_store {
-                return Ok(ds.get(&obj_path).await?.bytes().await?);
-            }
-            let fallback = create_object_store("file:///")?;
-            return Ok(fallback.get(&obj_path).await?.bytes().await?);
-        }
-
-        let obj_path = object_store::path::Path::from(trimmed);
-        Ok(meta_store.get(&obj_path).await?.bytes().await?)
-    }
-
     pub(crate) async fn import_iceberg_snapshot(
         &self,
         snapshot_id: i64,
         meta: &crate::core::iceberg::IcebergTableMetadata,
         iceberg_store: Arc<dyn ObjectStore>,
     ) -> Result<()> {
-        let snapshot = meta
-            .snapshots
-            .iter()
-            .find(|s| s.snapshot_id == snapshot_id)
-            .context("Snapshot not found")?;
-
-        tracing::info!("Importing Iceberg Snapshot {}...", snapshot_id);
-
-        // Load Manifest List (handles both `metadata/` and `_manifest/` paths)
-        let bytes = self
-            .read_iceberg_artifact(&snapshot.manifest_list, &meta.location, &iceberg_store)
-            .await
-            .with_context(|| {
-                format!("reading Iceberg manifest list '{}'", snapshot.manifest_list)
-            })?;
-        let manifest_list = crate::core::iceberg::read_manifest_list(&bytes[..])?;
-
-        let mut all_entries = Vec::new();
-        let mut all_data_entries: Vec<crate::core::manifest::ManifestEntry> = Vec::new();
-        let mut all_delete_files: Vec<crate::core::manifest::DeleteFile> = Vec::new();
-
-        for ml_entry in manifest_list {
-            let bytes = self
-                .read_iceberg_artifact(&ml_entry.manifest_path, &meta.location, &iceberg_store)
-                .await
-                .with_context(|| {
-                    format!("reading Iceberg manifest '{}'", ml_entry.manifest_path)
-                })?;
-            let manifest = crate::core::iceberg::read_manifest(&bytes[..])?;
-
-            let iceberg_schema = crate::core::manifest::Schema {
-                schema_id: meta.current_schema_id,
-                fields: meta
-                    .schemas
-                    .iter()
-                    .find(|s| {
-                        s["schema-id"].as_i64().map(|id| id as i32) == Some(meta.current_schema_id)
-                    })
-                    .map(|s| {
-                        s["fields"]
-                            .as_array()
-                            .unwrap_or(&Vec::new())
-                            .iter()
-                            .map(|f| crate::core::manifest::SchemaField {
-                                id: f["id"].as_i64().unwrap_or(0) as i32,
-                                name: f["name"].as_str().unwrap_or("").to_string(),
-                                type_str: f["type"].clone().to_string().replace('\"', ""),
-                                required: f["required"].as_bool().unwrap_or(false),
-                                fields: Vec::new(),
-                                initial_default: None,
-                                write_default: None,
-                                indexes: Vec::new(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                identifier_field_ids: Vec::new(),
-            };
-
-            let iceberg_spec = meta
-                .partition_specs
-                .iter()
-                .find(|s| s["spec-id"].as_i64().map(|id| id as i32) == Some(meta.default_spec_id))
-                .and_then(|s| crate::core::iceberg::iceberg_partition_spec_to_benodb(s).ok())
-                .unwrap_or_default();
-
-            let mut data_entries = Vec::new();
-            let mut delete_files = Vec::new();
-
-            for entry in manifest {
-                if entry.status != 2 {
-                    match crate::core::iceberg::convert_iceberg_to_object(
-                        &entry,
-                        &iceberg_schema,
-                        &iceberg_spec,
-                    ) {
-                        Ok(crate::core::iceberg::IcebergManifestObject::Data(mut me)) => {
-                            // Qualify relative upstream paths against the upstream table location
-                            // so `data_store` resolves them regardless of the overlay prefix.
-                            me.file_path = crate::core::iceberg::qualify_data_file_path(
-                                &meta.location,
-                                &me.file_path,
-                            );
-                            // Upstream sidecar index files live in the upstream prefix, not in
-                            // this overlay store. Clearing them prevents dangling Puffin refs on
-                            // first mount and lets `commit_synced_snapshot` preserve the
-                            // overlay's own local `index_files` on subsequent syncs.
-                            me.index_files.clear();
-                            // Legacy manifests may carry per-entry delete files;
-                            // fold them into the authoritative global list.
-                            for df in me.delete_files.drain(..) {
-                                delete_files.push(df);
-                            }
-                            data_entries.push(*me);
-                        }
-                        Ok(crate::core::iceberg::IcebergManifestObject::Delete(mut df)) => {
-                            df.file_path = crate::core::iceberg::qualify_data_file_path(
-                                &meta.location,
-                                &df.file_path,
-                            );
-                            delete_files.push(df);
-                        }
-                        Err(e) => tracing::warn!("Error converting Iceberg entry: {}", e),
-                    }
-                }
-            }
-
-            all_data_entries.extend(data_entries);
-            all_delete_files.extend(delete_files);
-        }
-
-        // Delete files are partition-scoped and may live in a *different*
-        // manifest than the data files they delete (Spark, Trino, and Flink
-        // distribute them freely), so deduplicate and link them globally after
-        // every manifest has been read. A deletion vector that names its target
-        // data file is attached only to that file.
-        {
-            let mut seen = std::collections::HashSet::new();
-            all_delete_files.retain(|d| seen.insert(d.file_path.clone()));
-        }
-        link_delete_files(&mut all_data_entries, &all_delete_files);
-        all_entries.extend(all_data_entries);
+        // The read path lives behind the `TableFormat` trait: `IcebergFormat`
+        // translates the upstream snapshot into `ManifestEntry`/`DeleteFile`
+        // structures, and this overlay commits them like any native snapshot.
+        use crate::core::table_format::TableFormat;
+        let format = crate::core::table_format::IcebergFormat {
+            metadata: meta.clone(),
+            data_store: self.data_store.clone(),
+        };
+        let snapshot = format.load_snapshot(iceberg_store).await?;
+        anyhow::ensure!(
+            snapshot.snapshot_id == snapshot_id,
+            "IcebergFormat loaded snapshot {} but {} was requested",
+            snapshot.snapshot_id,
+            snapshot_id
+        );
 
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
-        manifest_manager.commit_synced_snapshot(all_entries).await?;
+        manifest_manager
+            .commit_synced_snapshot(snapshot.data_entries)
+            .await?;
 
         Ok(())
     }
 }
 
-/// Attach each delete file to the data entries it applies to.
-///
-/// A deletion vector that names its target data file is scoped to that file
-/// only; every other delete is partition-scoped. Linking runs globally (after
-/// all manifests are read) because independent writers may place a delete file
-/// in a different manifest than the data files it deletes.
-pub(crate) fn link_delete_files(
-    data_entries: &mut [crate::core::manifest::ManifestEntry],
-    delete_files: &[crate::core::manifest::DeleteFile],
-) {
-    for delete_file in delete_files {
-        let referenced = match &delete_file.content {
-            crate::core::manifest::types::DeleteContent::DeletionVector {
-                referenced_data_file: Some(target),
-                ..
-            } => Some(benodb_iceberg::normalize_scheme(target)),
-            _ => None,
-        };
-        for data in data_entries.iter_mut() {
-            let applies = match &referenced {
-                Some(target) => benodb_iceberg::normalize_scheme(&data.file_path) == *target,
-                None => data.partition_values == delete_file.partition_values,
-            };
-            if applies {
-                data.delete_files.push(delete_file.clone());
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod delete_link_tests {
-    use super::link_delete_files;
     use crate::core::manifest::types::{DeleteContent, DeleteFile, ManifestEntry};
+    use crate::core::table_format::link_delete_files;
     use std::collections::HashMap;
 
     fn entry(path: &str, partition: Option<(&str, &str)>) -> ManifestEntry {

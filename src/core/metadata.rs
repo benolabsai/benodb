@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::manifest::{PartitionSpec, Schema, SortOrder};
+use object_store::ObjectStoreExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -429,7 +430,7 @@ impl TableMetadata {
 
             match put_res {
                 Ok(_) => return Ok(()),
-                Err(object_store::Error::NotImplemented) => {
+                Err(object_store::Error::NotImplemented { .. }) => {
                     storage.put(&hint_path, version.to_string().into()).await?;
                     return Ok(());
                 }
@@ -475,7 +476,7 @@ impl TableMetadata {
             .await
         {
             Ok(_) => {}
-            Err(object_store::Error::NotImplemented) => {
+            Err(object_store::Error::NotImplemented { .. }) => {
                 storage.put(&path, json.into()).await?;
             }
             Err(e) => return Err(e.into()),
@@ -534,7 +535,7 @@ impl TableMetadata {
                             Self::advance_version_hint(storage, next_ver).await?;
                             return Ok((path_str, next_meta));
                         }
-                        Err(object_store::Error::NotImplemented) => {
+                        Err(object_store::Error::NotImplemented { .. }) => {
                             storage.put(&path, json.into()).await?;
                             Self::advance_version_hint(storage, next_ver).await?;
                             return Ok((path_str, next_meta));

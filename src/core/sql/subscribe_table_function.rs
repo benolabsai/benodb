@@ -28,7 +28,6 @@
 //!   * `max_events` — optional cap on drained events (default `100`).
 //!   * `timeout_ms` — optional wait budget in milliseconds (default `1000`).
 
-use std::any::Any;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,10 +100,6 @@ struct SubscribeEventsProvider {
 
 #[async_trait]
 impl TableProvider for SubscribeEventsProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         event_schema()
     }

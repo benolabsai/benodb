@@ -42,6 +42,7 @@ use std::io::{Cursor, Read, Write};
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 
+use crate::core::reader::object_store_reader::ObjectStoreReader;
 use anyhow::{Context, Result};
 use arrow::array::{Array, ArrayRef, Float32Builder, ListBuilder, StringArray, UInt32Array};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -50,7 +51,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use object_store::ObjectStore;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
@@ -73,6 +74,7 @@ use crate::core::puffin::{
 };
 use crate::core::reader::stats;
 use crate::core::search::ScoredResult;
+use object_store::ObjectStoreExt as _;
 use parquet::file::reader::FileReader;
 
 /// Default number of global clusters when the caller does not choose one.
@@ -4232,7 +4234,7 @@ where
     F: FnMut(usize, &[Vec<f32>]) -> Result<()>,
 {
     let object_path = object_store_path_for(path);
-    let reader = ParquetObjectReader::new(store.clone(), object_path);
+    let reader = ObjectStoreReader::new(store.clone(), object_path);
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .with_context(|| format!("opening Parquet file '{path}'"))?;
@@ -5282,6 +5284,25 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl ObjectStore for CountingStore {
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
             async fn put_opts(
                 &self,
                 location: &object_store::path::Path,
@@ -5302,24 +5323,21 @@ mod tests {
                 location: &object_store::path::Path,
                 options: object_store::GetOptions,
             ) -> object_store::Result<object_store::GetResult> {
-                self.inner.get_opts(location, options).await
-            }
-            async fn get_range(
-                &self,
-                location: &object_store::path::Path,
-                range: std::ops::Range<u64>,
-            ) -> object_store::Result<Bytes> {
-                self.range_gets.fetch_add(1, AtomicOrdering::Relaxed);
-                let out = self.inner.get_range(location, range).await?;
-                self.range_bytes
-                    .fetch_add(out.len() as u64, AtomicOrdering::Relaxed);
+                // `ObjectStoreExt::get_range` routes through `get_opts` with a
+                // range, so range-read accounting lives here.
+                if options.range.is_some() {
+                    self.range_gets.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                let range_len = options.range.as_ref().map(|r| match r {
+                    object_store::GetRange::Bounded(range) => range.end - range.start,
+                    object_store::GetRange::Offset(offset) => u64::MAX - offset,
+                    object_store::GetRange::Suffix(suffix) => *suffix,
+                });
+                let out = self.inner.get_opts(location, options).await?;
+                if let Some(len) = range_len {
+                    self.range_bytes.fetch_add(len, AtomicOrdering::Relaxed);
+                }
                 Ok(out)
-            }
-            async fn delete(
-                &self,
-                location: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.delete(location).await
             }
             fn list(
                 &self,
@@ -5333,20 +5351,6 @@ mod tests {
                 prefix: Option<&object_store::path::Path>,
             ) -> object_store::Result<object_store::ListResult> {
                 self.inner.list_with_delimiter(prefix).await
-            }
-            async fn copy(
-                &self,
-                from: &object_store::path::Path,
-                to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.copy(from, to).await
-            }
-            async fn copy_if_not_exists(
-                &self,
-                from: &object_store::path::Path,
-                to: &object_store::path::Path,
-            ) -> object_store::Result<()> {
-                self.inner.copy_if_not_exists(from, to).await
             }
         }
 

@@ -23,6 +23,7 @@ use benodb::core::puffin::{
 use benodb::core::storage::create_object_store;
 use benodb::core::table::{PreloadOptions, Table, VectorSearchParams};
 use bytes::Bytes;
+use object_store::ObjectStoreExt as _;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tempfile::tempdir;
 

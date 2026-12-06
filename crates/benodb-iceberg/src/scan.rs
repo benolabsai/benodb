@@ -17,6 +17,7 @@ use crate::manifest_types::{DeleteContent, DeleteFile, PartitionSpec, Schema};
 use crate::transform::IcebergTransform;
 use crate::types::{IcebergManifestEntry, IcebergTableMetadata};
 use anyhow::{Context, Result};
+use object_store::ObjectStoreExt as _;
 use std::sync::Arc;
 
 /// One file to read: the data file's manifest entry plus the delete files

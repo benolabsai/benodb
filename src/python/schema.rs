@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[pyclass(name = "DataType")]
+#[pyclass(from_py_object, name = "DataType")]
 #[derive(Clone, Debug)]
 pub struct PyDataType {
     pub(crate) dt: DataType,
@@ -133,7 +133,7 @@ impl PyDataType {
     }
 }
 
-#[pyclass(name = "Field")]
+#[pyclass(from_py_object, name = "Field")]
 #[derive(Clone, Debug)]
 pub struct PyField {
     pub(crate) inner: Field,
@@ -166,7 +166,7 @@ impl PyField {
     }
 }
 
-#[pyclass(name = "PartitionField")]
+#[pyclass(from_py_object, name = "PartitionField")]
 #[derive(Clone, Debug)]
 pub struct PyPartitionField {
     #[pyo3(get, set)]
@@ -193,7 +193,7 @@ impl PyPartitionField {
     }
 }
 
-#[pyclass(name = "Schema")]
+#[pyclass(from_py_object, name = "Schema")]
 #[derive(Clone, Debug)]
 pub struct PySchema {
     pub(crate) inner: arrow::datatypes::SchemaRef,

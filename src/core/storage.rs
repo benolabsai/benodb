@@ -400,6 +400,10 @@ fn validate_endpoint_env_vars() -> Result<()> {
         if let Ok(v) = std::env::var(key) {
             if v.contains("://") {
                 validate_external_uri(&v).with_context(|| format!("SSRF guard: {key}"))?;
+                // Residency pin (gap 6): a custom endpoint outside the
+                // allowlisted regions is a rejection while the pin is set.
+                crate::core::residency::check_endpoint(&v)
+                    .with_context(|| format!("residency pin: {key}"))?;
             }
         }
     }
@@ -502,6 +506,9 @@ pub fn create_object_store(uri: &str) -> Result<Arc<dyn ObjectStore>> {
                 }
             }
             "http" | "https" => {
+                // The URI host is the network endpoint for an HTTP store, so
+                // the residency pin has something concrete to check.
+                crate::core::residency::check_endpoint(uri)?;
                 let http = HttpBuilder::new()
                     .with_url(uri)
                     .build()
@@ -526,6 +533,7 @@ pub fn create_object_store(uri: &str) -> Result<Arc<dyn ObjectStore>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object_store::ObjectStoreExt as _;
     use tempfile::tempdir;
 
     #[test]

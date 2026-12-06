@@ -10,6 +10,7 @@ use crate::core::storage::create_object_store;
 use crate::core::table::Table;
 use crate::SegmentConfig;
 use futures::StreamExt;
+use object_store::ObjectStoreExt as _;
 use std::sync::LazyLock;
 use tokio::runtime::Runtime;
 

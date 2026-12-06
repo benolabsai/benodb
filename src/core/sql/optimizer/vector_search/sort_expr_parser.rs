@@ -76,12 +76,12 @@ fn parse_single_sort_expr(
     sort_expr: &dyn PhysicalExpr,
 ) -> Option<(VectorMetric, String, VectorValue)> {
     // Case 1: ScalarFunctionExpr (e.g., dist_l2, dist_cosine, dist_ip, etc.)
-    if let Some(udf) = sort_expr.as_any().downcast_ref::<ScalarFunctionExpr>() {
+    if let Some(udf) = sort_expr.downcast_ref::<ScalarFunctionExpr>() {
         return parse_udf_expr(udf);
     }
 
     // Case 2: BinaryExpr with distance operator (e.g., <->, <=>, <#>)
-    if let Some(bin) = sort_expr.as_any().downcast_ref::<BinaryExpr>() {
+    if let Some(bin) = sort_expr.downcast_ref::<BinaryExpr>() {
         return parse_binary_expr(bin);
     }
 
@@ -110,8 +110,8 @@ fn parse_udf_expr(udf: &ScalarFunctionExpr) -> Option<(VectorMetric, String, Vec
         return None;
     }
 
-    let col = args[0].as_any().downcast_ref::<Column>()?;
-    let scalar_expr = args[1].as_any().downcast_ref::<Literal>()?;
+    let col = args[0].downcast_ref::<Column>()?;
+    let scalar_expr = args[1].downcast_ref::<Literal>()?;
 
     // Extract vector from FixedSizeList
     if let ScalarValue::FixedSizeList(vec_arr) = scalar_expr.value() {
@@ -152,8 +152,8 @@ fn parse_binary_expr(bin: &BinaryExpr) -> Option<(VectorMetric, String, VectorVa
         return None;
     };
 
-    let col = bin.left().as_any().downcast_ref::<Column>()?;
-    let literal = bin.right().as_any().downcast_ref::<Literal>()?;
+    let col = bin.left().downcast_ref::<Column>()?;
+    let literal = bin.right().downcast_ref::<Literal>()?;
 
     // Case 1: Dense Float32 vector
     if let ScalarValue::FixedSizeList(vec_arr) = literal.value() {

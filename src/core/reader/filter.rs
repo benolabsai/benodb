@@ -1,15 +1,16 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::cache::CacheExt;
+use crate::core::reader::object_store_reader::ObjectStoreReader;
 use arrow::array::Array;
 use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
-use object_store::{path::Path, ObjectMeta, ObjectStore};
+use object_store::{path::Path, ObjectMeta};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
 };
-use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -878,7 +879,7 @@ impl HybridReader {
                 e_tag: None,
                 version: None,
             };
-            let reader = ParquetObjectReader::new(data_store.clone(), object_meta.location);
+            let reader = ObjectStoreReader::new(data_store.clone(), object_meta.location);
 
             let arrow_meta = (*meta).clone();
             ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta)
@@ -905,8 +906,9 @@ impl HybridReader {
             } else {
                 pq_path.clone()
             };
-            let mut reader = ParquetObjectReader::new(data_store.clone(), location.clone());
-            let options = ArrowReaderOptions::new().with_page_index(true);
+            let mut reader = ObjectStoreReader::new(data_store.clone(), location.clone());
+            let options = ArrowReaderOptions::new()
+                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
             let arrow_meta = match ArrowReaderMetadata::load_async(&mut reader, options).await {
                 Ok(m) => m,
                 Err(e) if e.to_string().contains("not found") || e.to_string().contains("404") => {
@@ -918,7 +920,7 @@ impl HybridReader {
             crate::core::cache::PARQUET_META_CACHE
                 .insert(meta_cache_key, (meta.clone(), size))
                 .await;
-            let reader = ParquetObjectReader::new(data_store, location);
+            let reader = ObjectStoreReader::new(data_store, location);
             ParquetRecordBatchStreamBuilder::new_with_metadata(reader, (*meta).clone())
         };
 
@@ -1147,6 +1149,15 @@ impl HybridReader {
 
     /// Rewrites a list of QueryFilters, combining exact match filters on multiple columns
     /// into a single composite filter if a corresponding composite index exists.
+    ///
+    /// **Legacy fallback (issue #95, revised scope).** The synthesized
+    /// `\0`-joined composite column predates per-column bitmap intersection:
+    /// `a = ? AND b = ?` is now answered by intersecting the two columns' own
+    /// bitmaps at scan time, which also serves ranges and IN lists the joined
+    /// string cannot. The rewrite therefore fires only when at least one
+    /// involved column has no per-column scalar or lexical index of its own —
+    /// the one case the intersection path cannot serve. New code should not
+    /// rely on it; `CompositeBitmap` remains accepted for compatibility.
     pub(crate) fn rewrite_composite_filters(
         &self,
         mut filters: Vec<crate::core::planner::QueryFilter>,
@@ -1161,6 +1172,18 @@ impl HybridReader {
                 }
             }
         }
+
+        // A column the intersection path can serve on its own: it has a
+        // per-column scalar bitmap or lexical index (the composite column
+        // itself is named with commas and does not count).
+        let column_has_own_index = |column: &str| {
+            self.config.index_files.iter().any(|f| {
+                !f.column_name.contains(',')
+                    && (f.is_lexical() || f.index_category == "scalar")
+                    && f.column_name == column
+                    && self.config.is_index_valid(f)
+            })
+        };
 
         for (comp_name, parts) in composite_indices {
             let mut matched_indices = Vec::new();
@@ -1185,7 +1208,13 @@ impl HybridReader {
                 }
             }
 
-            if all_matched && !parts.is_empty() {
+            if all_matched
+                && !parts.is_empty()
+                // Demotion: when every involved column carries its own index,
+                // the per-column bitmap intersection serves the predicate and
+                // the synthesized column would only duplicate the work.
+                && !parts.iter().all(|p| column_has_own_index(p))
+            {
                 matched_indices.sort_unstable();
                 for &i in matched_indices.iter().rev() {
                     filters.remove(i);
@@ -1760,4 +1789,172 @@ fn evaluate_inverted_key(
 
     *key_check_exact = false;
     Ok(true)
+}
+
+#[cfg(test)]
+mod intersection_tests {
+    use super::*;
+    use crate::core::manifest::IndexAlgorithm;
+    use crate::core::planner::{FilterExpr, QueryFilter};
+    use crate::SegmentConfig;
+    use crate::Table;
+    use arrow::array::{Int32Array, StringArray};
+    use arrow::record_batch::RecordBatch;
+    use roaring::RoaringBitmap;
+    use std::sync::Arc;
+
+    fn batch(n: i32) -> anyhow::Result<RecordBatch> {
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int32, false),
+            arrow::datatypes::Field::new("category", arrow::datatypes::DataType::Utf8, false),
+        ]));
+        let ids: Vec<i32> = (0..n).collect();
+        let cats: Vec<String> = (0..n).map(|i| format!("cat_{}", i % 4)).collect();
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(ids)) as Arc<dyn arrow::array::Array>,
+                Arc::new(StringArray::from(cats)) as _,
+            ],
+        )?)
+    }
+
+    /// Issue #95 acceptance: a multi-column `AND` is answered by intersecting
+    /// the per-column bitmaps, the synthesized composite column is demoted to
+    /// a fallback, and the intersection prunes (is a strict subset of the
+    /// segment) while remaining a superset of the true matches.
+    #[tokio::test]
+    async fn multi_column_and_is_answered_by_bitmap_intersection() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let uri = format!("file://{}", dir.path().display());
+        let table = Table::new_async(uri.clone()).await?;
+        table.set_autocommit(false);
+        // Per-column bitmaps on both columns, plus a composite index whose
+        // rewrite must now stand down.
+        table
+            .add_index("id".to_string(), IndexAlgorithm::Bitmap)
+            .await?;
+        table
+            .add_index("category".to_string(), IndexAlgorithm::Bitmap)
+            .await?;
+        table
+            .add_index(
+                "category".to_string(),
+                IndexAlgorithm::CompositeBitmap {
+                    columns: vec!["id".to_string(), "category".to_string()],
+                },
+            )
+            .await?;
+        table.write_async(vec![batch(64)?]).await?;
+        table.commit_async().await?;
+        table.wait_for_background_tasks_async().await?;
+
+        let manifest = table.manifest().await?;
+        let manager =
+            crate::core::manifest::ManifestManager::new(table.store.clone(), "", &table.uri);
+        let entries = manager.load_all_entries(&manifest).await?;
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        let segment_id = entry
+            .file_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&entry.file_path)
+            .strip_suffix(".parquet")
+            .unwrap_or(&entry.file_path);
+        let config = SegmentConfig::new(&table.uri, segment_id)
+            .with_parquet_path(entry.file_path.clone())
+            .with_index_files(entry.index_files.clone())
+            .with_record_count(entry.record_count as u64);
+        let reader = HybridReader::new(config, table.store.clone(), &table.uri);
+
+        // 1. Demotion: both columns carry their own bitmaps, so the composite
+        //    rewrite must leave the per-column filters untouched.
+        let filters = QueryFilter::parse_multi("id >= 30 AND category = 'cat_1'");
+        assert_eq!(filters.len(), 2, "the AND must decompose into two filters");
+        let rewritten = reader.rewrite_composite_filters(filters.clone());
+        assert_eq!(
+            rewritten.len(),
+            2,
+            "composite rewrite must be demoted when both columns carry their own bitmaps"
+        );
+
+        // 2. The AND is answered by intersecting the two columns' bitmaps.
+        //    The scalar `.idx` bitmaps are whole-column supersets, so the
+        //    intersection is exact-in-pruning but not exact-in-membership;
+        //    the caller residual-filters the survivors.
+        let expr = FilterExpr::from_filters(filters);
+        let expr = expr.expect("two AND filters build an expression");
+        let (bm, _exact) = reader
+            .resolve_scalar_filter_bitmap_with_exactness(Some(&expr))
+            .await;
+        let bm = bm.expect("both columns are indexed; the intersection must produce a bitmap");
+
+        // 3. The intersection pruned the segment (strict subset) and kept
+        //    every true match (superset of the brute-force row set).
+        let mut expected = RoaringBitmap::new();
+        let mut batches = reader.stream_all(None).await?;
+        use futures::StreamExt;
+        let mut offset = 0u32;
+        while let Some(batch) = batches.next().await {
+            let batch = batch?;
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let cats = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                if ids.value(i) >= 30 && cats.value(i) == "cat_1" {
+                    expected.insert(offset);
+                }
+                offset += 1;
+            }
+        }
+        assert!(
+            bm.len() < offset as u64,
+            "the intersection must prune, not return the whole segment"
+        );
+        assert!(
+            expected.iter().all(|id| bm.contains(id)),
+            "the intersection is a pruning superset: it must contain every true match"
+        );
+        Ok(())
+    }
+
+    /// Selectivity ordering (issue #95): equalities and IN lists rank before
+    /// ranges, ranges before one-sided bounds, negation last.
+    #[test]
+    fn selectivity_rank_orders_conjuncts() {
+        use crate::core::planner::QueryFilter;
+        let eq = QueryFilter {
+            column: "a".into(),
+            min: Some(serde_json::json!(1)),
+            min_inclusive: true,
+            max: Some(serde_json::json!(1)),
+            max_inclusive: true,
+            values: None,
+            negated: false,
+        };
+        let mut in_list = eq.clone();
+        in_list.min = None;
+        in_list.max = None;
+        in_list.values = Some(vec![serde_json::json!(1), serde_json::json!(2)]);
+        let mut range = eq.clone();
+        range.max = Some(serde_json::json!(10));
+        let mut one_sided = eq.clone();
+        one_sided.max = None;
+        let mut negated = eq.clone();
+        negated.negated = true;
+
+        assert_eq!(super::super::scan::selectivity_rank(&in_list), 0);
+        assert_eq!(super::super::scan::selectivity_rank(&eq), 0);
+        assert_eq!(super::super::scan::selectivity_rank(&range), 1);
+        assert_eq!(super::super::scan::selectivity_rank(&one_sided), 2);
+        assert_eq!(super::super::scan::selectivity_rank(&negated), 4);
+    }
 }

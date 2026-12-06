@@ -36,6 +36,7 @@ use benodb::core::manifest::ManifestManager;
 use benodb::core::storage::create_object_store;
 use object_store::path::Path;
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 

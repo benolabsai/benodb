@@ -6,6 +6,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use object_store::path::Path;
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
 use std::collections::HashSet;
 use std::sync::Arc;
 
