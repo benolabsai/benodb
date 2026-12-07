@@ -216,7 +216,6 @@ async fn hudi_mor_tables_are_rejected() -> Result<()> {
 async fn hudi_rs_written_mor_table_merges_logs() -> Result<()> {
     use hudi::config::table::TableTypeValue;
     use hudi::index::HoodieKey;
-    use hudi::table::Table as HudiTable;
     use hudi::write::TableCreateBuilder;
 
     let upstream = tempfile::tempdir()?;

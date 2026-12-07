@@ -19,6 +19,15 @@ pub(crate) fn relativize_file_path(root_uri: &str, file_path: &str) -> String {
     fn strip_scheme(s: &str) -> &str {
         s.strip_prefix("file://").unwrap_or(s)
     }
+    // Materialized MOR file groups keep their absolute URI. They live under
+    // the table's own root, but unlike an ordinary table-relative entry they
+    // must stay distinguishable from an upstream bare path: the reader
+    // serves the table store for that absolute form and the data store for a
+    // relative one, which is what keeps a materialized group and a
+    // Hadoop-style upstream path from resolving against each other's store.
+    if file_path.contains("_hudi_materialized/") {
+        return file_path.to_string();
+    }
     let root_local = strip_scheme(root_uri).trim_end_matches('/');
     if root_local.is_empty() {
         return file_path.to_string();

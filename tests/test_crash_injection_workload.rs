@@ -215,10 +215,15 @@ async fn crash_during_compaction_preserves_rows() -> anyhow::Result<()> {
 
         // Embedded readiness gap 1: an orphan sweep after an interrupted
         // compaction must reap only unreferenced artifacts. Live rows are
-        // identical before and after, and no delete resurrects.
+        // identical before and after, and no delete resurrects. Compared
+        // as sets: the sweep may rewrite the manifest, and the read's
+        // segment order is not a stability contract (no ORDER BY), so an
+        // order-sensitive comparison flags a reorder as a data change.
         table.remove_orphan_files_async(0).await?;
         let after_sweep = read_ids(&table).await?;
-        if after_sweep.len() != ids.len() || after_sweep != ids {
+        let before_set: HashSet<i32> = ids.iter().copied().collect();
+        let after_set: HashSet<i32> = after_sweep.iter().copied().collect();
+        if before_set != after_set {
             failures.push(format!(
                 "[{point}] orphan sweep after interrupted compaction changed live rows: {} -> {}",
                 ids.len(),

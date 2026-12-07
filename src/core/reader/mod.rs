@@ -279,10 +279,10 @@ impl HybridReader {
     }
 
     pub async fn get_parquet_metadata(&self) -> Result<Arc<ParquetMetaData>> {
-        let path = self.resolve_object_path("parquet");
+        let (path, store) = self.resolve_object_location("parquet");
         let options = ArrowReaderOptions::new()
             .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
-        let mut reader = ObjectStoreReader::new(self.data_store().clone(), path);
+        let mut reader = ObjectStoreReader::new(store, path);
         let metadata = ArrowReaderMetadata::load_async(&mut reader, options).await?;
         Ok(metadata.metadata().clone())
     }
@@ -334,7 +334,18 @@ impl HybridReader {
         }
     }
 
-    fn resolve_object_path(&self, extension: &str) -> Path {
+    /// Resolve this segment's object path and the store that serves it.
+    ///
+    /// The two are decided together because they must agree. Paths under the
+    /// table's own root belong to the table's own store, both when they
+    /// arrive relative (the manifest loader relativizes entries under the
+    /// table's location — materialized MOR file groups) and when they arrive
+    /// absolute. Paths outside the root belong to the data store, which is
+    /// rooted wider (external-format imports read from their upstream
+    /// location). A relative path resolved against the data store would land
+    /// at its root instead of under the table, and an absolute URL must be
+    /// reduced to its URL path either way: `Path` is not URL aware.
+    pub(crate) fn resolve_object_location(&self, extension: &str) -> (Path, Arc<dyn ObjectStore>) {
         let (base, has_filename) = if extension == "parquet" {
             if let Some(pq) = self
                 .config
@@ -350,29 +361,34 @@ impl HybridReader {
             (self.config.base_path.as_str(), false)
         };
 
-        // With a data store rooted wider than the table (external-format
-        // imports), an absolute entry path must stay absolute: the data
-        // store resolves it from its own root. Relativizing would break
-        // paths that live under the table's own location — materialized
-        // MOR file groups, which the Hudi translator writes into the
-        // overlay — by resolving them at the data store's root instead of
-        // under the table. Without a data store the table's own store
-        // serves relativized paths, exactly as before.
-        let keep_absolute = self.config.data_store.is_some()
-            && (base.contains("://") || base.starts_with("file:/"));
-        let rel = if keep_absolute {
-            base.to_string()
-        } else {
-            crate::core::segment::relativize_against(&self.root_uri, base)
-        };
+        let absolute = base.contains("://") || base.starts_with("file:/") || base.starts_with('/');
+        // An absolute path under the table's own root is an overlay-owned
+        // file (a materialized MOR file group); it is read from the table
+        // store. Everything else — relative entry paths (including a bare
+        // Hadoop-style path resolved against the data store) and absolute
+        // paths outside the root (the upstream location of an import) — is
+        // read from the data store.
+        let owned_by_table = absolute && crate::core::segment::path_is_under(base, &self.root_uri);
+        // `relativize_against` yields the root-relative path for files under
+        // the table and the URL path for anything else.
+        let rel = crate::core::segment::relativize_against(&self.root_uri, base);
         let rel = if has_filename {
             rel
         } else {
             let filename = format!("{}.{}", self.config.segment_id, extension);
             crate::core::segment::ensure_prefix(&rel, &filename)
         };
+        let path = Path::parse(&rel).unwrap_or_else(|_| Path::from(rel));
+        let store: Arc<dyn ObjectStore> = if owned_by_table {
+            self.store.clone()
+        } else {
+            self.data_store().clone()
+        };
+        (path, store)
+    }
 
-        Path::parse(&rel).unwrap_or_else(|_| Path::from(rel))
+    fn resolve_object_path(&self, extension: &str) -> Path {
+        self.resolve_object_location(extension).0
     }
 }
 

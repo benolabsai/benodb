@@ -41,12 +41,11 @@ impl HybridReader {
 
         let mut possible = false;
         let mut checked_any_bloom_filter = false;
-        let pq_path = self.resolve_object_path("parquet");
+        let (pq_path, data_store) = self.resolve_object_location("parquet");
         let pq_path_str = pq_path.to_string();
         if pq_path_str.is_empty() {
             return Ok(true);
         }
-        let data_store = self.data_store();
 
         // Get file size to handle Range correctly
         let file_size = if let Some(s) = self.config.file_size {
@@ -860,10 +859,9 @@ impl HybridReader {
         }
 
         let equality_deletes = self.load_equality_deletes().await?;
-        let data_store = self.data_store().clone();
 
         // Step 2: Configure Parquet Range Request with Row Selection
-        let pq_path = self.resolve_object_path("parquet");
+        let (pq_path, data_store) = self.resolve_object_location("parquet");
         let pq_path_str = pq_path.to_string();
         let meta_cache_key = format!("{}/{}", self.cache_root(), pq_path_str);
 
