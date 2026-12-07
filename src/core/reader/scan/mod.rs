@@ -342,7 +342,11 @@ impl HybridReader {
             };
 
             let size = object_meta.size;
-            let mut reader = ObjectStoreReader::new(store.clone(), object_meta.location);
+            // Reuse the path we asked for, not `object_meta.location`: a
+            // prefixed store (object_store 0.13's `PrefixStore`) returns the
+            // full prefixed location from `head`, and passing it back would
+            // apply the prefix twice and 404.
+            let mut reader = ObjectStoreReader::new(store.clone(), pq_path.clone());
             let options = ArrowReaderOptions::new()
                 .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
             let arrow_meta = match ArrowReaderMetadata::load_async(&mut reader, options).await {

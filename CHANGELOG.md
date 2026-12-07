@@ -61,6 +61,19 @@ minimum thread stack, which `.cargo/config.toml` now sets. delta-rs and
 hudi-rs pin the same Arrow 59, so the test writers and the engine share one
 ABI.
 
+- **Object store 0.13 prefix reads.** `PrefixStore` in 0.13 returns the full
+  prefixed location from `head`, so passing that location back into the same
+  store applied the prefix twice and every read from a prefixed S3, Azure, or
+  GCS table 404'd; local tables were unaffected because `LocalFileSystem`
+  returns the path it was given. The reader now reuses the path it asked for
+  instead of the returned location, and the S3 durability suite (multi writer
+  OCC, full lifecycle, differential) is green against RustFS.
+(`ObjectStoreExt`) and the pyo3 GIL API rename (`detach`/`attach`) are
+mechanical for callers; the DataFusion 55 recursion depth needs a 16 MiB
+minimum thread stack, which `.cargo/config.toml` now sets. delta-rs and
+hudi-rs pin the same Arrow 59, so the test writers and the engine share one
+ABI.
+
 ### Embedded Production Readiness (#128-#132)
 
 Five contracts an embedding host can rely on, each with the test that holds it:
