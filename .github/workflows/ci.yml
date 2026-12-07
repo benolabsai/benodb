@@ -57,6 +57,7 @@ jobs:
           # preinstalled cargo-fmt and fails with "detected conflict".
           components: rustfmt, clippy
 
+      - uses: ./.github/actions/protoc-setup
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache
 
@@ -574,6 +575,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
 
+      - uses: ./.github/actions/protoc-setup
+
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache
 
@@ -747,6 +750,8 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: ./.github/actions/protoc-setup
 
       - name: Cache Rust dependencies
         uses: ./.github/actions/rust-cache

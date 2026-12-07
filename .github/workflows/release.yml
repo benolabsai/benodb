@@ -397,6 +397,7 @@ jobs:
           # Match rust-toolchain.toml so `cargo metadata` inside maturin does
           # not lazily install rustfmt/clippy and race the runner's cargo-fmt.
           components: rustfmt, clippy
+      - uses: ./.github/actions/protoc-setup
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
