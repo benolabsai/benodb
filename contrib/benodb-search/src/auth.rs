@@ -67,9 +67,12 @@ pub async fn auth_middleware(
         Some(t) => match cfg.verify(&t) {
             Ok(claims) => {
                 if is_write_request(req.method(), req.uri().path())
-                    && !claims.roles.iter().any(|r| r == "admin")
+                    && !claims.can(benodb::core::auth::Action::Write)
                 {
-                    return (StatusCode::FORBIDDEN, "admin role required for writes")
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "write role required for writes (admin, writer, or editor)",
+                    )
                         .into_response();
                 }
                 req.extensions_mut().insert(claims);

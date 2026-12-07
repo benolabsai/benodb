@@ -28,6 +28,61 @@ def _has_torch():
         return False
 
 
+def _coerce_query_vector(query):
+    """Coerce a query vector to a C-contiguous float32 numpy view.
+
+    A torch CPU tensor is converted through ``.numpy()``, which shares the
+    tensor's own allocation, so the engine reads the query bytes straight
+    from the tensor without a copy (issue #138). A numpy array is passed
+    through when it is already float32 and contiguous; anything else is
+    converted.
+    """
+    import numpy as np
+    if _has_torch():
+        import torch
+        if isinstance(query, torch.Tensor):
+            query = query.detach().cpu().contiguous().numpy()
+    if isinstance(query, np.ndarray):
+        if query.dtype != np.float32 or not query.flags["C_CONTIGUOUS"]:
+            query = np.ascontiguousarray(query, dtype=np.float32)
+        return query
+    return np.ascontiguousarray(np.asarray(query, dtype=np.float32))
+
+
+def _coerce_query_matrix(queries):
+    """Coerce a batch of query vectors to a ``(B, d)`` float32 C-contiguous
+    numpy view, sharing a torch tensor's memory when given one (issue #138)."""
+    import numpy as np
+    if _has_torch():
+        import torch
+        if isinstance(queries, torch.Tensor):
+            queries = queries.detach().cpu().contiguous().numpy()
+    if isinstance(queries, np.ndarray):
+        if queries.dtype != np.float32 or not queries.flags["C_CONTIGUOUS"]:
+            queries = np.ascontiguousarray(queries, dtype=np.float32)
+        if queries.ndim != 2:
+            raise TypeError(f"queries must be 2-D (B, d), got shape {queries.shape}")
+        return queries
+    queries = np.ascontiguousarray(np.asarray(queries, dtype=np.float32))
+    if queries.ndim != 2:
+        raise TypeError(f"queries must be 2-D (B, d), got shape {queries.shape}")
+    return queries
+
+
+def _writable(arr):
+    """Return a writable numpy view of ``arr``.
+
+    Arrow buffers are read-only, and ``torch.from_numpy`` refuses (with a
+    UserWarning) to wrap memory torch cannot write. Copy only when the array
+    is not already writable, so a writable numpy input stays zero copy.
+    """
+    import numpy as np
+    arr = np.ascontiguousarray(arr)
+    if arr.flags["WRITEABLE"]:
+        return arr
+    return arr.copy()
+
+
 def _escape_sql_string(s: str) -> str:
     """Escape a string literal for safe embedding in a SQL query.
 
@@ -3308,7 +3363,30 @@ class Table:
                 
                 import torch
                 if isinstance(data, torch.Tensor):
-                    return self.write(pd.DataFrame(data.detach().cpu().numpy()), device=device)
+                    # Tensor to Arrow interchange (issue #138). Zero copy for
+                    # an eligible input: a contiguous CPU tensor whose dtype
+                    # maps directly onto an Arrow type. Every other path
+                    # copies, and this documents them rather than assuming
+                    # them away: `.cpu()` copies GPU tensors, `.contiguous()`
+                    # copies non-contiguous tensors, and persistence to
+                    # Parquet is not part of any zero copy guarantee. The old
+                    # path round-tripped through a wide pandas DataFrame,
+                    # which copied the payload twice and produced d scalar
+                    # columns instead of one vector column.
+                    t = data.detach().cpu().contiguous()
+                    if t.dim() == 1:
+                        t = t.unsqueeze(0)
+                    if t.dim() != 2:
+                        raise TypeError(
+                            f"write() accepts a 1-D or 2-D float tensor, got {t.dim()}-D"
+                        )
+                    if not pa:
+                        raise TypeError("pyarrow is required to ingest torch tensors")
+                    np_view = t.numpy()
+                    d = np_view.shape[1]
+                    flat = pa.array(np_view.reshape(-1))
+                    vectors = pa.FixedSizeListArray.from_arrays(flat, d)
+                    return self._write_arrow(pa.table({"vector": vectors}), device=device)
             except ImportError:
                 pass
             raise TypeError(f"Unsupported data type for write: {type(data)}")
@@ -3679,15 +3757,67 @@ class Table:
         res = self._inner.vector_search_scored(column, list(query), k, metric, ef_search)
         return res.to_pandas()
 
-    def vector_search(self, column: str, query: List[float], k: int = 10, filter: Optional[str] = None, columns: Optional[List[str]] = None, device: Optional[Any] = None, **kwargs):
-        """Backward compatibility alias for to_pandas with vector filter."""
+    def vector_search(self, column: str, query, k: int = 10, filter: Optional[str] = None, columns: Optional[List[str]] = None, device: Optional[Any] = None, **kwargs):
+        """Backward compatibility alias for to_pandas with vector filter.
+
+        ``query`` accepts a list of floats, a numpy array, or a torch CPU
+        tensor (read through its numpy view without a copy, issue #138).
+        """
+        query = _coerce_query_vector(query)
         vf = {"column": column, "query": query, "k": k}
         vf.update(kwargs)
         return self.to_pandas(filter=filter, vector_filter=vf, columns=columns, device=device)
 
-    def search(self, column: str, query: List[float], k: int = 10, filter: Optional[str] = None, columns: Optional[List[str]] = None, device: Optional[Any] = None, **kwargs):
+    def search(self, column: str, query, k: int = 10, filter: Optional[str] = None, columns: Optional[List[str]] = None, device: Optional[Any] = None, **kwargs):
         """Alias for vector_search."""
         return self.vector_search(column, query, k, filter, columns, device, **kwargs)
+
+    def search_batch(self, column: str, queries, k: int = 10, filter: Optional[str] = None, max_concurrent: int = 4):
+        """Batched vector search over a ``(B, d)`` query matrix (issue #138).
+
+        ``queries`` accepts a ``(B, d)`` numpy array or torch CPU tensor; the
+        tensor's memory is shared, not copied. Returns a list of pandas
+        DataFrames, element ``i`` holding the top-``k`` for query row ``i``.
+        """
+        queries = _coerce_query_matrix(queries)
+        return self._inner.search_batch(column, queries, k, filter, max_concurrent)
+
+    def to_torch(self, filter: Optional[str] = None, columns: Optional[List[str]] = None):
+        """Export columns as a dict of CPU torch tensors (issue #138).
+
+        Not unconditionally zero copy. Primitive columns convert through
+        pyarrow's numpy view, which is zero copy when the column's memory is
+        compatible and falls back to a copy otherwise. Vector columns
+        (FixedSizeList) go through ``combine_chunks()`` and
+        ``to_numpy(zero_copy_only=False)``, either of which may allocate, and
+        Arrow-backed numpy arrays are read only, so ``_writable`` copies them
+        before ``torch.from_numpy`` accepts the memory. The returned tensors
+        are ordinary writable CPU tensors that own their memory; they stay
+        valid independently of this table. Call ``.to(device)`` on the result
+        to move tensors onto a torch device.
+        """
+        import numpy as np
+        import torch
+        tbl = self.to_arrow(filter=filter, columns=columns)
+        out = {}
+        for field in tbl.schema:
+            col = tbl.column(field.name)
+            t = field.type
+            if pa.types.is_fixed_size_list(t):
+                d = t.list_size
+                # `ChunkedArray.flatten` returns a list of per-chunk arrays;
+                # combine first so the values come back as one array.
+                flat = col.combine_chunks().flatten().to_numpy(zero_copy_only=False)
+                out[field.name] = torch.from_numpy(
+                    _writable(flat.reshape(-1, d))
+                )
+            else:
+                try:
+                    np_arr = col.to_numpy(zero_copy_only=True)
+                except (pa.ArrowInvalid, ValueError):
+                    np_arr = col.to_numpy(zero_copy_only=False)
+                out[field.name] = torch.from_numpy(_writable(np_arr))
+        return out
 
     def filter(self, expr: Optional[str] = None, vector_filter: Optional[Union[Dict[str, Any], List[float]]] = None, **kwargs) -> 'Query':
         """

@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::core::lock::{FileBasedLock, LockGuard};
+use object_store::ObjectStoreExt as _;
 
 /// A unit of ingest work: a row range within one input file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -326,7 +327,7 @@ async fn probe_conditional_update(store: &dyn ObjectStore) -> Result<()> {
 
     match outcome {
         Ok(_) => Ok(()),
-        Err(object_store::Error::NotImplemented) => Err(anyhow::anyhow!(
+        Err(object_store::Error::NotImplemented { .. }) => Err(anyhow::anyhow!(
             "multi-machine coordination requires a store with an atomic conditional update (S3, GCS, Azure). \
              A local filesystem is single-node coordination only; set BDB_ALLOW_NON_CAS_COORDINATION=1 or call \
              ObjectStoreCoordinator::allowing_non_atomic_release() to accept that narrower guarantee."
@@ -741,6 +742,25 @@ mod tests {
 
         #[async_trait]
         impl ObjectStore for NoConditionalUpdate {
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.inner.delete_stream(locations)
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
             async fn put_opts(
                 &self,
                 location: &Path,
@@ -750,7 +770,10 @@ mod tests {
                 // The one primitive the local filesystem lacks, and the one the
                 // lease release depends on.
                 if matches!(opts.mode, object_store::PutMode::Update(_)) {
-                    return Err(object_store::Error::NotImplemented);
+                    return Err(object_store::Error::NotImplemented {
+                        operation: "conditional update".into(),
+                        implementer: "NoConditionalUpdate".into(),
+                    });
                 }
                 self.inner.put_opts(location, payload, opts).await
             }
@@ -768,9 +791,6 @@ mod tests {
             ) -> object_store::Result<object_store::GetResult> {
                 self.inner.get_opts(location, options).await
             }
-            async fn delete(&self, location: &Path) -> object_store::Result<()> {
-                self.inner.delete(location).await
-            }
             fn list(
                 &self,
                 prefix: Option<&Path>,
@@ -783,12 +803,6 @@ mod tests {
                 prefix: Option<&Path>,
             ) -> object_store::Result<object_store::ListResult> {
                 self.inner.list_with_delimiter(prefix).await
-            }
-            async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-                self.inner.copy(from, to).await
-            }
-            async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-                self.inner.copy_if_not_exists(from, to).await
             }
         }
 

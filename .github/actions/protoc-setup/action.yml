@@ -1,0 +1,21 @@
+name: Install protoc
+description: Install a pinned protoc for lance-encoding (pulled in by the hudi dependency).
+runs:
+  using: composite
+  steps:
+    - name: Install protoc
+      shell: bash
+      run: |
+        # lance-encoding (via the hudi dependency) runs prost-build, which
+        # needs protoc at build time. Runner images do not ship it.
+        PROTOC_VERSION=28.3
+        if [[ "$RUNNER_OS" == "macOS" ]]; then
+          ARCH="osx-aarch_64"
+        else
+          ARCH="linux-x86_64"
+        fi
+        curl -sSfL -o /tmp/protoc.zip \
+          "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${ARCH}.zip"
+        unzip -o /tmp/protoc.zip -d "$HOME/protoc" bin/protoc include/*
+        echo "$HOME/protoc/bin" >> "$GITHUB_PATH"
+        echo "PROTOC=$HOME/protoc/bin/protoc" >> "$GITHUB_ENV"

@@ -9,7 +9,6 @@ use datafusion::logical_expr::{AggregateUDFImpl, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_functions_aggregate_common::accumulator::{AccumulatorArgs, StateFieldsArgs};
-use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -45,9 +44,6 @@ impl AllShortestPathsUDF {
 }
 
 impl AggregateUDFImpl for AllShortestPathsUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "graph_all_shortest_paths"
     }

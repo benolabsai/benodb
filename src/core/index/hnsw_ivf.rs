@@ -30,6 +30,7 @@ use arrow::array::{Array, ArrayRef};
 use arrow::record_batch::RecordBatch;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
 use parquet::file::reader::FileReader;
 use rayon::prelude::*;
 

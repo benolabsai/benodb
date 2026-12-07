@@ -167,7 +167,7 @@ pub fn parse_index_algorithm(val: Bound<'_, PyAny>) -> PyResult<IndexAlgorithm> 
                 s
             ))),
         }
-    } else if let Ok(dict) = val.downcast::<PyDict>() {
+    } else if let Ok(dict) = val.cast::<PyDict>() {
         let type_str: String = dict
             .get_item("type")?
             .ok_or_else(|| {
@@ -730,7 +730,7 @@ pub fn extract_schema(schema_obj: Bound<'_, PyAny>) -> PyResult<arrow::datatypes
 pub fn extract_partition_spec(
     spec_obj: Bound<'_, PyAny>,
 ) -> PyResult<crate::core::manifest::PartitionSpec> {
-    let dict = spec_obj.downcast::<pyo3::types::PyDict>().map_err(|_| {
+    let dict = spec_obj.cast::<pyo3::types::PyDict>().map_err(|_| {
         pyo3::exceptions::PyTypeError::new_err("partition_spec must be a dictionary")
     })?;
 
@@ -738,12 +738,12 @@ pub fn extract_partition_spec(
         pyo3::exceptions::PyValueError::new_err("partition_spec must contain 'fields'")
     })?;
     let fields_list = fields_obj
-        .downcast::<pyo3::types::PyList>()
+        .cast::<pyo3::types::PyList>()
         .map_err(|_| pyo3::exceptions::PyTypeError::new_err("'fields' must be a list"))?;
 
     let mut fields = Vec::new();
     for item in fields_list {
-        let f_dict = item.downcast::<pyo3::types::PyDict>().map_err(|_| {
+        let f_dict = item.cast::<pyo3::types::PyDict>().map_err(|_| {
             pyo3::exceptions::PyTypeError::new_err("Each partition field must be a dictionary")
         })?;
 

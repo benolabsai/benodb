@@ -14,7 +14,7 @@ impl crate::core::sql::graph_udf::drift_search::DriftFollowUpGenerator
         top_communities: &[u64],
     ) -> Vec<(String, f64, Vec<u64>)> {
         #[allow(deprecated)]
-        let attempted = Python::with_gil(|py| -> PyResult<Vec<(String, f64, Vec<u64>)>> {
+        let attempted = Python::attach(|py| -> PyResult<Vec<(String, f64, Vec<u64>)>> {
             let kwargs = PyDict::new(py);
             kwargs.set_item("query", query)?;
             kwargs.set_item("top_communities", top_communities)?;
@@ -38,7 +38,7 @@ impl crate::core::sql::graph_udf::drift_search::DriftFollowUpGenerator
         round_num: u32,
     ) -> Vec<(String, f64, Vec<u64>)> {
         #[allow(deprecated)]
-        let attempted = Python::with_gil(|py| -> PyResult<Vec<(String, f64, Vec<u64>)>> {
+        let attempted = Python::attach(|py| -> PyResult<Vec<(String, f64, Vec<u64>)>> {
             let kwargs = PyDict::new(py);
             kwargs.set_item("query", query)?;
             kwargs.set_item("discovered_nodes", discovered_nodes)?;

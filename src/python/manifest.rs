@@ -2,7 +2,7 @@
 
 use pyo3::prelude::*;
 
-#[pyclass(name = "ManifestEntry")]
+#[pyclass(from_py_object, name = "ManifestEntry")]
 #[derive(Clone, Debug)]
 pub struct PyManifestEntry {
     #[pyo3(get)]
@@ -27,7 +27,7 @@ impl PyManifestEntry {
     }
 }
 
-#[pyclass(name = "Manifest")]
+#[pyclass(from_py_object, name = "Manifest")]
 #[derive(Clone, Debug)]
 pub struct PyManifest {
     #[pyo3(get)]

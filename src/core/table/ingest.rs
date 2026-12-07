@@ -24,6 +24,7 @@ use crate::core::table::coordinator::{
 use crate::core::table::state::ColumnIndexConfig;
 use crate::core::table::Table;
 use crate::SegmentConfig;
+use object_store::ObjectStoreExt as _;
 
 /// Sidecar (relative to the table root) recording completed work units.
 const INGEST_STATE_PATH: &str = "_ingest_state.json";

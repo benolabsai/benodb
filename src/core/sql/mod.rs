@@ -17,7 +17,6 @@ pub mod vector_operators;
 // Alias `udf` as `vector_udf` for backward compatibility with existing import paths
 pub use udf as vector_udf;
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -271,10 +270,6 @@ fn strip_metadata(schema: SchemaRef) -> SchemaRef {
 
 #[async_trait]
 impl TableProvider for BenoDbTableProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         strip_metadata(self.table.arrow_schema())
     }

@@ -21,6 +21,7 @@ use benodb::core::table::{
     WorkCoordinator, WorkUnit,
 };
 use object_store::path::Path as ObjPath;
+use object_store::ObjectStoreExt as _;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use std::collections::HashSet;

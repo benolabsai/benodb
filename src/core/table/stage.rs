@@ -34,6 +34,7 @@ use super::Table;
 use crate::core::manifest::{IndexFile, ManifestEntry, ManifestManager, ManifestValue};
 use crate::core::segment::HybridSegmentWriter;
 use crate::SegmentConfig;
+use object_store::ObjectStoreExt as _;
 
 impl Table {
     /// How a connector should perform writes against this table.

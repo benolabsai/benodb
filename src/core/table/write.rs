@@ -15,6 +15,7 @@ use crate::core::index::memory::InMemoryVectorIndex;
 use crate::core::segment::HybridSegmentWriter;
 use arrow::datatypes::Schema;
 use futures::StreamExt;
+use object_store::ObjectStoreExt as _;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 

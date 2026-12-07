@@ -7,7 +7,6 @@ use arrow::datatypes::{DataType, Field, Fields};
 use datafusion::error::Result;
 use datafusion::logical_expr::{Accumulator, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
-use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -43,9 +42,6 @@ impl ClosenessCentralityUDF {
 }
 
 impl datafusion::logical_expr::AggregateUDFImpl for ClosenessCentralityUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "graph_closeness_centrality"
     }

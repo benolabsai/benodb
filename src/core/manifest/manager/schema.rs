@@ -42,7 +42,7 @@ impl ManifestManager {
             new_manifest.last_column_id = last_column_id.unwrap_or(current_manifest.last_column_id);
 
             let filename = format!("v{}.json", new_ver);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
             let bytes = serde_json::to_vec_pretty(&new_manifest)?;
 
             use object_store::{PutMode, PutOptions};
@@ -125,7 +125,7 @@ impl ManifestManager {
             new_manifest.properties = properties.clone();
 
             let filename = format!("v{}.json", new_ver);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
             let bytes = serde_json::to_vec_pretty(&new_manifest)?;
 
             use object_store::{PutMode, PutOptions};
@@ -265,7 +265,7 @@ impl ManifestManager {
             new_manifest.current_schema_id = new_schema.schema_id;
 
             let filename = format!("v{}.json", new_ver);
-            let path = self.manifest_dir.child(filename);
+            let path = self.manifest_dir.clone().join(filename);
             let bytes = serde_json::to_vec_pretty(&new_manifest)?;
 
             use object_store::{PutMode, PutOptions};

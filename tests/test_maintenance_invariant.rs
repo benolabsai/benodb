@@ -28,6 +28,7 @@ use benodb::core::table::VectorSearchParams;
 use benodb::Table;
 use object_store::path::Path as ObjPath;
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
 use tempfile::tempdir;
 
 const DIM: usize = 8;

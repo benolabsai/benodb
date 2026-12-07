@@ -3,6 +3,7 @@
 use crate::core::storage::create_object_store;
 use anyhow::Result;
 use object_store::path::Path;
+use object_store::ObjectStoreExt as _;
 use object_store::{ObjectStore, PutMode, PutOptions, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -215,7 +216,7 @@ async fn write_policy_cas(warehouse: &str, policy: &CatalogPolicy, mode: PutMode
         // Backends that do not support conditional PUT (some local/temp stores):
         // fall back to an atomic overwrite. S3/GCS/Azure support conditions, so
         // this only affects stores that cannot lose updates across hosts anyway.
-        Err(object_store::Error::NotImplemented) => {
+        Err(object_store::Error::NotImplemented { .. }) => {
             store.put(&path, content.into()).await?;
             Ok(true)
         }

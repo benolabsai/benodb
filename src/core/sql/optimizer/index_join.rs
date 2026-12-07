@@ -29,7 +29,7 @@ impl PhysicalOptimizerRule for IndexJoinOptimizerRule {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         plan.transform_up(|plan| {
             // Check if plan is HashJoinExec
-            if let Some(hash_join) = plan.as_any().downcast_ref::<HashJoinExec>() {
+            if let Some(hash_join) = plan.downcast_ref::<HashJoinExec>() {
                 if hash_join.join_type() != &JoinType::Inner {
                     return Ok(Transformed::no(plan));
                 }
@@ -41,7 +41,7 @@ impl PhysicalOptimizerRule for IndexJoinOptimizerRule {
                 // Lets check direct scan compatibility first.
 
                 let right = hash_join.right();
-                if let Some(hs_exec) = right.as_any().downcast_ref::<BenoDbExec>() {
+                if let Some(hs_exec) = right.downcast_ref::<BenoDbExec>() {
                     // It is BenoDB Scan!
 
                     // Check logic: Join On keys
@@ -54,7 +54,7 @@ impl PhysicalOptimizerRule for IndexJoinOptimizerRule {
                     let mut right_cols = Vec::new();
 
                     for (left_col_ast, right_col_ast) in on {
-                        if let Some(r_col) = right_col_ast.as_any().downcast_ref::<Column>() {
+                        if let Some(r_col) = right_col_ast.downcast_ref::<Column>() {
                             left_on.push(left_col_ast.clone());
                             right_cols.push(r_col.name().to_string());
                         } else {

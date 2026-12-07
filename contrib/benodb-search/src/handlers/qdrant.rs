@@ -49,6 +49,7 @@ use crate::handlers::docs::{build_row_batch, translate_write_error};
 use crate::infer;
 use crate::qdrant_types::*;
 use crate::state::AppState;
+use object_store::ObjectStoreExt as _;
 
 // ==========================================
 // Error + envelope helpers

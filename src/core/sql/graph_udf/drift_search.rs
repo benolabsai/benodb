@@ -21,7 +21,6 @@ use datafusion::scalar::ScalarValue;
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_functions_aggregate_common::accumulator::{AccumulatorArgs, StateFieldsArgs};
 use serde::{Deserialize, Serialize};
-use std::any::Any;
 use std::sync::Arc;
 
 // The graph-view abstraction (trait, mode, in-memory + caching impls, budget)
@@ -557,10 +556,6 @@ impl DriftSearchUDF {
 }
 
 impl AggregateUDFImpl for DriftSearchUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "drift_search"
     }
@@ -795,10 +790,6 @@ impl RegionalDriftUDF {
 }
 
 impl AggregateUDFImpl for RegionalDriftUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "regional_drift"
     }

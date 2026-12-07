@@ -245,10 +245,10 @@ mod tests {
         let literal = Expr::Literal(ScalarValue::Utf8(Some("[1,2,3]".to_string())), None);
         let vector_type =
             DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 3);
-        let cast_expr = Expr::Cast(datafusion::logical_expr::Cast {
-            expr: Box::new(literal),
-            data_type: vector_type,
-        });
+        let cast_expr = Expr::Cast(datafusion::logical_expr::Cast::new(
+            Box::new(literal),
+            vector_type,
+        ));
 
         let mut rewriter = PgVectorRewriter;
         let result = cast_expr.rewrite(&mut rewriter);

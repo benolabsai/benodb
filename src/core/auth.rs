@@ -37,6 +37,65 @@ pub struct AuthClaims {
     pub roles: Vec<String>,
 }
 
+/// The actions a caller can request against the engine.
+///
+/// This is the single RBAC vocabulary both wire gateways evaluate. The role
+/// bindings are fixed and documented rather than configurable, so a token
+/// means the same thing on port 9200, 6333, and 50051:
+///
+/// | Role | `Read` | `Write` | `Admin` |
+/// |:---|:---|:---|:---|
+/// | `admin` | yes | yes | yes |
+/// | `writer`, `editor` | yes | yes | no |
+/// | any other authenticated principal | yes | no | no |
+/// | unauthenticated | no | no | no |
+///
+/// Finer-grained schema/table permissions stay with the catalog policy layer
+/// (`core::catalog::policy`); this model answers only "what may this
+/// principal do to the engine".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Query, scan, and search operations.
+    Read,
+    /// Ingest, DML, DDL, and maintenance mutations.
+    Write,
+    /// Destructive or cluster-wide operations (drop, vacuum, snapshot
+    /// expiry, role-gated endpoints).
+    Admin,
+}
+
+impl AuthClaims {
+    /// Whether this principal's role bindings permit `action`.
+    pub fn can(&self, action: Action) -> bool {
+        let is_admin = self.roles.iter().any(|r| r == "admin");
+        let is_writer = self.roles.iter().any(|r| r == "writer" || r == "editor");
+        match action {
+            Action::Read => true,
+            Action::Write => is_admin || is_writer,
+            Action::Admin => is_admin,
+        }
+    }
+}
+
+/// Evaluate an optional set of verified claims against `action`.
+///
+/// `None` means the caller presented no valid credentials; the gateways pass
+/// that only when authentication is disabled, and this function still rejects
+/// `Write` and `Admin` so an anonymous caller can never mutate state through
+/// a code path that forgot its own check.
+pub fn authorize(claims: Option<&AuthClaims>, action: Action) -> Result<(), String> {
+    match claims {
+        Some(c) if c.can(action) => Ok(()),
+        Some(c) => Err(format!(
+            "principal '{}' is not authorized for {:?} (roles: {:?})",
+            c.subject, action, c.roles
+        )),
+        None => Err(format!(
+            "unauthenticated caller is not authorized for {action:?}"
+        )),
+    }
+}
+
 /// Authentication configuration, resolved once at startup.
 #[derive(Clone, Default)]
 pub struct AuthConfig {
@@ -370,6 +429,50 @@ fn pem_to_der(pem: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unified RBAC bindings (issue #134): one vocabulary for both gateways.
+    #[test]
+    fn role_bindings_are_uniform_across_actions() {
+        let admin = AuthClaims {
+            subject: "a".into(),
+            roles: vec!["admin".into()],
+        };
+        let writer = AuthClaims {
+            subject: "w".into(),
+            roles: vec!["writer".into()],
+        };
+        let editor = AuthClaims {
+            subject: "e".into(),
+            roles: vec!["editor".into()],
+        };
+        let viewer = AuthClaims {
+            subject: "v".into(),
+            roles: vec!["viewer".into()],
+        };
+
+        for principal in [&admin, &writer, &editor, &viewer] {
+            assert!(
+                principal.can(Action::Read),
+                "every authenticated principal reads"
+            );
+        }
+        assert!(admin.can(Action::Write));
+        assert!(writer.can(Action::Write));
+        assert!(editor.can(Action::Write));
+        assert!(!viewer.can(Action::Write));
+        assert!(admin.can(Action::Admin));
+        assert!(!writer.can(Action::Admin));
+        assert!(!editor.can(Action::Admin));
+        assert!(!viewer.can(Action::Admin));
+
+        // An unauthenticated caller can never mutate, even through a code
+        // path that forgot its own check.
+        assert!(authorize(None, Action::Read).is_err());
+        assert!(authorize(None, Action::Write).is_err());
+        assert!(authorize(None, Action::Admin).is_err());
+        assert!(authorize(Some(&viewer), Action::Write).is_err());
+        assert!(authorize(Some(&writer), Action::Write).is_ok());
+    }
 
     fn hs256_token(secret: &[u8], claims: &str) -> String {
         use hmac::{Hmac, Mac};

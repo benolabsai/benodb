@@ -8,7 +8,6 @@ use arrow::datatypes::DataType;
 use datafusion::error::Result;
 use datafusion::logical_expr::{ColumnarValue, ScalarUDFImpl, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
-use std::any::Any;
 use std::sync::Arc;
 
 /// Helper macro to implement DynEq and DynHash for UDF structs
@@ -132,9 +131,6 @@ macro_rules! create_vector_binary_op_udf {
             }
         }
         impl ScalarUDFImpl for $name {
-            fn as_any(&self) -> &dyn Any {
-                self
-            }
             fn name(&self) -> &str {
                 $func_name
             }
@@ -217,9 +213,6 @@ impl VectorConcatUDF {
 }
 
 impl ScalarUDFImpl for VectorConcatUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "vector_concat"
     }
@@ -280,9 +273,6 @@ impl VectorDimsUDF {
     }
 }
 impl ScalarUDFImpl for VectorDimsUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "vector_dims"
     }
@@ -332,9 +322,6 @@ impl VectorNormUDF {
     }
 }
 impl ScalarUDFImpl for VectorNormUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "vector_norm"
     }
@@ -383,9 +370,6 @@ impl VectorNormalizeUDF {
     }
 }
 impl ScalarUDFImpl for VectorNormalizeUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "l2_normalize"
     }
@@ -448,9 +432,6 @@ impl BinaryQuantizeUDF {
     }
 }
 impl ScalarUDFImpl for BinaryQuantizeUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "binary_quantize"
     }
@@ -653,9 +634,6 @@ impl SubvectorUDF {
     }
 }
 impl ScalarUDFImpl for SubvectorUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "subvector"
     }
@@ -716,9 +694,6 @@ impl VectorToBinaryUDF {
     }
 }
 impl ScalarUDFImpl for VectorToBinaryUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "vector_to_binary"
     }

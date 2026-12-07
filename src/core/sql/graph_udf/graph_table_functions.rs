@@ -32,7 +32,6 @@
 //!     convention and networkx's `source`/`target` defaults. `source` also
 //!     selects the CSR index used by the out-of-core / cached modes.
 
-use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -340,10 +339,6 @@ struct GraphTraversalTableProvider {
 
 #[async_trait]
 impl TableProvider for GraphTraversalTableProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         self.kind.schema()
     }
@@ -694,7 +689,6 @@ pub(crate) async fn resolve_table(state: &SessionState, name: &str) -> Result<Ar
 /// Downcast a resolved provider to the core [`Table`].
 pub(crate) fn downcast_table(provider: Arc<dyn TableProvider>, name: &str) -> Result<Arc<Table>> {
     provider
-        .as_any()
         .downcast_ref::<BenoDbTableProvider>()
         .map(|bs| bs.table.clone())
         .ok_or_else(|| DataFusionError::Plan(format!("'{name}' is not a BenoDB table")))

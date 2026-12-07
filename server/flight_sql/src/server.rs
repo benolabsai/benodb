@@ -107,15 +107,19 @@ fn flight_read_only() -> bool {
 /// transactions, and maintenance actions).
 ///
 /// Always rejects writes when `BDB_FLIGHT_READ_ONLY` is set. When the auth
-/// interceptor attached [`benodb::core::auth::AuthClaims`], the caller must
-/// also carry the `"admin"` role (matching `bdb-search`).
+/// interceptor attached [`benodb::core::auth::AuthClaims`], the caller's role
+/// bindings are evaluated against the unified RBAC model
+/// ([`benodb::core::auth::Action::Write`]), the same vocabulary `bdb-search`
+/// enforces on ports 9200/6333.
 fn require_write_access<T>(request: &Request<T>) -> Result<(), Status> {
     if flight_read_only() {
         return Err(Status::permission_denied("Server is in read-only mode"));
     }
     if let Some(claims) = request.extensions().get::<benodb::core::auth::AuthClaims>() {
-        if !claims.roles.iter().any(|r| r == "admin") {
-            return Err(Status::permission_denied("admin role required for writes"));
+        if !claims.can(benodb::core::auth::Action::Write) {
+            return Err(Status::permission_denied(
+                "write role required for writes (admin, writer, or editor)",
+            ));
         }
     }
     Ok(())

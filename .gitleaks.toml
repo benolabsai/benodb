@@ -1,0 +1,12 @@
+# Gitleaks configuration. Extends the default rules; the allowlist covers
+# benchmark and docker-compose fixtures whose credentials are throwaway
+# values for local competitor containers, not secrets.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Throwaway credentials in local benchmark and compose fixtures"
+paths = [
+    '''benchmarks/competitors/docker-compose\.bench\.yml''',
+    '''docker-compose-hive\.yml''',
+]

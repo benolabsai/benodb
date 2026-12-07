@@ -18,6 +18,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 
 use super::Table;
+use object_store::ObjectStoreExt as _;
 
 impl Table {
     // -----------------------------------------------------------------------
@@ -501,7 +502,7 @@ impl Table {
             .block_on(self.backfill_indexes_async(target_columns))
     }
 
-    pub(crate) async fn backfill_indexes_async(&self, target_columns: Vec<String>) -> Result<()> {
+    pub async fn backfill_indexes_async(&self, target_columns: Vec<String>) -> Result<()> {
         self.backfill_indexes_inner(target_columns, false).await
     }
 

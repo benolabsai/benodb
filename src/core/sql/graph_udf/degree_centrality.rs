@@ -12,7 +12,6 @@ use datafusion::logical_expr::{AggregateUDFImpl, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_functions_aggregate_common::accumulator::{AccumulatorArgs, StateFieldsArgs};
-use std::any::Any;
 use std::sync::Arc;
 
 macro_rules! impl_dyn_traits {
@@ -52,10 +51,6 @@ impl DegreeCentralityUDF {
 }
 
 impl AggregateUDFImpl for DegreeCentralityUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "graph_degree_centrality"
     }

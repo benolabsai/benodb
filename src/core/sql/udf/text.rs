@@ -21,7 +21,6 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -114,9 +113,6 @@ impl Bm25ScoreUDF {
     }
 }
 impl ScalarUDFImpl for Bm25ScoreUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "bm25_score"
     }
@@ -174,9 +170,6 @@ impl TfIdfUDF {
     }
 }
 impl ScalarUDFImpl for TfIdfUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "tf_idf"
     }

@@ -196,10 +196,6 @@ macro_rules! make_vector_dist_udf {
         }
 
         impl ScalarUDFImpl for $name {
-            fn as_any(&self) -> &dyn std::any::Any {
-                self
-            }
-
             fn name(&self) -> &str {
                 self.name
             }

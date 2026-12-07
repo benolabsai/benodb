@@ -6,7 +6,6 @@ use datafusion::logical_expr::{AggregateUDFImpl, Signature, TypeSignature, Volat
 use datafusion::scalar::ScalarValue;
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_functions_aggregate_common::accumulator::{AccumulatorArgs, StateFieldsArgs};
-use std::any::Any;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -100,9 +99,6 @@ impl ModularityUDF {
 }
 
 impl AggregateUDFImpl for ModularityUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "graph_modularity"
     }

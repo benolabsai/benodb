@@ -212,6 +212,19 @@ async fn crash_during_compaction_preserves_rows() -> anyhow::Result<()> {
         if ids.contains(&100) {
             failures.push(format!("[{point}] compaction resurrected deleted row 100"));
         }
+
+        // Embedded readiness gap 1: an orphan sweep after an interrupted
+        // compaction must reap only unreferenced artifacts. Live rows are
+        // identical before and after, and no delete resurrects.
+        table.remove_orphan_files_async(0).await?;
+        let after_sweep = read_ids(&table).await?;
+        if after_sweep.len() != ids.len() || after_sweep != ids {
+            failures.push(format!(
+                "[{point}] orphan sweep after interrupted compaction changed live rows: {} -> {}",
+                ids.len(),
+                after_sweep.len()
+            ));
+        }
         let _ = op;
     }
 

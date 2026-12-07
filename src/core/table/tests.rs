@@ -3,6 +3,7 @@
 use super::*;
 use arrow::array::{FixedSizeListArray, Float32Array, Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
+use object_store::ObjectStoreExt as _;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -714,7 +715,7 @@ async fn corrupt_table_epoch_fails_writes_closed() -> Result<()> {
         crate::core::manifest::TABLE_EPOCH_KEY.to_string(),
         "not-a-number".to_string(),
     );
-    let path = manager.manifest_dir.child(format!("v{ver}.json"));
+    let path = manager.manifest_dir.clone().join(format!("v{ver}.json"));
     table
         .store
         .put(&path, serde_json::to_vec(&head)?.into())

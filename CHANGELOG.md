@@ -1,3 +1,172 @@
+## [0.18.0] - 2026-12-06
+
+### Read One Table, Three Ways: Iceberg, Delta Lake, Apache Hudi
+
+Until now a host with a Delta or Hudi upstream had to run a second system to
+copy data into Iceberg before BenoDB could index it. This release reads all
+three layouts directly, so the overlay indexes build against the upstream
+table where it already lives and the copy step disappears.
+
+- **One translator contract (#96).** The read path now goes through a
+  `TableFormat` trait (`load_snapshot`, `load_snapshot_at` for time travel,
+  `read_deletes`, `partition_transform`). The standalone `benodb-iceberg`
+  crate is untouched; the engine consumes it through the trait.
+- **Delta Lake, read only (#97).** The translator replays `_delta_log` JSON
+  commits, loads single and split checkpoint Parquet, applies Delta 3.x
+  deletion vectors (Roaring bitmaps in the `p`, `u`, and `i` storage types),
+  and decodes percent encoded paths. Tables with column mapping are rejected
+  fail closed rather than read wrong. delta-rs 1.1 writes the test fixtures,
+  so the reader is validated against real Delta output on the same Arrow 59
+  stack this release ships.
+- **Apache Hudi, copy on write, read only (#98).** The translator walks the
+  `.hoodie/timeline/` instants (14 and 17 digit timestamps, the v8 and later
+  `{requested}_{completed}.{action}` file naming), applies file level
+  replacement, and reads commit metadata written as JSON or as an Avro object
+  container file. Merge on read tables are rejected fail closed through
+  `hoodie.properties` rather than silently returning stale rows. hudi-rs 0.6
+  writes the fixtures.
+- **Time travel.** `load_snapshot_at` pins a Delta version or a Hudi instant,
+  and `register_delta` / `register_hudi` record the pinned version in the
+  overlay manifest properties.
+- **One mount entry point.** `Table::mount_external_table(table_uri,
+  overlay_uri, format)` probes the upstream layout (`_delta_log/`, then
+  `.hoodie/`, then Iceberg metadata) when the format argument is omitted, and
+  pins the translator when it is given. The sidecar catalog records which
+  format the overlay tracks.
+- **Incremental on staleness (#99).** `Table::poll_external_table` costs one
+  HEAD request on the next Delta commit file (no bucket listing), replays the
+  commits after the last seen version, and backfills the overlay indexes as a
+  background task, so a stale overlay serves queries from its indexes while
+  the refresh runs.
+- **Out of band append correctness (#100).** A keyword search that reaches a
+  segment the poller has not indexed yet falls back to a scored scan of that
+  segment instead of erroring, and vector search keeps its brute force
+  fallback, so results stay complete across the refresh window.
+
+### Arrow 59 Across The Stack
+
+The workspace moves to Arrow, Parquet, and Arrow Flight 59.2.0, DataFusion
+55.1.0, object_store 0.13.2, and pyo3 0.29. The object store trait split
+(`ObjectStoreExt`) and the pyo3 GIL API rename (`detach`/`attach`) are
+mechanical for callers; the DataFusion 55 recursion depth needs a 16 MiB
+minimum thread stack, which `.cargo/config.toml` now sets. delta-rs and
+hudi-rs pin the same Arrow 59, so the test writers and the engine share one
+ABI.
+
+### Embedded Production Readiness (#128-#132)
+
+Five contracts an embedding host can rely on, each with the test that holds it:
+
+- **Durability (#128).** The crash injection sweeps already covered writes,
+  deletes, compaction, vacuum, and index builds at all 14 named boundaries,
+  plus a real subprocess `SIGKILL` under sustained synced writes. This
+  release adds the orphan sweep assertion after an interrupted compaction and
+  publishes the durability versus reconstructible contract in
+  `docs/DURABILITY_CONTRACT.md`: what survives a kill, what the next open
+  rebuilds, and what the host must provision.
+- **Concurrency (#129).** `Table` is `Send + Sync` (asserted at compile
+  time), queries never take the maintenance lock, and the regression tests
+  bound read latency while compaction holds the write lock and prove a write
+  issued during compaction completes without deadlock. The contract, the
+  lock table, and the Python GIL behavior are documented in
+  `docs/CONCURRENCY.md`.
+- **Resources (#130).** A startup sweep reclaims staging directories a
+  `SIGKILL` left in the temp directory once they are older than six hours,
+  and never touches the durable WAL staging; a drop guard removes the
+  compaction staging directory on every error or panic path. The mmap page
+  cache accounting (what `BDB_CACHE_GB` bounds and what the kernel owns) and
+  the shutdown contract are documented in `docs/RESOURCE_LIMITS.md`, and a
+  repeated open/close test proves the cycles leak nothing.
+- **Compatibility (#131).** Index sidecars now negotiate their format
+  version: layouts 1 and 2 decode, anything newer is rejected with a warning
+  and the query falls back to a Parquet scan, so an old binary against new
+  sidecars degrades in speed, never in correctness. `docs/SEMVER.md` states
+  what is stable, what may change before 1.0, and the rollback path.
+- **Hygiene (#132).** Catalog bearer tokens and OAuth2 client secrets render
+  as `<redacted>` through `Debug`, which is the path every tracing field,
+  error context, and panic message formats through. `docs/EMBEDDED_SECURITY.md`
+  documents host IAM scopes per deployment mode, including the
+  `s3:GetObject` only posture for detached overlays.
+
+### Compliance Core (#133, #134)
+
+- **Physical erasure (#133).** `Table::erase_and_purge_async(filter)` chains
+  the existing primitives in the order that makes each step safe: logical
+  delete, compaction of the affected segments and sidecars, vacuum with a
+  retention window of one version, an orphan sweep, and invalidation of the
+  Moka caches and the disk cache. The verification test deletes rows carrying
+  a unique marker and then scans every file under the table directory for the
+  marker bytes: a logical delete alone fails that scan, the workflow passes
+  it. Region pinning arrives as `BDB_RESIDENCY_ALLOWLIST`, a fail closed
+  check on every explicitly configured network endpoint; the doc states
+  plainly that it cannot verify a native S3 bucket whose region the
+  credential chain resolves, and that hosts with a hard boundary should set
+  an explicit regional endpoint.
+- **One RBAC vocabulary (#134).** `Action` (Read, Write, Admin) with fixed
+  role bindings now answers "what may this principal do" identically on
+  Flight SQL port 50051 and bdb-search ports 9200 and 6333, replacing the ad
+  hoc role string checks each gateway carried.
+
+### Performance (#95, #103)
+
+- **Multi column predicates intersect bitmaps (#95).** An `AND` across
+  columns is answered by intersecting the columns' own bitmaps at scan time,
+  which serves ranges and IN lists the synthesized composite column never
+  could. The composite rewrite is demoted to a fallback that fires only when
+  a column has no index of its own, and conjuncts are ordered by a
+  selectivity rank so the narrowest bitmap materializes first. The regression
+  test asserts the intersection path runs; it does not settle for correct
+  rows.
+- **Distance kernels dispatch at runtime (#103).** L2, dot product, packed
+  Hamming, and packed Jaccard route through SimSIMD 6.5, which picks the best
+  compiled kernel (AVX2, AVX-512, NEON, SVE) for the CPU at call time. The
+  hand written NEON and AVX2 kernels are deleted; the scalar loops remain as
+  the fallback and the parity reference, and the parity test holds the
+  dispatched result against them.
+
+### Torch CPU Tensor Interoperability (#138)
+
+- **Tensors cross into the engine through Arrow, not through a copy chain.**
+  `Table.write()` accepts a 1-D or 2-D `torch.Tensor` directly. For an
+  eligible input (contiguous, CPU, dtype mapping onto an Arrow type) the
+  tensor's memory becomes the Arrow `FixedSizeListArray` buffer without a
+  copy; the old path round-tripped through a wide pandas DataFrame, which
+  copied the payload twice and produced `d` scalar columns instead of one
+  vector column. Every copying path is documented at the call site: `.cpu()`
+  copies GPU tensors, `.contiguous()` copies non-contiguous tensors, and
+  persistence to Parquet is not part of the guarantee.
+- **Batch search over one query matrix.** `Table::vector_search_batch_async`
+  takes a contiguous row-major `(B, d)` matrix and resolves the manifest
+  snapshot and the table-level cluster index once for the whole batch. Rows
+  that qualify for the cluster-index fast path are searched through a
+  borrowed `&[f32]` slice with no per-row `Vec<f32>` clone; rows that do not
+  qualify fall back to the single-query path, which copies the row because
+  its segment readers require owned query memory.
+- **DLPack is the interchange boundary, in native Rust.**
+  `src/core/dlpack.rs` defines the `DLManagedTensor` C ABI with no external
+  dependency and works in both directions: an Arrow `Float32` buffer exports
+  as a DLPack tensor whose deleter is anchored to the buffer's reference
+  count, and a foreign CPU float32 tensor imports as a validated, read only
+  `&[f32]` view whose producer deleter runs exactly once when the guard
+  drops. Device, dtype, shape, element count, and alignment are validated
+  before any pointer is dereferenced; malformed tensors are rejected rather
+  than viewed. The `tch-rs` and Candle adapters build on this boundary in the
+  next release; they are not part of this one.
+- **`Table.to_torch()` exports columns as CPU tensors.** The export is not
+  unconditionally zero copy: vector columns pass through `combine_chunks()`
+  and a writable copy (Arrow-backed numpy arrays are read only, and
+  `torch.from_numpy` refuses read-only memory), and the docstring says so.
+- **The default build stays free of LibTorch.** The Python API requires no
+  Rust `torch` feature, no wheel bundles `libtorch`, and Python Torch
+  support says nothing about GPU tensors.
+
+### Boundaries
+
+Single node. No distributed consensus, no cross table multi statement
+transactions, no automated failover. Hudi merge on read tables and Delta
+column mapping are rejected fail closed. 100M vectors remains the empirical
+single node boundary at a 4.8 times working set to RAM ratio.
+
 ## [0.17.4] - 2026-12-01
 
 ### Security & Hardening

@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -38,10 +37,10 @@ use benodb::core::storage::create_object_store;
 use benodb::core::table::builder::TableBuilder;
 use benodb::core::table::{TableEvent, VectorSearchParams, WalDurability};
 use benodb::Table;
-use bytes::Bytes;
 use futures::stream::BoxStream;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
+use object_store::ObjectStoreExt as _;
 use object_store::{
     GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
@@ -620,12 +619,20 @@ impl ScriptedStore {
 
 #[async_trait]
 impl ObjectStore for ScriptedStore {
-    async fn put(
+    fn delete_stream(
         &self,
-        location: &ObjPath,
-        payload: PutPayload,
-    ) -> object_store::Result<PutResult> {
-        self.handle_put(location, payload, None).await
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
     }
 
     async fn put_opts(
@@ -659,32 +666,6 @@ impl ObjectStore for ScriptedStore {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    async fn get_range(
-        &self,
-        location: &ObjPath,
-        range: Range<u64>,
-    ) -> object_store::Result<Bytes> {
-        self.inner.get_range(location, range).await
-    }
-
-    async fn head(&self, location: &ObjPath) -> object_store::Result<ObjectMeta> {
-        let mut meta = self.inner.head(location).await?;
-        if self.emulate_cas {
-            let key = location.to_string();
-            let tag = self.ensure_etag_for_existing(&key);
-            meta.e_tag = Some(tag);
-        }
-        Ok(meta)
-    }
-
-    async fn delete(&self, location: &ObjPath) -> object_store::Result<()> {
-        let res = self.inner.delete(location).await;
-        if res.is_ok() {
-            self.etags.lock().remove(&location.to_string());
-        }
-        res
-    }
-
     fn list(
         &self,
         prefix: Option<&ObjPath>,
@@ -697,14 +678,6 @@ impl ObjectStore for ScriptedStore {
         prefix: Option<&ObjPath>,
     ) -> object_store::Result<ListResult> {
         self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy(&self, from: &ObjPath, to: &ObjPath) -> object_store::Result<()> {
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(&self, from: &ObjPath, to: &ObjPath) -> object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
     }
 }
 

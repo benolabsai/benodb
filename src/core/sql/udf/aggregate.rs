@@ -9,7 +9,6 @@ use datafusion::logical_expr::{AggregateUDFImpl, Signature, Volatility};
 use datafusion::scalar::ScalarValue;
 use datafusion_expr_common::accumulator::Accumulator;
 use datafusion_functions_aggregate_common::accumulator::{AccumulatorArgs, StateFieldsArgs};
-use std::any::Any;
 use std::sync::Arc;
 
 /// Helper macro to implement DynEq and DynHash for UDF structs
@@ -52,9 +51,6 @@ impl VectorSumUDF {
     }
 }
 impl AggregateUDFImpl for VectorSumUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "vector_sum"
     }
@@ -265,9 +261,6 @@ impl VectorAvgUDF {
     }
 }
 impl AggregateUDFImpl for VectorAvgUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "vector_avg"
     }

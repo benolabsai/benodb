@@ -17,6 +17,7 @@ use benodb::core::manifest::ManifestManager;
 use benodb::core::metadata::TableMetadata;
 use futures::StreamExt;
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt as _;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
