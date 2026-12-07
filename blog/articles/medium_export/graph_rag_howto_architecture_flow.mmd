@@ -1,0 +1,40 @@
+flowchart TD
+    classDef table fill:#e0f2fe,stroke:#0284c7,stroke-width:2px,color:#0c4a6e;
+    classDef sidecar fill:#fef3c7,stroke:#d97706,stroke-width:2px,color:#78350f;
+    classDef compute fill:#f3f4f6,stroke:#4b5563,stroke-width:1.5px,color:#1f2937;
+    classDef agent fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#064e3b;
+
+    subgraph Ingestion ["1. Document Ingestion & Edge Derivation"]
+        A["Raw Research Abstracts<br/>(SciFact Corpus)"]:::compute --> B["Section-Aware Chunking<br/>(~80 words)"]:::compute
+        B --> C["Dense Embeddings<br/>(BGE-Large, 1024-d)"]:::compute
+        C --> D[("doc_chunks<br/>(Apache Iceberg Table)")]:::table
+        
+        %% Edge Derivation
+        C --> E1["Section Vector Pooling<br/>(Mean Embeddings)"]:::compute
+        E1 --> E2["Pairwise Top-K Similarity<br/>(bdb.cdist)"]:::compute
+        E2 --> E3[("doc_links<br/>(Apache Iceberg Edge Table)")]:::table
+    end
+    
+    subgraph Indexing ["2. Dual-Table Lakehouse Indexing"]
+        D --> F1["HNSW Vector Index<br/>(Puffin Sidecar)"]:::sidecar
+        D --> F2["BM25 Text Index<br/>(Puffin Sidecar)"]:::sidecar
+        E3 --> G["In-Memory CSR Graph Representation<br/>(Vectorized Adjacency)"]:::compute
+    end
+    
+    subgraph Retrieval ["3. Dual Retrieval Workflows"]
+        H["Agent Query"]:::agent --> F1
+        H --> F2
+        
+        %% Branch A: Hybrid Passage Retrieval
+        F1 --> I["In Process Hybrid RRF Fusion"]:::compute
+        F2 --> I
+        I --> J["Top-K Passage Hits<br/>(Lexical + Vector)"]:::compute
+        
+        %% Branch B: Vector-Seeded Graph RAG
+        F1 --> K1["Dense Vector Seed Discovery<br/>(doc_chunks.graph_rag_search)"]:::compute
+        K1 --> K2["Local Subgraph Expansion & PPR<br/>(alpha=0.85, 2 hops)"]:::compute
+        G --> K2
+    end
+    
+    K2 --> L["LLM Context Assembly"]:::compute
+    L --> M["Cited Response Generation"]:::agent

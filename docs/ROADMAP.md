@@ -221,8 +221,8 @@ Themes are ordered by priority.
     `FileGroupReader` (the reference implementation of Java's log block
     semantics), and materialize as Parquet under `_hudi_materialized/` in the
     overlay; the upstream table is never written. hudi-core sits behind a
-    default-on `hudi` cargo feature, and a build without it rejects MOR
-    tables fail closed.
+    opt-in `hudi` cargo feature (the shipped Python wheel enables it), and a
+    build without it rejects MOR tables fail closed.
   - **Remaining.** Hudi 1.0's timeline format change is a moving target; CDC
     log blocks are not materialized, and the metadata table's HFile base
     files are not read (the data table's merge path does not need them).

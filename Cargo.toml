@@ -59,12 +59,7 @@ name = "test_connector_ffi"
 required-features = ["java"]
 
 [features]
-# Hudi merge-on-read log merging (hudi-core reader_v2). Default-on: the
-# dependency is pure Rust with no system requirement, so unlike `torch`
-# there is no install burden to gate the default build behind. Minimal
-# builds can turn it off; a build without it rejects MOR tables
-# fail-closed while COW keeps working.
-default = ["hudi"]
+default = []
 # Turns the production-path no-panic restriction lints into hard errors (see
 # docs/NO_PANIC_POLICY.md). Enforced in CI via `scripts/no_panic_check.sh`
 # against a 0-site production library baseline.
@@ -76,6 +71,10 @@ observability = ["dep:metrics-exporter-prometheus"]
 # Debug/validation toggles, compile-time gated (no runtime env vars).
 trace-search = []
 validate-embeddings = []
+# Hudi merge-on-read log merging (hudi-core reader_v2). Opt-in like every
+# other optional surface (the default set stays empty); a build without it
+# rejects MOR tables fail-closed while COW keeps working. CI exercises it
+# with `--features hudi`.
 hudi = ["dep:hudi-core"]
 
 # GPU Acceleration Features

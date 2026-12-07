@@ -83,7 +83,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter --features "python" --zig
+          args: --release --out dist --find-interpreter --features "python,hudi" --zig
           sccache: "true"
           manylinux: auto
       # §3.1: clean-environment install + import of the freshly built wheel.
@@ -182,7 +182,7 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --find-interpreter --features "python"
+          args: --release --out dist --find-interpreter --features "python,hudi"
           sccache: "true"
       # §3.1: clean-environment install + import. `macos-latest` is Apple Silicon,
       # so only the aarch64 wheel is installable here.

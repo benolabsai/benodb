@@ -29,8 +29,9 @@ table where it already lives and the copy step disappears.
   Java's log block semantics: block gates, rollbacks, corrupt blocks,
   compaction resolution) and materialized as Parquet under
   `_hudi_materialized/` in the overlay, so the upstream table is never
-  written. hudi-core is a default-on `hudi` cargo feature; a build without it
-  rejects merge on read tables fail closed. hudi-rs 0.6 writes the COW and MOR
+  written. hudi-core sits behind the opt-in `hudi` cargo feature (the shipped
+  Python wheel enables it); a build without it rejects merge on read
+  tables fail closed. hudi-rs 0.6 writes the COW and MOR
   fixtures, including log block upserts and key deletes.
 - **Time travel.** `load_snapshot_at` pins a Delta version or a Hudi instant,
   and `register_delta` / `register_hudi` record the pinned version in the
@@ -172,8 +173,8 @@ Five contracts an embedding host can rely on, each with the test that holds it:
 Single node. No distributed consensus, no cross table multi statement
 transactions, no automated failover. Delta column mapping is rejected fail
 closed. Hudi merge on read tables read only in builds that carry the
-default-on `hudi` feature (the log merge engine); a build without it rejects
-them fail closed. 100M vectors remains the empirical single node boundary at a
+opt-in `hudi` feature (the log merge engine, enabled in the shipped
+wheel); a build without it rejects them fail closed. 100M vectors remains the empirical single node boundary at a
 4.8 times working set to RAM ratio.
 
 ## [0.17.4] - 2026-12-01
