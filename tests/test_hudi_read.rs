@@ -173,8 +173,10 @@ async fn hudi_time_travel_pins_instant() -> Result<()> {
     Ok(())
 }
 
-/// MOR tables are rejected fail-closed: silently ignoring MOR log files
-/// would return deleted or stale rows.
+/// MOR tables are rejected fail-closed in builds without the `hudi`
+/// feature: the log files hold the newest row versions, and silently
+/// ignoring them would return deleted or stale rows.
+#[cfg(not(feature = "hudi"))]
 #[tokio::test]
 async fn hudi_mor_tables_are_rejected() -> Result<()> {
     let upstream = tempfile::tempdir()?;
@@ -182,21 +184,74 @@ async fn hudi_mor_tables_are_rejected() -> Result<()> {
     let upstream_uri = format!("file://{}", upstream.path().display());
     let local_uri = format!("file://{}", local.path().display());
 
-    // Hand-build a minimal MOR table marker: hoodie.properties declaring
-    // MERGE_ON_READ. No timeline is needed — the type check fires first.
-    let hoodie_dir = upstream.path().join(".hoodie");
+    // Hand-build a minimal MOR table: hoodie.properties declaring
+    // MERGE_ON_READ plus one deltacommit instant whose write stat names a
+    // log file, so the replay reaches the materialization gate.
+    let hoodie_dir = upstream.path().join(".hoodie").join("timeline");
     std::fs::create_dir_all(&hoodie_dir)?;
     std::fs::write(
-        hoodie_dir.join("hoodie.properties"),
+        upstream.path().join(".hoodie/hoodie.properties"),
         "hoodie.table.name=test\nhoodie.table.type=MERGE_ON_READ\n",
+    )?;
+    std::fs::write(
+        hoodie_dir.join("20260101010101.deltacommit"),
+        r#"{"partitionToWriteStats": {"region=us": [{"fileId": "f1", "path": "region=us/.f1_20260101010101.logv2_1-0-1", "numInserts": 1}]}}"#,
     )?;
 
     let err = Table::register_hudi(local_uri, &upstream_uri, None)
         .await
-        .expect_err("MOR tables must be rejected");
+        .expect_err("MOR tables must be rejected without the hudi feature");
     assert!(
         err.to_string().contains("MERGE_ON_READ"),
         "the error must name the unsupported table type: {err}"
+    );
+    Ok(())
+}
+
+/// A hudi-rs-written MOR table merges through BenoDB's translator: the
+/// second upsert's updates and the delete keys live in log blocks, and the
+/// merged state must equal what hudi-rs itself holds.
+#[cfg(feature = "hudi")]
+#[tokio::test]
+async fn hudi_rs_written_mor_table_merges_logs() -> Result<()> {
+    use hudi::config::table::TableTypeValue;
+    use hudi::index::HoodieKey;
+    use hudi::table::Table as HudiTable;
+    use hudi::write::TableCreateBuilder;
+
+    let upstream = tempfile::tempdir()?;
+    let local = tempfile::tempdir()?;
+    let upstream_uri = format!("file://{}", upstream.path().display());
+    let local_uri = format!("file://{}", local.path().display());
+
+    let mut hudi_table = TableCreateBuilder::new(&upstream_uri)
+        .with_table_name("test")
+        .with_record_key_fields(vec!["id"])
+        .with_partition_fields(vec!["region"])
+        .with_table_type(TableTypeValue::MergeOnRead)
+        .create()
+        .await?;
+
+    // Commit 1: rows 0..10 as a base file. Commit 2: updates 5..10 (log
+    // blocks on the first file group) and inserts 10..15 (a new file
+    // group). Commit 3: delete keys 0..2 (delete blocks in the logs).
+    hudi_table.upsert(vec![make_batch(0, 10, "us")]).await?;
+    hudi_table.upsert(vec![make_batch(5, 10, "us")]).await?;
+    hudi_table
+        .delete_keys((0..3).map(|i| HoodieKey {
+            record_key: i.to_string(),
+            partition_path: "region=us".to_string(),
+        }))
+        .await?;
+
+    let table = Table::register_hudi(local_uri, &upstream_uri, None).await?;
+    let via_benodb = table_read_ids(&table).await?;
+
+    // The merged state: 0..15 minus the deleted 0..2.
+    let expected: BTreeSet<i64> = (3..15).collect();
+    assert_eq!(
+        via_benodb, expected,
+        "MOR log merge must produce the merged state, not the base files' stale rows"
     );
     Ok(())
 }

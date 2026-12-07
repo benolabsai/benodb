@@ -294,12 +294,14 @@ impl Table {
             .or(Ok(false))
     }
 
-    /// Register an existing Hudi COW table for read-only overlay indexing.
+    /// Register an existing Hudi table for read-only overlay indexing.
     ///
     /// `version` pins a historical instant (time travel, the instant's
     /// `yyyyMMddHHmmss` value as an integer); `None` materializes the
-    /// latest. The upstream table is never written. MOR tables are
-    /// rejected fail-closed (MOR log files are not supported yet).
+    /// latest. The upstream table is never written. MOR file groups are
+    /// merged at snapshot load and materialized as Parquet under this
+    /// table's own (overlay) location; a build without the `hudi` feature
+    /// rejects MOR tables fail-closed.
     pub async fn register_hudi(
         uri: String,
         upstream_uri: &str,
@@ -310,6 +312,9 @@ impl Table {
         let upstream_store = create_object_store(upstream_uri)?;
         let format = crate::core::table_format::HudiFormat {
             table_uri: upstream_uri.to_string(),
+            // Materialized MOR file groups live under this table's own
+            // (BenoDB-owned) location, never upstream.
+            overlay: Some((create_object_store(&uri)?, uri.clone())),
         };
         let snapshot = match version {
             Some(v) => format.load_snapshot_at(upstream_store.clone(), v).await?,

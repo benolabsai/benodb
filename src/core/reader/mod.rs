@@ -350,7 +350,21 @@ impl HybridReader {
             (self.config.base_path.as_str(), false)
         };
 
-        let rel = crate::core::segment::relativize_against(&self.root_uri, base);
+        // With a data store rooted wider than the table (external-format
+        // imports), an absolute entry path must stay absolute: the data
+        // store resolves it from its own root. Relativizing would break
+        // paths that live under the table's own location — materialized
+        // MOR file groups, which the Hudi translator writes into the
+        // overlay — by resolving them at the data store's root instead of
+        // under the table. Without a data store the table's own store
+        // serves relativized paths, exactly as before.
+        let keep_absolute = self.config.data_store.is_some()
+            && (base.contains("://") || base.starts_with("file:/"));
+        let rel = if keep_absolute {
+            base.to_string()
+        } else {
+            crate::core::segment::relativize_against(&self.root_uri, base)
+        };
         let rel = if has_filename {
             rel
         } else {

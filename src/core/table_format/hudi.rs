@@ -2,18 +2,27 @@
 
 //! `HudiFormat`: the read-side translator for Apache Hudi tables.
 //!
-//! Copy-on-Write (COW) tables first: the `.hoodie/` timeline's completed
-//! `commit` and `replacecommit` instants are replayed in order, and the
-//! base Parquet files are keyed by `fileId` so a newer instant replaces an
-//! older file with the same id (compaction, clustering, and
-//! insert_overwrite all reuse the fileId). Merge-on-Read (MOR) tables are
-//! detected via `hoodie.properties` and rejected fail-closed: MOR log
-//! files (Avro `HoodieLogBlock`) are not supported by this reader yet, and
-//! silently ignoring them would return deleted/stale rows.
+//! The `.hoodie/` timeline's completed instants are replayed in order:
+//! `commit` and `replacecommit` (COW writes, and MOR compaction and
+//! clustering) write base Parquet files keyed by `fileId`, so a newer
+//! instant replaces an older file with the same id; `deltacommit` (MOR
+//! writes) appends log files to a file group.
+//!
+//! Merge-on-Read (MOR) file groups whose records live in log files are
+//! merged at snapshot load through `hudi-core`'s `FileGroupReader` (the
+//! reference implementation of Java's log-block merge semantics: block
+//! gates, rollbacks, corrupt blocks, compaction resolution) and
+//! materialized as Parquet into the overlay store — BenoDB-owned storage
+//! the [`TableFormat`] caller hands in. The upstream table is never
+//! written. A MOR table loaded without an overlay store is rejected
+//! fail-closed: silently ignoring log files would return deleted/stale
+//! rows.
 //!
 //! The table schema is read from the base Parquet files themselves, which
 //! works across Hudi versions whose commit-metadata schema placement has
-//! been a moving target (the issue calls this out explicitly).
+//! been a moving target (the issue calls this out explicitly); a table
+//! with no base files at all takes its schema from the first merged log
+//! batch.
 //!
 //! Time travel: [`TableFormat::load_snapshot_at`] replays only the
 //! completed instants whose timestamp is at or before the pinned version
@@ -21,8 +30,20 @@
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+#[cfg(feature = "hudi")]
+use hudi_core::config::read_options::ReadOptions;
+#[cfg(feature = "hudi")]
+use hudi_core::file_group::base_file::BaseFile;
+#[cfg(feature = "hudi")]
+use hudi_core::file_group::file_slice::FileSlice;
+#[cfg(feature = "hudi")]
+use hudi_core::file_group::log_file::LogFile;
+#[cfg(feature = "hudi")]
+use hudi_core::file_group::reader::FileGroupReader;
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use std::collections::HashMap;
+#[cfg(feature = "hudi")]
+use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::core::manifest::types::{
@@ -30,23 +51,33 @@ use crate::core::manifest::types::{
 };
 use crate::core::table_format::{TableFormat, TableSnapshot};
 
-/// Read-side translator for Apache Hudi COW tables.
+/// Where materialized MOR file groups live under the overlay root.
+#[cfg(feature = "hudi")]
+const MATERIALIZED_PREFIX: &str = "_hudi_materialized";
+
+/// Read-side translator for Apache Hudi tables (COW natively, MOR through
+/// overlay materialization).
 pub struct HudiFormat {
     /// Upstream table root: the directory holding `.hoodie/`.
     pub table_uri: String,
+    /// The overlay store and its root URI. MOR file groups are merged at
+    /// snapshot load and materialized as Parquet here; the upstream table
+    /// is never written. `None` rejects MOR tables fail-closed. Unused
+    /// (and inert) in builds without the `hudi` feature, which reject MOR
+    /// tables before reaching this field.
+    #[cfg_attr(not(feature = "hudi"), allow(dead_code))]
+    pub overlay: Option<(Arc<dyn ObjectStore>, String)>,
 }
 
 /// The parsed `.hoodie/hoodie.properties`.
 #[derive(Debug, Clone)]
 struct HudiProperties {
-    table_type: String,
     partition_field: Option<String>,
 }
 
 impl HudiProperties {
     fn parse(bytes: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(bytes).context("hoodie.properties is not UTF-8")?;
-        let mut table_type = String::new();
         let mut partition_field = None;
         for line in text.lines() {
             let line = line.trim();
@@ -57,18 +88,22 @@ impl HudiProperties {
                 continue;
             };
             match key.trim() {
-                "hoodie.table.type" => table_type = value.trim().to_string(),
                 "hoodie.datasource.write.partitionpath.field" => {
                     partition_field = Some(value.trim().to_string())
                 }
                 _ => {}
             }
         }
-        Ok(Self {
-            table_type,
-            partition_field,
-        })
+        Ok(Self { partition_field })
     }
+}
+
+/// Whether a Hudi file name is a log file's rather than a base file's:
+/// log files start with `.` (the convention hudi-core's
+/// `LogFile::is_log_file_name` encodes). The replay needs this in every
+/// build, so it lives here rather than behind the `hudi` feature.
+fn is_log_file_name(file_name: &str) -> bool {
+    file_name.starts_with('.')
 }
 
 /// One completed instant on the timeline.
@@ -82,14 +117,24 @@ struct Instant {
     file_path: String,
 }
 
-/// A base file in the replayed state, keyed by `fileId`.
+/// A base file in the replayed state, keyed by `fileId` in the group map.
 #[derive(Debug, Clone)]
 struct HudiBaseFile {
-    file_id: String,
     /// Relative path from the table root.
     path: String,
     num_records: i64,
     file_size: i64,
+}
+
+/// One file group's replayed state: its latest base file (if any) and the
+/// log files appended since, in commit order.
+#[derive(Debug, Clone, Default)]
+struct HudiFileGroup {
+    base: Option<HudiBaseFile>,
+    /// Log file paths relative to the table root, in commit order.
+    logs: Vec<String>,
+    /// The partition path (the stat entry's directory), e.g. `region=us`.
+    partition_path: String,
 }
 
 impl HudiFormat {
@@ -111,12 +156,13 @@ impl HudiFormat {
         HudiProperties::parse(&bytes)
     }
 
-    /// List the timeline's completed COW instants, sorted by timestamp.
+    /// List the timeline's completed instants, sorted by timestamp.
     ///
     /// Timestamps are `yyyyMMddHHmmss` (14 digits) or `yyyyMMddHHmmssSSS`
     /// (17 digits). Completed instants are bare `{ts}.{action}` files or
     /// the v8+ `{requested}_{completed}.{action}` form; `.inflight` and
-    /// `.requested` files are skipped.
+    /// `.requested` files are skipped. `deltacommit` (MOR writes) is
+    /// included alongside `commit` and `replacecommit`.
     async fn list_completed_instants(&self, store: &Arc<dyn ObjectStore>) -> Result<Vec<Instant>> {
         use futures::StreamExt;
         let mut instants = Vec::new();
@@ -145,7 +191,7 @@ impl HudiFormat {
             if state == "inflight" || state == "requested" {
                 continue;
             }
-            if action == "commit" || action == "replacecommit" {
+            if action == "commit" || action == "replacecommit" || action == "deltacommit" {
                 instants.push(Instant {
                     timestamp: requested.to_string(),
                     file_path: entry.location.to_string(),
@@ -177,8 +223,7 @@ impl HudiFormat {
         avro_value_to_json(&value)
     }
 
-    /// Parse one commit file into the base files it writes and the fileIds
-    /// it replaces.
+    /// Fold one instant's commit metadata into the replayed file groups.
     ///
     /// The JSON shape is the Java-compatible `HoodieCommitMetadata`:
     /// `partitionToWriteStats` maps partition paths to `HoodieWriteStat`
@@ -187,11 +232,16 @@ impl HudiFormat {
     /// `partitionToReplaceFileIds` for the fileIds they retire (clustering
     /// and insert_overwrite assign new fileIds rather than reusing old
     /// ones).
-    fn parse_commit(
+    ///
+    /// A stat whose `path` names a log file (leading `.`) appends a log to
+    /// the file group (a `deltacommit`); a stat naming a base file installs
+    /// that base and clears the group's logs, because the new base file
+    /// already contains everything the logs held (a COW write, or MOR
+    /// compaction).
+    fn fold_commit(
         bytes: &[u8],
         instant: &str,
-        files: &mut Vec<HudiBaseFile>,
-        replaced_file_ids: &mut Vec<String>,
+        groups: &mut HashMap<String, HudiFileGroup>,
     ) -> Result<()> {
         let json = Self::commit_metadata_json(bytes)
             .with_context(|| format!("commit instant {instant} is not valid JSON or Avro"))?;
@@ -204,7 +254,7 @@ impl HudiFormat {
                 if let Some(file_ids) = file_ids.as_array() {
                     for id in file_ids {
                         if let Some(id) = id.as_str() {
-                            replaced_file_ids.push(id.to_string());
+                            groups.remove(id);
                         }
                     }
                 }
@@ -217,7 +267,7 @@ impl HudiFormat {
         else {
             return Ok(());
         };
-        for (_partition, writes) in partitions {
+        for (partition, writes) in partitions {
             let Some(writes) = writes.as_array() else {
                 continue;
             };
@@ -235,28 +285,172 @@ impl HudiFormat {
                 if file_id.is_empty() || path.is_empty() {
                     continue;
                 }
-                // Rows written to this base file: inserts report
-                // `numInserts`, COW update rewrites report `numWrites`;
-                // both are set to the row count for pure inserts, so the
-                // max of the two is the file's row count.
-                let num_inserts = write
-                    .get("numInserts")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let num_writes = write.get("numWrites").and_then(|v| v.as_i64()).unwrap_or(0);
-                files.push(HudiBaseFile {
-                    file_id,
-                    path,
-                    num_records: num_inserts.max(num_writes),
-                    file_size: write
-                        .get("fileSizeInBytes")
+                let file_name = path.rsplit('/').next().unwrap_or(&path);
+                let group = groups.entry(file_id.clone()).or_default();
+                group.partition_path = partition.trim_end_matches('/').to_string();
+                // A log file's name starts with `.` (the Hudi convention,
+                // mirrored by hudi-core's `LogFile::is_log_file_name`); the
+                // replay collects log paths even in builds without the
+                // merge engine, so the fail-closed branch can name the
+                // table as MOR.
+                if is_log_file_name(file_name) {
+                    group.logs.push(path);
+                } else {
+                    // Rows written to this base file: inserts report
+                    // `numInserts`, COW update rewrites report `numWrites`;
+                    // both are set to the row count for pure inserts, so the
+                    // max of the two is the file's row count.
+                    let num_inserts = write
+                        .get("numInserts")
                         .and_then(|v| v.as_i64())
-                        .or_else(|| write.get("totalWriteBytes").and_then(|v| v.as_i64()))
-                        .unwrap_or(0),
-                });
+                        .unwrap_or(0);
+                    let num_writes = write.get("numWrites").and_then(|v| v.as_i64()).unwrap_or(0);
+                    group.base = Some(HudiBaseFile {
+                        path,
+                        num_records: num_inserts.max(num_writes),
+                        file_size: write
+                            .get("fileSizeInBytes")
+                            .and_then(|v| v.as_i64())
+                            .or_else(|| write.get("totalWriteBytes").and_then(|v| v.as_i64()))
+                            .unwrap_or(0),
+                    });
+                    // The new base file contains everything the logs held.
+                    group.logs.clear();
+                }
             }
         }
         Ok(())
+    }
+
+    /// Replay the timeline up to (and including) `up_to`, when given, and
+    /// return the file groups plus the latest replayed instant's value.
+    async fn replay_timeline(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        up_to: Option<i64>,
+    ) -> Result<(HashMap<String, HudiFileGroup>, i64)> {
+        let instants = self.list_completed_instants(store).await?;
+        if instants.is_empty() {
+            bail!(
+                "no completed commit/replacecommit/deltacommit instants found under {}/.hoodie",
+                self.table_uri
+            );
+        }
+        let mut groups: HashMap<String, HudiFileGroup> = HashMap::new();
+        let mut latest = 0i64;
+        for instant in &instants {
+            let instant_value = instant.timestamp.parse::<i64>().unwrap_or(i64::MAX);
+            if up_to.is_some_and(|v| instant_value > v) {
+                break;
+            }
+            let path = object_store::path::Path::from(instant.file_path.as_str());
+            let bytes = store
+                .get(&path)
+                .await
+                .with_context(|| format!("reading instant {}", instant.timestamp))?
+                .bytes()
+                .await?;
+            Self::fold_commit(&bytes, &instant.timestamp, &mut groups)?;
+            // The last replayed instant, whether the replay ran to the
+            // timeline's end or stopped at the pinned version.
+            latest = instant_value;
+        }
+        Ok((groups, latest))
+    }
+
+    /// Merge one MOR file group's logs over its base file and materialize
+    /// the merged rows as Parquet in the overlay store.
+    #[cfg(feature = "hudi")]
+    ///
+    /// The merge itself is `hudi-core`'s `FileGroupReader::read_file_slice`:
+    /// the reference implementation of the log-block semantics (block gates,
+    /// rollbacks, corrupt blocks, compaction resolution). The merged batch
+    /// is written to `_hudi_materialized/{file_id}_{version}.parquet` under
+    /// the overlay root, and the returned entry points at that file's
+    /// absolute URI, which resolves through the table's data store exactly
+    /// like an upstream file does.
+    async fn materialize_file_group(
+        &self,
+        overlay: &(Arc<dyn ObjectStore>, String),
+        file_id: &str,
+        group: &HudiFileGroup,
+        version: i64,
+    ) -> Result<(ManifestEntry, arrow::datatypes::SchemaRef)> {
+        let (overlay_store, overlay_uri) = overlay;
+
+        let mut slice = match &group.base {
+            Some(base) => {
+                let file_name = base.path.rsplit('/').next().unwrap_or(&base.path);
+                let base_file = BaseFile::from_str(file_name)
+                    .with_context(|| format!("parsing Hudi base file name {file_name}"))?;
+                FileSlice::new(base_file, group.partition_path.clone())
+            }
+            None => {
+                let creation = group
+                    .logs
+                    .first()
+                    .and_then(|p| {
+                        p.rsplit('/')
+                            .next()
+                            .and_then(|n| LogFile::from_str(n).ok())
+                            .map(|l| l.timestamp)
+                    })
+                    .unwrap_or_default();
+                FileSlice::new_log_only(file_id.to_string(), creation, group.partition_path.clone())
+            }
+        };
+        for log_path in &group.logs {
+            let file_name = log_path.rsplit('/').next().unwrap_or(log_path);
+            let log_file = LogFile::from_str(file_name)
+                .with_context(|| format!("parsing Hudi log file name {file_name}"))?;
+            slice.log_files.insert(log_file);
+        }
+
+        let reader = FileGroupReader::new_with_options(
+            &self.table_uri,
+            std::iter::empty::<(&str, String)>(),
+        )
+        .await
+        .with_context(|| format!("building Hudi file group reader for {}", self.table_uri))?;
+        let merged = reader
+            .read_file_slice(&slice, &ReadOptions::new())
+            .await
+            .with_context(|| {
+                format!(
+                    "merging Hudi file group {file_id} ({} log files) at {}",
+                    group.logs.len(),
+                    self.table_uri
+                )
+            })?;
+        let schema = merged.schema();
+
+        let mut parquet_bytes = Vec::with_capacity(1024);
+        {
+            let mut writer = parquet::arrow::arrow_writer::ArrowWriter::try_new(
+                &mut parquet_bytes,
+                schema.clone(),
+                None,
+            )?;
+            writer.write(&merged)?;
+            writer.close()?;
+        }
+
+        let rel_path = format!("{MATERIALIZED_PREFIX}/{file_id}_{version}.parquet");
+        let path = object_store::path::Path::from(rel_path.as_str());
+        let file_size = parquet_bytes.len() as i64;
+        overlay_store
+            .put(&path, parquet_bytes.into())
+            .await
+            .with_context(|| format!("writing materialized file group to {rel_path}"))?;
+
+        let entry = ManifestEntry {
+            file_path: qualify_hudi_path(overlay_uri, &rel_path),
+            file_size_bytes: file_size,
+            record_count: merged.num_rows() as i64,
+            partition_values: self.partition_values_from_path(&group.partition_path),
+            ..Default::default()
+        };
+        Ok((entry, schema))
     }
 
     /// Extract partition values from a Hudi partition path's `key=value`
@@ -271,15 +465,19 @@ impl HudiFormat {
         values
     }
 
-    /// Translate the replayed file set into a [`TableSnapshot`]. The schema
-    /// is read from the first base Parquet file.
+    /// Translate the replayed file groups into a [`TableSnapshot`].
+    ///
+    /// Groups without logs pass through as upstream base files. Groups with
+    /// logs are merged and materialized into the overlay store; without an
+    /// overlay store the load fails closed rather than silently returning
+    /// the base files' stale rows.
     async fn translate(
         &self,
         store: &Arc<dyn ObjectStore>,
         version: i64,
-        files: Vec<HudiBaseFile>,
+        groups: HashMap<String, HudiFileGroup>,
     ) -> Result<TableSnapshot> {
-        if files.is_empty() {
+        if groups.is_empty() {
             bail!(
                 "Hudi table at {} has no base files on the timeline up to version {}",
                 self.table_uri,
@@ -287,33 +485,86 @@ impl HudiFormat {
             );
         }
 
-        let mut data_entries = Vec::with_capacity(files.len());
-        for file in &files {
-            let data_file_uri = qualify_hudi_path(&self.table_uri, &file.path);
-            let entry = ManifestEntry {
-                file_path: data_file_uri,
-                file_size_bytes: file.file_size,
-                record_count: file.num_records,
-                partition_values: self.partition_values_from_path(&file.path),
-                ..Default::default()
-            };
-            data_entries.push(entry);
+        // Deterministic entry order: file id ascending.
+        let mut file_ids: Vec<&String> = groups.keys().collect();
+        file_ids.sort();
+
+        let mut data_entries = Vec::with_capacity(groups.len());
+        let mut base_schema: Option<arrow::datatypes::SchemaRef> = None;
+        #[cfg_attr(not(feature = "hudi"), allow(unused_mut))]
+        let mut merged_schema: Option<arrow::datatypes::SchemaRef> = None;
+
+        for file_id in file_ids {
+            let group = &groups[file_id];
+            if group.logs.is_empty() {
+                let base = group.base.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("file group {file_id} has neither base nor logs")
+                })?;
+                let data_file_uri = qualify_hudi_path(&self.table_uri, &base.path);
+                data_entries.push(ManifestEntry {
+                    file_path: data_file_uri,
+                    file_size_bytes: base.file_size,
+                    record_count: base.num_records,
+                    partition_values: self.partition_values_from_path(&group.partition_path),
+                    ..Default::default()
+                });
+                if base_schema.is_none() {
+                    // Schema from the first base file: Hudi's commit-metadata
+                    // schema placement has changed across versions, but the
+                    // Parquet footer is authoritative for every version that
+                    // wrote base files. The write stat's `path` is relative
+                    // to the table root, which is exactly what the upstream
+                    // store is rooted at.
+                    let first_path = object_store::path::Path::from(base.path.as_str());
+                    let bytes = store
+                        .get(&first_path)
+                        .await
+                        .with_context(|| format!("reading Hudi base file {}", base.path))?
+                        .bytes()
+                        .await?;
+                    let reader =
+                        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                            bytes,
+                        )?;
+                    base_schema = Some(reader.schema().clone());
+                }
+            } else {
+                #[cfg(feature = "hudi")]
+                {
+                    let Some(overlay) = &self.overlay else {
+                        bail!(
+                            "Hudi table at {} is MERGE_ON_READ and no overlay store is available; \
+                             merging log files requires materialization into BenoDB-owned storage, \
+                             and silently ignoring the logs would return deleted/stale rows",
+                            self.table_uri
+                        );
+                    };
+                    let (entry, schema) = self
+                        .materialize_file_group(overlay, file_id, group, version)
+                        .await?;
+                    if merged_schema.is_none() {
+                        merged_schema = Some(schema);
+                    }
+                    data_entries.push(entry);
+                }
+                #[cfg(not(feature = "hudi"))]
+                {
+                    // Fail closed: the log files hold the newest row versions,
+                    // and a build without the merge engine cannot read them.
+                    let _ = (file_id, group, version, &merged_schema);
+                    bail!(
+                        "Hudi table at {} is MERGE_ON_READ and this build excludes the \
+                         `hudi` feature (log merge engine); rebuild with --features hudi, \
+                         or read the table after compaction collapses its log files",
+                        self.table_uri
+                    );
+                }
+            }
         }
 
-        // Schema from the first base file: Hudi's commit-metadata schema
-        // placement has changed across versions, but the Parquet footer is
-        // authoritative for every version that wrote base files.
-        // The write stat's `path` is relative to the table root, which is
-        // exactly what the upstream store is rooted at.
-        let first_path = object_store::path::Path::from(files[0].path.as_str());
-        let bytes = store
-            .get(&first_path)
-            .await
-            .with_context(|| format!("reading Hudi base file {}", files[0].path))?
-            .bytes()
-            .await?;
-        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)?;
-        let arrow_schema = reader.schema().clone();
+        let arrow_schema = base_schema
+            .or(merged_schema)
+            .context("Hudi snapshot produced no schema from base files or merged logs")?;
         let schema = arrow_to_benodb_schema(&arrow_schema);
 
         // Partition spec from the hoodie.properties partition field
@@ -448,51 +699,10 @@ impl TableFormat for HudiFormat {
         "hudi"
     }
 
-    /// Materialize the latest completed-instant state of a COW table.
+    /// Materialize the latest completed-instant state of the table.
     async fn load_snapshot(&self, store: Arc<dyn ObjectStore>) -> Result<TableSnapshot> {
-        let properties = self.read_properties(&store).await?;
-        if properties.table_type.eq_ignore_ascii_case("MERGE_ON_READ") {
-            bail!(
-                "Hudi table at {} is MERGE_ON_READ; this reader supports COPY_ON_WRITE \
-                 only (MOR log files are not supported yet)",
-                self.table_uri
-            );
-        }
-
-        let instants = self.list_completed_instants(&store).await?;
-        if instants.is_empty() {
-            bail!(
-                "no completed commit/replacecommit instants found under {}/.hoodie",
-                self.table_uri
-            );
-        }
-
-        // Replay in order; a newer instant with the same fileId replaces
-        // the older file (compaction, clustering, insert_overwrite).
-        let mut by_file_id: HashMap<String, HudiBaseFile> = HashMap::new();
-        let mut latest = 0i64;
-        for instant in &instants {
-            let path = object_store::path::Path::from(instant.file_path.as_str());
-            let bytes = store
-                .get(&path)
-                .await
-                .with_context(|| format!("reading instant {}", instant.timestamp))?
-                .bytes()
-                .await?;
-            let mut written = Vec::new();
-            let mut replaced = Vec::new();
-            Self::parse_commit(&bytes, &instant.timestamp, &mut written, &mut replaced)?;
-            for file_id in replaced {
-                by_file_id.remove(&file_id);
-            }
-            for file in written {
-                by_file_id.insert(file.file_id.clone(), file);
-            }
-            latest = instant.timestamp.parse::<i64>().unwrap_or(latest);
-        }
-
-        let files: Vec<HudiBaseFile> = by_file_id.into_values().collect();
-        self.translate(&store, latest, files).await
+        let (groups, latest) = self.replay_timeline(&store, None).await?;
+        self.translate(&store, latest, groups).await
     }
 
     /// Time travel: replay only the completed instants at or before the
@@ -505,44 +715,8 @@ impl TableFormat for HudiFormat {
         if version < 0 {
             bail!("Hudi versions are non-negative; got {}", version);
         }
-        let properties = self.read_properties(&store).await?;
-        if properties.table_type.eq_ignore_ascii_case("MERGE_ON_READ") {
-            bail!(
-                "Hudi table at {} is MERGE_ON_READ; this reader supports COPY_ON_WRITE \
-                 only (MOR log files are not supported yet)",
-                self.table_uri
-            );
-        }
-
-        let instants = self.list_completed_instants(&store).await?;
-        let mut by_file_id: HashMap<String, HudiBaseFile> = HashMap::new();
-        let mut pinned = 0i64;
-        for instant in &instants {
-            let instant_value = instant.timestamp.parse::<i64>().unwrap_or(i64::MAX);
-            if instant_value > version {
-                break;
-            }
-            let path = object_store::path::Path::from(instant.file_path.as_str());
-            let bytes = store
-                .get(&path)
-                .await
-                .with_context(|| format!("reading instant {}", instant.timestamp))?
-                .bytes()
-                .await?;
-            let mut written = Vec::new();
-            let mut replaced = Vec::new();
-            Self::parse_commit(&bytes, &instant.timestamp, &mut written, &mut replaced)?;
-            for file_id in replaced {
-                by_file_id.remove(&file_id);
-            }
-            for file in written {
-                by_file_id.insert(file.file_id.clone(), file);
-            }
-            pinned = instant_value;
-        }
-
-        let files: Vec<HudiBaseFile> = by_file_id.into_values().collect();
-        self.translate(&store, pinned, files).await
+        let (groups, pinned) = self.replay_timeline(&store, Some(version)).await?;
+        self.translate(&store, pinned, groups).await
     }
 
     async fn read_deletes(
@@ -550,8 +724,9 @@ impl TableFormat for HudiFormat {
         _snapshot: &TableSnapshot,
         _store: Arc<dyn ObjectStore>,
     ) -> Result<Vec<DeleteFile>> {
-        // COW tables resolve deletes by rewriting base files; there are no
-        // delete files on the timeline. MOR tables are rejected at load.
+        // COW tables resolve deletes by rewriting base files, and MOR file
+        // groups resolve them during log merge at snapshot load; there are
+        // no delete files on the timeline for this reader to return.
         Ok(Vec::new())
     }
 

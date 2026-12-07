@@ -1612,6 +1612,7 @@ dependencies = [
  "hive_metastore",
  "hmac 0.12.1",
  "hudi",
+ "hudi-core",
  "jni 0.21.1",
  "lazy_static",
  "libc",

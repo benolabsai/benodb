@@ -59,7 +59,12 @@ name = "test_connector_ffi"
 required-features = ["java"]
 
 [features]
-default = []
+# Hudi merge-on-read log merging (hudi-core reader_v2). Default-on: the
+# dependency is pure Rust with no system requirement, so unlike `torch`
+# there is no install burden to gate the default build behind. Minimal
+# builds can turn it off; a build without it rejects MOR tables
+# fail-closed while COW keeps working.
+default = ["hudi"]
 # Turns the production-path no-panic restriction lints into hard errors (see
 # docs/NO_PANIC_POLICY.md). Enforced in CI via `scripts/no_panic_check.sh`
 # against a 0-site production library baseline.
@@ -71,6 +76,7 @@ observability = ["dep:metrics-exporter-prometheus"]
 # Debug/validation toggles, compile-time gated (no runtime env vars).
 trace-search = []
 validate-embeddings = []
+hudi = ["dep:hudi-core"]
 
 # GPU Acceleration Features
 wgpu = ["dep:wgpu", "benodb-gpu-ann/wgpu"]
@@ -100,6 +106,12 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
 apache-avro = "0.21"
+# Hudi merge-on-read log merging: the reader_v2 engine mirrors Java's
+# block semantics (gates, rollbacks, compaction resolution), which is not
+# semantics to reproduce by hand. Timeline parsing stays in HudiFormat;
+# this dependency serves one call: FileGroupReader::read_file_slice.
+# Spill-to-rocksdb is off; the merged buffer stays in memory.
+hudi-core = { version = "0.6.0", default-features = false, optional = true }
 zstd = "0.13"
 bzip2 = "0.4.4"
 quick-xml = { version = "0.31", features = ["serialize"] }
