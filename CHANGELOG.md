@@ -68,11 +68,6 @@ ABI.
   returns the path it was given. The reader now reuses the path it asked for
   instead of the returned location, and the S3 durability suite (multi writer
   OCC, full lifecycle, differential) is green against RustFS.
-(`ObjectStoreExt`) and the pyo3 GIL API rename (`detach`/`attach`) are
-mechanical for callers; the DataFusion 55 recursion depth needs a 16 MiB
-minimum thread stack, which `.cargo/config.toml` now sets. delta-rs and
-hudi-rs pin the same Arrow 59, so the test writers and the engine share one
-ABI.
 
 ### Embedded Production Readiness (#128-#132)
 
@@ -180,6 +175,23 @@ Five contracts an embedding host can rely on, each with the test that holds it:
 - **The default build stays free of LibTorch.** The Python API requires no
   Rust `torch` feature, no wheel bundles `libtorch`, and Python Torch
   support says nothing about GPU tensors.
+
+### Correctness
+
+- **Hydrated search results follow rank order, not file order.**
+  `fetch_results_by_id` reads rows through `read_rows_by_id`, which addresses
+  Parquet by row group and bitmap and therefore returns physical row-id order,
+  and it grouped work by a `HashMap` keyed on segment id. Neither step knows
+  anything about relevance, so a kNN set came back sorted by file position and
+  a fused RRF set came back in a different order on each run, which is what
+  `test_hybrid_search_fusion` caught: three documents with scores 0.0323,
+  0.0164, and 0.0161 arrived as 0.0323, 0.0161, 0.0164. The grouping now keeps
+  the order in which each segment first appears in the ranked input, and the
+  appended score column maps every hydrated row back to its rank, so the frame
+  ships in the order the search produced. Ties keep their row-id order, which
+  makes the output reproducible. Regression tests cover one segment, two
+  interleaved segments, and a caller supplied permutation
+  (`tests/test_hydration_rank_order.rs`).
 
 ### Boundaries
 

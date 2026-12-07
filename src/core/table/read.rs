@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
-use arrow::array::Array;
+use arrow::array::{Array, Float32Array};
 use arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
@@ -21,6 +21,38 @@ use super::Table;
 use crate::core::search::{HybridSearchCoordinator, KeywordSearchParams, ScoredResult};
 use futures::stream::BoxStream;
 use object_store::ObjectStoreExt as _;
+
+/// Restore hydrated rows to the rank order of the search that produced them.
+///
+/// `read_rows_by_id` addresses Parquet by row group and bitmap, so it returns
+/// rows in physical row-id order. A kNN or RRF result set hydrated through it
+/// would therefore come back sorted by file position rather than by relevance,
+/// and the per-segment grouping would add its own `HashMap` order on top. The
+/// appended `distance` column carries the score, which maps each hydrated row
+/// back to the rank the caller asked for. Rows that share a score keep their
+/// row-id order (the sort is stable), so the outcome is reproducible.
+fn reorder_by_rank(batch: RecordBatch, rank_by_score: &HashMap<u32, usize>) -> Result<RecordBatch> {
+    let score_column = match batch
+        .column_by_name("distance")
+        .and_then(|col| col.as_any().downcast_ref::<Float32Array>())
+    {
+        Some(col) => col,
+        None => return Ok(batch),
+    };
+    let mut order: Vec<usize> = (0..batch.num_rows()).collect();
+    order.sort_by_key(|&i| {
+        rank_by_score
+            .get(&score_column.value(i).to_bits())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    if order.iter().enumerate().all(|(i, &j)| i == j) {
+        return Ok(batch);
+    }
+    let indices =
+        arrow::array::UInt32Array::from(order.into_iter().map(|i| i as u32).collect::<Vec<_>>());
+    Ok(arrow::compute::take_record_batch(&batch, &indices)?)
+}
 
 /// Default IVF probe count for a table-level vector index.
 ///
@@ -2320,13 +2352,25 @@ impl Table {
             }
         }
 
-        // Group by segment to minimize I/O
-        let mut by_segment: HashMap<String, Vec<(u32, f32)>> = HashMap::new();
-        for r in results {
-            by_segment
-                .entry(r.segment_id)
-                .or_default()
-                .push((r.row_id, r.score));
+        // Group by segment to minimize I/O. The grouping keeps the order in
+        // which each segment first appears in `results`, so the walks below
+        // follow rank order instead of `HashMap` iteration order.
+        let mut by_segment: Vec<(String, Vec<(u32, f32)>)> = Vec::new();
+        let mut segment_slots: HashMap<String, usize> = HashMap::new();
+        // Join key back to the rank. `read_rows_by_id` returns rows in row-id
+        // order because it addresses Parquet by row group and bitmap, so the
+        // score carried in the appended `distance` column is the only thing
+        // that ties a hydrated row back to its place in `results`.
+        let mut rank_by_score: HashMap<u32, usize> = HashMap::new();
+        for (rank, r) in results.iter().enumerate() {
+            rank_by_score.entry(r.score.to_bits()).or_insert(rank);
+            let slot = *segment_slots
+                .entry(r.segment_id.clone())
+                .or_insert_with(|| {
+                    by_segment.push((r.segment_id.clone(), Vec::new()));
+                    by_segment.len() - 1
+                });
+            by_segment[slot].1.push((r.row_id, r.score));
         }
 
         let mut final_batches = Vec::new();
@@ -2356,9 +2400,10 @@ impl Table {
                 reader = reader.with_iceberg_schema(s.clone());
             }
 
-            // Convert fused row IDs and scores to RecordBatch
+            // Convert fused row IDs and scores to RecordBatch, then restore the
+            // rank order the caller asked for.
             let batch = reader.read_rows_by_id(rows, columns).await?;
-            final_batches.push(batch);
+            final_batches.push(reorder_by_rank(batch, &rank_by_score)?);
         }
 
         Ok(final_batches)
