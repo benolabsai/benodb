@@ -36,6 +36,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      # `cargo doc` still builds dependency build scripts, and lance-encoding's
+      # build script needs protoc. Without this step the rustdoc build fails
+      # whenever a Cargo.lock or manifest change invalidates the cache.
+      - uses: ./.github/actions/protoc-setup
+
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v2
         with:

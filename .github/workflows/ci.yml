@@ -221,7 +221,9 @@ jobs:
           SKIP_GPU_TESTS: "1"
           RUST_LOG: "error"
           LD_LIBRARY_PATH: /usr/local/cuda/lib64/stubs:${{ env.LD_LIBRARY_PATH }}
-        run: cargo test --features python --lib --tests -- --skip gpu_execution --nocapture
+        # `hudi` is opt-in (the default feature set stays empty), so this job
+        # is where the merge-on-read path and its hudi-rs fixtures run.
+        run: cargo test --features python,hudi --lib --tests -- --skip gpu_execution --nocapture
 
   #########################
   # macOS / Metal correctness
@@ -299,7 +301,10 @@ jobs:
       - name: Build wheel
         run: |
           pip install maturin
-          maturin build --features python
+          # The shipped wheel carries the opt-in `hudi` feature so merge-on-read
+          # Hudi tables read through the Python API; the default Rust build
+          # stays feature-free.
+          maturin build --features python,hudi
 
       - name: Upload wheel
         uses: actions/upload-artifact@v7
