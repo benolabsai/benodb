@@ -1941,7 +1941,9 @@ impl Table {
 
         let mut out = Vec::with_capacity(batch);
         for r in results {
-            let mut results = r.expect("every row produced a result");
+            let mut results = r.ok_or_else(|| {
+                anyhow::anyhow!("batch streaming completed without a result for a query row")
+            })?;
             // Present each query's top-k in deterministic ascending-score
             // order (distance for L2/HNSW). The single-query path inherits
             // whatever order the index traversal produced, which is not
