@@ -104,6 +104,7 @@ impl HybridReader {
     pub(super) async fn load_cached_parquet_meta(
         &self,
         pq_path: &Path,
+        store: &Arc<dyn ObjectStore>,
     ) -> Result<(Arc<ArrowReaderMetadata>, usize)> {
         let pq_path_str = pq_path.to_string();
         let cache_key = format!("{}/{}", self.cache_root(), pq_path_str);
@@ -113,7 +114,6 @@ impl HybridReader {
         {
             Ok((meta, size))
         } else {
-            let store = self.data_store();
             let object_meta = store
                 .head(pq_path)
                 .await

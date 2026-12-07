@@ -560,6 +560,13 @@ impl Table {
     /// Build a [`HybridReader`] for a manifest entry, resolving the
     /// partition-aware base path and segment id.
     pub(crate) fn segment_reader(&self, entry: &ManifestEntry) -> Result<HybridReader> {
+        // The reader receives the entry path exactly as the manifest
+        // presents it — native entries are already table-relative, while an
+        // imported upstream entry and a materialized MOR file group both
+        // stay absolute. That is what lets the reader pair each with the
+        // right store: the data store for upstream, the table store for the
+        // overlay-owned materialized group. The relativized form below is
+        // only for deriving the segment id and the layout directory.
         let rel_parquet = crate::core::segment::relativize_against(&self.uri, &entry.file_path);
         let rel_parent = match rel_parquet.rfind('/') {
             Some(pos) => &rel_parquet[..pos],
@@ -574,7 +581,7 @@ impl Table {
         let seg_id = crate::core::segment::segment_id_from_path(&rel_parquet);
 
         let config = SegmentConfig::new(&full_base_path, seg_id)
-            .with_parquet_path(rel_parquet)
+            .with_parquet_path(entry.file_path.clone())
             .with_data_store(
                 self.data_store
                     .clone()

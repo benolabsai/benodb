@@ -214,9 +214,18 @@ Themes are ordered by priority.
     vectors** (Delta 3.x, RoaringBitmap `.bin` — we already have Roaring). The
     quick win: a bounded, well-documented parser.
 - [ ] **`HudiFormat` (read-only)** — 🟢 **Deferred**:
-  - Parse the `.hoodie/` timeline (commit/deltacommit instants) + base Parquet +
-    MOR **log files** (Avro `HoodieLogBlock`). COW first, MOR later; Hudi 1.0's
-    timeline format change is a moving target. **The long pole.**
+  - **Shipped (v0.18.0).** The translator walks the `.hoodie/` timeline
+    (commit/replacecommit/deltacommit instants, v6 and v8 naming), applies
+    fileId replacement, and reads JSON and Avro commit metadata. MOR file
+    groups replay their `deltacommit` log files, merge through hudi-core's
+    `FileGroupReader` (the reference implementation of Java's log block
+    semantics), and materialize as Parquet under `_hudi_materialized/` in the
+    overlay; the upstream table is never written. hudi-core sits behind a
+    default-on `hudi` cargo feature, and a build without it rejects MOR
+    tables fail closed.
+  - **Remaining.** Hudi 1.0's timeline format change is a moving target; CDC
+    log blocks are not materialized, and the metadata table's HFile base
+    files are not read (the data table's merge path does not need them).
 - [ ] **Incremental-on-staleness builds (tail the log, don't `LIST`)** — 🟠 **High**:
   - The upstream writer is external (Databricks/Flink), so we cannot hook its
     stream. A background crawler **tails the latest `_delta_log` entry / timeline

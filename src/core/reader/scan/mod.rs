@@ -312,12 +312,7 @@ impl HybridReader {
     ) -> Result<BoxStream<'static, Result<arrow::record_batch::RecordBatch>>> {
         let t_total = std::time::Instant::now();
         let t_meta = std::time::Instant::now();
-        let store = self
-            .config
-            .data_store
-            .clone()
-            .unwrap_or_else(|| self.store.clone());
-        let pq_path = self.resolve_object_path("parquet");
+        let (pq_path, store) = self.resolve_object_location("parquet");
         let pq_path_str = pq_path.to_string();
 
         let meta_cache_key = format!("{}/{}", self.cache_root(), pq_path_str);
@@ -1944,13 +1939,14 @@ impl HybridReader {
             }
         }
 
-        // Fetch Rows - use resolved path and cache_root + data_store
-        let pq_path = self.resolve_object_path("parquet");
+        // Fetch rows from the store that serves this segment's path: the
+        // table store for table-relative paths, the data store for upstream
+        // absolute paths.
+        let (pq_path, data_store) = self.resolve_object_location("parquet");
         let pq_path_str = pq_path.to_string();
         let cache_key = format!("{}/{}", self.cache_root(), pq_path_str);
 
-        let (meta, size) = self.load_cached_parquet_meta(&pq_path).await?;
-        let data_store = self.data_store();
+        let (meta, size) = self.load_cached_parquet_meta(&pq_path, &data_store).await?;
 
         // 2. Hot Row Cache (Fast Path)
         const BLOCK_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -2355,8 +2351,8 @@ impl HybridReader {
             _ => anyhow::bail!("Filtered vector search only supports Float32 vectors currently"),
         };
 
-        let pq_path = self.resolve_object_path("parquet");
-        let (meta, size) = self.load_cached_parquet_meta(&pq_path).await?;
+        let (pq_path, data_store) = self.resolve_object_location("parquet");
+        let (meta, size) = self.load_cached_parquet_meta(&pq_path, &data_store).await?;
         let num_rows = meta.metadata().file_metadata().num_rows() as usize;
         if num_rows == 0 {
             return Ok(vec![]);
@@ -2374,7 +2370,7 @@ impl HybridReader {
         }
 
         let reader = self
-            .parquet_reader(self.data_store(), &pq_path, size as u64)
+            .parquet_reader(&data_store, &pq_path, size as u64)
             .await;
         let arrow_meta = (*meta).clone();
         let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);
@@ -2537,8 +2533,8 @@ impl HybridReader {
             return Ok(None);
         }
 
-        let pq_path = self.resolve_object_path("parquet");
-        let (meta, _) = self.load_cached_parquet_meta(&pq_path).await?;
+        let (pq_path, data_store) = self.resolve_object_location("parquet");
+        let (meta, _) = self.load_cached_parquet_meta(&pq_path, &data_store).await?;
         let total_rows = meta.metadata().file_metadata().num_rows() as usize;
         if total_rows == 0 {
             return Ok(None);
@@ -2549,7 +2545,7 @@ impl HybridReader {
             return Ok(None);
         }
 
-        let reader = ObjectStoreReader::new(self.data_store().clone(), pq_path);
+        let reader = ObjectStoreReader::new(data_store, pq_path);
         let arrow_meta = (*meta).clone();
         let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);
 

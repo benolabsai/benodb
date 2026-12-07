@@ -130,6 +130,28 @@ pub(crate) fn ensure_prefix(prefix: &str, path: &str) -> String {
     }
 }
 
+/// Whether a file path resolves under `root_uri`, using the same scheme
+/// normalization [`relativize_against`] applies.
+///
+/// Relative paths are under the root by definition (they are already
+/// root-relative); this answers the absolute case.
+pub(crate) fn path_is_under(path: &str, root_uri: &str) -> bool {
+    let absolute = path.contains("://") || path.starts_with("file:/") || path.starts_with('/');
+    if !absolute {
+        return true;
+    }
+    let root_norm = benodb_iceberg::normalize_scheme(root_uri);
+    let root = benodb_iceberg::strip_file_scheme(&root_norm).trim_end_matches('/');
+    if root.is_empty() {
+        return true;
+    }
+    let path_norm = benodb_iceberg::normalize_scheme(path);
+    let path = benodb_iceberg::strip_file_scheme(&path_norm);
+    path.strip_prefix(root)
+        .map(|rest| rest.is_empty() || rest.starts_with('/'))
+        .unwrap_or(false)
+}
+
 pub(crate) fn relativize_against(root_uri: &str, file_path: &str) -> String {
     if !file_path.starts_with('/') && !file_path.contains("://") && !file_path.starts_with("file:/")
     {

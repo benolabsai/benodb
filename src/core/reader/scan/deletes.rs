@@ -55,8 +55,8 @@ impl HybridReader {
         if candidate_bitmap.is_empty() || (filter.is_none() && equality_deletes.is_empty()) {
             return Ok(candidate_bitmap.clone());
         }
-        let pq_path = self.resolve_object_path("parquet");
-        let (meta, size) = self.load_cached_parquet_meta(&pq_path).await?;
+        let (pq_path, data_store) = self.resolve_object_location("parquet");
+        let (meta, size) = self.load_cached_parquet_meta(&pq_path, &data_store).await?;
         let total_rows = meta.metadata().file_metadata().num_rows() as usize;
         if total_rows == 0 {
             return Ok(RoaringBitmap::new());
@@ -68,7 +68,7 @@ impl HybridReader {
         }
 
         let reader = self
-            .parquet_reader(self.data_store(), &pq_path, size as u64)
+            .parquet_reader(&data_store, &pq_path, size as u64)
             .await;
         let arrow_meta = (*meta).clone();
         let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta);

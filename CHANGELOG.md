@@ -18,13 +18,20 @@ table where it already lives and the copy step disappears.
   fail closed rather than read wrong. delta-rs 1.1 writes the test fixtures,
   so the reader is validated against real Delta output on the same Arrow 59
   stack this release ships.
-- **Apache Hudi, copy on write, read only (#98).** The translator walks the
-  `.hoodie/timeline/` instants (14 and 17 digit timestamps, the v8 and later
-  `{requested}_{completed}.{action}` file naming), applies file level
-  replacement, and reads commit metadata written as JSON or as an Avro object
-  container file. Merge on read tables are rejected fail closed through
-  `hoodie.properties` rather than silently returning stale rows. hudi-rs 0.6
-  writes the fixtures.
+- **Apache Hudi, copy on write and merge on read, read only (#98).** The
+  translator walks the `.hoodie/timeline/` instants (14 and 17 digit
+  timestamps, the v8 and later `{requested}_{completed}.{action}` file naming),
+  applies file level replacement, and reads commit metadata written as JSON or
+  as an Avro object container file. Merge on read tables replay `deltacommit`
+  instants alongside `commit` and `replacecommit`, grouping each fileId's base
+  file and log files. A file group whose records live in log files is merged
+  through hudi-core's `FileGroupReader` (the reference implementation of
+  Java's log block semantics: block gates, rollbacks, corrupt blocks,
+  compaction resolution) and materialized as Parquet under
+  `_hudi_materialized/` in the overlay, so the upstream table is never
+  written. hudi-core is a default-on `hudi` cargo feature; a build without it
+  rejects merge on read tables fail closed. hudi-rs 0.6 writes the COW and MOR
+  fixtures, including log block upserts and key deletes.
 - **Time travel.** `load_snapshot_at` pins a Delta version or a Hudi instant,
   and `register_delta` / `register_hudi` record the pinned version in the
   overlay manifest properties.
@@ -163,9 +170,11 @@ Five contracts an embedding host can rely on, each with the test that holds it:
 ### Boundaries
 
 Single node. No distributed consensus, no cross table multi statement
-transactions, no automated failover. Hudi merge on read tables and Delta
-column mapping are rejected fail closed. 100M vectors remains the empirical
-single node boundary at a 4.8 times working set to RAM ratio.
+transactions, no automated failover. Delta column mapping is rejected fail
+closed. Hudi merge on read tables read only in builds that carry the
+default-on `hudi` feature (the log merge engine); a build without it rejects
+them fail closed. 100M vectors remains the empirical single node boundary at a
+4.8 times working set to RAM ratio.
 
 ## [0.17.4] - 2026-12-01
 
