@@ -21,20 +21,23 @@ runs:
         DEST="$RUNNER_TEMP/protoc"
         curl -sSfL -o "$RUNNER_TEMP/protoc.zip" \
           "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${ARCH}.zip"
-        unzip -o "$RUNNER_TEMP/protoc.zip" -d "$DEST" "bin/${BIN}"
+        # Extract the whole archive rather than naming members. Info-ZIP's
+        # wildcard semantics differ between builds: the Ubuntu build lets
+        # `include/*` match nested paths, while the MSYS2 build Git for Windows
+        # ships stops `*` at `/`, and these archives carry no directory
+        # entries, so `include/*` there matched nothing and exited 11.
+        unzip -qo "$RUNNER_TEMP/protoc.zip" -d "$DEST"
         if [[ "$RUNNER_OS" == "Windows" ]]; then
           # The win64 archive ships `protoc.exe` alone, with no header tree, but
           # the protos import google/protobuf/{any,empty,timestamp}.proto. The
           # headers are architecture independent, so take them from the Linux
-          # archive; unzipping `include/*` from the win64 zip exits 11
-          # ("no matching files were found").
+          # archive.
           curl -sSfL -o "$RUNNER_TEMP/protoc-headers.zip" \
             "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
-          unzip -o "$RUNNER_TEMP/protoc-headers.zip" -d "$DEST" "include/*"
+          unzip -qo "$RUNNER_TEMP/protoc-headers.zip" -d "$DEST"
           # GITHUB_PATH wants a native path, so only PROTOC is exported here.
           PROTOC_PATH="$(cygpath -w "$DEST/bin/${BIN}")"
         else
-          unzip -o "$RUNNER_TEMP/protoc.zip" -d "$DEST" "include/*"
           PROTOC_PATH="$DEST/bin/${BIN}"
           echo "$DEST/bin" >> "$GITHUB_PATH"
         fi
