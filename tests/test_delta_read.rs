@@ -476,7 +476,7 @@ async fn delta_rs_written_table_reads_identically() -> Result<()> {
     }
 
     // Version 0: rows 0..10. Version 1: rows 10..20.
-    let mut table = CreateBuilder::new()
+    let table = CreateBuilder::new()
         .with_location(&upstream_uri)
         .with_table_name("test")
         .with_column(
