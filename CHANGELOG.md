@@ -192,6 +192,13 @@ Five contracts an embedding host can rely on, each with the test that holds it:
   makes the output reproducible. Regression tests cover one segment, two
   interleaved segments, and a caller supplied permutation
   (`tests/test_hydration_rank_order.rs`).
+- **The opt-in feature suite runs on its own runner.** `Rust Tests` built the
+  default feature set and then `python,hudi` in the same job, so two full link
+  graphs shared one hosted disk. `rust-lld` died with SIGBUS while linking
+  `test_concurrency_robust`, after an earlier run lost the runner's own
+  diagnostic log to "No space left on device". The opt-in suite is now a
+  separate `Rust Tests (python, hudi features)` job with the same setup and its
+  own disk, which also runs the two suites in parallel.
 
 ### Boundaries
 

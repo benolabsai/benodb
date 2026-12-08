@@ -215,14 +215,66 @@ jobs:
           RUST_LOG: "error"
         run: cargo test -p benodb-flight --lib
 
-      - name: Run Cargo Tests (with python feature)
-        timeout-minutes: 20
+  #########################
+  # Rust tests, opt-in feature set
+  #########################
+  # `hudi` is opt-in (the default feature set stays empty), so merge-on-read
+  # and its hudi-rs fixtures need a build that turns it on, together with the
+  # `python` bindings the shipped wheel carries.
+  #
+  # This ran as a second `cargo test` inside the job above, after that job had
+  # already built and linked the default feature set. Two full link graphs on
+  # one runner is more than the hosted disk holds: `rust-lld` died with SIGBUS
+  # while linking `test_concurrency_robust`, and an earlier run lost the
+  # runner's own diagnostic log to "No space left on device". One feature set
+  # per runner keeps each `target/` within the budget, and the two jobs run in
+  # parallel instead of serialized.
+  test-python-features:
+    name: Rust Tests (python, hudi features)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Maximize build space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/protoc-setup
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "13.0.2"
+          method: "network"
+          sub-packages: '["nvcc", "cudart-dev"]'
+
+      - name: Prep CUDA Stubs
+        run: |
+          sudo ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
+          echo "/usr/local/cuda/lib64/stubs" | sudo tee /etc/ld.so.conf.d/cuda-stubs.conf
+          sudo ldconfig
+
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+
+      - name: Report disk headroom
+        run: |
+          df -h /
+          du -sh target 2>/dev/null || true
+
+      - name: Run Cargo Tests (python, hudi features)
+        timeout-minutes: 25
         env:
           SKIP_GPU_TESTS: "1"
           RUST_LOG: "error"
           LD_LIBRARY_PATH: /usr/local/cuda/lib64/stubs:${{ env.LD_LIBRARY_PATH }}
-        # `hudi` is opt-in (the default feature set stays empty), so this job
-        # is where the merge-on-read path and its hudi-rs fixtures run.
         run: cargo test --features python,hudi --lib --tests -- --skip gpu_execution --nocapture
 
   #########################
