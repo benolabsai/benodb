@@ -18,14 +18,24 @@ runs:
           Windows) ARCH="win64"; BIN="protoc.exe" ;;
           *) ARCH="linux-x86_64"; BIN="protoc" ;;
         esac
+        DEST="$RUNNER_TEMP/protoc"
         curl -sSfL -o "$RUNNER_TEMP/protoc.zip" \
           "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${ARCH}.zip"
-        unzip -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc" "bin/${BIN}" "include/*"
+        unzip -o "$RUNNER_TEMP/protoc.zip" -d "$DEST" "bin/${BIN}"
         if [[ "$RUNNER_OS" == "Windows" ]]; then
+          # The win64 archive ships `protoc.exe` alone, with no header tree, but
+          # the protos import google/protobuf/{any,empty,timestamp}.proto. The
+          # headers are architecture independent, so take them from the Linux
+          # archive; unzipping `include/*` from the win64 zip exits 11
+          # ("no matching files were found").
+          curl -sSfL -o "$RUNNER_TEMP/protoc-headers.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          unzip -o "$RUNNER_TEMP/protoc-headers.zip" -d "$DEST" "include/*"
           # GITHUB_PATH wants a native path, so only PROTOC is exported here.
-          PROTOC_PATH="$(cygpath -w "$RUNNER_TEMP/protoc/bin/${BIN}")"
+          PROTOC_PATH="$(cygpath -w "$DEST/bin/${BIN}")"
         else
-          PROTOC_PATH="$RUNNER_TEMP/protoc/bin/${BIN}"
-          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          unzip -o "$RUNNER_TEMP/protoc.zip" -d "$DEST" "include/*"
+          PROTOC_PATH="$DEST/bin/${BIN}"
+          echo "$DEST/bin" >> "$GITHUB_PATH"
         fi
         echo "PROTOC=$PROTOC_PATH" >> "$GITHUB_ENV"
