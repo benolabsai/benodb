@@ -1,4 +1,4 @@
-## [0.18.0] - 2026-12-06
+## [0.18.0] - 2026-12-08
 
 ### Read One Table, Three Ways: Iceberg, Delta Lake, Apache Hudi
 
