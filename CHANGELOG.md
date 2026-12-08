@@ -199,6 +199,13 @@ Five contracts an embedding host can rely on, each with the test that holds it:
   diagnostic log to "No space left on device". The opt-in suite is now a
   separate `Rust Tests (python, hudi features)` job with the same setup and its
   own disk, which also runs the two suites in parallel.
+- **The release wheel jobs install protoc.** The wheel is the first to carry
+  the opt-in `hudi` feature, which pulls `lance-encoding` and its prost-build
+  step, and the three `release.yml` wheel jobs had never needed protoc before.
+  A wheel build reached `Build core wheels` and stopped with "Could not find
+  `protoc`" before producing an artifact. The jobs now run the same pinned
+  `.github/actions/protoc-setup` that CI uses, which also gained a Windows
+  branch (`win64`, `protoc.exe`) for the wheel job on that runner.
 
 ### Boundaries
 

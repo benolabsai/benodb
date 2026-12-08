@@ -7,15 +7,25 @@ runs:
       shell: bash
       run: |
         # lance-encoding (via the hudi dependency) runs prost-build, which
-        # needs protoc at build time. Runner images do not ship it.
+        # needs protoc at build time. Runner images do not ship it, and the
+        # wheel now carries the opt-in `hudi` feature, so every job that
+        # compiles the crate needs this, including the three release wheel
+        # jobs. Without it `maturin build --features python,hudi` failed in
+        # `Build core wheels` with "Could not find `protoc`".
         PROTOC_VERSION=28.3
-        if [[ "$RUNNER_OS" == "macOS" ]]; then
-          ARCH="osx-aarch_64"
-        else
-          ARCH="linux-x86_64"
-        fi
-        curl -sSfL -o /tmp/protoc.zip \
+        case "$RUNNER_OS" in
+          macOS) ARCH="osx-aarch_64"; BIN="protoc" ;;
+          Windows) ARCH="win64"; BIN="protoc.exe" ;;
+          *) ARCH="linux-x86_64"; BIN="protoc" ;;
+        esac
+        curl -sSfL -o "$RUNNER_TEMP/protoc.zip" \
           "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${ARCH}.zip"
-        unzip -o /tmp/protoc.zip -d "$HOME/protoc" bin/protoc include/*
-        echo "$HOME/protoc/bin" >> "$GITHUB_PATH"
-        echo "PROTOC=$HOME/protoc/bin/protoc" >> "$GITHUB_ENV"
+        unzip -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc" "bin/${BIN}" "include/*"
+        if [[ "$RUNNER_OS" == "Windows" ]]; then
+          # GITHUB_PATH wants a native path, so only PROTOC is exported here.
+          PROTOC_PATH="$(cygpath -w "$RUNNER_TEMP/protoc/bin/${BIN}")"
+        else
+          PROTOC_PATH="$RUNNER_TEMP/protoc/bin/${BIN}"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+        fi
+        echo "PROTOC=$PROTOC_PATH" >> "$GITHUB_ENV"
