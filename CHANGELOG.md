@@ -205,7 +205,18 @@ Five contracts an embedding host can rely on, each with the test that holds it:
   A wheel build reached `Build core wheels` and stopped with "Could not find
   `protoc`" before producing an artifact. The jobs now run the same pinned
   `.github/actions/protoc-setup` that CI uses, which also gained a Windows
-  branch (`win64`, `protoc.exe`) for the wheel job on that runner.
+  branch (`win64`, `protoc.exe`) for the wheel job on that runner. The win64
+  archive ships no `include/` tree while the protos import
+  `google/protobuf/{any,empty,timestamp}.proto`, so on Windows the headers
+  come from the Linux archive; unzipping `include/*` from the win64 zip exits
+  11 with "no matching files were found".
+- **The interop JAR fetch retries through a second host.** The Spark interop
+  job curls the pinned `iceberg-spark-runtime` jar instead of resolving it
+  through Ivy. One release run answered every retry, ten of them five seconds
+  apart, with HTTP 429 from `repo1.maven.org`, so the job failed on rate
+  limiting rather than on the format. The fetch now alternates
+  `repo1.maven.org` and `repo.maven.apache.org`, each with its own retry
+  budget, and backs off 30 seconds between rounds.
 
 ### Boundaries
 
