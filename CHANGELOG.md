@@ -13,7 +13,12 @@ the write side.
   The subcommands honor `--embedding-provider local|http|none`,
   `--embedding-url`, `--embedding-api-key`, `--embedding-dim`, `--model`, and
   `--cache-dir`, and the `BDB_EMBEDDING_*` variables, so a GPU host can serve
-  embeddings over HTTP while the CLI runs anywhere.
+  embeddings over HTTP while the CLI runs anywhere. The HTTP arm speaks the
+  OpenAI request and response shape, which covers OpenAI's `/v1/embeddings`,
+  Qwen through DashScope's compatible mode, and Text Embeddings Inference.
+  Inputs are split by `--embedding-batch-size` because providers cap them
+  (DashScope's Qwen embedding models accept ten per request), and a rejected
+  request reports the provider's own message rather than a bare status code.
 - **Typed vectors, not JSON text.** Every write goes through the engine's
   `Table` API with a `FixedSizeList<Float32>` column. On 18,600 rows, vector
   search over the typed column takes 13 ms against 185 ms for the same vectors

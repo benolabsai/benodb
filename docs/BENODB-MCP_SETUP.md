@@ -53,6 +53,31 @@ benodb-mcp ingest-repo ~/src/widgets \
   --model bge-m3
 ```
 
+### OpenAI, Qwen, and other compatible endpoints
+
+Any endpoint that accepts `POST {url}` with `{"model": ..., "input": [...]}` and answers `{"data": [{"embedding": [...]}]}` works. OpenAI's `/v1/embeddings` is that shape, and so is Qwen through DashScope's compatible mode:
+
+```zsh
+# OpenAI
+benodb-mcp ingest-repo ~/src/widgets --table code.docs \
+  --embedding-provider http \
+  --embedding-url https://api.openai.com/v1/embeddings \
+  --embedding-api-key "$OPENAI_API_KEY" \
+  --model text-embedding-3-small
+
+# Qwen through DashScope's OpenAI compatible mode
+benodb-mcp ingest-repo ~/src/widgets --table code.docs \
+  --embedding-provider http \
+  --embedding-url https://dashscope-intl.aliyuncs.com/compatible-mode/v1/embeddings \
+  --embedding-api-key "$DASHSCOPE_API_KEY" \
+  --model text-embedding-v3 \
+  --embedding-batch-size 10
+```
+
+The vector width is whatever the first response returns, so the same command against `text-embedding-3-small` (1536), `text-embedding-3-large` (3072), or `text-embedding-v3` (1024) creates a table with that width. `--embedding-batch-size` is the number of inputs sent in one request, and providers cap it: OpenAI accepts thousands, DashScope's Qwen embedding models accept ten. Set it to the provider's cap and the writer keeps going; the CLI splits the write batch for you and fails with the provider's own message if a request is rejected.
+
+The server must use the same endpoint, model, and prefixes as the CLI, because stored and query vectors must come from the same place. Set `--embedding-url`, `--embedding-api-key`, and `--embedding-model` in the editor registration too. Leave `BDB_EMBEDDING_QUERY_PREFIX` and `BDB_EMBEDDING_DOCUMENT_PREFIX` empty unless the provider documents an instruction prefix; local BGE and E5 models get theirs automatically, remote models do not.
+
 Local weights must be `safetensors`; Candle cannot read `pytorch_model.bin`. The error names the missing file rather than silently writing rows with no vector, and `--no-embeddings` refuses to ingest at all.
 
 ### Seed the model when the download cannot run
