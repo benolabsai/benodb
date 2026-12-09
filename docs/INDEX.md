@@ -49,6 +49,7 @@ BenoDB provides native connectors and API bridges for data engineering and AI ec
 ### 3. Query, Search & Vector Processing
 * **[pgvector SQL Guide](PGVECTOR_SQL_GUIDE.md)**: ANSI SQL vector search using standard PostgreSQL pgvector operators (`<->`, `<=>`, `<#>`).
 * **[Python Vector API Reference](PYTHON_VECTOR_API.md)**: Standalone batch vector distance functions, sparse vectors, and bit-packed Hamming distances.
+* **[Local Knowledge Base with MCP](BENODB-MCP_SETUP.md)**: Index repositories, issues, and agent sessions into a local hybrid index served to any MCP client.
 * **[Hardware Acceleration & GPU Setup](GPU_SETUP_GUIDE.md)**: Setting up NVIDIA CUDA (dynamic NVRTC), Apple Metal, and Vulkan/WGPU for batch operations.
 
 ### 4. Graph Analytics & Graph RAG

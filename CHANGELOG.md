@@ -1,3 +1,51 @@
+## [0.18.1] - Unreleased
+
+### MCP Ingestion Subcommands
+
+`benodb-mcp` now carries its own ingestion tools. A local knowledge base over
+repositories, issues, and agent sessions no longer needs a second set of
+scripts: the binary is the server with no arguments, and five subcommands cover
+the write side.
+
+- **One binary, one embedding implementation.** `ingest-repo`, `ingest-json`,
+  and `ingest-session` embed through the same `EmbeddingConfig` the server
+  reads, so the stored vectors and the query vectors come from the same code.
+  The subcommands honor `--embedding-provider local|http|none`,
+  `--embedding-url`, `--embedding-api-key`, `--embedding-dim`, `--model`, and
+  `--cache-dir`, and the `BDB_EMBEDDING_*` variables, so a GPU host can serve
+  embeddings over HTTP while the CLI runs anywhere.
+- **Typed vectors, not JSON text.** Every write goes through the engine's
+  `Table` API with a `FixedSizeList<Float32>` column. On 18,600 rows, vector
+  search over the typed column takes 13 ms against 185 ms for the same vectors
+  stored as JSON text, which is what the MCP `ingest_records` tool produces.
+- **Incremental by content hash.** Each row carries the SHA-256 of its source
+  file, so a re-run re-embeds only files that changed and reports how many it
+  skipped. `--force` re-embeds everything, and `--dry-run` reports the chunk
+  count without loading the model or writing a row.
+- **`seed-model` uses the platform trust store.** The server's downloader uses
+  bundled roots, so it fails behind a proxy that re-signs TLS with a private
+  CA, and it fails silently. `seed-model` resolves the revision through the
+  Hugging Face API, writes the cache layout the server reads, and takes the
+  repository's own file list, so a model that ships only
+  `pytorch_model.bin` is reported instead of half-installed. Other runtimes'
+  weights (`*.h5`, `*.msgpack`, `*.onnx`, `*.bin`) are skipped.
+- **Hooks are subcommands too.** `log-tool` appends one `PostToolUse` payload to
+  a JSON Lines usage log, and `ingest-session` turns a transcript into one row
+  per turn with tool input and output dropped.
+- **`docs/BENODB-MCP_SETUP.md` is repository agnostic.** It documents the
+  subcommands, the provider flags, the warehouse policy, and registration for
+  every MCP client the maintainers could verify, including the VS Code forks of
+  Cline (Roo Code, Kilo Code, Zoo Code), and states plainly that any stdio
+  client works.
+
+### Boundaries
+
+The subcommands write directly through the engine and are not subject to
+`.benodb-policy.json`, which governs MCP clients; point both at the same
+warehouse. Local weights must be `safetensors`, because Candle cannot read
+`pytorch_model.bin`. The fixed schema means an existing table from another
+source must be dropped or written to a different table name.
+
 ## [0.18.0] - 2026-12-08
 
 ### Read One Table, Three Ways: Iceberg, Delta Lake, Apache Hudi

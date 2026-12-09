@@ -29,7 +29,16 @@ axum = "0.8"
 tokio-stream = "0.1"
 tempfile = "3.10"
 sqlparser = { version = "0.55.0", features = ["visitor"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# `rustls-tls-native-roots` lets `seed-model` and an HTTP embedding endpoint use
+# the platform trust store, which is what a host behind a TLS inspecting proxy
+# needs; the bundled-roots client the model downloader uses cannot.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+    "rustls-tls-native-roots",
+] }
+# Content hashes for incremental ingest (`ingest-repo`, `ingest-json`).
+sha2 = "0.10"
 # Local embeddings use Candle (pure Rust) instead of ONNX Runtime. This keeps
 # the wheel small enough for PyPI and avoids a native inference library.
 candle-core = { version = "0.11.0", default-features = false }
