@@ -37,6 +37,11 @@ the write side.
   every MCP client the maintainers could verify, including the VS Code forks of
   Cline (Roo Code, Kilo Code, Zoo Code), and states plainly that any stdio
   client works.
+- **The MCP library's tests run in CI.** `cargo test --lib --tests` selects the
+  root package, so the MCP binary's library ran in no gate; its nine ingestion
+  tests need no model, and both `ci.yml` and the pre release script now run
+  `cargo test -p benodb-mcp --lib`. This is the same selection trap that hid the
+  Flight SQL session test until the release line documented it.
 
 ### Boundaries
 

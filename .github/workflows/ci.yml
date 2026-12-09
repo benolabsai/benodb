@@ -215,6 +215,14 @@ jobs:
           RUST_LOG: "error"
         run: cargo test -p benodb-flight --lib
 
+      # Same selection blind spot: the root package run above never selects the
+      # MCP binary's library, so its ingestion helpers (chunking, the record
+      # batch builder, argument parsing) ran nowhere. They need no model.
+      - name: Run benodb-mcp tests
+        env:
+          RUST_LOG: "error"
+        run: cargo test -p benodb-mcp --lib
+
   #########################
   # Rust tests, opt-in feature set
   #########################
