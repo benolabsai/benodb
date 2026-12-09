@@ -7,21 +7,36 @@ use tracing_subscriber::FmtSubscriber;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize structured logging to STDERR (stdout is reserved for MCP JSON-RPC messages)
+    let args: Vec<String> = std::env::args().collect();
+
+    // Initialize structured logging to STDERR (stdout is reserved for MCP JSON-RPC
+    // messages). A one shot subcommand logs at info; the server logs at debug.
+    let level = if benodb_mcp::cli::is_subcommand(&args) {
+        Level::INFO
+    } else {
+        Level::DEBUG
+    };
     let subscriber = FmtSubscriber::builder()
         .with_writer(std::io::stderr)
-        .with_max_level(Level::DEBUG)
+        .with_max_level(level)
         .finish();
     let _ = tracing::subscriber::set_global_default(subscriber);
 
     info!("BenoDB MCP Server initializing...");
 
-    let args: Vec<String> = std::env::args().collect();
+    // `ingest-repo`, `ingest-json`, `ingest-session`, `seed-model`, `log-tool`
+    // and `help` are subcommands of this binary; anything else is the server.
+    if let Some(result) = benodb_mcp::cli::run_if_subcommand(&args).await {
+        return result;
+    }
+
     if args.iter().any(|a| a == "--help" || a == "-h") {
         eprintln!(
             "BenoDB Model Context Protocol (MCP) Server\n\n\
             USAGE:\n    \
-                benodb-mcp [OPTIONS]\n\n\
+                benodb-mcp [OPTIONS]            run the MCP server\n    \
+                benodb-mcp <SUBCOMMAND>         run an ingestion or hook helper\n    \
+                benodb-mcp help                 list the subcommands\n\n\
             OPTIONS:\n    \
                 --transport <stdio|sse>         MCP transport (default: stdio)\n    \
                 --bind <ADDR:PORT>              Listen address for --transport sse (default: 127.0.0.1:8080)\n    \
