@@ -223,6 +223,9 @@ echo ""
 echo "--> [9/16] Running the workspace member unit tests (benodb-iceberg, benodb-flight)..."
 ${CARGO_CMD} test -p benodb-iceberg --lib
 ${CARGO_CMD} test -p benodb-flight --lib
+# The MCP binary's library is in the same blind spot: the root package run
+# selects neither it nor its ingestion helpers, which need no model.
+${CARGO_CMD} test -p benodb-mcp --lib
 echo "PASS: Iceberg format crate and Flight SQL gateway tests passed."
 
 # 10. Index usage proof
