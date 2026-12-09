@@ -238,6 +238,7 @@ fn print_help() {
             --embedding-provider <P> local | http | none (default: local, or http when a URL is set)\n    \
             --embedding-url <URL>    Ollama, TEI, or OpenAI compatible endpoint\n    \
             --embedding-api-key <K>  bearer token for the endpoint\n    \
+            --embedding-batch-size <N> inputs per HTTP request (default: 16)\n    \
             --embedding-dim <N>      expected vector width; learned from the first batch otherwise\n    \
             --max-chars <N>          chunk size in characters (default: 1200)\n    \
             --batch <N>              rows per write (default: 128)\n    \
@@ -369,6 +370,7 @@ impl Embedder {
             None
         };
         let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .context("building the HTTP embedding client")?;
         Ok(Self {
@@ -459,30 +461,45 @@ impl Embedder {
             return Ok(out);
         }
 
-        let body = serde_json::json!({
-            "model": self.config.model,
-            "input": inputs,
-        });
-        let response = self.post_json(&url, body).await?;
-        if let Some(data) = response.get("data").and_then(|value| value.as_array()) {
-            return data
-                .iter()
-                .map(|item| {
+        // Providers cap inputs per request (OpenAI allows thousands, DashScope's
+        // Qwen embedding models allow ten), so split the write batch by the
+        // embedding batch size instead of sending it whole.
+        let per_request = self.config.batch_size.max(1);
+        let mut out = Vec::with_capacity(inputs.len());
+        for group in inputs.chunks(per_request) {
+            let body = serde_json::json!({
+                "model": self.config.model,
+                "input": group,
+            });
+            let response = self.post_json(&url, body).await?;
+            let mut vectors = Vec::with_capacity(group.len());
+            if let Some(data) = response.get("data").and_then(|value| value.as_array()) {
+                for item in data {
                     let vector = item.get("embedding").unwrap_or(item);
-                    parse_vector(vector)
-                })
-                .collect();
+                    vectors.push(parse_vector(vector)?);
+                }
+            } else if let Some(list) = response
+                .get("embeddings")
+                .and_then(|value| value.as_array())
+            {
+                for item in list {
+                    vectors.push(parse_vector(item)?);
+                }
+            } else if response.get("embedding").is_some() {
+                vectors.push(parse_vector(&response)?);
+            } else {
+                bail!("unrecognized embedding response from {url}");
+            }
+            if vectors.len() != group.len() {
+                bail!(
+                    "{url} returned {} vectors for {} inputs; lower --embedding-batch-size",
+                    vectors.len(),
+                    group.len()
+                );
+            }
+            out.extend(vectors);
         }
-        if let Some(list) = response
-            .get("embeddings")
-            .and_then(|value| value.as_array())
-        {
-            return list.iter().map(parse_vector).collect();
-        }
-        if response.get("embedding").is_some() {
-            return Ok(vec![parse_vector(&response)?]);
-        }
-        bail!("unrecognized embedding response from {url}")
+        Ok(out)
     }
 
     async fn post_json(&self, url: &str, body: serde_json::Value) -> Result<serde_json::Value> {
@@ -494,11 +511,19 @@ impl Embedder {
             .send()
             .await
             .with_context(|| format!("posting to {url}"))?;
-        if !response.status().is_success() {
-            bail!(
-                "the embedding endpoint {url} returned HTTP {}",
-                response.status()
-            );
+        let status = response.status();
+        if !status.is_success() {
+            // Providers put the reason in the body ("batch size is invalid",
+            // "model does not exist"); the status alone is not actionable.
+            let detail = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .take(300)
+                .collect::<String>();
+            bail!("the embedding endpoint {url} returned HTTP {status}: {detail}");
         }
         response
             .json()
@@ -1194,6 +1219,8 @@ async fn seed_model(cmd: &Cmd) -> Result<()> {
     let revision = cmd.string("--revision", "main");
 
     let client = reqwest::Client::builder()
+        // A safetensors file can be hundreds of megabytes.
+        .timeout(std::time::Duration::from_secs(300))
         .build()
         .context("building the HTTP client")?;
     let token = std::env::var("HF_TOKEN").ok();
@@ -1487,6 +1514,35 @@ mod tests {
         let uri = table_uri(&root, "docs")?;
         assert!(uri.ends_with(&format!("code{}docs", std::path::MAIN_SEPARATOR)));
         Ok(())
+    }
+
+    #[test]
+    fn embedding_flags_reach_the_config() {
+        let cmd = Cmd::parse(&argv(&[
+            "ingest-repo",
+            "src",
+            "--embedding-provider",
+            "http",
+            "--embedding-url",
+            "https://api.openai.com/v1/embeddings",
+            "--embedding-api-key",
+            "sk-test",
+            "--model",
+            "text-embedding-3-small",
+            "--embedding-batch-size",
+            "10",
+        ]));
+        let config = embedding_config(&cmd);
+        assert_eq!(config.resolved_provider(), EmbeddingProvider::Http);
+        assert_eq!(
+            config.url.as_deref(),
+            Some("https://api.openai.com/v1/embeddings")
+        );
+        assert_eq!(config.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(config.model, "text-embedding-3-small");
+        // The HTTP arm splits its inputs by this value, so a provider that
+        // accepts ten inputs per request works without changing the writer.
+        assert_eq!(config.batch_size, 10);
     }
 
     #[test]
