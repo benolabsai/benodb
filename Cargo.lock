@@ -1566,7 +1566,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "benodb"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "benodb-flight"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "arrow 59.2.0",
  "arrow-flight",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "benodb-iceberg"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "apache-avro 0.17.0",
@@ -1744,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "benodb-mcp"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "arrow 59.2.0",
@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "benodb-search"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "anyhow",
  "arrow 59.2.0",
