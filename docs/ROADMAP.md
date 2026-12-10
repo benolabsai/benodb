@@ -284,20 +284,28 @@ Themes are ordered by priority.
 > H2D → launch → D2H over the whole vector set, with a 50k floor:
 > `GPU_DISPATCH_THRESHOLD`).
 >
+> **Shipped in 0.19.0.** The driver bindings moved to `cudarc 0.19` with
+> runtime loading, so the backend owns a CUDA context and two streams. The
+> batched distance kernel splits the vector set into 32,768-vector tiles and
+> alternates them across the two streams: tile `i + 1` uploads while tile `i`
+> computes and downloads. `HnswIvfIndex::search` still issues one synchronous
+> call, so the remaining gap is a per-query device split, not transfer overlap
+> inside a batch.
+>
 > **Remaining.** The round-robin only spreads work across **concurrent**
-> dispatches — a single large query still runs on one device
-> (`HnswIvfIndex::search` makes one synchronous `compute_distance` call), and
-> there is no overlap of transfer with compute across calls.
+> dispatches — a single large query still runs on one device.
 
 - [ ] **Single-query multi-GPU sharding** — shard the candidate set (e.g.
   `HnswIvfIndex::search`'s centroid / distance batch) across the devices in the
   pool, launch concurrently on each, and merge top-k. This is what turns the
   pool from a concurrency-only feature into a genuine per-query speedup.
-- [ ] **Cross-call batching + streams** — overlap H2D / compute / D2H across
-  successive batches with CUDA streams instead of one synchronous round trip
-  per call. cudarc 0.13 binds each safe `CudaDevice` allocation and launch to
-  one stream, so this needs either a cudarc upgrade or a raw driver submission
-  queue plus an asynchronous `GpuBackend` entry point.
+- [x] **Stream pipelining for batched distance** — the engine runs
+  `cudarc 0.19` with fallback runtime loading, and `CudaBackend` keeps a
+  second stream forked from the default stream. Batches above 32,768 vectors are
+  tiled across the two streams so H2D for tile `i + 1` overlaps compute and
+  D2H for tile `i`. The kernel still returns one `Vec<f32>` per call; a fully
+  asynchronous cross-call submission queue would change the `GpuBackend`
+  signature and has no caller in the search path today.
 - [ ] **Avoid redundant transfers** — the uploaded query is now cached per
   device, so repeated searches with the same query skip H2D. Vectors and
   centroids are still uploaded per call; keeping them resident needs an
