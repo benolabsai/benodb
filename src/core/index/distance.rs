@@ -55,6 +55,11 @@ pub fn l2_distance_squared(a: &[f32], b: &[f32]) -> f32 {
     // x86, NEON/SVE on ARM. The portable loop below is both the fallback for
     // a `None` dispatch and the scalar reference the parity tests compare
     // against.
+    //
+    // Phase 1 of issue #147 therefore adds the AVX-512BW lane to the u8 code
+    // path below, which previously stopped at AVX2. Duplicating the f32 loops
+    // here would replace a tuned SimSIMD dispatch with a second implementation
+    // of the same arithmetic.
     f32::l2sq(a, b)
         .map(|d| d as f32)
         .unwrap_or_else(|| l2_distance_squared_portable(a, b))
@@ -380,7 +385,11 @@ pub fn sparse_l2_distance_squared(
     sum
 }
 
-/// Optimized L2 distance for quantized u8 vectors
+/// Optimized L2 distance for quantized u8 vectors.
+///
+/// x86 dispatch walks AVX-512BW, then AVX2, then the portable loop. The two
+/// vector tiers accumulate exact integers, so their totals are bit identical
+/// rather than merely close.
 #[inline(always)]
 pub fn l2_distance_u8(a: &[u8], b: &[u8]) -> f32 {
     debug_assert_eq!(
@@ -390,6 +399,9 @@ pub fn l2_distance_u8(a: &[u8], b: &[u8]) -> f32 {
     );
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
+            return unsafe { l2_distance_u8_avx512bw(a, b) };
+        }
         if is_x86_feature_detected!("avx2") {
             return unsafe { l2_distance_u8_avx2(a, b) };
         }
@@ -471,6 +483,63 @@ unsafe fn l2_distance_u8_avx2(a: &[u8], b: &[u8]) -> f32 {
     }
 
     total as f32
+}
+
+/// AVX-512BW squared L2 over u8 codes, 64 bytes per iteration.
+///
+/// The byte vectors are unsigned, so the difference is taken as
+/// `max(a, b) - min(a, b)` and widened to 16 bit lanes before
+/// `_mm512_madd_epi16` squares each pair into 32 bit accumulators. Integer
+/// addition is associative, so the total matches [`l2_distance_u8_avx2`]
+/// exactly. A masked load handles the tail without a scalar loop.
+///
+/// The i32 accumulator can hold a 255^2 difference in every lane for vector
+/// lengths up to about one million, well past any embedding width.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn l2_distance_u8_avx512bw(a: &[u8], b: &[u8]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(
+        a.len(),
+        b.len(),
+        "Vector lengths must match in l2_distance_u8_avx512bw"
+    );
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    let mut acc = _mm512_setzero_si512();
+
+    while i + 64 <= n {
+        let va = _mm512_loadu_si512(a.as_ptr().add(i) as *const __m512i);
+        let vb = _mm512_loadu_si512(b.as_ptr().add(i) as *const __m512i);
+        let diff = _mm512_sub_epi8(_mm512_max_epu8(va, vb), _mm512_min_epu8(va, vb));
+        let lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(diff));
+        let hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(diff));
+        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(lo, lo));
+        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(hi, hi));
+        i += 64;
+    }
+
+    if i < n {
+        let rem = n - i;
+        let mask = if rem >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << rem) - 1
+        };
+        let va = _mm512_maskz_loadu_epi8(mask, a.as_ptr().add(i) as *const i8);
+        let vb = _mm512_maskz_loadu_epi8(mask, b.as_ptr().add(i) as *const i8);
+        let diff = _mm512_sub_epi8(_mm512_max_epu8(va, vb), _mm512_min_epu8(va, vb));
+        let lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(diff));
+        let hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(diff));
+        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(lo, lo));
+        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(hi, hi));
+    }
+
+    _mm512_reduce_add_epi32(acc) as f32
 }
 
 /// Asymmetric Distance Calculation (ADC) for quantized vectors.
@@ -844,5 +913,58 @@ mod early_exit_tests {
             (j - j_ref).abs() <= 1e-6,
             "jaccard dispatch {j} vs scalar {j_ref}"
         );
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+mod simd_tier_tests {
+    use super::*;
+
+    /// AVX-512BW and AVX2 accumulate the same integers, so their u8 L2 totals
+    /// must match bit for bit, not within a tolerance. The masked tail path is
+    /// exercised at every length from 1 to 200.
+    #[test]
+    fn avx512bw_u8_l2_is_bit_identical_to_avx2() {
+        let have_avx2 = is_x86_feature_detected!("avx2");
+        let have_avx512 =
+            is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw");
+        // The dedicated workflow sets this and fails the job when the runner
+        // does not report the feature. A probe that always passes is worthless.
+        let required = std::env::var_os("BDB_REQUIRE_AVX512BW").is_some();
+        assert!(
+            !required || have_avx512,
+            "BDB_REQUIRE_AVX512BW is set but the CPU does not report avx512f + avx512bw"
+        );
+        if !have_avx512 || !have_avx2 {
+            return;
+        }
+
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        };
+        let n = 200usize;
+        let a: Vec<u8> = (0..n).map(|_| next()).collect();
+        let b: Vec<u8> = (0..n).map(|_| next()).collect();
+
+        for len in 0..=n {
+            // SAFETY: both features were detected above.
+            let avx2 = unsafe { l2_distance_u8_avx2(&a[..len], &b[..len]) };
+            let avx512 = unsafe { l2_distance_u8_avx512bw(&a[..len], &b[..len]) };
+            let portable = l2_distance_u8_portable(&a[..len], &b[..len]);
+            assert_eq!(
+                avx512.to_bits(),
+                avx2.to_bits(),
+                "len={len}: avx512 {avx512} != avx2 {avx2}"
+            );
+            assert_eq!(
+                avx512.to_bits(),
+                portable.to_bits(),
+                "len={len}: avx512 {avx512} != portable {portable}"
+            );
+        }
     }
 }
