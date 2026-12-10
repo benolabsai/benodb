@@ -2,12 +2,17 @@
 
 use crate::core::compaction::CompactionOptions;
 use crate::core::table::{PreloadOptions, Table, VectorSearchParams};
+use arrow::array::{Array, FixedSizeListArray, Float16Array, Float32Array, Int64Array, UInt8Array};
+use arrow::compute::concat_batches;
+use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use numpy::PyReadonlyArray1;
 use pyo3::ffi::Py_uintptr_t;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyCapsule, PyDict};
 use std::collections::HashMap;
+use std::ffi::CStr;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use super::helpers::*;
@@ -20,6 +25,33 @@ use crate::python_gpu_context::PyDevice;
 /// `Table.edge_endpoints()` convention.
 const SOURCE_COLUMN_CANDIDATES: [&str; 4] = ["source", "source_id", "src", "u"];
 const TARGET_COLUMN_CANDIDATES: [&str; 4] = ["target", "target_id", "dst", "v"];
+
+/// Destructor for DLPack capsules exported by [`PyTable::to_dlpack_tensors`].
+///
+/// A consumer such as `torch.from_dlpack` renames a consumed capsule to
+/// `used_dltensor` and owns the tensor from then on, calling the DLPack deleter
+/// when the tensor is released. An unconsumed capsule still owns the descriptor
+/// and must release it here.
+unsafe extern "C" fn dlpack_capsule_destructor(capsule: *mut pyo3::ffi::PyObject) {
+    if capsule.is_null() {
+        return;
+    }
+    let name = pyo3::ffi::PyCapsule_GetName(capsule);
+    if name.is_null() {
+        return;
+    }
+    if CStr::from_ptr(name).to_bytes() != b"dltensor" {
+        return;
+    }
+    let tensor =
+        pyo3::ffi::PyCapsule_GetPointer(capsule, name) as *mut crate::core::dlpack::DLManagedTensor;
+    if tensor.is_null() {
+        return;
+    }
+    if let Some(deleter) = (*tensor).deleter {
+        deleter(tensor);
+    }
+}
 
 /// Return the first candidate column present in the table schema.
 fn find_endpoint_column(table: &Table, candidates: &[&str]) -> Option<String> {
@@ -381,6 +413,13 @@ impl PyTable {
             .iter()
             .map(|f| f.name().clone())
             .collect()
+    }
+
+    /// Table URI, used by the PyTorch dataset to reopen the same location in
+    /// each DataLoader worker.
+    #[getter]
+    fn uri(&self) -> String {
+        self.table.uri.clone()
     }
 
     /// Return `True` if the table has a CSR graph index built on `column`.
@@ -766,6 +805,122 @@ impl PyTable {
         // Use streaming API under the hood to stabilize memory usage
         let reader = self.to_arrow_stream(py, filter, vector_filter, columns, device)?;
         reader.call_method0(py, "read_all")
+    }
+
+    /// Export supported columns as a dict of DLPack capsules (issue #138).
+    ///
+    /// Each capsule aliases the scan's Arrow buffers and is meant for
+    /// `torch.from_dlpack` or another DLPack consumer. Supported layouts are
+    /// float32, float16, int64, and uint8 primitives and
+    /// `FixedSizeList<Float32>` vector columns. Other columns are omitted so
+    /// the caller can fall back to a copy. The exported memory is read only.
+    #[pyo3(signature = (filter=None, columns=None))]
+    fn to_dlpack_tensors(
+        &self,
+        py: Python<'_>,
+        filter: Option<String>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Py<PyAny>> {
+        use crate::core::dlpack::{export_buffer, DlPackDType};
+
+        let column_refs: Option<Vec<&str>> = columns
+            .as_ref()
+            .map(|names| names.iter().map(String::as_str).collect());
+        let batches = py
+            .detach(|| {
+                TOKIO_RUNTIME.block_on(self.table.read_async(
+                    filter.as_deref(),
+                    None,
+                    column_refs.as_deref(),
+                ))
+            })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+
+        let dict = PyDict::new(py);
+        let Some(first) = batches.first() else {
+            return Ok(dict.into_any().unbind());
+        };
+        let batch = concat_batches(&first.schema(), &batches)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+
+        for (index, field) in batch.schema().fields().iter().enumerate() {
+            let array = batch.column(index).as_ref();
+            let exported = match field.data_type() {
+                DataType::Float32 => array.as_any().downcast_ref::<Float32Array>().map(|values| {
+                    (
+                        Arc::new(values.values().clone().into_inner()),
+                        vec![array.len() as i64],
+                        DlPackDType::F32,
+                    )
+                }),
+                DataType::Int64 => array.as_any().downcast_ref::<Int64Array>().map(|values| {
+                    (
+                        Arc::new(values.values().clone().into_inner()),
+                        vec![array.len() as i64],
+                        DlPackDType::I64,
+                    )
+                }),
+                DataType::UInt8 => array.as_any().downcast_ref::<UInt8Array>().map(|values| {
+                    (
+                        Arc::new(values.values().clone().into_inner()),
+                        vec![array.len() as i64],
+                        DlPackDType::U8,
+                    )
+                }),
+                DataType::Float16 => array.as_any().downcast_ref::<Float16Array>().map(|values| {
+                    (
+                        Arc::new(values.values().clone().into_inner()),
+                        vec![array.len() as i64],
+                        DlPackDType::F16,
+                    )
+                }),
+                DataType::FixedSizeList(inner, size) if inner.data_type() == &DataType::Float32 => {
+                    array
+                        .as_any()
+                        .downcast_ref::<FixedSizeListArray>()
+                        .and_then(|list| {
+                            if list.len() == 0 {
+                                return None;
+                            }
+                            let start = list.value_offset(0) as usize;
+                            let end = list.value_offset(list.len() - 1) as usize + *size as usize;
+                            let values = list.values().as_any().downcast_ref::<Float32Array>()?;
+                            let sliced = values.slice(start, end - start);
+                            Some((
+                                Arc::new(sliced.values().clone().into_inner()),
+                                vec![list.len() as i64, *size as i64],
+                                DlPackDType::F32,
+                            ))
+                        })
+                }
+                _ => None,
+            };
+
+            let Some((buffer, shape, dtype)) = exported else {
+                continue;
+            };
+            let tensor = export_buffer(&buffer, &shape, dtype)
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+            let pointer = Box::into_raw(tensor) as *mut std::ffi::c_void;
+            let Some(pointer) = NonNull::new(pointer) else {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "DLPack descriptor allocation returned null",
+                ));
+            };
+            // SAFETY: the pointer owns a Box<DLManagedTensor>. Its deleter runs
+            // when the consumer releases it or when the capsule is collected
+            // unconsumed.
+            let capsule = unsafe {
+                PyCapsule::new_with_pointer_and_destructor(
+                    py,
+                    pointer,
+                    c"dltensor",
+                    Some(dlpack_capsule_destructor),
+                )?
+            };
+            dict.set_item(field.name(), capsule)?;
+        }
+        Ok(dict.into_any().unbind())
     }
 
     /// Read table to PyArrow RecordBatchReader (Streaming)

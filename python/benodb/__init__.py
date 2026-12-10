@@ -820,6 +820,11 @@ class Table:
         return self._inner.columns
 
     @property
+    def uri(self) -> str:
+        """The table location, usable to reopen the table in another process."""
+        return self._inner.uri
+
+    @property
     def schema(self):
         """Return the table schema as PyArrow Schema."""
         return self._inner.schema
@@ -3782,41 +3787,51 @@ class Table:
         queries = _coerce_query_matrix(queries)
         return self._inner.search_batch(column, queries, k, filter, max_concurrent)
 
-    def to_torch(self, filter: Optional[str] = None, columns: Optional[List[str]] = None):
+    def to_torch(
+        self,
+        filter: Optional[str] = None,
+        columns: Optional[List[str]] = None,
+        copy: bool = False,
+    ):
         """Export columns as a dict of CPU torch tensors (issue #138).
 
-        Not unconditionally zero copy. Primitive columns convert through
-        pyarrow's numpy view, which is zero copy when the column's memory is
-        compatible and falls back to a copy otherwise. Vector columns
-        (FixedSizeList) go through ``combine_chunks()`` and
-        ``to_numpy(zero_copy_only=False)``, either of which may allocate, and
-        Arrow-backed numpy arrays are read only, so ``_writable`` copies them
-        before ``torch.from_numpy`` accepts the memory. The returned tensors
-        are ordinary writable CPU tensors that own their memory; they stay
-        valid independently of this table. Call ``.to(device)`` on the result
-        to move tensors onto a torch device.
+        Supported columns cross the DLPack boundary and share the scan's Arrow
+        buffers, so the default is zero copy. Those tensors alias read only
+        Arrow memory: do not mutate them. Pass ``copy=True`` for writable
+        tensors that own their storage. Columns outside the DLPack set, such as
+        float64 or int32, fall back to pyarrow's numpy view and may copy.
         """
-        import numpy as np
         import torch
-        tbl = self.to_arrow(filter=filter, columns=columns)
-        out = {}
-        for field in tbl.schema:
-            col = tbl.column(field.name)
-            t = field.type
-            if pa.types.is_fixed_size_list(t):
-                d = t.list_size
-                # `ChunkedArray.flatten` returns a list of per-chunk arrays;
-                # combine first so the values come back as one array.
-                flat = col.combine_chunks().flatten().to_numpy(zero_copy_only=False)
-                out[field.name] = torch.from_numpy(
-                    _writable(flat.reshape(-1, d))
-                )
-            else:
-                try:
-                    np_arr = col.to_numpy(zero_copy_only=True)
-                except (pa.ArrowInvalid, ValueError):
-                    np_arr = col.to_numpy(zero_copy_only=False)
-                out[field.name] = torch.from_numpy(_writable(np_arr))
+        selected = list(columns) if columns is not None else list(self.columns)
+        capsules = self._inner.to_dlpack_tensors(filter=filter, columns=selected)
+        out = {
+            name: torch.utils.dlpack.from_dlpack(capsule)
+            for name, capsule in capsules.items()
+        }
+
+        missing = [name for name in selected if name not in out]
+        if missing:
+            tbl = self.to_arrow(filter=filter, columns=missing)
+            for field in tbl.schema:
+                col = tbl.column(field.name)
+                t = field.type
+                if pa.types.is_fixed_size_list(t):
+                    d = t.list_size
+                    flat = col.combine_chunks().flatten().to_numpy(
+                        zero_copy_only=False
+                    )
+                    out[field.name] = torch.from_numpy(
+                        _writable(flat.reshape(-1, d))
+                    )
+                else:
+                    try:
+                        np_arr = col.to_numpy(zero_copy_only=True)
+                    except (pa.ArrowInvalid, ValueError):
+                        np_arr = col.to_numpy(zero_copy_only=False)
+                    out[field.name] = torch.from_numpy(_writable(np_arr))
+
+        if copy:
+            out = {name: tensor.clone() for name, tensor in out.items()}
         return out
 
     def filter(self, expr: Optional[str] = None, vector_filter: Optional[Union[Dict[str, Any], List[float]]] = None, **kwargs) -> 'Query':
@@ -3950,6 +3965,23 @@ class Table:
         to reason about a consistent view while other writers commit.
         """
         return self._inner.snapshot_version()
+
+    def at_version(self, version: int) -> None:
+        """Pin this handle to a historical manifest version for reads.
+
+        Reads resolve that version's data files and index artifacts, and writes
+        are refused until :meth:`unpin` returns the handle to the head.
+        """
+        return self._inner.at_version(int(version))
+
+    def unpin(self) -> None:
+        """Return this handle to the head after :meth:`at_version`."""
+        return self._inner.unpin()
+
+    @property
+    def pinned_version(self) -> Optional[int]:
+        """The manifest version this handle is pinned to, or ``None``."""
+        return self._inner.pinned_version()
 
     def preload_indexes(
         self,
