@@ -62,7 +62,10 @@ print(bdb.Device.is_available("xpu"))   # True if Intel hardware present
 - **Driver**: NVIDIA driver 450.80.02 or later (550+ recommended for RTX 50 series / Blackwell)
 - **CUDA Runtime & Toolkits**: Supports CUDA 11.x, 12.x, and 13.x (CUDA 13 verified and tested locally). Runtime discovery links against `libcuda.so` (Linux) or `nvcuda.dll` (Windows) provided by the driver.
 
-> **Note on NVRTC JIT Compilation:** BenoDB compiles CUDA kernels at **runtime** via NVRTC (Just-In-Time). The CUDA Toolkit and `nvcc` compiler are **not** required for building or running. BenoDB features custom, version-agnostic NVRTC discovery that automatically resolves `libnvrtc` across CUDA 11, CUDA 12, and CUDA 13 (including pip wheels like `nvidia-cuda-nvrtc-cu12` or `nvidia-cuda-nvrtc-cu13`).
+> **Note on NVRTC JIT Compilation:** BenoDB compiles CUDA kernels at **runtime** via NVRTC (Just-In-Time). The CUDA Toolkit and `nvcc` compiler are **not** required for building or running. BenoDB features custom, version-agnostic NVRTC discovery that resolves `libnvrtc` across CUDA 11, CUDA 12, and CUDA 13, including pip wheels like `nvidia-cuda-nvrtc-cu12` or `nvidia-cuda-nvrtc-cu13`.
+>
+> The resolver reads the driver's supported CUDA version with `cuDriverGetVersion` and selects the newest NVRTC that is not newer than the driver. A CUDA 13.5 toolkit installed next to a 13.2 driver emits PTX 9.5, which that driver rejects with `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`; the resolver skips it and uses a compatible 12.x NVRTC when one is installed. When only a newer NVRTC exists, startup fails with the two versions named instead of a bare PTX error. Install a matching `nvidia-cuda-nvrtc-cuXX`, upgrade the driver, or point `BDB_NVRTC_PATH` at a compatible library. The variable is an override, not another search candidate.
+
 
 ### Supported GPUs
 

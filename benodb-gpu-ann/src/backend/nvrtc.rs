@@ -84,7 +84,7 @@ fn best_in_dir(dir: &Path) -> Option<PathBuf> {
         if !is_nvrtc_lib(&name) {
             continue;
         }
-        let rank = version_rank(&name);
+        let rank = resolved_version_rank(&entry.path());
         if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
             best = Some((rank, entry.path()));
         }
@@ -314,18 +314,113 @@ fn version_rank(name: &str) -> u32 {
     0
 }
 
-/// Resolve the best available `libnvrtc` shared library, version-agnostically.
-pub fn resolve_nvrtc() -> Option<PathBuf> {
-    let mut best: Option<(u32, PathBuf)> = None;
+/// Convert `cuDriverGetVersion`'s encoding to the same rank `version_rank`
+/// produces. The driver reports `major * 1000 + minor * 10`, so CUDA 13.2 is
+/// `13020`; the rank form is `major * 10_000 + minor * 100`.
+fn cuda_version_to_rank(version: i32) -> Option<u32> {
+    if version <= 0 {
+        return None;
+    }
+    let version = version as u32;
+    let major = version / 1000;
+    let minor = (version % 1000) / 10;
+    Some(major * 10_000 + minor * 100)
+}
+
+/// The CUDA version the installed driver supports, as a version rank.
+///
+/// This is what keeps a CUDA 13.5 wheel from feeding PTX 9.5 to a 13.2 driver.
+/// `cuDriverGetVersion` is safe to call before `cuInit`, and the library comes
+/// from the driver, so no toolkit is required. Returns `None` when the driver
+/// cannot be queried, in which case the highest nvrtc is used.
+#[cfg(unix)]
+fn driver_cuda_rank() -> Option<u32> {
+    unsafe {
+        let lib = libloading::Library::new("libcuda.so.1").ok()?;
+        let get: libloading::Symbol<unsafe extern "C" fn(*mut c_int) -> c_int> =
+            lib.get(b"cuDriverGetVersion\0").ok()?;
+        let mut version: c_int = 0;
+        if get(&mut version) != 0 {
+            return None;
+        }
+        cuda_version_to_rank(version)
+    }
+}
+
+#[cfg(not(unix))]
+fn driver_cuda_rank() -> Option<u32> {
+    None
+}
+
+/// An explicit `BDB_NVRTC_PATH` is an override, not another candidate.
+fn override_nvrtc_path() -> Option<PathBuf> {
+    let value = std::env::var_os("BDB_NVRTC_PATH")?;
+    let path = PathBuf::from(value);
+    if path.is_file() {
+        Some(path)
+    } else if path.is_dir() {
+        best_in_dir(&path)
+    } else {
+        None
+    }
+}
+
+/// Every nvrtc candidate across the search path, with its version rank.
+fn nvrtc_candidates() -> Vec<(u32, PathBuf)> {
+    let mut out = Vec::new();
     for dir in candidate_dirs() {
-        if let Some(candidate) = best_in_dir(&dir) {
-            let rank = version_rank(&candidate.file_name()?.to_string_lossy());
-            if best.as_ref().map(|(r, _)| rank > *r).unwrap_or(true) {
-                best = Some((rank, candidate));
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_nvrtc_lib(&name) {
+                out.push((resolved_version_rank(&entry.path()), entry.path()));
             }
         }
     }
-    best.map(|(_, p)| p)
+    out
+}
+
+/// Pick the highest candidate that the driver can consume, falling back to the
+/// highest overall when the driver version is unknown or no candidate fits.
+fn select_candidate(candidates: &[(u32, PathBuf)], max_rank: Option<u32>) -> Option<PathBuf> {
+    let mut compatible: Option<&(u32, PathBuf)> = None;
+    let mut highest: Option<&(u32, PathBuf)> = None;
+    for candidate in candidates {
+        if highest.map(|c| candidate.0 > c.0).unwrap_or(true) {
+            highest = Some(candidate);
+        }
+        if max_rank.map(|max| candidate.0 <= max).unwrap_or(true)
+            && compatible.map(|c| candidate.0 > c.0).unwrap_or(true)
+        {
+            compatible = Some(candidate);
+        }
+    }
+    compatible.or(highest).map(|(_, path)| path.clone())
+}
+
+/// Rank a path by the version of the file it actually points at.
+///
+/// Toolkit layouts present `libnvrtc.so.13` as a symlink to
+/// `libnvrtc.so.13.5.79`. Ranking the symlink name alone reads as 13.0 and can
+/// slip past a 13.2 driver check while compiling PTX 9.5.
+fn resolved_version_rank(path: &Path) -> u32 {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let name = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    version_rank(&name)
+}
+
+/// Resolve the best available `libnvrtc` shared library, version-agnostically
+/// and within the installed driver's CUDA version.
+pub fn resolve_nvrtc() -> Option<PathBuf> {
+    if let Some(path) = override_nvrtc_path() {
+        return Some(path);
+    }
+    select_candidate(&nvrtc_candidates(), driver_cuda_rank())
 }
 
 /// Preload nvrtc's `libnvrtc-builtins*` companion with `RTLD_GLOBAL`.
@@ -526,6 +621,29 @@ mod tests {
         assert!(!is_nvrtc_lib("libnvrtc-builtins.so.13.0"));
         assert!(!is_nvrtc_lib("nvrtc64_builtins_120_0.dll"));
         assert!(!is_nvrtc_lib("libcudart.so.13"));
+    }
+
+    #[test]
+    fn driver_version_encoding_matches_the_rank_scale() {
+        assert_eq!(cuda_version_to_rank(13020), Some(130_200));
+        assert_eq!(cuda_version_to_rank(12090), Some(120_900));
+        assert_eq!(cuda_version_to_rank(0), None);
+    }
+
+    #[test]
+    fn selection_prefers_a_driver_compatible_library() {
+        let candidates = vec![
+            (130_500, PathBuf::from("/a/libnvrtc.so.13.5.79")),
+            (120_900, PathBuf::from("/b/libnvrtc.so.12.9.86")),
+        ];
+        assert_eq!(
+            select_candidate(&candidates, Some(130_200)),
+            Some(PathBuf::from("/b/libnvrtc.so.12.9.86"))
+        );
+        assert_eq!(
+            select_candidate(&candidates, None),
+            Some(PathBuf::from("/a/libnvrtc.so.13.5.79"))
+        );
     }
 
     #[test]
