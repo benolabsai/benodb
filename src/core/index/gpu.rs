@@ -10,7 +10,8 @@ use super::VectorMetric;
 /// - Intel oneAPI / Level Zero
 use anyhow::Result;
 use once_cell::sync::Lazy;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(all(
     not(target_os = "macos"),
@@ -79,6 +80,14 @@ pub trait GpuBackend: Send + Sync + std::fmt::Debug {
         centroids: &[f32],
         dim: usize,
     ) -> Result<Vec<u32>>;
+
+    /// The vector count below which the CPU path is faster on this backend.
+    ///
+    /// The CUDA backend calibrates the crossover from measured transfer and
+    /// launch cost; other backends keep the historical constant.
+    fn dispatch_threshold(&self) -> usize {
+        GPU_DISPATCH_THRESHOLD
+    }
 
     /// Batched distance computation between M query vectors and N database vectors.
     /// Returns M * N distances: `distances[q * n_vectors + v] = dist(queries[q], vectors[v])`.
@@ -267,6 +276,41 @@ static CUDA_SRC_BATCH_DISTANCE: &str = include_str!("cuda/batch_distance.cu");
 #[derive(Debug)]
 pub struct CudaBackend {
     device: Arc<cudarc::driver::CudaDevice>,
+    /// Last query uploaded to this device. HNSW and repeated single-query
+    /// searches pass the same query bytes many times; reusing the device buffer
+    /// removes one H2D copy per call.
+    query_cache: Mutex<Option<(Vec<f32>, Arc<cudarc::driver::CudaSlice<f32>>)>>,
+    binary_query_cache: Mutex<Option<(Vec<u8>, Arc<cudarc::driver::CudaSlice<u8>>)>>,
+    /// Crossover measured by `calibrate_dispatch_threshold` at construction.
+    dispatch_threshold: AtomicUsize,
+}
+
+/// Solve the CPU/GPU crossover from two measured batch sizes.
+///
+/// The device path is modeled as `gpu(n) = a + b*n` and the CPU path as
+/// `cpu(n) = c*n`. Returns `None` when the fit is degenerate or the device is
+/// not faster at any size.
+fn adaptive_crossover(g1: f64, g2: f64, c1: f64, c2: f64, n1: usize, n2: usize) -> Option<usize> {
+    if n2 <= n1 {
+        return None;
+    }
+    let b = (g2 - g1) / (n2 - n1) as f64;
+    let a = g1 - b * n1 as f64;
+    let c = (c2 - c1) / (n2 - n1) as f64;
+    if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+        return None;
+    }
+    if c <= b || a <= 0.0 {
+        // The measurement says the device does not overtake the CPU at a
+        // realistic batch size. Keep everything on the CPU rather than
+        // dispatching on a stale constant.
+        return Some(1_000_000);
+    }
+    let crossover = (a / (c - b)).ceil();
+    if !crossover.is_finite() {
+        return None;
+    }
+    Some((crossover as usize).clamp(1_000, 1_000_000))
 }
 
 #[cfg(all(
@@ -351,7 +395,100 @@ impl CudaBackend {
             )?;
         }
 
-        Ok(Self { device })
+        let backend = Self {
+            device,
+            query_cache: Mutex::new(None),
+            binary_query_cache: Mutex::new(None),
+            dispatch_threshold: AtomicUsize::new(GPU_DISPATCH_THRESHOLD),
+        };
+        let threshold = backend.calibrate_dispatch_threshold();
+        backend
+            .dispatch_threshold
+            .store(threshold, Ordering::Relaxed);
+        Ok(backend)
+    }
+
+    /// Reuse the device copy of a query when the same bytes are searched again.
+    fn cached_query(&self, query: &[f32]) -> Result<Arc<cudarc::driver::CudaSlice<f32>>> {
+        let mut cache = self
+            .query_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CUDA query cache poisoned"))?;
+        if let Some((cached, buffer)) = cache.as_ref() {
+            if cached.as_slice() == query {
+                return Ok(Arc::clone(buffer));
+            }
+        }
+        let buffer = Arc::new(self.device.htod_copy(query.to_vec())?);
+        *cache = Some((query.to_vec(), Arc::clone(&buffer)));
+        Ok(buffer)
+    }
+
+    fn cached_binary_query(&self, query: &[u8]) -> Result<Arc<cudarc::driver::CudaSlice<u8>>> {
+        let mut cache = self
+            .binary_query_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CUDA binary query cache poisoned"))?;
+        if let Some((cached, buffer)) = cache.as_ref() {
+            if cached.as_slice() == query {
+                return Ok(Arc::clone(buffer));
+            }
+        }
+        let buffer = Arc::new(self.device.htod_copy(query.to_vec())?);
+        *cache = Some((query.to_vec(), Arc::clone(&buffer)));
+        Ok(buffer)
+    }
+
+    /// Measure the launch-and-transfer overhead and the per-vector cost of the
+    /// device path against the CPU reference, then solve for the batch size at
+    /// which the device overtakes the CPU.
+    ///
+    /// Two batch sizes give a linear fit `gpu(n) = a + b*n`; the CPU path is
+    /// modeled as `cpu(n) = c*n`. The crossover is `a / (c - b)`. A failed or
+    /// nonsensical measurement keeps the historical 50k constant.
+    fn calibrate_dispatch_threshold(&self) -> usize {
+        const N1: usize = 8_192;
+        const N2: usize = 65_536;
+        const DIM: usize = 768;
+        let query = vec![0.25f32; DIM];
+        let vectors = |n: usize| -> Vec<f32> {
+            (0..n * DIM)
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
+                .collect()
+        };
+        let v1 = vectors(N1);
+        let v2 = vectors(N2);
+
+        let time = |f: &dyn Fn() -> Result<Vec<f32>>| -> Option<f64> {
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                if f().is_err() {
+                    return None;
+                }
+                best = best.min(start.elapsed().as_secs_f64() * 1e9);
+            }
+            Some(best)
+        };
+
+        let Some(g1) =
+            time(&|| GpuBackend::compute_distance(self, &query, &v1, DIM, VectorMetric::L2))
+        else {
+            return GPU_DISPATCH_THRESHOLD;
+        };
+        let Some(g2) =
+            time(&|| GpuBackend::compute_distance(self, &query, &v2, DIM, VectorMetric::L2))
+        else {
+            return GPU_DISPATCH_THRESHOLD;
+        };
+        let Some(c1) = time(&|| compute_cpu(&query, &v1, DIM, VectorMetric::L2)) else {
+            return GPU_DISPATCH_THRESHOLD;
+        };
+        let Some(c2) = time(&|| compute_cpu(&query, &v2, DIM, VectorMetric::L2)) else {
+            return GPU_DISPATCH_THRESHOLD;
+        };
+
+        adaptive_crossover(g1, g2, c1, c2, N1, N2).unwrap_or(GPU_DISPATCH_THRESHOLD)
     }
 }
 
@@ -363,6 +500,9 @@ impl CudaBackend {
 impl GpuBackend for CudaBackend {
     fn name(&self) -> &str {
         "CUDA"
+    }
+    fn dispatch_threshold(&self) -> usize {
+        self.dispatch_threshold.load(Ordering::Relaxed)
     }
     fn compute_distance(
         &self,
@@ -380,7 +520,7 @@ impl GpuBackend for CudaBackend {
             VectorMetric::Jaccard => ("jaccard_distance", "jaccard_distance_kernel"),
         };
         let n_vectors = vectors.len() / dim;
-        let d_q = self.device.htod_copy(query.to_vec())?;
+        let d_q = self.cached_query(query)?;
         let d_v = self.device.htod_copy(vectors.to_vec())?;
         let mut d_d = self.device.alloc_zeros::<f32>(n_vectors)?;
         let func = self
@@ -405,7 +545,10 @@ impl GpuBackend for CudaBackend {
             shared_mem_bytes: BLOCK * std::mem::size_of::<f32>() as u32 * slots,
         };
         unsafe {
-            func.launch(config, (&d_q, &d_v, &mut d_d, dim as u32, n_vectors as u32))?;
+            func.launch(
+                config,
+                (&*d_q, &d_v, &mut d_d, dim as u32, n_vectors as u32),
+            )?;
         }
         Ok(self.device.dtoh_sync_copy(&d_d)?)
     }
@@ -446,7 +589,7 @@ impl GpuBackend for CudaBackend {
             other => anyhow::bail!("CUDA packed-binary supports Hamming/Jaccard, not {other:?}"),
         };
         let n_vectors = vectors.len() / dim_bytes;
-        let d_q = self.device.htod_copy(query.to_vec())?;
+        let d_q = self.cached_binary_query(query)?;
         let d_v = self.device.htod_copy(vectors.to_vec())?;
         let mut d_d = self.device.alloc_zeros::<f32>(n_vectors)?;
         let func = self
@@ -464,7 +607,7 @@ impl GpuBackend for CudaBackend {
         unsafe {
             func.launch(
                 config,
-                (&d_q, &d_v, &mut d_d, dim_bytes as u32, n_vectors as u32),
+                (&*d_q, &d_v, &mut d_d, dim_bytes as u32, n_vectors as u32),
             )?;
         }
         Ok(self.device.dtoh_sync_copy(&d_d)?)
@@ -1185,6 +1328,10 @@ impl GpuBackend for NoDropBackend {
         self.0.name()
     }
 
+    fn dispatch_threshold(&self) -> usize {
+        self.0.dispatch_threshold()
+    }
+
     fn compute_distance(
         &self,
         query: &[f32],
@@ -1564,13 +1711,17 @@ impl GpuBackend for CpuBackend {
     }
 }
 
+/// Historical fallback for the CPU/GPU crossover. The CUDA backend measures
+/// its own crossover at construction; this constant is used when that
+/// measurement fails and by backends that do not calibrate.
 pub const GPU_DISPATCH_THRESHOLD: usize = 50_000;
 
 /// Compute pairwise distances between a query vector and a batch of vectors.
 ///
-/// Automatically dispatches to the GPU backend (CUDA, ROCm, MPS) if the number
-/// of vectors exceeds [`GPU_DISPATCH_THRESHOLD`] and a GPU context is available.
-/// Otherwise falls back to CPU computation.
+/// Automatically dispatches to the GPU backend (CUDA, ROCm, MPS) when the
+/// batch is larger than the backend's measured crossover and a GPU context is
+/// available. Backends that do not calibrate use
+/// [`GPU_DISPATCH_THRESHOLD`].
 ///
 /// # Arguments
 /// * `query` - The query vector
@@ -1592,7 +1743,12 @@ pub fn compute_distance(
 ) -> Result<Vec<f32>> {
     let context = get_thread_gpu_context().unwrap_or_else(ComputeContext::auto_detect);
     let n = vectors.len().checked_div(dim).unwrap_or(0);
-    if n < GPU_DISPATCH_THRESHOLD && context.backend != ComputeBackend::Cpu {
+    let threshold = context
+        .implementation
+        .as_ref()
+        .map(|imp| imp.dispatch_threshold())
+        .unwrap_or(GPU_DISPATCH_THRESHOLD);
+    if n < threshold && context.backend != ComputeBackend::Cpu {
         return compute_cpu(query, vectors, dim, metric);
     }
     if let Some(imp) = &context.implementation {
@@ -1719,7 +1875,12 @@ pub fn compute_binary_distance(
 ) -> Result<Vec<f32>> {
     let context = get_thread_gpu_context().unwrap_or_else(ComputeContext::auto_detect);
     let n = vectors.len().checked_div(dim_bytes).unwrap_or(0);
-    if n < GPU_DISPATCH_THRESHOLD && context.backend != ComputeBackend::Cpu {
+    let threshold = context
+        .implementation
+        .as_ref()
+        .map(|imp| imp.dispatch_threshold())
+        .unwrap_or(GPU_DISPATCH_THRESHOLD);
+    if n < threshold && context.backend != ComputeBackend::Cpu {
         return compute_binary_cpu(query, vectors, dim_bytes, metric);
     }
     if let Some(imp) = &context.implementation {
@@ -1950,6 +2111,46 @@ pub fn is_hardware_gpu_active() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_crossover_solves_the_measured_costs() {
+        // GPU: 100us launch floor + 14.3ns/vector; CPU: 50ns/vector.
+        let threshold = adaptive_crossover(100_000.0, 200_000.0, 50_000.0, 400_000.0, 1_000, 8_000)
+            .expect("valid fit");
+        assert!((2_000..=3_000).contains(&threshold), "got {threshold}");
+    }
+
+    #[test]
+    fn cuda_dispatch_threshold_is_measured() {
+        #[cfg(feature = "cuda")]
+        {
+            let Ok(context) = ComputeContext::from_backend(ComputeBackend::Cuda) else {
+                return;
+            };
+            let threshold = context
+                .implementation
+                .as_ref()
+                .map(|imp| imp.dispatch_threshold())
+                .unwrap_or(0);
+            eprintln!("calibrated CUDA dispatch threshold: {threshold} vectors");
+            assert!(
+                (1_000..=1_000_000).contains(&threshold),
+                "unexpected threshold {threshold}"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_crossover_keeps_a_slower_device_on_the_cpu() {
+        // GPU is slower at both measured sizes, so every realistic batch stays
+        // on the CPU instead of falling back to the historical constant.
+        assert_eq!(
+            adaptive_crossover(500_000.0, 900_000.0, 50_000.0, 400_000.0, 1_000, 8_000),
+            Some(1_000_000)
+        );
+        // A degenerate sample is not a measurement.
+        assert_eq!(adaptive_crossover(1.0, 2.0, 1.0, 2.0, 8_000, 1_000), None);
+    }
 
     #[test]
     fn test_cpu() {
