@@ -295,13 +295,19 @@ Themes are ordered by priority.
   pool from a concurrency-only feature into a genuine per-query speedup.
 - [ ] **Cross-call batching + streams** — overlap H2D / compute / D2H across
   successive batches with CUDA streams instead of one synchronous round trip
-  per call; pipeline rather than block.
-- [ ] **Avoid redundant transfers** — keep vectors/centroids device-resident and
-  cache the uploaded query. Today each call re-uploads the query and copies the
-  whole batch to host (`htod_copy(vectors.to_vec())`).
-- [ ] **Adaptive dispatch threshold** — `GPU_DISPATCH_THRESHOLD` (50k) is a
-  coarse floor; make it adaptive to the measured launch/transfer overhead so
-  mid-size batches can still benefit without paying H2D/D2H for nothing.
+  per call. cudarc 0.13 binds each safe `CudaDevice` allocation and launch to
+  one stream, so this needs either a cudarc upgrade or a raw driver submission
+  queue plus an asynchronous `GpuBackend` entry point.
+- [ ] **Avoid redundant transfers** — the uploaded query is now cached per
+  device, so repeated searches with the same query skip H2D. Vectors and
+  centroids are still uploaded per call; keeping them resident needs an
+  explicit handle API rather than a pointer-keyed cache that would go stale
+  when the caller mutates or drops the buffer.
+- [x] **Adaptive dispatch threshold** — the CUDA backend measures launch and
+  transfer cost against the CPU oracle at context creation and stores the
+  crossover. When the fit says the device never overtakes the CPU at a
+  realistic batch size, dispatch stays on the CPU; the 50k constant is only
+  the fallback when the measurement fails.
 
 ### Theme 6: AI Agent Tools & Client Ecosystem
 *Native interfaces for AI frameworks and autonomous agent runtimes.* — 🟠 **Medium**
