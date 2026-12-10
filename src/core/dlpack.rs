@@ -36,11 +36,11 @@
 //! the unsafe dereference, and the ownership contract is the DLPack one, not
 //! a Rust ownership guarantee.
 //!
-//! Scope for this release is the CPU float32 path. The Python binding exposes
-//! `to_torch`, but that path currently goes through numpy and copies; the
-//! capsule export here is the native boundary a later binding revision can
-//! use. Float16, Int64, and UInt8 exports follow the same shape. Device
-//! (CUDA/ROCm) staging and the `tch-rs` adapter are out of scope.
+//! Scope for this release is the CPU path and four element types: float32,
+//! float16, int64, and uint8. The Python binding exposes `to_torch`, but that
+//! path currently goes through numpy and copies; the capsule export here is
+//! the native boundary a later binding revision can use. Device (CUDA/ROCm)
+//! staging and the `tch-rs` adapter are out of scope.
 
 use arrow::buffer::Buffer;
 use std::sync::Arc;
@@ -135,6 +135,75 @@ pub struct DLManagedTensor {
     pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
 }
 
+/// Element types this module can move across the boundary without a copy.
+///
+/// The set matches the columns the Python and Rust tensor adapters need:
+/// float32 vectors, int64 ids, uint8 codes, and float16 columns carried as raw
+/// 16 bit words. Other DLPack types are rejected at import rather than
+/// reinterpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DlPackDType {
+    /// IEEE 754 binary32 (`code 2`, 32 bits).
+    F32,
+    /// IEEE 754 binary16 (`code 2`, 16 bits).
+    F16,
+    /// Signed 64 bit integer (`code 0`, 64 bits).
+    I64,
+    /// Unsigned 8 bit integer (`code 1`, 8 bits).
+    U8,
+}
+
+impl DlPackDType {
+    /// The DLPack type code: 0 int, 1 uint, 2 float.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::F32 | Self::F16 => 2,
+            Self::I64 => 0,
+            Self::U8 => 1,
+        }
+    }
+
+    /// Bit width.
+    pub fn bits(self) -> u8 {
+        match self {
+            Self::F32 => 32,
+            Self::F16 => 16,
+            Self::I64 => 64,
+            Self::U8 => 8,
+        }
+    }
+
+    /// Byte width of one element.
+    pub fn size(self) -> usize {
+        self.bits() as usize / 8
+    }
+
+    /// Natural alignment a data pointer must satisfy for safe typed access.
+    pub fn align(self) -> usize {
+        match self {
+            Self::I64 => std::mem::align_of::<i64>(),
+            Self::F32 => std::mem::align_of::<f32>(),
+            Self::F16 => std::mem::align_of::<u16>(),
+            Self::U8 => std::mem::align_of::<u8>(),
+        }
+    }
+
+    /// Map a descriptor back to a supported type. Lanes other than one are
+    /// rejected because every supported column is scalar.
+    pub fn from_descriptor(code: u8, bits: u8, lanes: u16) -> Option<Self> {
+        if lanes != 1 {
+            return None;
+        }
+        match (code, bits) {
+            (2, 32) => Some(Self::F32),
+            (2, 16) => Some(Self::F16),
+            (0, 64) => Some(Self::I64),
+            (1, 8) => Some(Self::U8),
+            _ => None,
+        }
+    }
+}
+
 /// What the deleter owns: the Arrow buffer's reference count and the heap
 /// arrays the tensor descriptor points into.
 ///
@@ -165,11 +234,15 @@ unsafe extern "C" fn dlpack_deleter(tensor: *mut DLManagedTensor) {
     drop(Box::from_raw(tensor));
 }
 
-/// Validate a shape against a float32 buffer and return the element count.
+/// Validate a shape against a buffer of `dtype` and return the element count.
 ///
 /// Rejects negative dimensions, shape products that overflow `i64`, and
 /// shape/buffer mismatches, all before any raw pointer is created.
-fn validate_f32_shape(buffer: &Buffer, shape: &[i64]) -> Result<i64, anyhow::Error> {
+fn validate_shape(
+    buffer: &Buffer,
+    shape: &[i64],
+    dtype: DlPackDType,
+) -> Result<i64, anyhow::Error> {
     for (i, d) in shape.iter().enumerate() {
         if *d < 0 {
             anyhow::bail!("shape dimension {i} is negative ({d})");
@@ -180,39 +253,40 @@ fn validate_f32_shape(buffer: &Buffer, shape: &[i64]) -> Result<i64, anyhow::Err
         .try_fold(1i64, |acc, d| acc.checked_mul(*d))
         .ok_or_else(|| anyhow::anyhow!("shape {shape:?} overflows i64"))?;
     // `Buffer::len` counts bytes; the shape counts elements.
-    let available = (buffer.len() / std::mem::size_of::<f32>()) as i64;
+    let available = (buffer.len() / dtype.size()) as i64;
     if expected != available {
         anyhow::bail!(
-            "shape {shape:?} describes {expected} floats but the buffer holds {available}"
+            "shape {shape:?} describes {expected} elements but the buffer holds {available}"
         );
     }
     Ok(expected)
 }
 
-/// Export a contiguous Arrow `Float32` buffer as a DLPack tensor.
+/// Export a contiguous Arrow buffer as a DLPack tensor.
 ///
 /// `shape` describes the logical view (for a vector column of dimension `d`
 /// holding `n` rows, `[n, d]`). The buffer must contain exactly
-/// `shape.product()` floats and its allocation must be aligned for `f32`.
-/// The returned tensor is row-major compact (`strides` is null per the
-/// DLPack convention) and its data pointer is the Arrow buffer's own
-/// allocation: no bytes are copied.
+/// `shape.product()` elements of `dtype`, and its allocation must satisfy that
+/// type's alignment. The returned tensor is row-major compact (`strides` is
+/// null per the DLPack convention) and its data pointer is the Arrow buffer's
+/// own allocation: no bytes are copied.
 ///
 /// The exported memory is read only: the consumer must not write through
 /// the `data` pointer. A consumer that needs mutability must copy.
 ///
 /// The `Arc` is cloned into the manager context, so the export stays valid
 /// even after the caller drops its own handle to the buffer.
-pub fn export_f32_buffer(
+pub fn export_buffer(
     buffer: &Arc<Buffer>,
     shape: &[i64],
+    dtype: DlPackDType,
 ) -> Result<Box<DLManagedTensor>, anyhow::Error> {
     if buffer.is_empty() {
         anyhow::bail!("cannot export an empty buffer as a DLPack tensor");
     }
-    validate_f32_shape(buffer, shape)?;
-    if !(buffer.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()) {
-        anyhow::bail!("buffer allocation is not aligned for f32");
+    validate_shape(buffer, shape, dtype)?;
+    if !(buffer.as_ptr() as usize).is_multiple_of(dtype.align()) {
+        anyhow::bail!("buffer allocation is not aligned for {dtype:?}");
     }
     let owner = Box::new(BufferOwner {
         buffer: Arc::clone(buffer),
@@ -220,8 +294,8 @@ pub fn export_f32_buffer(
         strides: Vec::new(),
     });
     let owner_ptr = Box::into_raw(owner);
-    // The buffer's data pointer is valid for `len` floats and stays valid for
-    // as long as the consumer owns the exported tensor, because the manager
+    // The buffer's data pointer is valid for the whole shape and stays valid
+    // for as long as the consumer owns the exported tensor, because the manager
     // context holds an `Arc` to the same allocation. The cast itself is not
     // an unsafe operation; dereferencing it is, and that happens on the
     // consumer's side of the boundary.
@@ -235,8 +309,8 @@ pub fn export_f32_buffer(
             },
             ndim: shape.len() as i32,
             dtype: DLDataType {
-                code: 2, // float
-                bits: 32,
+                code: dtype.code(),
+                bits: dtype.bits(),
                 lanes: 1,
             },
             shape: unsafe { (*owner_ptr).shape.as_mut_ptr() },
@@ -249,13 +323,22 @@ pub fn export_f32_buffer(
     Ok(tensor)
 }
 
+/// Export a contiguous `Float32` buffer. Kept as the narrow entry point used
+/// by the vector path since v0.18.
+pub fn export_f32_buffer(
+    buffer: &Arc<Buffer>,
+    shape: &[i64],
+) -> Result<Box<DLManagedTensor>, anyhow::Error> {
+    export_buffer(buffer, shape, DlPackDType::F32)
+}
+
 /// A foreign DLPack tensor imported into native Rust.
 ///
 /// The guard owns the `DLManagedTensor` until it is dropped; dropping
 /// invokes the producer's deleter exactly once. The tensor is validated at
 /// import time (device, dtype, shape, strides, alignment), so a successful
-/// import guarantees [`ImportedDlPackTensor::f32_view`] is a compact
-/// row-major CPU float32 view into the producer's allocation.
+/// import guarantees the typed view matching [`ImportedDlPackTensor::dtype`]
+/// is a compact row-major CPU view into the producer's allocation.
 ///
 /// The view is read only. Writing through it would corrupt the producer's
 /// allocation, which Rust cannot see the ownership of.
@@ -264,6 +347,8 @@ pub struct ImportedDlPackTensor {
     raw: *mut DLManagedTensor,
     /// Element count validated at import time.
     numel: usize,
+    /// Element type validated at import time.
+    dtype: DlPackDType,
 }
 
 // The guard holds a raw pointer, so it is neither `Send` nor `Sync`: a
@@ -280,16 +365,63 @@ impl ImportedDlPackTensor {
         unsafe { std::slice::from_raw_parts(t.shape, t.ndim as usize) }
     }
 
+    /// The validated element type.
+    pub fn dtype(&self) -> DlPackDType {
+        self.dtype
+    }
+
     /// The imported data as a compact float32 slice.
     ///
-    /// Infallible: every condition this view relies on was validated before
-    /// the guard was constructed.
-    pub fn f32_view(&self) -> &[f32] {
+    /// Fails only when the tensor is a different validated element type; the
+    /// pointer and length were checked before the guard was constructed.
+    pub fn f32_view(&self) -> Result<&[f32], anyhow::Error> {
+        if self.dtype != DlPackDType::F32 {
+            anyhow::bail!("tensor is {:?}, not float32", self.dtype);
+        }
         if self.numel == 0 {
-            return &[];
+            return Ok(&[]);
         }
         let t = unsafe { &(*self.raw).dl_tensor };
-        unsafe { std::slice::from_raw_parts(t.data as *const f32, self.numel) }
+        Ok(unsafe { std::slice::from_raw_parts(t.data as *const f32, self.numel) })
+    }
+
+    /// The imported data as a compact int64 slice.
+    pub fn i64_view(&self) -> Result<&[i64], anyhow::Error> {
+        if self.dtype != DlPackDType::I64 {
+            anyhow::bail!("tensor is {:?}, not int64", self.dtype);
+        }
+        if self.numel == 0 {
+            return Ok(&[]);
+        }
+        let t = unsafe { &(*self.raw).dl_tensor };
+        Ok(unsafe { std::slice::from_raw_parts(t.data as *const i64, self.numel) })
+    }
+
+    /// The imported data as a compact uint8 slice.
+    pub fn u8_view(&self) -> Result<&[u8], anyhow::Error> {
+        if self.dtype != DlPackDType::U8 {
+            anyhow::bail!("tensor is {:?}, not uint8", self.dtype);
+        }
+        if self.numel == 0 {
+            return Ok(&[]);
+        }
+        let t = unsafe { &(*self.raw).dl_tensor };
+        Ok(unsafe { std::slice::from_raw_parts(t.data as *const u8, self.numel) })
+    }
+
+    /// The imported float16 data as raw 16 bit words.
+    ///
+    /// The view is `&[u16]` so callers do not need a `half` dependency to move
+    /// the bits; convert at the point that interprets them as binary16.
+    pub fn f16_bits_view(&self) -> Result<&[u16], anyhow::Error> {
+        if self.dtype != DlPackDType::F16 {
+            anyhow::bail!("tensor is {:?}, not float16", self.dtype);
+        }
+        if self.numel == 0 {
+            return Ok(&[]);
+        }
+        let t = unsafe { &(*self.raw).dl_tensor };
+        Ok(unsafe { std::slice::from_raw_parts(t.data as *const u16, self.numel) })
     }
 }
 
@@ -304,8 +436,8 @@ impl Drop for ImportedDlPackTensor {
     }
 }
 
-/// Validate a foreign DLPack tensor for a zero copy float32 CPU view and
-/// return its element count.
+/// Validate a foreign DLPack tensor for a zero copy CPU view and return its
+/// element count and type.
 ///
 /// Every check runs before any view is created, so a malformed tensor is
 /// rejected with an error rather than handed to Rust as a dangling slice.
@@ -313,7 +445,9 @@ impl Drop for ImportedDlPackTensor {
 /// # Safety
 /// `raw` must point at a valid `DLManagedTensor` produced by a DLPack
 /// producer, and no other consumer may have taken ownership of it.
-unsafe fn validate_import(raw: *const DLManagedTensor) -> Result<usize, anyhow::Error> {
+unsafe fn validate_import(
+    raw: *const DLManagedTensor,
+) -> Result<(usize, DlPackDType), anyhow::Error> {
     if raw.is_null() {
         anyhow::bail!("cannot import a null DLPack tensor");
     }
@@ -324,14 +458,15 @@ unsafe fn validate_import(raw: *const DLManagedTensor) -> Result<usize, anyhow::
             t.device.device_type
         );
     }
-    if t.dtype.code != 2 || t.dtype.bits != 32 || t.dtype.lanes != 1 {
-        anyhow::bail!(
-            "DLPack float32 import requires code 2 / bits 32 / lanes 1, got code {} bits {} lanes {}",
-            t.dtype.code,
-            t.dtype.bits,
-            t.dtype.lanes
-        );
-    }
+    let dtype = DlPackDType::from_descriptor(t.dtype.code, t.dtype.bits, t.dtype.lanes)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "DLPack import supports float32, float16, int64, and uint8 with one lane; got code {} bits {} lanes {}",
+                t.dtype.code,
+                t.dtype.bits,
+                t.dtype.lanes
+            )
+        })?;
     if t.ndim < 0 {
         anyhow::bail!("DLPack tensor has negative ndim ({})", t.ndim);
     }
@@ -354,7 +489,7 @@ unsafe fn validate_import(raw: *const DLManagedTensor) -> Result<usize, anyhow::
         .ok_or_else(|| anyhow::anyhow!("DLPack shape {dims:?} overflows usize"))?;
     if numel == 0 {
         // An empty tensor may carry a null data pointer; the view is empty.
-        return Ok(0);
+        return Ok((0, dtype));
     }
     if t.data.is_null() {
         anyhow::bail!("DLPack tensor holds {numel} elements but a null data pointer");
@@ -365,8 +500,8 @@ unsafe fn validate_import(raw: *const DLManagedTensor) -> Result<usize, anyhow::
             t.byte_offset
         );
     }
-    if !(t.data as usize).is_multiple_of(std::mem::align_of::<f32>()) {
-        anyhow::bail!("DLPack tensor data pointer is not aligned for f32");
+    if !(t.data as usize).is_multiple_of(dtype.align()) {
+        anyhow::bail!("DLPack tensor data pointer is not aligned for {dtype:?}");
     }
     if !t.strides.is_null() {
         // Accept only compact row-major strides; anything else requires a
@@ -381,24 +516,42 @@ unsafe fn validate_import(raw: *const DLManagedTensor) -> Result<usize, anyhow::
             }
         }
     }
-    Ok(numel)
+    Ok((numel, dtype))
 }
 
-/// Import a foreign DLPack tensor as a validated, read only float32 view.
+/// Import a foreign DLPack tensor as a validated, read only view.
 ///
 /// The returned guard runs the producer's deleter exactly once when dropped.
-/// Import is zero copy: the view points into the producer's allocation.
+/// Import is zero copy: the view points into the producer's allocation. Use
+/// [`ImportedDlPackTensor::dtype`] to select the matching typed view.
 ///
 /// # Safety
 /// `raw` must come from a DLPack producer, must not already be owned by
 /// another consumer, and must stay valid until the guard's deleter runs.
 /// The tensor must live on the calling thread; the guard is neither `Send`
 /// nor `Sync`.
+pub unsafe fn import_tensor(
+    raw: *mut DLManagedTensor,
+) -> Result<ImportedDlPackTensor, anyhow::Error> {
+    let (numel, dtype) = validate_import(raw)?;
+    Ok(ImportedDlPackTensor { raw, numel, dtype })
+}
+
+/// Import a foreign DLPack tensor and require it to be float32.
+///
+/// The returned guard runs the producer's deleter exactly once when dropped,
+/// including on the type mismatch error path.
+///
+/// # Safety
+/// The same obligations as [`import_tensor`].
 pub unsafe fn import_f32_tensor(
     raw: *mut DLManagedTensor,
 ) -> Result<ImportedDlPackTensor, anyhow::Error> {
-    let numel = validate_import(raw)?;
-    Ok(ImportedDlPackTensor { raw, numel })
+    let guard = import_tensor(raw)?;
+    if guard.dtype() != DlPackDType::F32 {
+        anyhow::bail!("import_f32_tensor received {:?}", guard.dtype());
+    }
+    Ok(guard)
 }
 
 /// Import a tensor this module exported, as a safe round trip.
@@ -578,7 +731,7 @@ mod tests {
         {
             let imported =
                 unsafe { import_f32_tensor(Box::into_raw(tensor)) }.expect("well-formed tensor");
-            assert_eq!(imported.f32_view(), &[1.0, 2.0, 3.0, 4.0]);
+            assert_eq!(imported.f32_view().unwrap(), &[1.0, 2.0, 3.0, 4.0]);
             assert_eq!(imported.shape(), &[2, 2]);
             // Guard dropped here: the deleter must have run exactly once.
         }
@@ -597,7 +750,7 @@ mod tests {
         drop(buffer);
         let imported = import_exported_tensor(exported).expect("module export is well-formed");
         assert_eq!(imported.shape(), &[2, 4]);
-        assert_eq!(imported.f32_view(), values.as_slice());
+        assert_eq!(imported.f32_view().unwrap(), values.as_slice());
         // Dropping the guard runs the deleter, which releases the buffer's
         // Arc and the descriptor.
         drop(imported);
@@ -659,9 +812,67 @@ mod tests {
         );
         let imported = unsafe { import_f32_tensor(Box::into_raw(tensor)) }
             .expect("an empty tensor with a null pointer is well-formed");
-        assert!(imported.f32_view().is_empty());
+        assert!(imported.f32_view().unwrap().is_empty());
         assert_eq!(imported.shape(), &[0]);
         drop(imported);
         assert_eq!(EMPTY_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn export_and_import_i64_u8_and_f16_buffers() {
+        // int64 ids: 8 bytes per element, and a shape that does not match the
+        // byte length must be rejected before the pointer is exposed.
+        let ints: Vec<i64> = vec![1, -2, 3];
+        let int_buffer: Arc<Buffer> = Arc::new(Buffer::from_slice_ref(&ints));
+        assert!(export_buffer(&int_buffer, &[2, 2], DlPackDType::I64).is_err());
+        let exported = export_buffer(&int_buffer, &[3], DlPackDType::I64).expect("shape matches");
+        assert_eq!(exported.dl_tensor.dtype.code, 0);
+        assert_eq!(exported.dl_tensor.dtype.bits, 64);
+        let imported = unsafe { import_tensor(Box::into_raw(exported)) }.expect("well-formed");
+        assert_eq!(imported.dtype(), DlPackDType::I64);
+        assert_eq!(imported.i64_view().unwrap(), ints.as_slice());
+        assert!(imported.f32_view().is_err());
+        assert!(imported.u8_view().is_err());
+        drop(imported);
+
+        // uint8 codes.
+        let bytes: Vec<u8> = vec![0, 17, 255];
+        let byte_buffer: Arc<Buffer> = Arc::new(Buffer::from_slice_ref(&bytes));
+        let exported = export_buffer(&byte_buffer, &[3], DlPackDType::U8).expect("shape matches");
+        assert_eq!(exported.dl_tensor.dtype.code, 1);
+        assert_eq!(exported.dl_tensor.dtype.bits, 8);
+        let imported = unsafe { import_tensor(Box::into_raw(exported)) }.expect("well-formed");
+        assert_eq!(imported.dtype(), DlPackDType::U8);
+        assert_eq!(imported.u8_view().unwrap(), bytes.as_slice());
+        drop(imported);
+
+        // float16 words, carried without a half dependency.
+        let words: Vec<u16> = vec![0x3C00, 0x4000];
+        let half_buffer: Arc<Buffer> = Arc::new(Buffer::from_slice_ref(&words));
+        let exported = export_buffer(&half_buffer, &[2], DlPackDType::F16).expect("shape matches");
+        assert_eq!(exported.dl_tensor.dtype.code, 2);
+        assert_eq!(exported.dl_tensor.dtype.bits, 16);
+        let imported = unsafe { import_tensor(Box::into_raw(exported)) }.expect("well-formed");
+        assert_eq!(imported.dtype(), DlPackDType::F16);
+        assert_eq!(imported.f16_bits_view().unwrap(), words.as_slice());
+        assert!(imported.f32_view().is_err());
+        drop(imported);
+    }
+
+    #[test]
+    fn import_f32_tensor_rejects_other_types_and_runs_the_deleter() {
+        counting_deleter!(TYPE_COUNT, type_counting_deleter);
+        let mut ints = [1i64, 2, 3];
+        let mut shape = [3i64];
+        let mut tensor = counting_tensor_with(
+            type_counting_deleter,
+            ints.as_mut_ptr() as *mut std::os::raw::c_void,
+            1,
+            shape.as_mut_ptr(),
+        );
+        tensor.dl_tensor.dtype.code = 0;
+        tensor.dl_tensor.dtype.bits = 64;
+        assert!(unsafe { import_f32_tensor(Box::into_raw(tensor)) }.is_err());
+        assert_eq!(TYPE_COUNT.load(Ordering::SeqCst), 1);
     }
 }

@@ -6,27 +6,29 @@ for Rust callers that already train or infer in Candle. Neither boundary links
 LibTorch in a default build, and the Python wheels never link a C++ tensor
 runtime.
 
-## DLPack boundary (zero copy, CPU float32)
+## DLPack boundary (zero copy, CPU float32, float16, int64, uint8)
 
 `benodb::core::dlpack` defines the DLPack C structs and converts them to and
 from an Arrow `Buffer`:
 
-- `export_f32_buffer(&Arc<Buffer>, shape)` returns a `Box<DLManagedTensor>`
-  whose `data` pointer is the Arrow allocation. A clone of the buffer's `Arc`
-  lives in the manager context, so the tensor stays valid after the caller
-  drops its own handle. The deleter releases that `Arc` exactly once.
-- `import_f32_tensor(raw)` validates device, dtype, shape, strides, offset, and
-  alignment before it creates a read only `&[f32]` view. Dropping the guard
-  calls the producer's deleter exactly once.
+- `export_buffer(&Arc<Buffer>, shape, dtype)` returns a
+  `Box<DLManagedTensor>` whose `data` pointer is the Arrow allocation. A clone
+  of the buffer's `Arc` lives in the manager context, so the tensor stays valid
+  after the caller drops its own handle. The deleter releases that `Arc`
+  exactly once. `export_f32_buffer` is the narrow float32 wrapper.
+- `import_tensor(raw)` validates device, dtype, shape, strides, offset, and
+  alignment before it creates a read only view. Dropping the guard calls the
+  producer's deleter exactly once. Typed accessors are `f32_view`, `i64_view`,
+  `u8_view`, and `f16_bits_view`, the last returning raw 16 bit words.
 
 Exported Arrow memory is read only. A consumer that needs mutable memory must
 copy, because Arrow buffers are shared immutably and may be backed by a memory
-map. The import side enforces the same rule: the Rust view is `&[f32]`, never
-`&mut [f32]`.
+map. The import side enforces the same rule: every typed view is an immutable
+slice.
 
-Scope for this release is CPU float32. CUDA, ROCm, XPU, and Metal staging are
-out of scope, and a tensor on one of those devices is rejected at import rather
-than copied implicitly.
+Scope for this release is the CPU device and the four element types above.
+CUDA, ROCm, XPU, and Metal staging are out of scope, and a tensor on one of
+those devices is rejected at import rather than copied implicitly.
 
 The Python binding does not consume this capsule yet. `Table.to_torch` goes
 through pyarrow's numpy view, which copies read only Arrow memory into a
