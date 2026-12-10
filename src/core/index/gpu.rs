@@ -10,15 +10,48 @@ use super::VectorMetric;
 /// - Intel oneAPI / Level Zero
 use anyhow::Result;
 use once_cell::sync::Lazy;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[cfg(all(
     not(target_os = "macos"),
     not(all(target_os = "windows", target_arch = "aarch64")),
     feature = "cuda"
 ))]
-use cudarc::driver::{LaunchAsync, LaunchConfig};
+use std::collections::HashMap;
+#[cfg(all(
+    not(target_os = "macos"),
+    not(all(target_os = "windows", target_arch = "aarch64")),
+    feature = "cuda"
+))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(all(
+    not(target_os = "macos"),
+    not(all(target_os = "windows", target_arch = "aarch64")),
+    feature = "cuda"
+))]
+use std::sync::Mutex;
+
+#[cfg(all(
+    not(target_os = "macos"),
+    not(all(target_os = "windows", target_arch = "aarch64")),
+    feature = "cuda"
+))]
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+};
+
+#[cfg(all(
+    not(target_os = "macos"),
+    not(all(target_os = "windows", target_arch = "aarch64")),
+    feature = "cuda"
+))]
+macro_rules! launch {
+    ($stream:expr, $func:expr, $config:expr, $($arg:expr),+ $(,)?) => {{
+        let mut builder = $stream.launch_builder($func);
+        $(builder.arg($arg);)+
+        unsafe { builder.launch($config)? };
+    }};
+}
 
 // The global context to ensure PTX modules and device memory are not duplicated per thread.
 // cudarc is Send+Sync and safely manages CUDA contexts internally.
@@ -275,12 +308,18 @@ static CUDA_SRC_BATCH_DISTANCE: &str = include_str!("cuda/batch_distance.cu");
 ))]
 #[derive(Debug)]
 pub struct CudaBackend {
-    device: Arc<cudarc::driver::CudaDevice>,
+    stream: Arc<CudaStream>,
+    /// Second stream used to overlap the upload of tile `i + 1` with the
+    /// compute and download of tile `i` in the batched distance kernel.
+    aux_stream: Arc<CudaStream>,
+    /// Kernels loaded once at construction. cudarc 0.19 has no module level
+    /// function cache, so the functions are kept here.
+    functions: HashMap<String, CudaFunction>,
     /// Last query uploaded to this device. HNSW and repeated single-query
     /// searches pass the same query bytes many times; reusing the device buffer
     /// removes one H2D copy per call.
-    query_cache: Mutex<Option<(Vec<f32>, Arc<cudarc::driver::CudaSlice<f32>>)>>,
-    binary_query_cache: Mutex<Option<(Vec<u8>, Arc<cudarc::driver::CudaSlice<u8>>)>>,
+    query_cache: Mutex<Option<(Vec<f32>, Arc<CudaSlice<f32>>)>>,
+    binary_query_cache: Mutex<Option<(Vec<u8>, Arc<CudaSlice<u8>>)>>,
     /// Crossover measured by `calibrate_dispatch_threshold` at construction.
     dispatch_threshold: AtomicUsize,
 }
@@ -290,6 +329,11 @@ pub struct CudaBackend {
 /// The device path is modeled as `gpu(n) = a + b*n` and the CPU path as
 /// `cpu(n) = c*n`. Returns `None` when the fit is degenerate or the device is
 /// not faster at any size.
+#[cfg(all(
+    not(target_os = "macos"),
+    not(all(target_os = "windows", target_arch = "aarch64")),
+    feature = "cuda"
+))]
 fn adaptive_crossover(g1: f64, g2: f64, c1: f64, c2: f64, n1: usize, n2: usize) -> Option<usize> {
     if n2 <= n1 {
         return None;
@@ -324,79 +368,82 @@ impl CudaBackend {
         // fail as an `Err` (→ CPU fallback) rather than crash the dynamic
         // linker mid-build. See `core::index::nvrtc::preflight`.
         crate::core::index::nvrtc::preflight()?;
-        let device = cudarc::driver::CudaDevice::new(id)?;
+        let context = CudaContext::new(id)?;
+        let stream = context.default_stream();
+        let aux_stream = stream.fork()?;
+        let mut functions: HashMap<String, CudaFunction> = HashMap::new();
 
         // JIT-compile .cu source to PTX at runtime via nvrtc (no nvcc needed at
         // build time). We compile with our own version-agnostic resolver
         // (`core::index::nvrtc`) because cudarc's loader probes a fixed
         // candidate list that predates CUDA 13, then hand the PTX to cudarc.
         macro_rules! compile_and_load {
-            ($device:expr, $src:expr, $mod_name:expr, $kernel_name:expr) => {
+            ($ctx:expr, $src:expr, $mod_name:expr, [$($kernel:literal),+ $(,)?]) => {{
                 let ptx_src = crate::core::index::nvrtc::compile_ptx($src).map_err(|e| {
                     anyhow::anyhow!("nvrtc compile failed for {}: {:?}", $mod_name, e)
                 })?;
-                let ptx = cudarc::nvrtc::Ptx::from_src(ptx_src);
-                $device.load_ptx(ptx, $mod_name, &[$kernel_name])?;
-            };
+                let module = $ctx.load_module(cudarc::nvrtc::Ptx::from_src(ptx_src))?;
+                $(
+                    functions.insert($kernel.to_string(), module.load_function($kernel)?);
+                )+
+            }};
         }
 
-        compile_and_load!(device, CUDA_SRC_L2, "l2_distance", "l2_distance_kernel");
+        compile_and_load!(context, CUDA_SRC_L2, "l2_distance", ["l2_distance_kernel"]);
         compile_and_load!(
-            device,
+            context,
             CUDA_SRC_COSINE,
             "cosine_distance",
-            "cosine_distance_kernel"
+            ["cosine_distance_kernel"]
         );
         compile_and_load!(
-            device,
+            context,
             CUDA_SRC_INNER_PRODUCT,
             "inner_product",
-            "inner_product_kernel"
+            ["inner_product_kernel"]
         );
-        compile_and_load!(device, CUDA_SRC_L1, "l1_distance", "l1_distance_kernel");
+        compile_and_load!(context, CUDA_SRC_L1, "l1_distance", ["l1_distance_kernel"]);
         compile_and_load!(
-            device,
+            context,
             CUDA_SRC_HAMMING,
             "hamming_distance",
-            "hamming_distance_kernel"
+            ["hamming_distance_kernel"]
         );
         compile_and_load!(
-            device,
+            context,
             CUDA_SRC_JACCARD,
             "jaccard_distance",
-            "jaccard_distance_kernel"
+            ["jaccard_distance_kernel"]
         );
         compile_and_load!(
-            device,
+            context,
             CUDA_SRC_HAMMING_PACKED,
             "hamming_packed",
-            "hamming_packed_kernel"
+            ["hamming_packed_kernel"]
         );
         compile_and_load!(
-            device,
+            context,
             CUDA_SRC_JACCARD_PACKED,
             "jaccard_packed",
-            "jaccard_packed_kernel"
+            ["jaccard_packed_kernel"]
         );
-        compile_and_load!(device, CUDA_SRC_KMEANS, "kmeans", "kmeans_assignment");
-        {
-            let ptx_src = crate::core::index::nvrtc::compile_ptx(CUDA_SRC_BATCH_DISTANCE)
-                .map_err(|e| anyhow::anyhow!("nvrtc compile failed for batch_distance: {:?}", e))?;
-            let ptx = cudarc::nvrtc::Ptx::from_src(ptx_src);
-            device.load_ptx(
-                ptx,
-                "batch_distance",
-                &[
-                    "batch_l2_distance_kernel",
-                    "batch_cosine_distance_kernel",
-                    "batch_inner_product_kernel",
-                    "batch_l1_distance_kernel",
-                ],
-            )?;
-        }
+        compile_and_load!(context, CUDA_SRC_KMEANS, "kmeans", ["kmeans_assignment"]);
+        compile_and_load!(
+            context,
+            CUDA_SRC_BATCH_DISTANCE,
+            "batch_distance",
+            [
+                "batch_l2_distance_kernel",
+                "batch_cosine_distance_kernel",
+                "batch_inner_product_kernel",
+                "batch_l1_distance_kernel",
+            ]
+        );
 
         let backend = Self {
-            device,
+            stream,
+            aux_stream,
+            functions,
             query_cache: Mutex::new(None),
             binary_query_cache: Mutex::new(None),
             dispatch_threshold: AtomicUsize::new(GPU_DISPATCH_THRESHOLD),
@@ -419,7 +466,7 @@ impl CudaBackend {
                 return Ok(Arc::clone(buffer));
             }
         }
-        let buffer = Arc::new(self.device.htod_copy(query.to_vec())?);
+        let buffer = Arc::new(self.stream.clone_htod(query)?);
         *cache = Some((query.to_vec(), Arc::clone(&buffer)));
         Ok(buffer)
     }
@@ -434,7 +481,7 @@ impl CudaBackend {
                 return Ok(Arc::clone(buffer));
             }
         }
-        let buffer = Arc::new(self.device.htod_copy(query.to_vec())?);
+        let buffer = Arc::new(self.stream.clone_htod(query)?);
         *cache = Some((query.to_vec(), Arc::clone(&buffer)));
         Ok(buffer)
     }
@@ -521,11 +568,11 @@ impl GpuBackend for CudaBackend {
         };
         let n_vectors = vectors.len() / dim;
         let d_q = self.cached_query(query)?;
-        let d_v = self.device.htod_copy(vectors.to_vec())?;
-        let mut d_d = self.device.alloc_zeros::<f32>(n_vectors)?;
+        let d_v = self.stream.clone_htod(vectors)?;
+        let mut d_d = self.stream.alloc_zeros::<f32>(n_vectors)?;
         let func = self
-            .device
-            .get_func(mod_name, kernel_name)
+            .functions
+            .get(kernel_name)
             .ok_or_else(|| anyhow::anyhow!("CUDA kernel {mod_name}::{kernel_name} not found"))?;
         // The kernels use one block per row with a shared-memory reduction, so
         // the grid must be `n_vectors` blocks (not `for_num_elems`, which packs
@@ -544,13 +591,19 @@ impl GpuBackend for CudaBackend {
             block_dim: (BLOCK, 1, 1),
             shared_mem_bytes: BLOCK * std::mem::size_of::<f32>() as u32 * slots,
         };
-        unsafe {
-            func.launch(
-                config,
-                (&*d_q, &d_v, &mut d_d, dim as u32, n_vectors as u32),
-            )?;
-        }
-        Ok(self.device.dtoh_sync_copy(&d_d)?)
+        let dim_u32 = dim as u32;
+        let n_vectors_u32 = n_vectors as u32;
+        launch!(
+            self.stream,
+            func,
+            config,
+            &*d_q,
+            &d_v,
+            &mut d_d,
+            &dim_u32,
+            &n_vectors_u32
+        );
+        Ok(self.stream.clone_dtoh(&d_d)?)
     }
     fn compute_kmeans_assignment(
         &self,
@@ -560,21 +613,29 @@ impl GpuBackend for CudaBackend {
     ) -> Result<Vec<u32>> {
         let n_vectors = vectors.len() / dim;
         let k = centroids.len() / dim;
-        let d_v = self.device.htod_copy(vectors.to_vec())?;
-        let d_c = self.device.htod_copy(centroids.to_vec())?;
-        let mut d_l = self.device.alloc_zeros::<u32>(n_vectors)?;
+        let d_v = self.stream.clone_htod(vectors)?;
+        let d_c = self.stream.clone_htod(centroids)?;
+        let mut d_l = self.stream.alloc_zeros::<u32>(n_vectors)?;
         let func = self
-            .device
-            .get_func("kmeans", "kmeans_assignment")
+            .functions
+            .get("kmeans_assignment")
             .ok_or_else(|| anyhow::anyhow!("CUDA kernel kmeans::kmeans_assignment not found"))?;
         let config = LaunchConfig::for_num_elems(n_vectors as u32);
-        unsafe {
-            func.launch(
-                config,
-                (&d_v, &d_c, &mut d_l, n_vectors as u32, k as u32, dim as u32),
-            )?;
-        }
-        Ok(self.device.dtoh_sync_copy(&d_l)?)
+        let n_vectors_u32 = n_vectors as u32;
+        let k_u32 = k as u32;
+        let dim_u32 = dim as u32;
+        launch!(
+            self.stream,
+            func,
+            config,
+            &d_v,
+            &d_c,
+            &mut d_l,
+            &n_vectors_u32,
+            &k_u32,
+            &dim_u32
+        );
+        Ok(self.stream.clone_dtoh(&d_l)?)
     }
     fn compute_binary_distance(
         &self,
@@ -590,11 +651,11 @@ impl GpuBackend for CudaBackend {
         };
         let n_vectors = vectors.len() / dim_bytes;
         let d_q = self.cached_binary_query(query)?;
-        let d_v = self.device.htod_copy(vectors.to_vec())?;
-        let mut d_d = self.device.alloc_zeros::<f32>(n_vectors)?;
+        let d_v = self.stream.clone_htod(vectors)?;
+        let mut d_d = self.stream.alloc_zeros::<f32>(n_vectors)?;
         let func = self
-            .device
-            .get_func(mod_name, kernel_name)
+            .functions
+            .get(kernel_name)
             .ok_or_else(|| anyhow::anyhow!("CUDA kernel {mod_name}::{kernel_name} not found"))?;
         // Same shape as the dense kernels: one block per row, shared-memory
         // reduction (2x slots for Jaccard's interleaved intersection/union).
@@ -604,13 +665,19 @@ impl GpuBackend for CudaBackend {
             block_dim: (BLOCK, 1, 1),
             shared_mem_bytes: BLOCK * std::mem::size_of::<f32>() as u32 * 2,
         };
-        unsafe {
-            func.launch(
-                config,
-                (&*d_q, &d_v, &mut d_d, dim_bytes as u32, n_vectors as u32),
-            )?;
-        }
-        Ok(self.device.dtoh_sync_copy(&d_d)?)
+        let dim_bytes_u32 = dim_bytes as u32;
+        let n_vectors_u32 = n_vectors as u32;
+        launch!(
+            self.stream,
+            func,
+            config,
+            &*d_q,
+            &d_v,
+            &mut d_d,
+            &dim_bytes_u32,
+            &n_vectors_u32
+        );
+        Ok(self.stream.clone_dtoh(&d_d)?)
     }
 
     fn compute_batch_distance(
@@ -644,36 +711,110 @@ impl GpuBackend for CudaBackend {
             return Ok(Vec::new());
         }
 
-        let d_q = self.device.htod_copy(queries.to_vec())?;
-        let d_v = self.device.htod_copy(vectors.to_vec())?;
-        let mut d_d = self.device.alloc_zeros::<f32>(n_queries * n_vectors)?;
         let func = self
-            .device
-            .get_func(mod_name, kernel_name)
+            .functions
+            .get(kernel_name)
             .ok_or_else(|| anyhow::anyhow!("CUDA kernel {mod_name}::{kernel_name} not found"))?;
 
+        // Pipeline vector tiles across two streams: upload tile i+1 while tile
+        // i computes, then drain the older result while the newer tile runs.
+        // Queries are small relative to the vector batch, so each stream keeps
+        // its own copy and avoids cross stream synchronization on every tile.
+        const VECTOR_TILE: usize = 32_768;
         const TILE: u32 = 16;
-        let grid_x = (n_vectors as u32).div_ceil(TILE);
-        let grid_y = (n_queries as u32).div_ceil(TILE);
-        let config = LaunchConfig {
-            grid_dim: (grid_x, grid_y, 1),
-            block_dim: (TILE, TILE, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe {
-            func.launch(
-                config,
-                (
-                    &d_q,
-                    &d_v,
-                    &mut d_d,
-                    dim as i32,
-                    n_queries as i32,
-                    n_vectors as i32,
+        let dim_i32 = dim as i32;
+        let n_queries_i32 = n_queries as i32;
+
+        if n_vectors <= VECTOR_TILE {
+            let d_q = self.stream.clone_htod(queries)?;
+            let d_v = self.stream.clone_htod(vectors)?;
+            let mut d_d = self.stream.alloc_zeros::<f32>(n_queries * n_vectors)?;
+            let n_vectors_i32 = n_vectors as i32;
+            let config = LaunchConfig {
+                grid_dim: (
+                    (n_vectors as u32).div_ceil(TILE),
+                    (n_queries as u32).div_ceil(TILE),
+                    1,
                 ),
-            )?;
+                block_dim: (TILE, TILE, 1),
+                shared_mem_bytes: 0,
+            };
+            launch!(
+                self.stream,
+                func,
+                config,
+                &d_q,
+                &d_v,
+                &mut d_d,
+                &dim_i32,
+                &n_queries_i32,
+                &n_vectors_i32,
+            );
+            return Ok(self.stream.clone_dtoh(&d_d)?);
         }
-        Ok(self.device.dtoh_sync_copy(&d_d)?)
+
+        let streams = [self.stream.clone(), self.aux_stream.clone()];
+        let query_buffers = [
+            streams[0].clone_htod(queries)?,
+            streams[1].clone_htod(queries)?,
+        ];
+        let mut results = vec![0.0f32; n_queries * n_vectors];
+        let mut pending: Vec<(usize, CudaSlice<f32>, usize, usize)> = Vec::new();
+        let mut next_stream = 0usize;
+
+        for tile_start in (0..n_vectors).step_by(VECTOR_TILE) {
+            let tile_len = VECTOR_TILE.min(n_vectors - tile_start);
+            let stream_index = next_stream;
+            next_stream ^= 1;
+            let stream = &streams[stream_index];
+            let d_v =
+                stream.clone_htod(&vectors[tile_start * dim..(tile_start + tile_len) * dim])?;
+            let mut d_d = stream.alloc_zeros::<f32>(n_queries * tile_len)?;
+            let tile_len_i32 = tile_len as i32;
+            let config = LaunchConfig {
+                grid_dim: (
+                    (tile_len as u32).div_ceil(TILE),
+                    (n_queries as u32).div_ceil(TILE),
+                    1,
+                ),
+                block_dim: (TILE, TILE, 1),
+                shared_mem_bytes: 0,
+            };
+            launch!(
+                stream,
+                func,
+                config,
+                &query_buffers[stream_index],
+                &d_v,
+                &mut d_d,
+                &dim_i32,
+                &n_queries_i32,
+                &tile_len_i32,
+            );
+            pending.push((stream_index, d_d, tile_start, tile_len));
+
+            if pending.len() == 2 || tile_start + tile_len == n_vectors {
+                let (finished_stream, d_d, start, len) = pending.remove(0);
+                let tile = streams[finished_stream].clone_dtoh(&d_d)?;
+                for q in 0..n_queries {
+                    results[q * n_vectors + start..q * n_vectors + start + len]
+                        .copy_from_slice(&tile[q * len..(q + 1) * len]);
+                }
+            }
+        }
+
+        // The last iteration drains one finished tile; any tile still pending
+        // belongs to the final vector shard.
+        while !pending.is_empty() {
+            let (finished_stream, d_d, start, len) = pending.remove(0);
+            let tile = streams[finished_stream].clone_dtoh(&d_d)?;
+            for q in 0..n_queries {
+                results[q * n_vectors + start..q * n_vectors + start + len]
+                    .copy_from_slice(&tile[q * len..(q + 1) * len]);
+            }
+        }
+
+        Ok(results)
     }
 
     fn compute_kmeans(
@@ -690,27 +831,35 @@ impl GpuBackend for CudaBackend {
         }
 
         // Upload training vectors to VRAM ONCE.
-        let d_v = self.device.htod_copy(vectors.to_vec())?;
-        let mut d_c = self.device.htod_copy(initial_centroids.to_vec())?;
-        let mut d_l = self.device.alloc_zeros::<u32>(n_vectors)?;
+        let d_v = self.stream.clone_htod(vectors)?;
+        let mut d_c = self.stream.clone_htod(initial_centroids)?;
+        let mut d_l = self.stream.alloc_zeros::<u32>(n_vectors)?;
 
         let func = self
-            .device
-            .get_func("kmeans", "kmeans_assignment")
+            .functions
+            .get("kmeans_assignment")
             .ok_or_else(|| anyhow::anyhow!("CUDA kernel kmeans::kmeans_assignment not found"))?;
         let config = LaunchConfig::for_num_elems(n_vectors as u32);
 
+        let n_vectors_u32 = n_vectors as u32;
+        let k_u32 = k as u32;
+        let dim_u32 = dim as u32;
         let mut current_centroids = initial_centroids.to_vec();
         let mut labels = vec![0u32; n_vectors];
 
         for _ in 0..max_iters {
-            unsafe {
-                func.clone().launch(
-                    config,
-                    (&d_v, &d_c, &mut d_l, n_vectors as u32, k as u32, dim as u32),
-                )?;
-            }
-            labels = self.device.dtoh_sync_copy(&d_l)?;
+            launch!(
+                self.stream,
+                func,
+                config,
+                &d_v,
+                &d_c,
+                &mut d_l,
+                &n_vectors_u32,
+                &k_u32,
+                &dim_u32
+            );
+            labels = self.stream.clone_dtoh(&d_l)?;
 
             // Recompute centroids on CPU
             let mut sums = vec![0.0f32; k * dim];
@@ -730,7 +879,7 @@ impl GpuBackend for CudaBackend {
                     }
                 }
             }
-            d_c = self.device.htod_copy(current_centroids.clone())?;
+            d_c = self.stream.clone_htod(&current_centroids)?;
         }
 
         Ok((current_centroids, labels))
@@ -2113,11 +2262,47 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(all(target_os = "windows", target_arch = "aarch64")),
+        feature = "cuda"
+    ))]
     fn adaptive_crossover_solves_the_measured_costs() {
         // GPU: 100us launch floor + 14.3ns/vector; CPU: 50ns/vector.
         let threshold = adaptive_crossover(100_000.0, 200_000.0, 50_000.0, 400_000.0, 1_000, 8_000)
             .expect("valid fit");
         assert!((2_000..=3_000).contains(&threshold), "got {threshold}");
+    }
+
+    #[test]
+    fn cuda_batch_pipeline_matches_cpu_across_vector_tiles() {
+        #[cfg(feature = "cuda")]
+        {
+            let Ok(context) = ComputeContext::from_backend(ComputeBackend::Cuda) else {
+                return;
+            };
+            set_thread_gpu_context(Some(context));
+            let dim = 16usize;
+            let n_queries = 5usize;
+            let n_vectors = 70_000usize;
+            let queries: Vec<f32> = (0..n_queries * dim)
+                .map(|i| ((i % 61) as f32 - 30.0) * 0.01)
+                .collect();
+            let vectors: Vec<f32> = (0..n_vectors * dim)
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
+                .collect();
+            let gpu = compute_batch_distance(&queries, &vectors, dim, VectorMetric::L2)
+                .expect("pipelined CUDA batch");
+            let cpu =
+                compute_batch_cpu(&queries, &vectors, dim, VectorMetric::L2).expect("cpu batch");
+            assert_eq!(gpu.len(), cpu.len());
+            for (i, (a, b)) in gpu.iter().zip(cpu.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-4 * (1.0 + b.abs()),
+                    "index {i}: gpu {a} != cpu {b}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2141,6 +2326,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(all(target_os = "windows", target_arch = "aarch64")),
+        feature = "cuda"
+    ))]
     fn adaptive_crossover_keeps_a_slower_device_on_the_cpu() {
         // GPU is slower at both measured sizes, so every realistic batch stays
         // on the CPU instead of falling back to the historical constant.
@@ -2250,7 +2440,7 @@ mod tests {
             eprintln!("skipping: no NVIDIA device node (stub driver or no GPU)");
             return;
         }
-        let has_device = cudarc::driver::CudaDevice::count()
+        let has_device = cudarc::driver::CudaContext::device_count()
             .map(|c| c > 0)
             .unwrap_or(false);
         if !has_device {

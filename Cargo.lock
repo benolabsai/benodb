@@ -1596,7 +1596,7 @@ dependencies = [
  "clap",
  "cpu-time",
  "criterion",
- "cudarc 0.13.9",
+ "cudarc",
  "dashmap",
  "datafusion",
  "datafusion-expr-common",
@@ -1699,7 +1699,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
- "cudarc 0.13.9",
+ "cudarc",
  "libloading 0.7.4",
  "metal 0.27.0",
  "num_cpus",
@@ -2208,7 +2208,7 @@ checksum = "d11c8be87cfbaef9ebb62fb3f850d1fc8e00cc1d11d393fdbe55a4d5c2cdb325"
 dependencies = [
  "byteorder",
  "candle-kernels",
- "cudarc 0.19.10",
+ "cudarc",
  "float8",
  "gemm",
  "half",
@@ -2956,15 +2956,6 @@ dependencies = [
  "thiserror 2.0.21",
  "walkdir",
  "which",
-]
-
-[[package]]
-name = "cudarc"
-version = "0.13.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "486c221362668c63a1636cfa51463b09574433b39029326cff40864b3ba12b6e"
-dependencies = [
- "libloading 0.8.9",
 ]
 
 [[package]]

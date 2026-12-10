@@ -24,7 +24,19 @@ use anyhow::Result;
     not(all(target_os = "windows", target_arch = "aarch64")),
     feature = "cuda"
 ))]
-use cudarc::driver::{CudaDevice, LaunchAsync, LaunchConfig};
+use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+#[cfg(all(
+    not(target_os = "macos"),
+    not(all(target_os = "windows", target_arch = "aarch64")),
+    feature = "cuda"
+))]
+use cudarc::nvrtc::Ptx;
+#[cfg(all(
+    not(target_os = "macos"),
+    not(all(target_os = "windows", target_arch = "aarch64")),
+    feature = "cuda"
+))]
+use std::collections::HashMap;
 #[cfg(all(
     not(target_os = "macos"),
     not(all(target_os = "windows", target_arch = "aarch64")),
@@ -99,7 +111,13 @@ const CUDA_SRC_BATCH_DISTANCE: &str = include_str!("../kernels/cuda/batch_distan
     feature = "cuda"
 ))]
 pub struct CudaBackend {
-    device: Arc<CudaDevice>,
+    /// Kept alive for the lifetime of the backend; the stream and every cached
+    /// `CudaFunction` hold their own `Arc` to it.
+    _ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    /// Kernel name -> loaded function. Every kernel name across all PTX
+    /// modules is unique, so the name alone is a sufficient key.
+    functions: HashMap<String, CudaFunction>,
 }
 
 #[cfg(all(
@@ -109,80 +127,116 @@ pub struct CudaBackend {
 ))]
 impl CudaBackend {
     pub fn new(id: usize) -> Result<Self> {
-        let device = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            CudaDevice::new(id)
+        let ctx = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            CudaContext::new(id)
         })) {
-            Ok(Ok(dev)) => dev,
+            Ok(Ok(ctx)) => ctx,
             Ok(Err(e)) => anyhow::bail!("CUDA device initialization failed: {:?}", e),
             Err(_) => anyhow::bail!("CUDA driver shared library not available or failed to load"),
         };
+        let stream = ctx.default_stream();
 
         macro_rules! compile_and_load {
-            ($device:expr, $src:expr, $mod_name:expr, $kernel_name:expr) => {
+            ($ctx:expr, $src:expr, $mod_name:expr, $funcs:expr, [$($kernel:expr),* $(,)?]) => {{
                 let ptx_src = crate::backend::nvrtc::compile_ptx($src).map_err(|e| {
                     anyhow::anyhow!("nvrtc compile failed for {}: {:?}", $mod_name, e)
                 })?;
-                let ptx = cudarc::nvrtc::Ptx::from_src(ptx_src);
-                $device.load_ptx(ptx, $mod_name, &[$kernel_name])?;
-            };
+                let module = $ctx.load_module(Ptx::from_src(ptx_src))?;
+                $(
+                    let func = module.load_function($kernel)?;
+                    $funcs.insert($kernel.to_string(), func);
+                )*
+            }};
         }
 
-        compile_and_load!(device, CUDA_SRC_L2, "l2_distance", "l2_distance_kernel");
+        let mut functions = HashMap::new();
         compile_and_load!(
-            device,
+            ctx,
+            CUDA_SRC_L2,
+            "l2_distance",
+            functions,
+            ["l2_distance_kernel"]
+        );
+        compile_and_load!(
+            ctx,
             CUDA_SRC_COSINE,
             "cosine_distance",
-            "cosine_distance_kernel"
+            functions,
+            ["cosine_distance_kernel"]
         );
         compile_and_load!(
-            device,
+            ctx,
             CUDA_SRC_INNER_PRODUCT,
             "inner_product",
-            "inner_product_kernel"
+            functions,
+            ["inner_product_kernel"]
         );
-        compile_and_load!(device, CUDA_SRC_L1, "l1_distance", "l1_distance_kernel");
         compile_and_load!(
-            device,
+            ctx,
+            CUDA_SRC_L1,
+            "l1_distance",
+            functions,
+            ["l1_distance_kernel"]
+        );
+        compile_and_load!(
+            ctx,
             CUDA_SRC_HAMMING,
             "hamming_distance",
-            "hamming_distance_kernel"
+            functions,
+            ["hamming_distance_kernel"]
         );
         compile_and_load!(
-            device,
+            ctx,
             CUDA_SRC_JACCARD,
             "jaccard_distance",
-            "jaccard_distance_kernel"
+            functions,
+            ["jaccard_distance_kernel"]
         );
         compile_and_load!(
-            device,
+            ctx,
             CUDA_SRC_HAMMING_PACKED,
             "hamming_packed",
-            "hamming_packed_kernel"
+            functions,
+            ["hamming_packed_kernel"]
         );
         compile_and_load!(
-            device,
+            ctx,
             CUDA_SRC_JACCARD_PACKED,
             "jaccard_packed",
-            "jaccard_packed_kernel"
+            functions,
+            ["jaccard_packed_kernel"]
         );
-        compile_and_load!(device, CUDA_SRC_KMEANS, "kmeans", "kmeans_assignment");
-        {
-            let ptx_src = crate::backend::nvrtc::compile_ptx(CUDA_SRC_BATCH_DISTANCE)
-                .map_err(|e| anyhow::anyhow!("nvrtc compile failed for batch_distance: {:?}", e))?;
-            let ptx = cudarc::nvrtc::Ptx::from_src(ptx_src);
-            device.load_ptx(
-                ptx,
-                "batch_distance",
-                &[
-                    "batch_l2_distance_kernel",
-                    "batch_cosine_distance_kernel",
-                    "batch_inner_product_kernel",
-                    "batch_l1_distance_kernel",
-                ],
-            )?;
-        }
+        compile_and_load!(
+            ctx,
+            CUDA_SRC_KMEANS,
+            "kmeans",
+            functions,
+            ["kmeans_assignment"]
+        );
+        compile_and_load!(
+            ctx,
+            CUDA_SRC_BATCH_DISTANCE,
+            "batch_distance",
+            functions,
+            [
+                "batch_l2_distance_kernel",
+                "batch_cosine_distance_kernel",
+                "batch_inner_product_kernel",
+                "batch_l1_distance_kernel",
+            ]
+        );
 
-        Ok(Self { device })
+        Ok(Self {
+            _ctx: ctx,
+            stream,
+            functions,
+        })
+    }
+
+    fn func(&self, mod_name: &str, kernel_name: &str) -> Result<&CudaFunction> {
+        self.functions
+            .get(kernel_name)
+            .ok_or_else(|| anyhow::anyhow!("CUDA kernel {mod_name}::{kernel_name} not found"))
     }
 }
 
@@ -212,13 +266,10 @@ impl GpuBackend for CudaBackend {
             Metric::Jaccard => ("jaccard_distance", "jaccard_distance_kernel"),
         };
         let n_vectors = vectors.len() / dim;
-        let d_q = self.device.htod_copy(query.to_vec())?;
-        let d_v = self.device.htod_copy(vectors.to_vec())?;
-        let mut d_d = self.device.alloc_zeros::<f32>(n_vectors)?;
-        let func = self
-            .device
-            .get_func(mod_name, kernel_name)
-            .ok_or_else(|| anyhow::anyhow!("CUDA kernel {mod_name}::{kernel_name} not found"))?;
+        let d_q = self.stream.clone_htod(query)?;
+        let d_v = self.stream.clone_htod(vectors)?;
+        let mut d_d = self.stream.alloc_zeros::<f32>(n_vectors)?;
+        let func = self.func(mod_name, kernel_name)?;
 
         const BLOCK: u32 = 256;
         let slots = match metric {
@@ -231,10 +282,18 @@ impl GpuBackend for CudaBackend {
             block_dim: (BLOCK, 1, 1),
             shared_mem_bytes: BLOCK * std::mem::size_of::<f32>() as u32 * slots,
         };
+        let dim_u32 = dim as u32;
+        let n_vectors_u32 = n_vectors as u32;
+        let mut launch = self.stream.launch_builder(func);
+        launch.arg(&d_q);
+        launch.arg(&d_v);
+        launch.arg(&mut d_d);
+        launch.arg(&dim_u32);
+        launch.arg(&n_vectors_u32);
         unsafe {
-            func.launch(config, (&d_q, &d_v, &mut d_d, dim as u32, n_vectors as u32))?;
+            launch.launch(config)?;
         }
-        Ok(self.device.dtoh_sync_copy(&d_d)?)
+        Ok(self.stream.clone_dtoh(&d_d)?)
     }
 
     fn compute_kmeans_assignment(
@@ -245,28 +304,25 @@ impl GpuBackend for CudaBackend {
     ) -> Result<Vec<u32>> {
         let n_vectors = vectors.len() / dim;
         let n_clusters = centroids.len() / dim;
-        let d_v = self.device.htod_copy(vectors.to_vec())?;
-        let d_c = self.device.htod_copy(centroids.to_vec())?;
-        let mut d_out = self.device.alloc_zeros::<u32>(n_vectors)?;
-        let func = self
-            .device
-            .get_func("kmeans", "kmeans_assignment")
-            .ok_or_else(|| anyhow::anyhow!("CUDA kernel kmeans::kmeans_assignment not found"))?;
+        let d_v = self.stream.clone_htod(vectors)?;
+        let d_c = self.stream.clone_htod(centroids)?;
+        let mut d_out = self.stream.alloc_zeros::<u32>(n_vectors)?;
+        let func = self.func("kmeans", "kmeans_assignment")?;
         let config = LaunchConfig::for_num_elems(n_vectors as u32);
+        let n_vectors_u32 = n_vectors as u32;
+        let n_clusters_u32 = n_clusters as u32;
+        let dim_u32 = dim as u32;
+        let mut launch = self.stream.launch_builder(func);
+        launch.arg(&d_v);
+        launch.arg(&d_c);
+        launch.arg(&mut d_out);
+        launch.arg(&n_vectors_u32);
+        launch.arg(&n_clusters_u32);
+        launch.arg(&dim_u32);
         unsafe {
-            func.launch(
-                config,
-                (
-                    &d_v,
-                    &d_c,
-                    &mut d_out,
-                    n_vectors as u32,
-                    n_clusters as u32,
-                    dim as u32,
-                ),
-            )?;
+            launch.launch(config)?;
         }
-        Ok(self.device.dtoh_sync_copy(&d_out)?)
+        Ok(self.stream.clone_dtoh(&d_out)?)
     }
 
     fn compute_batch_distance(
@@ -300,13 +356,10 @@ impl GpuBackend for CudaBackend {
             return Ok(Vec::new());
         }
 
-        let d_q = self.device.htod_copy(queries.to_vec())?;
-        let d_v = self.device.htod_copy(vectors.to_vec())?;
-        let mut d_d = self.device.alloc_zeros::<f32>(n_queries * n_vectors)?;
-        let func = self
-            .device
-            .get_func(mod_name, kernel_name)
-            .ok_or_else(|| anyhow::anyhow!("CUDA kernel {mod_name}::{kernel_name} not found"))?;
+        let d_q = self.stream.clone_htod(queries)?;
+        let d_v = self.stream.clone_htod(vectors)?;
+        let mut d_d = self.stream.alloc_zeros::<f32>(n_queries * n_vectors)?;
+        let func = self.func(mod_name, kernel_name)?;
 
         const TILE: u32 = 16;
         let grid_x = (n_vectors as u32).div_ceil(TILE);
@@ -316,19 +369,19 @@ impl GpuBackend for CudaBackend {
             block_dim: (TILE, TILE, 1),
             shared_mem_bytes: 0,
         };
+        let dim_i32 = dim as i32;
+        let n_queries_i32 = n_queries as i32;
+        let n_vectors_i32 = n_vectors as i32;
+        let mut launch = self.stream.launch_builder(func);
+        launch.arg(&d_q);
+        launch.arg(&d_v);
+        launch.arg(&mut d_d);
+        launch.arg(&dim_i32);
+        launch.arg(&n_queries_i32);
+        launch.arg(&n_vectors_i32);
         unsafe {
-            func.launch(
-                config,
-                (
-                    &d_q,
-                    &d_v,
-                    &mut d_d,
-                    dim as i32,
-                    n_queries as i32,
-                    n_vectors as i32,
-                ),
-            )?;
+            launch.launch(config)?;
         }
-        Ok(self.device.dtoh_sync_copy(&d_d)?)
+        Ok(self.stream.clone_dtoh(&d_d)?)
     }
 }
