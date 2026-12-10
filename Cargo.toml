@@ -50,7 +50,7 @@ members = [
 # independent crate and keeps its own version. The release workflow bumps this
 # one line from the git tag; Maven and dbt derive from it.
 [workspace.package]
-version = "0.18.0"
+version = "0.18.1"
 
 
 
@@ -86,7 +86,7 @@ metrics-exporter-prometheus = ["dep:metrics-exporter-prometheus"]
 
 [dependencies]
 benodb-gpu-ann = { version = "0.2.0", path = "benodb-gpu-ann", default-features = false }
-benodb-iceberg = { version = "0.18.0", path = "crates/benodb-iceberg" }
+benodb-iceberg = { version = "0.18.1", path = "crates/benodb-iceberg" }
 libc = "0.2"
 # core columnar memory format
 # `pyarrow` (which pulls pyo3 → libpython) is only needed for the Python

@@ -1,4 +1,4 @@
-## [0.18.1] - Unreleased
+## [0.18.1] - 2026-12-10
 
 ### MCP Ingestion Subcommands
 
@@ -47,6 +47,30 @@ the write side.
   tests need no model, and both `ci.yml` and the pre release script now run
   `cargo test -p benodb-mcp --lib`. This is the same selection trap that hid the
   Flight SQL session test until the release line documented it.
+
+### MCP Schema Resolution
+
+- **Read tools can reach a configured schema.** `hybrid_search`,
+  `graph_rag_search`, and `subscribe_events` routed every table reference
+  through `sanitize_table_name`, which preserves a schema qualifier only for the
+  literal prefix `scratch`. A reference such as `code.benodb` became
+  `code_benodb`, the generated SQL failed to plan, and
+  `query_to_json(...).unwrap_or_default()` reported that failure as an empty
+  result, so a populated table searched as though it held no rows.
+  `sanitize_table_name_with_permissions` keeps a qualifier when the schema is
+  `scratch`, a configured readwrite schema, or a configured readonly schema, and
+  falls back to the previous behaviour otherwise. The three read paths use it,
+  `create_scratch_table` keeps the original function, and `sanitize_table_name`
+  is unchanged, so the write guard and its test are untouched.
+- **The sandbox boundary does not move.** Unqualified names still resolve to the
+  default schema, filenames such as `report.xlsx` are still treated as names
+  rather than schemas, and a schema the server was not configured to expose
+  still collapses. `sanitize_table_name` itself is unchanged, so
+  `sanitize_table_name("default.malicious")` is still `default_malicious`; the
+  permission aware variant keeps that qualifier only because `default` ships in
+  the default read-only set. `test_mcp_sanitize_table_name` passes unmodified,
+  and the new `test_mcp_sanitize_table_name_with_permissions` covers the
+  configured, read-only, filename, and empty-name cases.
 
 ### Boundaries
 
