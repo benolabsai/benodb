@@ -825,6 +825,15 @@ pub fn reader_stats(py: Python<'_>) -> PyResult<Py<PyAny>> {
         "cluster_cache_weighted_kib",
         counters.cluster_cache_weighted_kib,
     )?;
+    // Cache population, not just cache occupancy. A budget that sits unused
+    // while the same spans refault is a population bug, and these two counters
+    // separate "the read never tried to fill" from "the read tried and the span
+    // did not cover the blob".
+    out.set_item("cluster_codes_fills", counters.cluster_codes_fills)?;
+    out.set_item(
+        "cluster_codes_fill_skips",
+        counters.cluster_codes_fill_skips,
+    )?;
     Ok(out.into())
 }
 

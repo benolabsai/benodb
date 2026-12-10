@@ -2981,11 +2981,20 @@ impl ClusterIndex {
                         continue;
                     };
                     if !span_covers(offset, len, codes_range) {
+                        // Only a genuine truncation counts: the blob begins
+                        // inside this span but runs past its end. This loop
+                        // visits every claimed cluster once per span, so a blob
+                        // that belongs to a different span is expected here and
+                        // is not evidence of a mismatch.
+                        if codes_range.0 >= offset && codes_range.0 < offset + len {
+                            stats::CLUSTER_CODES_FILL_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
                         continue;
                     }
                     let codes_bytes =
                         bytes.slice(codes_range.0 - offset..codes_range.0 - offset + codes_range.1);
                     self.cache_codes_bytes(cluster_id, codes_bytes);
+                    stats::CLUSTER_CODES_FILLS.fetch_add(1, AtomicOrdering::Relaxed);
                 }
             }
         }
@@ -3530,6 +3539,12 @@ impl ClusterIndex {
     /// coalescing concurrent local misses via `moka::sync::Cache::optionally_get_with`.
     fn get_codes(&self, cluster_id: usize) -> Option<Arc<CachedClusterCodes>> {
         let key = ClusterCacheKey::Codes(cluster_id);
+        // Count this lookup too, not only the object-store hydration path.
+        // Without it a local mmap table reports zero fills and zero hits while
+        // the cache is working, which reads as a bypassed cache rather than as
+        // an uninstrumented one. `optionally_get_with` inserts on miss, so a
+        // miss that returns Some is a fill and a hit is served from the cache.
+        let was_cached = self.cache.contains_key(&key);
         let entry = self.cache.optionally_get_with(key, || {
             let shard_idx = *self.cluster_to_shard.get(&cluster_id)?;
             let shard = self.shards.get(shard_idx)?;
@@ -3547,6 +3562,11 @@ impl ClusterIndex {
                 }
             }
         })?;
+        if was_cached {
+            stats::CLUSTER_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+        } else {
+            stats::CLUSTER_CODES_FILLS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         match entry {
             CachedClusterEntry::Codes(c) => Some(c),
             _ => None,

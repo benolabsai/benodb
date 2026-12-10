@@ -40,7 +40,11 @@ pub static ROW_GROUPS_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static CLUSTER_RANGE_GETS: AtomicU64 = AtomicU64::new(0);
 /// Bytes those range GETs returned.
 pub static CLUSTER_RANGE_BYTES: AtomicU64 = AtomicU64::new(0);
-/// Probe clusters served from the cache with no request at all.
+/// Probe clusters served from the cache without a fetch.
+///
+/// Counted on both read paths: the object-store hydration path and the local
+/// `get_codes` lookup. A local table that reports zero here is uninstrumented,
+/// not cacheless.
 pub static CLUSTER_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 /// Vectors in the clusters a query actually scanned, summed over queries.
 ///
@@ -59,6 +63,22 @@ pub static CLUSTER_CACHE_ENTRIES: AtomicU64 = AtomicU64::new(0);
 /// retain. Compared against [`CLUSTER_RANGE_BYTES`] it says whether that view
 /// agrees with the bytes the store actually returned.
 pub static CLUSTER_CACHE_WEIGHTED_KIB: AtomicU64 = AtomicU64::new(0);
+/// Codes blobs inserted into the cache on a miss.
+///
+/// Counted on both read paths: a ranged read that hydrated the blob, and a local
+/// `get_codes` miss that parsed it out of the shard mapping. Together with
+/// [`CLUSTER_CODES_FILL_SKIPS`] this says whether the cache is actually being
+/// populated when the shard is read. A cache whose budget sits unused while the
+/// same spans refault is a population bug, not a budget bug.
+pub static CLUSTER_CODES_FILLS: AtomicU64 = AtomicU64::new(0);
+/// Codes blobs that were read but not cached because the fetched span did not
+/// cover the blob.
+///
+/// This is the diagnostic for a coordinate space mismatch between the coalesced
+/// prefetch span and the blob offsets recorded in the shard directory: it is
+/// silent, costs no request of its own, and converts every later query into a
+/// fresh read of the same bytes.
+pub static CLUSTER_CODES_FILL_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// A consistent read of every counter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,6 +95,8 @@ pub struct ReaderCounters {
     pub cluster_corpus_rows: u64,
     pub cluster_cache_entries: u64,
     pub cluster_cache_weighted_kib: u64,
+    pub cluster_codes_fills: u64,
+    pub cluster_codes_fill_skips: u64,
 }
 
 impl ReaderCounters {
@@ -97,6 +119,8 @@ impl ReaderCounters {
             cluster_corpus_rows: CLUSTER_CORPUS_ROWS.load(Ordering::Relaxed),
             cluster_cache_entries: CLUSTER_CACHE_ENTRIES.load(Ordering::Relaxed),
             cluster_cache_weighted_kib: CLUSTER_CACHE_WEIGHTED_KIB.load(Ordering::Relaxed),
+            cluster_codes_fills: CLUSTER_CODES_FILLS.load(Ordering::Relaxed),
+            cluster_codes_fill_skips: CLUSTER_CODES_FILL_SKIPS.load(Ordering::Relaxed),
         }
     }
 
@@ -115,6 +139,8 @@ impl ReaderCounters {
             &CLUSTER_CORPUS_ROWS,
             &CLUSTER_CACHE_ENTRIES,
             &CLUSTER_CACHE_WEIGHTED_KIB,
+            &CLUSTER_CODES_FILLS,
+            &CLUSTER_CODES_FILL_SKIPS,
         ] {
             counter.store(0, Ordering::Relaxed);
         }

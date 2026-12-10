@@ -244,6 +244,16 @@ def measure(
         gets = st["cluster_range_gets"]
         cached_kb = st["cluster_range_bytes"] / 1024
         hits = st["cluster_cache_hits"]
+        # Cache population, which occupancy alone cannot show: a blob can be read
+        # and then skipped because the fetched span did not cover it, and that is
+        # invisible in hit counts until the next query pays for the same bytes.
+        fills = st.get("cluster_codes_fills", 0)
+        fill_skips = st.get("cluster_codes_fill_skips", 0)
+        if fill_skips:
+            print(
+                f"    [!] codes cache fills {fills}, span-cover skips {fill_skips}"
+                " (a skip means the fetched span did not contain the blob)"
+            )
         # A probe is either a cache hit or it needs at least one request, so the
         # hit ratio is hits over hits plus probed clusters that missed. Misses are
         # not observable directly, but a lower bound is `hits + gets`, which is
