@@ -30,11 +30,21 @@ Scope for this release is the CPU device and the four element types above.
 CUDA, ROCm, XPU, and Metal staging are out of scope, and a tensor on one of
 those devices is rejected at import rather than copied implicitly.
 
-The Python binding does not consume this capsule yet. `Table.to_torch` goes
-through pyarrow's numpy view, which copies read only Arrow memory into a
-writable tensor. The DLPack export is the native boundary a later binding
-revision can use to remove that copy; the export path itself is tested from
-Rust.
+## Python PyTorch (`Table.to_torch`)
+
+`Table.to_torch` requests DLPack capsules for the supported columns and wraps
+each with `torch.utils.dlpack.from_dlpack`. The default is zero copy: the
+tensors alias the scan's Arrow buffers, which are read only, so do not mutate
+them. Pass `copy=True` for writable tensors that own their storage. Columns
+outside the DLPack set, such as `float64` or `int32`, fall back to pyarrow's
+numpy view and may copy.
+
+`benodb.torch.IcebergIterableDataset` pins one manifest version and gives every
+DataLoader worker its own table handle at that version, so a multi worker epoch
+reads a single Iceberg snapshot even while another writer commits. Batches are
+sharded by scan batch index, and each row is yielded once across the workers.
+Use the `spawn` start method for DataLoader workers; the engine owns a Tokio
+runtime, and inheriting it through `fork` is not a supported start method.
 
 ## Candle adapter (optional Cargo feature)
 

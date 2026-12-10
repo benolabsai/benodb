@@ -37,10 +37,9 @@
 //! a Rust ownership guarantee.
 //!
 //! Scope for this release is the CPU path and four element types: float32,
-//! float16, int64, and uint8. The Python binding exposes `to_torch`, but that
-//! path currently goes through numpy and copies; the capsule export here is
-//! the native boundary a later binding revision can use. Device (CUDA/ROCm)
-//! staging and the `tch-rs` adapter are out of scope.
+//! float16, int64, and uint8. The Python binding consumes these capsules in
+//! `Table.to_torch`, so supported columns reach torch without a copy. Device
+//! (CUDA/ROCm) staging and the `tch-rs` adapter are out of scope.
 
 use arrow::buffer::Buffer;
 use std::sync::Arc;
