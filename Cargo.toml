@@ -76,6 +76,9 @@ validate-embeddings = []
 # rejects MOR tables fail-closed while COW keeps working. CI exercises it
 # with `--features hudi`.
 hudi = ["dep:hudi-core"]
+# Pure Rust tensor adapter (issue #138). Optional so the default build keeps
+# no tensor runtime, and the Python wheels never link a C++ ABI.
+candle = ["dep:candle-core"]
 
 # GPU Acceleration Features
 wgpu = ["dep:wgpu", "benodb-gpu-ann/wgpu"]
@@ -111,6 +114,9 @@ apache-avro = "0.21"
 # this dependency serves one call: FileGroupReader::read_file_slice.
 # Spill-to-rocksdb is off; the merged buffer stays in memory.
 hudi-core = { version = "0.6.0", default-features = false, optional = true }
+# Candle is pure Rust and already builds for contrib/benodb-mcp. Optional here
+# so `cargo build` stays free of tensor machinery.
+candle-core = { version = "0.11.0", default-features = false, optional = true }
 zstd = "0.13"
 bzip2 = "0.4.4"
 quick-xml = { version = "0.31", features = ["serialize"] }

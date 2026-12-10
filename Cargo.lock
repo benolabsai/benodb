@@ -1591,6 +1591,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "bzip2 0.4.4",
+ "candle-core",
  "chrono",
  "clap",
  "cpu-time",
