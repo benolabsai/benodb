@@ -359,6 +359,10 @@ pub enum IndexAlgorithm {
         complexity: usize,
         #[serde(default = "default_quality", alias = "ef_construction")]
         quality: usize,
+        /// Fit a per coordinate shift and scale after the block rotation. Off
+        /// by default; TQ4 only.
+        #[serde(default)]
+        calibrate: bool,
     },
     HnswTq8 {
         #[serde(default = "default_metric")]
@@ -567,6 +571,18 @@ impl IndexAlgorithm {
             metric: default_metric(),
             complexity: default_complexity(),
             quality: default_quality(),
+            calibrate: false,
+        }
+    }
+
+    /// Create a calibrated 4-bit TurboQuant index. Calibration fits a shift
+    /// and a scale per rotated coordinate and is off by default.
+    pub fn hnsw_tq4_calibrated() -> Self {
+        Self::HnswTq4 {
+            metric: default_metric(),
+            complexity: default_complexity(),
+            quality: default_quality(),
+            calibrate: true,
         }
     }
 
@@ -1524,6 +1540,26 @@ mod index_algorithm_name_tests {
         // rather than silently mis-indexing.
         assert!(IndexAlgorithm::from_name("not_an_index").is_none());
         assert!(IndexAlgorithm::from_name("").is_none());
+    }
+
+    /// Manifests written before the calibration flag existed must load with it
+    /// off, and the calibrated constructor must round-trip through JSON.
+    #[test]
+    fn hnsw_tq4_calibration_flag_is_backward_compatible() {
+        let legacy: IndexAlgorithm =
+            serde_json::from_str(r#"{"type":"hnsw_tq4"}"#).expect("legacy manifest");
+        match legacy {
+            IndexAlgorithm::HnswTq4 { calibrate, .. } => assert!(!calibrate),
+            other => panic!("expected hnsw_tq4, got {other:?}"),
+        }
+
+        let calibrated = IndexAlgorithm::hnsw_tq4_calibrated();
+        let payload = serde_json::to_string(&calibrated).expect("serialize");
+        let restored: IndexAlgorithm = serde_json::from_str(&payload).expect("deserialize");
+        match restored {
+            IndexAlgorithm::HnswTq4 { calibrate, .. } => assert!(calibrate),
+            other => panic!("expected hnsw_tq4, got {other:?}"),
+        }
     }
 }
 

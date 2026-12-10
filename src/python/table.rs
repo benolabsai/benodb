@@ -465,7 +465,9 @@ impl PyTable {
     /// Explicitly quantize a vector column using TurboQuant (TQ8/TQ4) or Product Quantization (PQ).
     /// TurboQuant is built directly into the free community core engine, offering 4x (TQ8)
     /// to 8x (TQ4) memory compression with outlier-robust Fast Walsh-Hadamard Transforms.
-    #[pyo3(signature = (column, type_ = "TQ8", metric = "l2", complexity = 16, quality = 200))]
+    /// `calibrate` fits a shift and a scale per rotated coordinate; it applies to TQ4 only
+    /// and is off by default.
+    #[pyo3(signature = (column, type_ = "TQ8", metric = "l2", complexity = 16, quality = 200, calibrate = false))]
     fn quantize(
         &mut self,
         py: Python<'_>,
@@ -474,6 +476,7 @@ impl PyTable {
         metric: &str,
         complexity: usize,
         quality: usize,
+        calibrate: bool,
     ) -> PyResult<()> {
         let algo = match type_.to_lowercase().as_str() {
             "tq8" | "hnsw_tq8" | "bq8" | "hnsw_bq8" => IndexAlgorithm::HnswTq8 {
@@ -490,6 +493,7 @@ impl PyTable {
                 metric: metric.to_string(),
                 complexity,
                 quality,
+                calibrate,
             },
             "pq" | "hnsw_pq" => IndexAlgorithm::HnswPq {
                 metric: metric.to_string(),

@@ -3695,9 +3695,13 @@ fn train_quantizer(
         IndexAlgorithm::HnswSq8 { .. } => {
             Some(QuantizerImpl::Sq(SqEncoder::train(sample, 8, metric)?))
         }
-        IndexAlgorithm::HnswTq4 { .. } => Some(QuantizerImpl::BenoQuant(BenoQuantEncoder::train(
-            sample, 4, metric,
-        )?)),
+        IndexAlgorithm::HnswTq4 { calibrate, .. } => {
+            let mut encoder = BenoQuantEncoder::train(sample, 4, metric)?;
+            if *calibrate {
+                encoder.calibrate(sample)?;
+            }
+            Some(QuantizerImpl::BenoQuant(encoder))
+        }
         IndexAlgorithm::HnswPq { compression, .. } => {
             let subspaces = (dim / (*compression).max(1)).max(1);
             Some(QuantizerImpl::Pq(PqEncoder::train(
@@ -3918,7 +3922,7 @@ fn build_graph_from_encoded(
                     encoded.len(),
                     max_layers,
                     ef_construction,
-                    crate::core::index::distance::DistL2u4::from_levels(tq.level_codebook()),
+                    crate::core::index::distance::DistL2u4::from_encoder(tq),
                 ))
             } else {
                 HnswGraph::TurboQuant8(Hnsw::new(
@@ -3979,7 +3983,7 @@ fn build_graph(
                         vectors.len(),
                         max_layers,
                         ef_construction,
-                        crate::core::index::distance::DistL2u4::from_levels(tq.level_codebook()),
+                        crate::core::index::distance::DistL2u4::from_encoder(tq),
                     ))
                 } else {
                     HnswGraph::TurboQuant8(Hnsw::new(
@@ -4087,9 +4091,7 @@ fn deserialize_graph(
                     HnswGraph::TurboQuant4Arrow(
                         ArrowHnsw::load_from_bytes_owned(
                             bytes,
-                            crate::core::index::distance::DistL2u4::from_levels(
-                                tq.level_codebook(),
-                            ),
+                            crate::core::index::distance::DistL2u4::from_encoder(tq),
                         )
                         .map_err(|e| anyhow::anyhow!("HNSW load failed: {e}"))?,
                     )
@@ -5086,6 +5088,7 @@ mod tests {
         for algo in [
             IndexAlgorithm::hnsw_tq8(),
             IndexAlgorithm::hnsw_tq4(),
+            IndexAlgorithm::hnsw_tq4_calibrated(),
             IndexAlgorithm::hnsw_sq8(),
             IndexAlgorithm::hnsw().with_complexity(16).with_quality(100),
         ] {

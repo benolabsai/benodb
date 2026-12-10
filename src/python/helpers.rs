@@ -138,6 +138,7 @@ pub fn parse_index_algorithm(val: Bound<'_, PyAny>) -> PyResult<IndexAlgorithm> 
                 metric: "l2".to_string(),
                 complexity: 16,
                 quality: 200,
+                calibrate: false,
             }),
             "hnsw_sq8" | "sq8" => Ok(IndexAlgorithm::HnswSq8 {
                 metric: "l2".to_string(),
@@ -281,10 +282,15 @@ pub fn parse_index_algorithm(val: Bound<'_, PyAny>) -> PyResult<IndexAlgorithm> 
                             .and_then(|v| v.extract::<usize>().ok())
                     })
                     .unwrap_or(200);
+                let calibrate = dict
+                    .get_item("calibrate")?
+                    .and_then(|v| v.extract::<bool>().ok())
+                    .unwrap_or(false);
                 Ok(IndexAlgorithm::HnswTq4 {
                     metric,
                     complexity,
                     quality,
+                    calibrate,
                 })
             }
             "hnsw_sq8" | "sq8" => {

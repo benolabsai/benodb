@@ -671,6 +671,24 @@ Blocked rotation with uniform levels measured 0.8195, 0.8005, and 0.7165 on the
 same three corpora. That is why the codebook landed with the format change
 instead of after it.
 
+#### Optional per coordinate calibration (TQ4)
+
+`hnsw_tq4` can fit a shift and a scale per rotated coordinate before
+quantization. The decode maps back to the rotated space, so the metric is
+unchanged and the code width does not move. The pass is off by default. On the
+same 6,000 vector slice the measured Recall@10 changes were:
+
+| Corpus | TQ4 uncalibrated | TQ4 calibrated | Delta |
+| :--- | ---: | ---: | ---: |
+| sift-128-euclidean | 0.8775 | 0.9170 | +0.0395 |
+| glove-100-angular | 0.8710 | 0.8850 | +0.0140 |
+| fashion-mnist-784-euclidean | 0.9125 | 0.9405 | +0.0280 |
+
+Enable it in Python with `table.quantize("embedding", type_="TQ4", calibrate=True)`
+or in Rust with `IndexAlgorithm::hnsw_tq4_calibrated()`. TQ8 does not expose
+calibration: a per coordinate rescale removes the shared uniform grid that TQ8
+depends on, and the measured result was not consistently positive.
+
 #### Choosing between TQ8, TQ4, and SQ8
 
 `hnsw_tq8` is the default recommendation at every dimension that is a multiple
