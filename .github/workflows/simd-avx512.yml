@@ -1,0 +1,70 @@
+name: SIMD AVX-512
+
+# Dedicated lane for the AVX-512BW kernels, kept out of ci.yml so the rest of the
+# matrix never pays for it and so this job can be required on its own.
+#
+# The job is allowed to go red. A hardware probe that always passes is worthless:
+# if the runner fleet stops reporting avx512bw, this workflow fails and the
+# failure is the signal. Phase 1 of issue #147 only needs BW; VNNI joins the
+# ladder with the integer query kernels in phase 2.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/core/index/distance.rs"
+      - "src/core/index/benoquant.rs"
+      - ".github/workflows/simd-avx512.yml"
+  push:
+    branches: [main]
+    paths:
+      - "src/core/index/distance.rs"
+      - "src/core/index/benoquant.rs"
+      - ".github/workflows/simd-avx512.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  avx512bw:
+    name: AVX-512BW differential
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Probe the CPU
+        run: |
+          lscpu
+          if ! lscpu | grep -qw avx512bw; then
+            echo "::error::runner does not report avx512bw; this lane is red by design"
+            exit 1
+          fi
+          {
+            echo "### AVX-512BW runner"
+            lscpu | grep -E 'Model name|Socket|Core|Thread'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+
+      - uses: ./.github/actions/protoc-setup
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+
+      # The environment variable makes the test fail rather than skip when the
+      # probe above passed but feature detection does not see the registers.
+      - name: Run the AVX-512 differential test
+        env:
+          BDB_REQUIRE_AVX512BW: "1"
+        run: cargo test --lib simd_tier_tests -- --nocapture
