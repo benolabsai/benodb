@@ -79,6 +79,9 @@ hudi = ["dep:hudi-core"]
 # Pure Rust tensor adapter (issue #138). Optional so the default build keeps
 # no tensor runtime, and the Python wheels never link a C++ ABI.
 candle = ["dep:candle-core"]
+# Candle's CUDA backend on top of `candle`. Requires nvcc and a CUDA toolkit at
+# build time; the default `candle` feature stays CPU only.
+candle-cuda = ["candle", "candle-core/cuda"]
 
 # GPU Acceleration Features
 wgpu = ["dep:wgpu", "benodb-gpu-ann/wgpu"]
