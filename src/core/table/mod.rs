@@ -62,6 +62,9 @@ pub use subscribe::{Subscription, TableEvent};
 pub mod stage;
 pub mod write;
 
+#[cfg(feature = "candle")]
+pub mod candle;
+
 #[cfg(test)]
 mod tests;
 

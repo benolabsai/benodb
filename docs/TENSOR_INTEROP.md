@@ -1,0 +1,104 @@
+# Tensor Interoperability
+
+BenoDB speaks two tensor boundaries. The first is a zero copy DLPack bridge in
+the core crate, used by the Python bindings. The second is an optional Candle
+adapter behind a Cargo feature, for Rust callers that already train or infer in
+Candle. Neither boundary links LibTorch in a default build, and the Python
+wheels never link a C++ tensor runtime.
+
+## DLPack boundary (zero copy, CPU float32)
+
+`benodb::core::dlpack` defines the DLPack C structs and converts them to and
+from an Arrow `Buffer`:
+
+- `export_f32_buffer(&Arc<Buffer>, shape)` returns a `Box<DLManagedTensor>`
+  whose `data` pointer is the Arrow allocation. A clone of the buffer's `Arc`
+  lives in the manager context, so the tensor stays valid after the caller
+  drops its own handle. The deleter releases that `Arc` exactly once.
+- `import_f32_tensor(raw)` validates device, dtype, shape, strides, offset, and
+  alignment before it creates a read only `&[f32]` view. Dropping the guard
+  calls the producer's deleter exactly once.
+
+Exported Arrow memory is read only. A consumer that needs mutable memory must
+copy, because Arrow buffers are shared immutably and may be backed by a memory
+map. The import side enforces the same rule: the Rust view is `&[f32]`, never
+`&mut [f32]`.
+
+Scope for this release is CPU float32. CUDA, ROCm, XPU, and Metal staging are
+out of scope, and a tensor on one of those devices is rejected at import rather
+than copied implicitly.
+
+## Candle adapter (optional Cargo feature)
+
+Candle is pure Rust. The adapter is gated so a default `cargo build` carries no
+tensor machinery:
+
+```toml
+[dependencies]
+benodb = { version = "0.19", features = ["candle"] }
+```
+
+It adds three methods to `Table`:
+
+```rust
+use candle_core::{Device, Tensor};
+
+// Ingest a (rows, dim) float32 tensor. The optional id tensor is rank 1 and is
+// written to the `id` column as Int64.
+let vectors = Tensor::from_vec(flat_values, (rows, dim), &Device::Cpu)?;
+let ids = Tensor::from_vec(row_ids, (rows,), &Device::Cpu)?;
+table
+    .write_candle_tensor_async(Some(&ids), "embedding", &vectors)
+    .await?;
+table.commit_async().await?;
+
+// Search with a rank 1 (dim,) or rank 2 (batch, dim) query tensor. A rank 1
+// query returns one result list; a rank 2 query returns one per row.
+let query = Tensor::from_vec(query_values, (dim,), &Device::Cpu)?;
+let hits = table
+    .vector_search_candle_async("embedding", &query, 10, None, 4)
+    .await?;
+
+// Export columns. Vector columns become (rows, dim) tensors; primitive
+// columns become rank 1 tensors.
+let columns = table
+    .to_candle_tensors_async(None, Some(&["id", "embedding"]))
+    .await?;
+```
+
+### What copies
+
+The Candle adapter copies at the Arrow boundary. Candle owns its storage as a
+`Vec<T>` behind its own allocator, while Arrow buffers are reference counted and
+read only, so aliasing one as the other would violate both ownership models.
+
+- `write_candle_tensor_async` stages a non-CPU tensor to the CPU and converts
+  a non-float32 tensor, then copies into an Arrow `Float32Array`.
+- `to_candle_tensors_async` copies Arrow values into Candle storage.
+- `vector_search_candle_async` copies the query into a contiguous `&[f32]` for
+  the batch search entry point.
+
+A caller that needs the tensor to outlive the table should keep its own copy or
+move it to a device. The zero copy path in this release is the DLPack boundary
+above, which the Python bindings drive.
+
+### What is not supported
+
+- The adapter rejects columns with nulls. A Candle tensor has no null bitmap,
+  and filling nulls with zero would change the data silently.
+- Vector columns must be `FixedSizeList<Float32>` or
+  `FixedSizeList<Float64>`. Other element types are rejected with the column
+  name and the type.
+- The `id` tensor is written as `Int64` under the name `id`. A table whose key
+  column has a different name or type should write through the ordinary Arrow
+  path.
+- Device placement is the caller's job. The adapter stages to CPU and does not
+  create CUDA or Metal tensors.
+
+## LibTorch (`tch-rs`)
+
+The `torch` feature described in issue #138 is not part of this release. It
+requires a LibTorch installation or `LIBTORCH_USE_PYTORCH=1`, and the acceptance
+criteria require every constructor to route through fallible `tch::Tensor::f_*`
+methods under the no panic policy. Landing it without a LibTorch test lane
+would add an unverified C++ ABI to the feature matrix, so it stays open.
