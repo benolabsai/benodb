@@ -9,10 +9,12 @@
 //! The conversions here copy at the Arrow boundary. Candle owns its storage as
 //! a `Vec<T>` behind its own allocator, and Arrow buffers are reference counted
 //! and read only, so aliasing one as the other would violate both ownership
-//! models. The zero copy boundary in this release is the CPU float32 DLPack
-//! path in [`crate::core::dlpack`], which the Python binding uses. A Rust
-//! caller that needs the tensor to outlive the table should move it to a Candle
-//! device or copy it, not hold a view.
+//! models. The zero copy boundary in the core crate is the CPU float32 DLPack
+//! path in [`crate::core::dlpack`]. The Python binding does not consume it yet:
+//! `to_torch` exports through numpy and copies, and a later binding revision
+//! can switch that path to a DLPack capsule. A Rust caller that needs the
+//! tensor to outlive the table should keep its own copy or move it to a Candle
+//! device, not hold a view.
 
 use anyhow::{bail, Context, Result};
 use arrow::array::{
