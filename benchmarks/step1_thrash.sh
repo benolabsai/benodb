@@ -1,0 +1,71 @@
+#!/bin/bash
+# Step 1 of the streaming decision: measure the I/O regime in the thrash cell.
+#
+# Answers three things at once:
+#   1. Is the out of core regime bandwidth bound or latency bound (aqu-sz, %util)
+#   2. How many bytes does a query actually re-read (bytes per query vs geometry)
+#   3. Does the engine issue read syscalls at all, or is all I/O fault driven
+#
+# Rebuilds the cluster artifact with minimal graph parameters first, because the
+# codes path scans whole clusters exhaustively and never consults a per cluster
+# graph. That turns a 40 to 65 minute build into minutes without changing what
+# the codes scan costs.
+set -uo pipefail
+
+PY=/home/ralbright/projects/benodb/.venv/bin/python
+BENCH=/home/ralbright/.roo/worktrees/benodb-40t48/benchmarks
+OUT=$BENCH/scratch_thrash
+QF=${QF:-/home/ralbright/data/datasets/bigann/query.public.10K.u8bin}
+MEM=${MEM:-2G}
+PROBES=${PROBES:-16}
+NQ=${NQ:-50}
+K=${K:-2048}
+DIM=${DIM:-128}
+
+say() { echo "[$(date -Is)] $*"; }
+
+say "=== step 1: rebuild cluster artifact k=$K (m=4, ef=10) ==="
+if [ "${SKIP_REBUILD:-0}" = "1" ]; then
+  say "SKIP_REBUILD=1, reusing the existing artifact"
+else
+"$PY" - "$OUT/db" "$K" <<'PY'
+import sys
+import time
+
+import benodb as b
+
+db, k = sys.argv[1], int(sys.argv[2])
+table = b.Table(db)
+start = time.perf_counter()
+result = table.rebuild_cluster_index(column="embedding", k=k, m=4, ef_construction=10)
+print("rebuild:", result, "secs", round(time.perf_counter() - start, 1))
+PY
+say "rebuild exit=$?"
+fi
+
+say "=== artifact files ==="
+find "$OUT/db" -name '*.puffin' | wc -l
+
+say "=== cache budget under ${MEM} (default derivation) ==="
+echo "BDB_CACHE_GB=${BDB_CACHE_GB:-unset} BDB_CLUSTER_CACHE_KIB=${BDB_CLUSTER_CACHE_KIB:-unset}"
+
+say "=== thrash cell inside scope MemoryMax=$MEM probes=$PROBES queries=$NQ ==="
+sync
+iostat -x 1 600 > /tmp/step1_iostat.log 2>&1 &
+IOSTAT_PID=$!
+systemd-run --user --scope --unit=bdb-step1-$$ \
+  -p MemoryMax="$MEM" -p MemorySwapMax=0 -p CPUQuota=800% --quiet \
+  env BDB_INDEX_RESIDENCY_PROBE="${BDB_INDEX_RESIDENCY_PROBE:-0}" \
+      BDB_CLUSTER_STREAMING="${BDB_CLUSTER_STREAMING:-0}" \
+  "$PY" "$BENCH/thrash_cell.py" "$OUT/db" "$QF" "$DIM" "$PROBES" "$NQ"
+RC=$?
+kill "$IOSTAT_PID" 2>/dev/null
+sleep 1
+
+say "=== iostat (Device, r/s, rkB/s, r_await, aqu-sz, %util) ==="
+grep -E '^Device|nvme' /tmp/step1_iostat.log | tail -12
+
+say "=== device counters from /proc/diskstats ==="
+grep -w nvme0n1 /proc/diskstats
+
+say "=== done rc=$RC ==="

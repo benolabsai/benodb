@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""One instrumented out of core query cell.
+
+Answers the two questions that decide whether a streaming reader is worth
+building: is the thrash regime bandwidth bound or latency bound, and how many
+bytes does a query actually re-read.
+
+Reads `/proc/self/io` around the pass. `read_bytes` counts storage the process
+caused to be fetched, including fault driven reads, which is why it is the right
+counter for an mmap path where no read syscalls are issued. `syscr` counts read
+syscalls, so a near zero count alongside a large `read_bytes` is itself evidence
+that the I/O is fault driven rather than issued.
+"""
+import json
+import sys
+import time
+
+import numpy as np
+
+import benodb as bdb
+
+
+def io_counters():
+    out = {}
+    with open("/proc/self/io", encoding="ascii") as f:
+        for line in f:
+            key, _, value = line.partition(":")
+            out[key.strip()] = int(value)
+    return out
+
+
+def meminfo():
+    """Dirty and Writeback, so a busy device cannot be mistaken for query I/O."""
+    out = {}
+    with open("/proc/meminfo", encoding="ascii") as f:
+        for line in f:
+            key, _, rest = line.partition(":")
+            if key in ("Dirty", "Writeback"):
+                out[key] = rest.strip()
+    return out
+
+
+def evict_puffin(db: str) -> int:
+    """Drop the artifact's clean page cache so the pass starts genuinely cold.
+
+    `sync` first, otherwise the pages are dirty and `POSIX_FADV_DONTNEED` cannot
+    release them. This is the eviction mechanism that needs no root, unlike
+    writing to `/proc/sys/vm/drop_caches`.
+    """
+    import os
+
+    os.sync()
+    dropped = 0
+    for root, _, files in os.walk(db):
+        for name in files:
+            if not name.endswith(".puffin"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                fd = os.open(path, os.O_RDONLY)
+            except OSError:
+                continue
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                dropped += 1
+            except (AttributeError, OSError):
+                pass
+            finally:
+                os.close(fd)
+    return dropped
+
+
+def main() -> int:
+    db, qf = sys.argv[1], sys.argv[2]
+    dim = int(sys.argv[3]) if len(sys.argv) > 3 else 128
+    probes = int(sys.argv[4]) if len(sys.argv) > 4 else 16
+    nq = int(sys.argv[5]) if len(sys.argv) > 5 else 50
+
+    with open(qf, "rb") as f:
+        n, d = np.fromfile(f, dtype=np.int32, count=2)
+        raw = np.fromfile(f, dtype=np.uint8, count=n * d).reshape(n, d)
+    queries = raw[:nq].astype(np.float32)
+
+    table = bdb.Table(db)
+    vf = {"k": 10, "ef_search": 32, "probes": probes}
+
+    dropped = evict_puffin(db)
+    before_mem = meminfo()
+
+    bdb.reset_reader_stats()
+    i0 = io_counters()
+    t0 = time.perf_counter()
+    lat = []
+    for q in queries:
+        s = time.perf_counter()
+        table.to_arrow(vector_filter={**vf, "query": q.tolist()}, columns=["id"])
+        lat.append(time.perf_counter() - s)
+    elapsed = time.perf_counter() - t0
+    i1 = io_counters()
+    st = bdb.reader_stats()
+
+    lat.sort()
+    read_bytes = i1["read_bytes"] - i0["read_bytes"]
+    rchar = i1["rchar"] - i0["rchar"]
+    syscr = i1["syscr"] - i0["syscr"]
+
+    res = {
+        "queries": nq,
+        "probes": probes,
+        "dim": dim,
+        "puffin_files_evicted": dropped,
+        "meminfo_before": before_mem,
+        "meminfo_after": meminfo(),
+        "qps": round(nq / elapsed, 2),
+        "p50_ms": round(1000 * lat[len(lat) // 2], 1),
+        "p99_ms": round(1000 * lat[min(len(lat) - 1, int(len(lat) * 0.99))], 1),
+        "bytes_per_query": round(read_bytes / nq),
+        "rchar_per_query": round(rchar / nq),
+        "read_syscalls": syscr,
+        "syscalls_per_query": round(syscr / nq, 2),
+        "avg_syscall_bytes": round(rchar / syscr) if syscr else None,
+        "cluster_cache_hits": st.get("cluster_cache_hits"),
+        "cluster_codes_fills": st.get("cluster_codes_fills"),
+        "cluster_corpus_rows": st.get("cluster_corpus_rows"),
+        "cluster_span_resident_bytes": st.get("cluster_span_resident_bytes"),
+        "cluster_span_fault_bytes": st.get("cluster_span_fault_bytes"),
+        "cluster_stream_reads": st.get("cluster_stream_reads"),
+        "cluster_stream_bytes": st.get("cluster_stream_bytes"),
+        "cluster_stream_resident_skips": st.get("cluster_stream_resident_skips"),
+        "cluster_stream_fallbacks": st.get("cluster_stream_fallbacks"),
+    }
+    print(json.dumps(res, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

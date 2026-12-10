@@ -332,6 +332,39 @@ fn configured_selective_meta_enabled() -> bool {
     })
 }
 
+/// Whether to probe page residency with `mincore` on each probed codes span.
+///
+/// Off by default, because it costs one syscall per probed cluster. It exists to
+/// size the streaming path: a reader that issues large reads only needs to fetch
+/// the bytes that are not already resident, and the ratio of resident to fault
+/// bytes is what decides whether streaming can pay at a given memory limit.
+fn configured_residency_probe_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        parse_bool_flag(
+            std::env::var("BDB_INDEX_RESIDENCY_PROBE").ok().as_deref(),
+            false,
+        )
+    })
+}
+
+/// Whether to fetch non resident codes spans with one explicit read instead of
+/// letting them arrive as one page fault per 4 KiB (`BDB_CLUSTER_STREAMING=1`).
+///
+/// The measured motivation: in the out of core regime the device served 4.6 KiB
+/// requests at about 20,000 IOPS and 90 MB/s, with a queue depth near one, while
+/// the same device does 1,739 MB/s at QD1 on large sequential reads. The bytes
+/// are already needed; only the request size is wrong.
+fn configured_streaming_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        parse_bool_flag(
+            std::env::var("BDB_CLUSTER_STREAMING").ok().as_deref(),
+            false,
+        )
+    })
+}
+
 /// Byte slices of one cluster's blobs inside a Puffin container.
 #[derive(Debug, Clone, Copy)]
 pub struct ClusterSlices {
@@ -482,6 +515,77 @@ fn coalesce_spans(mut spans: Vec<(usize, usize)>, max_gap: usize) -> Vec<(usize,
 fn span_covers(start: usize, len: usize, blob: (usize, usize)) -> bool {
     let (blob_off, blob_len) = blob;
     blob_off >= start && blob_off + blob_len <= start + len
+}
+
+/// Resident and non resident bytes of `[off, off + len)` in a mapped container.
+///
+/// This is the predicate a streaming reader needs: bytes already resident should
+/// be scanned through the mapping with no I/O, and only the remainder is worth
+/// issuing as a large read. Reported in bytes, page rounded, so the counters can
+/// be compared directly against measured `read_bytes` per query.
+#[cfg(unix)]
+fn span_residency(container: &Bytes, off: usize, len: usize) -> Option<(u64, u64)> {
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: sysconf has no preconditions and only reports a constant.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return None;
+    }
+    let page = page_size as usize;
+    let base = (container.as_ptr() as usize).checked_add(off)?;
+    let start = base & !(page - 1);
+    let end = base.checked_add(len)?.checked_add(page - 1)? & !(page - 1);
+    let span = end.checked_sub(start)?;
+    if span == 0 {
+        return None;
+    }
+    let pages = span / page;
+    let mut status = vec![0u8; pages];
+    // SAFETY: `start` is page aligned, `span` covers whole pages inside the
+    // mapping, and mincore writes exactly one status byte per page.
+    let rc = unsafe {
+        libc::mincore(
+            start as *mut libc::c_void,
+            span,
+            status.as_mut_ptr() as *mut libc::c_uchar,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let resident = status.iter().filter(|s| **s & 1 == 1).count() as u64;
+    let total = pages as u64;
+    Some((resident * page as u64, (total - resident) * page as u64))
+}
+
+#[cfg(not(unix))]
+fn span_residency(_container: &Bytes, _off: usize, _len: usize) -> Option<(u64, u64)> {
+    None
+}
+
+/// One explicit read of `[off, off + len)` from a shard file.
+///
+/// Buffered rather than direct: `read_exact_at` still populates page cache, but it
+/// issues a single request of the requested size instead of one fault per page.
+/// Moving the request size is the entire point, so `O_DIRECT` is not required to
+/// gain the win and is deliberately not used here.
+#[cfg(unix)]
+fn pread_span(path: &std::path::Path, off: usize, len: usize) -> std::io::Result<Bytes> {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; len];
+    file.read_exact_at(&mut buf, off as u64)?;
+    Ok(Bytes::from(buf))
+}
+
+#[cfg(not(unix))]
+fn pread_span(_path: &std::path::Path, _off: usize, _len: usize) -> std::io::Result<Bytes> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "explicit span reads are unix only",
+    ))
 }
 
 /// Byte budget for the deserialized cluster cache, in KiB.
@@ -3553,7 +3657,54 @@ impl ClusterIndex {
             }
             let slices = shard.cluster_slices.get(&cluster_id)?;
             let (off, len) = slices.codes?;
-            let codes_bytes = shard.container.slice(off..off + len);
+            // One residency probe serves both jobs: streaming needs it to decide
+            // whether to read, and the probe only mode wants it to size the win.
+            // It runs before the slice is scanned, because scanning is what faults
+            // the pages in. On a cache hit this closure never runs at all, which is
+            // correct: a hit means no bytes are needed.
+            let streaming = configured_streaming_enabled();
+            let codes_bytes = if streaming || configured_residency_probe_enabled() {
+                let residency = span_residency(&shard.container, off, len);
+                if let Some((resident, fault)) = residency {
+                    stats::CLUSTER_SPAN_RESIDENT_BYTES
+                        .fetch_add(resident, AtomicOrdering::Relaxed);
+                    stats::CLUSTER_SPAN_FAULT_BYTES.fetch_add(fault, AtomicOrdering::Relaxed);
+                }
+                let fully_resident = matches!(residency, Some((_, 0)));
+                if !streaming || fully_resident {
+                    if streaming {
+                        stats::CLUSTER_STREAM_RESIDENT_SKIPS
+                            .fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    shard.container.slice(off..off + len)
+                } else {
+                    let path = self.local_root.as_ref().and_then(|root| {
+                        shard.file_path.as_deref().map(|rel| root.join(rel))
+                    });
+                    match path.map(|p| pread_span(&p, off, len)) {
+                        Some(Ok(bytes)) => {
+                            stats::CLUSTER_STREAM_READS
+                                .fetch_add(1, AtomicOrdering::Relaxed);
+                            stats::CLUSTER_STREAM_BYTES
+                                .fetch_add(len as u64, AtomicOrdering::Relaxed);
+                            bytes
+                        }
+                        Some(Err(e)) => {
+                            tracing::warn!(cluster_id, error = %e, "cluster_index: codes stream read failed, falling back to the mapping");
+                            stats::CLUSTER_STREAM_FALLBACKS
+                                .fetch_add(1, AtomicOrdering::Relaxed);
+                            shard.container.slice(off..off + len)
+                        }
+                        None => {
+                            stats::CLUSTER_STREAM_FALLBACKS
+                                .fetch_add(1, AtomicOrdering::Relaxed);
+                            shard.container.slice(off..off + len)
+                        }
+                    }
+                }
+            } else {
+                shard.container.slice(off..off + len)
+            };
             match parse_codes_blob(codes_bytes) {
                 Ok(parsed) => Some(CachedClusterEntry::Codes(Arc::new(parsed))),
                 Err(e) => {

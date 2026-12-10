@@ -79,6 +79,31 @@ pub static CLUSTER_CODES_FILLS: AtomicU64 = AtomicU64::new(0);
 /// silent, costs no request of its own, and converts every later query into a
 /// fresh read of the same bytes.
 pub static CLUSTER_CODES_FILL_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// Bytes of a probed codes span that `mincore` reported as already resident.
+///
+/// Behind `BDB_INDEX_RESIDENCY_PROBE=1`, because it costs one syscall per probed
+/// cluster. Paired with [`CLUSTER_SPAN_FAULT_BYTES`], it says how much of the
+/// codes a query must actually fetch: resident bytes need no I/O at all, and the
+/// fault bytes are the demand a streaming reader would issue as large reads
+/// instead of letting them arrive as 4 KiB page faults.
+pub static CLUSTER_SPAN_RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes of a probed codes span that were not resident, i.e. the real demand.
+pub static CLUSTER_SPAN_FAULT_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Codes blobs fetched with one explicit read instead of single page faults.
+///
+/// Behind `BDB_CLUSTER_STREAMING=1`. On a device that serves 4 KiB requests at
+/// about 20,000 IOPS, one read of `len` bytes replaces `len / 4096` faults and
+/// takes the request size from a page to a megabyte, which is the whole point.
+pub static CLUSTER_STREAM_READS: AtomicU64 = AtomicU64::new(0);
+/// Bytes those explicit reads fetched.
+pub static CLUSTER_STREAM_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Codes blobs skipped the read because `mincore` said the span was resident.
+///
+/// This is the hybrid's value: a pure streaming reader would fetch these bytes
+/// again, and the count says how much of the demand the mapping already serves.
+pub static CLUSTER_STREAM_RESIDENT_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// Codes blobs that fell back to the mapping because the read failed.
+pub static CLUSTER_STREAM_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// A consistent read of every counter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,6 +122,12 @@ pub struct ReaderCounters {
     pub cluster_cache_weighted_kib: u64,
     pub cluster_codes_fills: u64,
     pub cluster_codes_fill_skips: u64,
+    pub cluster_span_resident_bytes: u64,
+    pub cluster_span_fault_bytes: u64,
+    pub cluster_stream_reads: u64,
+    pub cluster_stream_bytes: u64,
+    pub cluster_stream_resident_skips: u64,
+    pub cluster_stream_fallbacks: u64,
 }
 
 impl ReaderCounters {
@@ -121,6 +152,12 @@ impl ReaderCounters {
             cluster_cache_weighted_kib: CLUSTER_CACHE_WEIGHTED_KIB.load(Ordering::Relaxed),
             cluster_codes_fills: CLUSTER_CODES_FILLS.load(Ordering::Relaxed),
             cluster_codes_fill_skips: CLUSTER_CODES_FILL_SKIPS.load(Ordering::Relaxed),
+            cluster_span_resident_bytes: CLUSTER_SPAN_RESIDENT_BYTES.load(Ordering::Relaxed),
+            cluster_span_fault_bytes: CLUSTER_SPAN_FAULT_BYTES.load(Ordering::Relaxed),
+            cluster_stream_reads: CLUSTER_STREAM_READS.load(Ordering::Relaxed),
+            cluster_stream_bytes: CLUSTER_STREAM_BYTES.load(Ordering::Relaxed),
+            cluster_stream_resident_skips: CLUSTER_STREAM_RESIDENT_SKIPS.load(Ordering::Relaxed),
+            cluster_stream_fallbacks: CLUSTER_STREAM_FALLBACKS.load(Ordering::Relaxed),
         }
     }
 
@@ -141,6 +178,12 @@ impl ReaderCounters {
             &CLUSTER_CACHE_WEIGHTED_KIB,
             &CLUSTER_CODES_FILLS,
             &CLUSTER_CODES_FILL_SKIPS,
+            &CLUSTER_SPAN_RESIDENT_BYTES,
+            &CLUSTER_SPAN_FAULT_BYTES,
+            &CLUSTER_STREAM_READS,
+            &CLUSTER_STREAM_BYTES,
+            &CLUSTER_STREAM_RESIDENT_SKIPS,
+            &CLUSTER_STREAM_FALLBACKS,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
