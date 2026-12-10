@@ -1,6 +1,6 @@
 name: dbt_benodb
 # Macro package version; tracks the BenoDB engine version.
-version: 0.18.1
+version: 0.19.0
 config-version: 2
 
 # Supported dbt-core range. Adapters declare compatibility with ranges here

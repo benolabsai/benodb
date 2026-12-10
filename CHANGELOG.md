@@ -1,3 +1,131 @@
+## [0.19.0] - 2026-12-10
+
+v0.19.0 changes the BenoQuant code format, adds native tensor adapters over the
+DLPack boundary, and moves the CUDA backend to `cudarc 0.19` with a two stream
+pipeline. A Puffin blob written by v0.18.x still loads: a payload without the
+new rotation and codebook fields is decoded as the legacy layout. The tensor
+work covers Candle and PyTorch on CPU, and Candle staging through a CUDA
+device. On the GPU side, single query distance now stays on the CPU on this
+host because the measured crossover is high, and batches above 32,768 vectors
+overlap upload with compute across two streams.
+
+### BenoQuant: Block Rotation, 4-bit Codebook, Calibration (#147)
+
+- **The rotation acts on blocks of eight coordinates.** The Rademacher signs
+  are folded into groups of eight, so the Walsh-Hadamard transform is exact
+  for any dimension that is a multiple of eight. A 768-dimensional vector
+  keeps 768 codes instead of padding to 1,024. At 768 dimensions the TQ4 code
+  drops from 514 to 386 bytes and the TQ8 code from 1,024 to 770 bytes.
+- **Both widths carry an f16 renormalization scalar.** The two bytes remove
+  the shrinkage that uniform quantization introduces at 8 bit.
+- **TQ4 stores a 16 level Lloyd-Max codebook** fitted to the rotated marginal.
+  Uniform levels over the global minimum and maximum spend code space on
+  sparse tails; the fitted codebook spends it where the coordinates live.
+  Encode, decode, and the graph build distance share the same codebook.
+- **Optional per coordinate calibration** (`HnswTq4 { calibrate: true }`,
+  `calibrate=True` in Python) fits a shift and a scale per rotated coordinate
+  and refits the offset, scale, and codebook on the calibrated values.
+  Training stays uncalibrated, and the pass is off by default. TQ8 rejects it:
+  a per coordinate rescale removes the shared uniform grid TQ8 relies on.
+- **An AVX-512BW lane for u8 L2.** The 64 byte loop takes the unsigned byte
+  difference as `max - min`, widens it to 16 bit lanes, and squares pairs with
+  `_mm512_madd_epi16`. A masked load handles the tail. Integer addition is
+  associative, so the AVX-512 and AVX2 totals are bit identical, and the
+  differential test demands equality at every length from 0 to 200. The f32
+  lanes stay on SimSIMD, which already selects AVX-512 at runtime.
+
+Recall@10 on the first 6,000 vectors of each ann-benchmarks corpus, 200
+queries per corpus:
+
+| corpus | TQ4 before | TQ4 after | TQ4 calibrated | TQ8 before | TQ8 after |
+| --- | --- | --- | --- | --- | --- |
+| sift-128 | 0.8340 | 0.8775 | 0.9170 | 0.9875 | 0.9865 |
+| glove-100 | 0.8340 | 0.8710 | 0.8850 | 0.9845 | 0.9875 |
+| fashion-784 | 0.8135 | 0.9125 | 0.9405 | 0.9930 | 0.9905 |
+
+### Tensor Interoperability (#138)
+
+- **The DLPack boundary covers four element types.** `float32`, `float16`,
+  `int64`, and `uint8` each map to their DLPack code, bit width, and natural
+  alignment. Export checks the byte length and alignment before it hands out
+  an Arrow allocation; import validates the descriptor once and returns an
+  error for the wrong requested type instead of reinterpreting bits. The
+  producer's deleter runs exactly once, including on the type mismatch path.
+- **The Candle adapter** (`--features candle`) adds
+  `write_candle_tensor_async`, `vector_search_candle_async`, and
+  `to_candle_tensors_async`. The adapter copies at the Arrow boundary because
+  Candle owns a `Vec<T>` and Arrow buffers are reference counted and read
+  only. Nulls are rejected rather than zero filled.
+  `candle-cuda = ["candle", "candle-core/cuda"]` lets a tensor live on
+  `Device::Cuda`; the adapter stages it to CPU before ingest, so write,
+  export, and search keep the CPU path.
+- **Candle on two devices.** A CUDA tensor and a CUDA id tensor write,
+  export, and search through the staging path on both RTX 5070 Ti devices.
+- **`Table.to_torch` exports DLPack capsules** for `float32`, `float16`,
+  `int64`, `uint8`, and `FixedSizeList<Float32>` columns. The default is zero
+  copy and the tensors alias read only Arrow buffers; `copy=True` returns
+  writable clones. Other dtypes fall back to the pyarrow NumPy view. The
+  capsule destructor tells an unconsumed `dltensor` from a consumed
+  `used_dltensor`, so torch owns the deleter exactly once.
+- **`Table.uri`, `Table.at_version`, `Table.unpin`, and
+  `Table.pinned_version`** are exposed to Python, and
+  `benodb.torch.IcebergIterableDataset` pins one manifest version per worker
+  and shards scan batches. It requires a spawn based `DataLoader` because the
+  engine owns a Tokio runtime.
+- **DLPack verification** runs against torch 2.15.0+cu132: eleven pytest cases
+  pass, including capsule lifetime and a two worker `DataLoader`.
+
+### GPU Transfers and Dispatch (#107, #108, #109)
+
+- **`cudarc 0.19` with runtime loading.** The backend owns a `CudaContext`,
+  the default stream, and a second stream forked from it. Kernels are loaded
+  once into a name keyed map because 0.19 dropped the module level function
+  cache. Uploads go straight from the caller's slice, so the temporary host
+  `Vec` copy per transfer is gone. Fallback runtime loading keeps a plain
+  `--features cuda` build free of `nvcc` and any link time `libcuda` stub;
+  Candle's `dynamic-linking` selection wins when both features are enabled.
+- **Batched distance tiles across two streams.** The vector set splits into
+  32,768 vector tiles that alternate between the streams, so the upload for
+  tile `i + 1` overlaps compute and download for tile `i`. Results are
+  drained oldest first into the output matrix. Each stream owns its query
+  upload, which avoids a cross stream event per tile.
+- **The uploaded query is cached per device.** Repeated searches with the
+  same float or binary query skip the H2D copy. The cache holds an `Arc` to
+  the slice, and launches stay synchronous, so replacing an entry cannot free
+  memory still in use.
+- **The dispatch threshold is measured, not assumed.** At context creation
+  the CUDA backend times the device and the CPU oracle at two batch sizes and
+  stores the crossover. When the fit says the device never overtakes the CPU
+  at a realistic size, dispatch stays on the CPU instead of using a stale
+  constant. `GPU_DISPATCH_THRESHOLD` (50,000) remains only the fallback when
+  measurement fails. On this host the measured 768-dimensional crossover is
+  1,000,000 vectors, so single query distance runs on the CPU while the
+  batched entry point still uses the device.
+- **NVRTC selection follows the driver.** The resolver asks `libcuda` for
+  `cuDriverGetVersion` and takes the newest NVRTC whose version is not newer
+  than the driver. Driver 595.112.07 reports CUDA 13.2 and rejects 13.4 PTX
+  (`.version 9.4`) and 13.5 PTX (`.version 9.5`) with
+  `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`; 12.9 PTX (`.version 8.8`) loads.
+  `BDB_NVRTC_PATH` is now a true override, and preflight reports both
+  versions when no compatible NVRTC exists.
+
+### Boundaries
+
+- `tch-rs` is not in this release. It needs a LibTorch installation and a CPU
+  test lane, and neither exists in the repository yet.
+- The AVX-512BW kernel is compiled and dispatches on this workstation, which
+  has no AVX-512 flag. Execution and timing run in the dedicated
+  `simd-avx512.yml` lane. The VNNI kernels from Phase 2 need `avx512_vnni`
+  hardware and are not part of this release.
+- The `GpuBackend` entry points are synchronous. Cross-call asynchronous
+  submission would change the trait and has no caller in the search path, so
+  streams overlap work inside one batch call, not across calls.
+- Single query multi-GPU sharding remains open. The device pool spreads
+  concurrent dispatches across devices, but one large query still runs on one
+  device.
+- CUDA 12.9 is the working toolkit on driver 595.112.07. The driver caps the
+  loadable PTX version below what CUDA 13.4 and 13.5 produce.
+
 ## [0.18.1] - 2026-12-10
 
 ### MCP Ingestion Subcommands
