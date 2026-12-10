@@ -77,6 +77,7 @@ def main() -> int:
     probes = int(sys.argv[4]) if len(sys.argv) > 4 else 16
     nq = int(sys.argv[5]) if len(sys.argv) > 5 else 50
     threads = int(sys.argv[6]) if len(sys.argv) > 6 else 1
+    warmup = int(sys.argv[7]) if len(sys.argv) > 7 else 0
 
     with open(qf, "rb") as f:
         n, d = np.fromfile(f, dtype=np.int32, count=2)
@@ -88,6 +89,18 @@ def main() -> int:
 
     dropped = evict_puffin(db)
     before_mem = meminfo()
+
+    # Untimed warm up. Without this the measured pass at a roomy cgroup is really
+    # a cold start, because the artifact was just evicted: the run then measures
+    # faulting the codes in rather than serving them. Cycling over the same query
+    # set in order keeps the touched set equal to the measured set.
+    if warmup > 0:
+        for i in range(warmup):
+            table.to_arrow(
+                vector_filter={**vf, "query": queries[i % len(queries)].tolist()},
+                columns=["id"],
+            )
+    after_warmup_mem = meminfo()
 
     bdb.reset_reader_stats()
     i0 = io_counters()
@@ -118,8 +131,10 @@ def main() -> int:
         "probes": probes,
         "dim": dim,
         "threads": threads,
+        "warmup_queries": warmup,
         "puffin_files_evicted": dropped,
         "meminfo_before": before_mem,
+        "meminfo_after_warmup": after_warmup_mem,
         "meminfo_after": meminfo(),
         "qps": round(nq / elapsed, 2),
         "p50_ms": round(1000 * lat[len(lat) // 2], 1),
