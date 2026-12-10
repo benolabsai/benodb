@@ -14,6 +14,7 @@ that the I/O is fault driven rather than issued.
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -75,6 +76,7 @@ def main() -> int:
     dim = int(sys.argv[3]) if len(sys.argv) > 3 else 128
     probes = int(sys.argv[4]) if len(sys.argv) > 4 else 16
     nq = int(sys.argv[5]) if len(sys.argv) > 5 else 50
+    threads = int(sys.argv[6]) if len(sys.argv) > 6 else 1
 
     with open(qf, "rb") as f:
         n, d = np.fromfile(f, dtype=np.int32, count=2)
@@ -90,11 +92,18 @@ def main() -> int:
     bdb.reset_reader_stats()
     i0 = io_counters()
     t0 = time.perf_counter()
-    lat = []
-    for q in queries:
+
+    def one(q):
         s = time.perf_counter()
         table.to_arrow(vector_filter={**vf, "query": q.tolist()}, columns=["id"])
-        lat.append(time.perf_counter() - s)
+        return time.perf_counter() - s
+
+    if threads > 1:
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            lat = list(pool.map(one, queries))
+    else:
+        lat = [one(q) for q in queries]
+
     elapsed = time.perf_counter() - t0
     i1 = io_counters()
     st = bdb.reader_stats()
@@ -108,6 +117,7 @@ def main() -> int:
         "queries": nq,
         "probes": probes,
         "dim": dim,
+        "threads": threads,
         "puffin_files_evicted": dropped,
         "meminfo_before": before_mem,
         "meminfo_after": meminfo(),
