@@ -3710,6 +3710,129 @@ mod tests {
         assert!(enc8.calibrate(&vectors).is_err());
     }
 
+    /// The blocked transform must be exactly invertible on the padded working
+    /// vector; the distance path depends on that and not on the original
+    /// dimension being a power of two.
+    #[test]
+    fn test_blocked_rotation_inverse_recovers_padded_input() {
+        for dim in [8usize, 12, 100] {
+            let vectors = vec![vec![0.0f32; dim], vec![1.0f32; dim]];
+            let enc = BenoQuantEncoder::train(&vectors, 8, VectorMetric::L2).unwrap();
+            let n = enc.padded_dim();
+            assert_eq!(n, dim.div_ceil(8) * 8, "dim={dim}");
+
+            let original: Vec<f32> = (0..n)
+                .map(|i| ((i * 37 % 29) as f32 - 14.0) / 7.0)
+                .collect();
+            let mut round = original.clone();
+            enc.forward_rotate(&mut round);
+            enc.inverse_rotate(&mut round);
+            for (i, (a, b)) in original.iter().zip(&round).enumerate() {
+                assert!((a - b).abs() < 1e-3, "dim={dim} index={i}: {a} != {b}");
+            }
+        }
+    }
+
+    /// Calibration needs enough rows to fit a variance, and a coordinate with
+    /// no variance must fall back to the floor instead of amplifying dust.
+    #[test]
+    fn test_calibration_requires_two_vectors_and_floors_constant_data() {
+        let dim = 16usize;
+        let mut enc =
+            BenoQuantEncoder::train(&[vec![0.0f32; dim], vec![1.0f32; dim]], 4, VectorMetric::L2)
+                .unwrap();
+        assert!(enc.calibrate(&[vec![0.0f32; dim]]).is_err());
+
+        // Every row is the same vector, so every rotated coordinate has zero
+        // variance and every scale lands on the shared floor.
+        let vector: Vec<f32> = (0..dim).map(|j| j as f32).collect();
+        let rows = vec![vector.clone(); 64];
+        enc.calibrate(&rows).unwrap();
+        let payload = enc.calibration_payload().unwrap();
+        let (shift, scale) = payload.split_at(enc.padded_dim());
+        assert!(shift.iter().all(|v| v.is_finite()));
+        assert!(scale.iter().all(|v| *v > 0.0 && v.is_finite()));
+        let first = scale[0];
+        assert!(scale.iter().all(|v| (*v - first).abs() < 1e-9));
+
+        let code = enc.encode(&vector);
+        let decoded = enc.decode(&code);
+        assert_eq!(decoded.len(), dim);
+        assert!(decoded.iter().all(|v| v.is_finite()));
+    }
+
+    /// The calibrated cosine path uses the per coordinate decode kernel, not
+    /// just the L2 one.
+    #[test]
+    fn test_tq4_calibrated_cosine_scan_matches_distance() {
+        let dim = 16usize;
+        let mut state: u64 = 0x1234_5678;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 33) as f32 / (1u32 << 31) as f32) * 6.0 - 3.0
+        };
+        let vectors: Vec<Vec<f32>> = (0..64)
+            .map(|_| (0..dim).map(|_| next()).collect())
+            .collect();
+        let mut enc = BenoQuantEncoder::train(&vectors, 4, VectorMetric::Cosine).unwrap();
+        enc.calibrate(&vectors).unwrap();
+        assert!(enc.is_calibrated());
+
+        let codes: Vec<Vec<u8>> = vectors.iter().map(|v| enc.encode(v)).collect();
+        let code_len = codes[0].len();
+        let flat: Vec<u8> = codes.iter().flatten().copied().collect();
+        let query = vectors[9].clone();
+        let prep = enc.prepare_query(&query, VectorMetric::Cosine);
+        let mut scanned = Vec::new();
+        prep.scan_codes(&flat, code_len, f32::INFINITY, |id, dist| {
+            scanned.push((id, dist));
+            f32::INFINITY
+        });
+        assert_eq!(scanned.len(), vectors.len());
+        for (id, dist) in scanned {
+            let adc = prep.distance(&codes[id]);
+            assert!(
+                (dist - adc).abs() < 1e-3,
+                "id={id}: scan {dist} != adc {adc}"
+            );
+            let reference =
+                crate::core::index::distance::cosine_distance(&query, &enc.decode(&codes[id]));
+            assert!(
+                (adc - reference).abs() < 0.05,
+                "id={id}: adc {adc} != decode reference {reference}"
+            );
+        }
+    }
+
+    /// Encoders serialized before the blocked format keep the power of two
+    /// width and the uniform fast scan path.
+    #[test]
+    fn test_legacy_global_tq8_keeps_uniform_fast_path() {
+        let dim = 24usize;
+        let enc = BenoQuantEncoder {
+            dim,
+            bits: 8,
+            offset: -1.0,
+            scale: 0.1,
+            metric: VectorMetric::L2,
+            use_rademacher: true,
+            rotation: RotationKind::GlobalPow2,
+            levels: Vec::new(),
+            calibration: None,
+        };
+        assert_eq!(enc.padded_dim(), 32);
+        assert_eq!(enc.packed_len(), 32);
+        let vector = vec![0.5f32; dim];
+        let code = enc.encode(&vector);
+        assert_eq!(code.len(), 32);
+        let prep = enc.prepare_query(&vector, VectorMetric::L2);
+        assert!(prep.is_fast_l2_u8());
+        assert!(prep.distance(&code).is_finite());
+        let decoded = enc.decode(&code);
+        assert_eq!(decoded.len(), dim);
+        assert!(decoded.iter().all(|v| v.is_finite()));
+    }
+
     /// Every width must agree with the scalar reference: the 4-accumulator main
     /// loop (32 dims), the single 8-lane step, and the scalar tail are three
     /// separate code paths, and an off-by-one in any of them silently changes

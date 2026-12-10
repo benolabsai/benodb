@@ -860,6 +860,45 @@ mod tests {
     }
 
     #[test]
+    fn dtype_descriptor_mapping_matches_the_spec() {
+        for (dtype, code, bits) in [
+            (DlPackDType::F32, 2, 32),
+            (DlPackDType::F16, 2, 16),
+            (DlPackDType::I64, 0, 64),
+            (DlPackDType::U8, 1, 8),
+        ] {
+            assert_eq!(dtype.code(), code);
+            assert_eq!(dtype.bits(), bits);
+            assert_eq!(dtype.size(), bits as usize / 8);
+            assert_eq!(DlPackDType::from_descriptor(code, bits, 1), Some(dtype));
+        }
+        assert_eq!(DlPackDType::from_descriptor(2, 64, 1), None);
+        assert_eq!(DlPackDType::from_descriptor(2, 32, 2), None);
+        assert_eq!(DlPackDType::from_descriptor(1, 16, 1), None);
+    }
+
+    #[test]
+    fn import_accepts_an_empty_i64_tensor() {
+        counting_deleter!(EMPTY_I64_COUNT, empty_i64_deleter);
+        let mut shape = [0i64];
+        let mut tensor = counting_tensor_with(
+            empty_i64_deleter,
+            std::ptr::null_mut(),
+            1,
+            shape.as_mut_ptr(),
+        );
+        tensor.dl_tensor.dtype.code = 0;
+        tensor.dl_tensor.dtype.bits = 64;
+        let imported = unsafe { import_tensor(Box::into_raw(tensor)) }
+            .expect("an empty int64 tensor is well-formed");
+        assert_eq!(imported.dtype(), DlPackDType::I64);
+        assert!(imported.i64_view().unwrap().is_empty());
+        assert!(imported.f32_view().is_err());
+        drop(imported);
+        assert_eq!(EMPTY_I64_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn import_f32_tensor_rejects_other_types_and_runs_the_deleter() {
         counting_deleter!(TYPE_COUNT, type_counting_deleter);
         let mut ints = [1i64, 2, 3];
