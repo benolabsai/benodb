@@ -90,6 +90,29 @@ A caller that needs the tensor to outlive the table should keep its own copy or
 move it to a device. The zero copy path in this release is the DLPack boundary
 above, which the Python bindings drive.
 
+### CUDA staging (`candle-cuda`)
+
+`candle-cuda = ["candle", "candle-core/cuda"]` enables Candle's CUDA backend, so
+a `Tensor` can live on `Device::Cuda`. The adapter accepts that tensor and
+stages it to CPU before it builds the Arrow batch. Ingest, schema validation,
+WAL durability, and search orchestration are unchanged.
+
+The build needs a CUDA toolkit that both Candle's `cudarc` and the installed
+driver can consume. Candle 0.11.1 pins `cudarc 0.19.10`, which accepts toolkit
+versions up to CUDA 13.4. The driver is the tighter limit. On driver
+595.112.07, `nvidia-smi` reports CUDA 13.2, and `cuModuleLoadData` accepts 12.9
+PTX (`.version 8.8`) but rejects 13.4 (`.version 9.4`) and 13.5
+(`.version 9.5`) with `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`. That host builds
+Candle with the 12.9 toolkit even though Cargo would accept 13.4. A driver
+upgrade is the only way to raise the ceiling.
+
+`nvcc` also enforces a host compiler range. CUDA 12.9 accepts gcc up to 14, so
+a host whose default gcc is newer should pass a supported compiler through
+`NVCC_CCBIN`.
+
+Verified on two RTX 5070 Ti devices with CUDA 12.9: a CUDA tensor and a CUDA id
+tensor write, export, and search through the CPU staging path.
+
 ### What is not supported
 
 - The adapter rejects columns with nulls. A Candle tensor has no null bitmap,
@@ -100,8 +123,9 @@ above, which the Python bindings drive.
 - The `id` tensor is written as `Int64` under the name `id`. A table whose key
   column has a different name or type should write through the ordinary Arrow
   path.
-- Device placement is the caller's job. The adapter stages to CPU and does not
-  create CUDA or Metal tensors.
+- Device placement is the caller's job. The base feature stages every tensor
+  to CPU. `candle-cuda` lets a CUDA tensor exist, but ingest still copies it to
+  the host; the adapter does not keep it device resident.
 
 ## LibTorch (`tch-rs`)
 

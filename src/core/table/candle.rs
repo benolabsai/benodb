@@ -15,6 +15,9 @@
 //! can switch that path to a DLPack capsule. A Rust caller that needs the
 //! tensor to outlive the table should keep its own copy or move it to a Candle
 //! device, not hold a view.
+//!
+//! `candle-cuda` enables Candle's own CUDA backend. A CUDA tensor is accepted
+//! and staged to CPU; ingest remains an explicit device to host copy.
 
 use anyhow::{bail, Context, Result};
 use arrow::array::{
@@ -676,5 +679,82 @@ mod tests {
         let nulls: Arc<dyn Array> = Arc::new(Float32Array::from(vec![Some(1.0f32), None]));
         let mut null_acc = Accumulator::new("nullable", &DataType::Float32).unwrap();
         assert!(null_acc.append(&nulls).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "candle-cuda"))]
+mod cuda_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn schema(dim: usize) -> Arc<Schema> {
+        let item = Arc::new(Field::new("item", DataType::Float32, false));
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "embedding",
+                DataType::FixedSizeList(item, dim as i32),
+                false,
+            ),
+        ]))
+    }
+
+    /// A CUDA tensor is accepted, staged to the CPU, and written through the
+    /// same Arrow path as a CPU tensor. Both 5070 Ti devices are exercised when
+    /// present; a machine without CUDA skips the test.
+    #[tokio::test]
+    async fn candle_cuda_tensors_stage_through_cpu() {
+        let dim = 4usize;
+        let rows = 8usize;
+        let values: Vec<f32> = (0..rows * dim).map(|i| i as f32 * 0.25).collect();
+
+        for index in 0..2 {
+            let Ok(device) = Device::new_cuda(index) else {
+                continue;
+            };
+            let dir = tempdir().unwrap();
+            let uri = format!("file://{}", dir.path().to_str().unwrap());
+            let table = Table::create_async(uri, schema(dim)).await.expect("table");
+
+            let vectors =
+                Tensor::from_vec(values.clone(), (rows, dim), &device).expect("cuda vectors");
+            let ids = Tensor::from_vec((0..rows as i64).collect::<Vec<_>>(), (rows,), &device)
+                .expect("cuda ids");
+            table
+                .write_candle_tensor_async(Some(&ids), "embedding", &vectors)
+                .await
+                .expect("cuda write stages to cpu");
+            table.commit_async().await.expect("commit");
+
+            let exported = table
+                .to_candle_tensors_async(None, Some(&["id", "embedding"]))
+                .await
+                .expect("export");
+            let embedding = exported.get("embedding").expect("embedding");
+            assert_eq!(embedding.dims(), &[rows, dim]);
+            assert_eq!(
+                embedding.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+                values
+            );
+            assert_eq!(
+                exported
+                    .get("id")
+                    .expect("id")
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<i64>()
+                    .unwrap(),
+                (0..rows as i64).collect::<Vec<_>>()
+            );
+
+            let query = Tensor::from_vec(vec![0.0f32, 0.25, 0.5, 0.75], (dim,), &device).unwrap();
+            let hits = table
+                .vector_search_candle_async("embedding", &query, 2, None, 1)
+                .await
+                .expect("cuda query stages to cpu");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].len(), 2);
+            eprintln!("cuda device {index}: write, export, and search staged through CPU");
+        }
     }
 }
