@@ -926,6 +926,47 @@ fn sanitize_table_name(raw: &str) -> String {
     format!("{}{}", schema_prefix, sanitized)
 }
 
+/// Whether `schema` is one this server is configured to expose: the ephemeral
+/// `scratch` schema, an explicitly writable schema, or an explicitly read-only
+/// one. A `*` in `readwrite_schemas` admits any well formed schema name.
+fn schema_prefix_is_configured(schema: &str, permissions: &SchemaPermissions) -> bool {
+    let schema = schema.trim();
+    if schema.is_empty() {
+        return false;
+    }
+    if permissions
+        .readwrite_schemas
+        .iter()
+        .any(|s| s == "*" || s.eq_ignore_ascii_case(schema))
+    {
+        return true;
+    }
+    if permissions
+        .readonly_schemas
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(schema))
+    {
+        return true;
+    }
+    schema.eq_ignore_ascii_case(SCRATCH_SCHEMA)
+}
+
+/// Sanitizes a table reference for a read path, keeping a `schema.table`
+/// qualifier when the schema is configured on this server. Unqualified names
+/// and filenames (`report.xlsx`) keep the conservative [`sanitize_table_name`]
+/// behaviour, which is what the write-side guard expects.
+fn sanitize_table_name_with_permissions(raw: &str, permissions: &SchemaPermissions) -> String {
+    let raw = raw.trim();
+    if let Some(dot) = raw.find('.') {
+        let (schema, rest) = raw.split_at(dot);
+        let name = &rest[1..];
+        if !name.trim().is_empty() && schema_prefix_is_configured(schema, permissions) {
+            return format!("{}.{}", sanitize_ident(schema), sanitize_ident(name));
+        }
+    }
+    sanitize_table_name(raw)
+}
+
 /// Resolves a raw table name into `(schema, sanitized_table_name, full_qualified_name)`.
 /// If `raw` includes a schema qualifier (e.g. `analytics.sales`), checks if the schema is writable.
 /// If `raw` is unqualified (e.g. `sales`), prepends `permissions.default_write_schema`.
@@ -2574,7 +2615,8 @@ impl McpServer {
                                 "isError": true
                             }));
                         }
-                        let sanitized_table = sanitize_table_name(table);
+                        let sanitized_table =
+                            sanitize_table_name_with_permissions(table, &permissions);
                         let query = format!(
                             "SELECT * FROM subscribe_events('{}', '{}', {}, {})",
                             sanitized_table,
@@ -2645,7 +2687,8 @@ impl McpServer {
                             }));
                         }
 
-                        let sanitized_table = sanitize_table_name(table);
+                        let sanitized_table =
+                            sanitize_table_name_with_permissions(table, &permissions);
                         if let Err(e) = validate_sql_identifier(text_col) {
                             return Ok(json!({
                                 "content": [{ "type": "text", "text": format!("Invalid text column: {}", e) }],
@@ -2829,7 +2872,8 @@ impl McpServer {
                                 "isError": true
                             }));
                         }
-                        let sanitized_table = sanitize_table_name(table);
+                        let sanitized_table =
+                            sanitize_table_name_with_permissions(table, &permissions);
                         let mut all_rows = Vec::new();
 
                         for seed_val in seeds {
@@ -4933,6 +4977,70 @@ mod tests {
         );
         assert_eq!(sanitize_table_name("   "), "table");
         assert_eq!(sanitize_table_name("___"), "table");
+    }
+
+    #[test]
+    fn test_mcp_sanitize_table_name_with_permissions() {
+        let scratch_only = SchemaPermissions::default();
+        assert_eq!(
+            sanitize_table_name_with_permissions("code.docs", &scratch_only),
+            "code_docs",
+            "an unconfigured schema must stay collapsed"
+        );
+        assert_eq!(
+            sanitize_table_name_with_permissions("finance.raw", &scratch_only),
+            "finance_raw",
+            "an unconfigured schema must stay collapsed"
+        );
+        assert_eq!(
+            sanitize_table_name_with_permissions("default.malicious", &scratch_only),
+            "default.malicious",
+            "'default' ships as a configured read-only schema"
+        );
+        assert_eq!(
+            sanitize_table_name_with_permissions("scratch.notes", &scratch_only),
+            "scratch.notes"
+        );
+
+        let with_code = SchemaPermissions {
+            readwrite_schemas: vec!["scratch".to_string(), "code".to_string()],
+            ..SchemaPermissions::default()
+        };
+        assert_eq!(
+            sanitize_table_name_with_permissions("code.docs", &with_code),
+            "code.docs",
+            "a configured schema keeps its qualifier"
+        );
+        assert_eq!(
+            sanitize_table_name_with_permissions("Code.Docs", &with_code),
+            "code.docs"
+        );
+        assert_eq!(
+            sanitize_table_name_with_permissions("finance.raw", &with_code),
+            "finance_raw",
+            "an unconfigured schema still collapses"
+        );
+        assert_eq!(
+            sanitize_table_name_with_permissions("Q3-Audit (Final).xlsx", &with_code),
+            "q3_audit_final_xlsx",
+            "a filename is a name, not a schema"
+        );
+        assert_eq!(
+            sanitize_table_name_with_permissions("code.", &with_code),
+            "code",
+            "an empty name falls back instead of emitting a dangling dot"
+        );
+
+        let readonly_code = SchemaPermissions {
+            readwrite_schemas: vec!["scratch".to_string()],
+            readonly_schemas: vec!["code".to_string()],
+            ..SchemaPermissions::default()
+        };
+        assert_eq!(
+            sanitize_table_name_with_permissions("code.docs", &readonly_code),
+            "code.docs",
+            "read-only schemas are readable through the read paths"
+        );
     }
 
     #[tokio::test]
