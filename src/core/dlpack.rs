@@ -36,10 +36,11 @@
 //! the unsafe dereference, and the ownership contract is the DLPack one, not
 //! a Rust ownership guarantee.
 //!
-//! Scope for this release is the CPU float32 path the Python Torch
-//! interoperability slice uses. Float16, Int64, and UInt8 exports follow the
-//! same shape; device (CUDA/ROCm) staging is deferred to the next release
-//! together with the `tch-rs` and Candle adapters.
+//! Scope for this release is the CPU float32 path. The Python binding exposes
+//! `to_torch`, but that path currently goes through numpy and copies; the
+//! capsule export here is the native boundary a later binding revision can
+//! use. Float16, Int64, and UInt8 exports follow the same shape. Device
+//! (CUDA/ROCm) staging and the `tch-rs` adapter are out of scope.
 
 use arrow::buffer::Buffer;
 use std::sync::Arc;

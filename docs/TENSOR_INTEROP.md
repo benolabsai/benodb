@@ -1,10 +1,10 @@
 # Tensor Interoperability
 
 BenoDB speaks two tensor boundaries. The first is a zero copy DLPack bridge in
-the core crate, used by the Python bindings. The second is an optional Candle
-adapter behind a Cargo feature, for Rust callers that already train or infer in
-Candle. Neither boundary links LibTorch in a default build, and the Python
-wheels never link a C++ tensor runtime.
+the core crate. The second is an optional Candle adapter behind a Cargo feature,
+for Rust callers that already train or infer in Candle. Neither boundary links
+LibTorch in a default build, and the Python wheels never link a C++ tensor
+runtime.
 
 ## DLPack boundary (zero copy, CPU float32)
 
@@ -27,6 +27,12 @@ map. The import side enforces the same rule: the Rust view is `&[f32]`, never
 Scope for this release is CPU float32. CUDA, ROCm, XPU, and Metal staging are
 out of scope, and a tensor on one of those devices is rejected at import rather
 than copied implicitly.
+
+The Python binding does not consume this capsule yet. `Table.to_torch` goes
+through pyarrow's numpy view, which copies read only Arrow memory into a
+writable tensor. The DLPack export is the native boundary a later binding
+revision can use to remove that copy; the export path itself is tested from
+Rust.
 
 ## Candle adapter (optional Cargo feature)
 
