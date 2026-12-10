@@ -781,7 +781,7 @@ fn build_bucket_graph(
                         c_vectors.len(),
                         max_layers,
                         ef_construction,
-                        crate::core::index::distance::DistL2u4,
+                        crate::core::index::distance::DistL2u4::from_levels(tq.level_codebook()),
                     ))
                 } else {
                     HnswGraph::TurboQuant8(Hnsw::new(
@@ -1870,7 +1870,9 @@ impl HnswIvfIndex {
                                     vecs.len(),
                                     max_layers,
                                     ef_construction,
-                                    crate::core::index::distance::DistL2u4,
+                                    crate::core::index::distance::DistL2u4::from_levels(
+                                        tq.level_codebook(),
+                                    ),
                                 ))
                             } else {
                                 HnswGraph::TurboQuant8(Hnsw::new(
@@ -2086,7 +2088,9 @@ impl HnswIvfIndex {
                         HnswGraph::TurboQuant4Arrow(
                             crate::core::index::hnsw_rs::arrow_hnsw::ArrowHnsw::load_from_bytes_owned(
                                 graph_bytes,
-                                crate::core::index::distance::DistL2u4,
+                                crate::core::index::distance::DistL2u4::from_levels(
+                                    q.level_codebook(),
+                                ),
                             )
                             .map_err(|e| anyhow::anyhow!("HNSW load failed: {}", e))?,
                         )
@@ -3433,7 +3437,9 @@ impl HnswIvfIndex {
                             HnswGraph::TurboQuant4Arrow(
                                 crate::core::index::hnsw_rs::arrow_hnsw::ArrowHnsw::load_from_bytes(
                                     &graph_bytes,
-                                    crate::core::index::distance::DistL2u4,
+                                    crate::core::index::distance::DistL2u4::from_levels(
+                                        q.level_codebook(),
+                                    ),
                                 )
                                 .map_err(|e| anyhow::anyhow!("ArrowHnsw load failed: {}", e))?,
                             )

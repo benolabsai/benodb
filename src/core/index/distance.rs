@@ -580,13 +580,29 @@ impl super::hnsw_rs::dist::Distance<u8> for DistL2u8 {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct DistL2u4;
+#[derive(Debug, Clone, Default)]
+pub struct DistL2u4 {
+    /// Fitted 16 level TQ4 codebook. `None` keeps the legacy uniform decode,
+    /// where nibble indices are comparable as bytes.
+    levels: Option<std::sync::Arc<[f32; 16]>>,
+}
 
 impl DistL2u4 {
+    /// Build the distance for a TQ4 encoder's codebook. An empty slice keeps
+    /// the legacy byte space ranking.
+    pub fn from_levels(levels: Option<&[f32]>) -> Self {
+        let levels = levels
+            .and_then(|l| <&[f32; 16]>::try_from(l).ok())
+            .map(|l| std::sync::Arc::new(*l));
+        Self { levels }
+    }
+
     #[inline(always)]
     pub fn distance(&self, a: &[u8], b: &[u8]) -> f32 {
-        l2_distance_u4(a, b)
+        match &self.levels {
+            Some(levels) => l2_distance_u4_levels(a, b, levels),
+            None => l2_distance_u4(a, b),
+        }
     }
 }
 
@@ -594,6 +610,32 @@ impl super::hnsw_rs::dist::Distance<u8> for DistL2u4 {
     fn eval(&self, va: &[u8], vb: &[u8]) -> f32 {
         self.distance(va, vb)
     }
+}
+
+/// L2 distance between two 4-bit codes decoded through the same fitted level
+/// codebook. Both codes carry their own f16 renormalization scalar in the last
+/// two bytes.
+#[inline]
+pub fn l2_distance_u4_levels(a: &[u8], b: &[u8], levels: &[f32; 16]) -> f32 {
+    let (slice_a, slice_b, alpha_a, alpha_b) =
+        if a.len() == b.len() && a.len() >= 4 && (a.len() - 2).is_multiple_of(2) {
+            let n = a.len() - 2;
+            let aa = crate::core::index::benoquant::f16_bytes_to_f32([a[n], a[n + 1]]);
+            let ab = crate::core::index::benoquant::f16_bytes_to_f32([b[n], b[n + 1]]);
+            (&a[..n], &b[..n], aa, ab)
+        } else {
+            (a, b, 1.0f32, 1.0f32)
+        };
+
+    let mut sum = 0.0f32;
+    for (&x, &y) in slice_a.iter().zip(slice_b.iter()) {
+        let d_low = alpha_a * levels[(x & 0x0F) as usize] - alpha_b * levels[(y & 0x0F) as usize];
+        sum += d_low * d_low;
+        let d_high = alpha_a * levels[((x >> 4) & 0x0F) as usize]
+            - alpha_b * levels[((y >> 4) & 0x0F) as usize];
+        sum += d_high * d_high;
+    }
+    sum
 }
 
 #[cfg(test)]
