@@ -625,19 +625,19 @@ async fn main() -> anyhow::Result<()> {
 
 BenoDB provides native vector quantization algorithms designed for out-of-core memory efficiency and high-dimensional variance equalization:
 
-- **TQ8 / HNSW-TQ8 (8-bit TurboQuant)**: Rotated INT8 quantization using a randomized Fast Walsh-Hadamard Transform ($H \cdot D$). Equalizes dimensional variance across anisotropic vector spaces (such as dense LLM embeddings), eliminating centroid skew and delivering +11.3% higher throughput (163.6 QPS at 94.55% Recall@10 on 10M BigANN) with reduced median and tail latencies. **Optimal for power-of-two dimensions ($D \in \{128, 256, 512, 1024, 2048\}$)** where zero padding is required.
-- **TQ4 / HNSW-TQ4 (4-bit TurboQuant)**: Ultra-compact 4-bit nibble packing (64 bytes per 128 dims) with an IEEE 754-2008 binary16 length normalization scalar ($\alpha = \frac{\langle y, \hat{y} \rangle}{\|\hat{y}\|^2}$), packing 128-dim vectors into 66 bytes total. Nibble arithmetic centered at 7.5 prevents norm bias and quantization collapse.
-- **SQ8 / HNSW-SQ8 (8-bit Scalar Quantization)**: Native axis-aligned INT8 scalar quantization without rotation (`hnsw_sq8`), offering 4x compression and fast indexing. **Optimal for non-power-of-two dimensions ($D \in \{384, 768, 1536, 3072\}$)**, eliminating the +33% zero-padding memory bloat of FWHT and building indexes $2.07\times$ faster with independent per-coordinate scale/offset calibration.
+- **TQ8 / HNSW-TQ8 (8-bit TurboQuant)**: Rotated INT8 quantization using a randomized Fast Walsh-Hadamard Transform ($H \cdot D$) over blocks of eight coordinates. The block transform equalizes dimensional variance across anisotropic vector spaces (such as dense LLM embeddings) and removes centroid skew, while padding only to the next multiple of eight: a 768-dimensional vector keeps 768 codes instead of becoming 1,024. A code is $D$ bytes plus two bytes for the binary16 length scalar. Usable at every dimension that is a multiple of eight.
+- **TQ4 / HNSW-TQ4 (4-bit TurboQuant)**: Ultra-compact 4-bit nibble packing with a 16 level Lloyd-Max codebook fitted to the rotated marginal, plus a binary16 length normalization scalar ($\alpha = \frac{\langle y, \hat{y} \rangle}{\|\hat{y}\|^2}$). A 128-dimensional vector packs into 66 bytes; a 768-dimensional vector packs into 386 bytes. On the ann-benchmarks corpora the codebook lifts Recall@10 over the previous uniform level TQ4 by 4 to 10 points at the same bit width.
+- **SQ8 / HNSW-SQ8 (8-bit Scalar Quantization)**: Native axis-aligned INT8 scalar quantization without rotation (`hnsw_sq8`), offering 4x compression and fast indexing with independent per-coordinate scale and offset calibration. It remains the choice when index build time dominates, because ingest performs no transform per vector, or when a column must stay interpretable coordinate by coordinate. It no longer holds a padding advantage over TQ8, which now pads only to a multiple of eight.
 - **Two-Stage Retrieve-and-Rerank (`refine_factor`)**: In production pipelines requiring high recall (>0.95), both TQ8 and SQ8 serve as high-speed candidate filters. Configuring `refine_factor=4` over-fetches candidates from the compressed index and executes exact SIMD Float32 distance rescoring directly against uncompressed Parquet data.
 
 ```python
-# TurboQuant 8-bit isotropic quantization (Optimal for D = 128, 512, 1024)
+# TurboQuant 8-bit isotropic quantization (default for any dimension multiple of 8)
 table.add_index("embedding", "hnsw_tq8")  # or shorthand "tq8"
 
-# Native 8-bit scalar quantization (Optimal for D = 384, 768, 1536)
+# Native 8-bit scalar quantization (when build time dominates or no rotation is wanted)
 table.add_index("embedding", "hnsw_sq8")  # or shorthand "sq8"
 
-# TurboQuant 4-bit high-compression mode (66 bytes/vector at 128-dim)
+# TurboQuant 4-bit high-compression mode (66 bytes/vector at 128-dim, 386 at 768-dim)
 table.add_index("embedding", "hnsw_tq4")  # or shorthand "tq4"
 
 # Standard uncompressed Float32 HNSW

@@ -144,7 +144,7 @@ This executes in **1 CPU cycle per subvector for 32 vector distances**, operatin
 
 | Compression Format | Bit Depth | FastScan Compatibility | Mechanics & Rationale |
 | :--- | :---: | :---: | :--- |
-| **BenoQuant™ 4-bit (`HnswTq4`)** | 4-bit | **Native / Optimal** | Isotropic FWHT coordinates quantize to 16 uniform bins. Precomputed 16-byte coordinate LUT evaluates 32 vector distances per shuffle. |
+| **BenoQuant™ 4-bit (`HnswTq4`)** | 4-bit | **Native / Optimal** | Isotropic blocked FWHT coordinates quantize to a fitted 16 level Lloyd-Max codebook. A 16-entry level table evaluates 16 vector distances per AVX2 permutation pair. |
 | **Product Quantization 4-bit** | 4-bit | **Native / Optimal** | $M$ subvectors with $k=16$ centroids. Query LUT fits in one 128-bit register per subvector. |
 | **Product Quantization 8-bit** | 8-bit | **Incompatible with 1-reg FastScan** | 256 centroids require 256 bytes (16 registers), exceeding single shuffle capacity. SDC/ADC gather remains standard. |
 | **Scalar Quantization (SQ4)** | 4-bit | **Native** | 16 coordinate bins per dimension evaluated via 16-byte LUTs. |

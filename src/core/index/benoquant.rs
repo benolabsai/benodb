@@ -87,6 +87,93 @@ fn default_true() -> bool {
     true
 }
 
+/// How BenoQuant mixes coordinates before scalar quantization.
+///
+/// The layout is persisted with the encoder because it determines the code
+/// width. Codes written by earlier releases used a single FWHT over a
+/// power-of-two padded vector; [`RotationKind::GlobalPow2`] keeps that layout
+/// readable, while [`RotationKind::Blocked8`] is the current format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RotationKind {
+    /// One FWHT over the whole vector, zero padded to the next power of two.
+    /// This is the format written through v0.18.x.
+    #[default]
+    #[serde(rename = "global_pow2")]
+    GlobalPow2,
+    /// A block-diagonal FWHT over eight coordinates, zero padded only to the
+    /// next multiple of eight. No power-of-two requirement, so a 768-D vector
+    /// keeps 768 codes instead of padding to 1024.
+    #[serde(rename = "blocked8")]
+    Blocked8,
+}
+
+impl RotationKind {
+    /// Padding width for a real dimension. `GlobalPow2` reproduces the legacy
+    /// `next_power_of_two` behaviour (including zero to one); `Blocked8` pads
+    /// to the next multiple of eight.
+    #[inline]
+    pub fn padded_len(self, dim: usize) -> usize {
+        match self {
+            RotationKind::GlobalPow2 => dim.next_power_of_two().max(1),
+            RotationKind::Blocked8 => dim.div_ceil(8) * 8,
+        }
+    }
+
+    /// Renormalization costs two f16 bytes. TQ4 always carried the scalar; the
+    /// blocked format carries it at 8 bit as well, where it previously paid
+    /// quantization shrinkage without correction.
+    #[inline]
+    pub fn has_renorm(self, bits: usize) -> bool {
+        bits == 4 || self == RotationKind::Blocked8
+    }
+}
+
+/// Lloyd-Max scalar quantizer for a one dimensional sample.
+///
+/// Returns `k` reconstruction levels sorted ascending, or `None` when the
+/// sample is too small or degenerate to place distinct levels. The rotated
+/// marginal is identical in every coordinate, so one fit serves the whole
+/// encoder.
+fn lloyd_max_levels(values: &mut Vec<f32>, k: usize, iterations: usize) -> Option<Vec<f32>> {
+    values.retain(|v| v.is_finite());
+    if values.len() < k * 8 {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let n = values.len();
+    let mut levels: Vec<f32> = (0..k)
+        .map(|i| values[((2 * i + 1) * n / (2 * k)).min(n - 1)])
+        .collect();
+
+    for _ in 0..iterations {
+        let mut start = 0usize;
+        for i in 0..k {
+            let boundary = if i + 1 < k {
+                (levels[i] + levels[i + 1]) * 0.5
+            } else {
+                f32::INFINITY
+            };
+            let end = if i + 1 < k {
+                values.partition_point(|&v| v < boundary)
+            } else {
+                n
+            }
+            .max(start);
+            if end > start {
+                let sum: f64 = values[start..end].iter().map(|&v| v as f64).sum();
+                levels[i] = (sum / (end - start) as f64) as f32;
+            }
+            start = end;
+        }
+    }
+
+    if levels.windows(2).all(|w| w[0] < w[1]) {
+        Some(levels)
+    } else {
+        None
+    }
+}
+
 /// BenoQuant™ (Randomized Walsh-Hadamard Transform + Scalar Quantization)
 ///
 /// High-performance vector quantization engine that leverages deterministic
@@ -104,6 +191,17 @@ pub struct BenoQuantEncoder {
     pub metric: VectorMetric,
     #[serde(default = "default_true")]
     pub use_rademacher: bool,
+    /// Coordinate mixing layout. Defaults to the legacy power-of-two transform
+    /// so encoders serialized before this field existed keep decoding their
+    /// existing codes correctly.
+    #[serde(default)]
+    pub rotation: RotationKind,
+    /// 16 reconstruction levels for TQ4, sorted ascending. Empty means the
+    /// legacy uniform mapping through `offset` and `scale`. The blocked format
+    /// fills this with Lloyd-Max levels fitted to the rotated marginal, which is
+    /// the same one dimensional distribution in every coordinate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<f32>,
 }
 
 /// Backward compatibility alias for the legacy TurboQuant name.
@@ -118,12 +216,102 @@ impl BenoQuantEncoder {
             scale,
             metric: VectorMetric::L2,
             use_rademacher: true,
+            rotation: RotationKind::Blocked8,
+            levels: Vec::new(),
         }
     }
 
     pub fn with_metric(mut self, metric: VectorMetric) -> Self {
         self.metric = metric;
         self
+    }
+
+    /// Padded code width before bit packing and the renormalization scalar.
+    #[inline]
+    pub fn padded_dim(&self) -> usize {
+        self.rotation.padded_len(self.dim)
+    }
+
+    /// True when the code carries a trailing f16 renormalization scalar.
+    #[inline]
+    pub fn has_renorm(&self) -> bool {
+        self.rotation.has_renorm(self.bits)
+    }
+
+    /// True when TQ4 codes index a fitted level codebook instead of the legacy
+    /// uniform mapping.
+    #[inline]
+    pub fn has_levels(&self) -> bool {
+        self.bits == 4 && self.levels.len() == 16
+    }
+
+    /// The 16 level TQ4 codebook, when this encoder has one.
+    #[inline]
+    pub fn level_codebook(&self) -> Option<&[f32]> {
+        self.has_levels().then_some(self.levels.as_slice())
+    }
+
+    /// Fixed byte stride of one encoded vector, including the renormalization
+    /// scalar. `GlobalPow2` encoders keep their historical widths so codes
+    /// already stored in a Puffin blob remain decodable.
+    #[inline]
+    pub fn packed_len(&self) -> usize {
+        let n = self.padded_dim();
+        let payload = if self.bits == 4 { n.div_ceil(2) } else { n };
+        payload + if self.has_renorm() { 2 } else { 0 }
+    }
+
+    /// Forward rotation in place. `data.len()` must equal [`Self::padded_dim`].
+    #[inline]
+    fn forward_rotate(&self, data: &mut [f32]) {
+        match self.rotation {
+            RotationKind::GlobalPow2 => {
+                if !data.len().is_power_of_two() {
+                    return;
+                }
+                for (j, val) in data.iter_mut().enumerate() {
+                    *val *= rademacher_sign(j);
+                }
+                fwht(data);
+            }
+            RotationKind::Blocked8 => {
+                for (block_idx, block) in data.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let start = block_idx * 8;
+                    for (j, val) in block.iter_mut().enumerate() {
+                        *val *= rademacher_sign(start + j);
+                    }
+                    fwht(&mut block[..]);
+                }
+            }
+        }
+    }
+
+    /// Inverse rotation in place, matching [`Self::forward_rotate`].
+    #[inline]
+    fn inverse_rotate(&self, data: &mut [f32]) {
+        match self.rotation {
+            RotationKind::GlobalPow2 => {
+                if !data.len().is_power_of_two() {
+                    return;
+                }
+                fwht(data);
+                let n = data.len() as f32;
+                data.iter_mut().for_each(|x| *x /= n);
+                for (j, val) in data.iter_mut().enumerate() {
+                    *val *= rademacher_sign(j);
+                }
+            }
+            RotationKind::Blocked8 => {
+                for (block_idx, block) in data.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let start = block_idx * 8;
+                    fwht(&mut block[..]);
+                    block.iter_mut().for_each(|x| *x /= 8.0);
+                    for (j, val) in block.iter_mut().enumerate() {
+                        *val *= rademacher_sign(start + j);
+                    }
+                }
+            }
+        }
     }
 
     /// Train the quantizer by finding the min/max values across a sample of rotated vectors.
@@ -133,9 +321,28 @@ impl BenoQuantEncoder {
         let dim = vectors[0].len();
         let mut global_min = f32::MAX;
         let mut global_max = f32::MIN;
+        let rotation = RotationKind::Blocked8;
+        let rotation_only = Self {
+            dim,
+            bits,
+            offset: 0.0,
+            scale: 1.0,
+            metric,
+            use_rademacher: true,
+            rotation,
+            levels: Vec::new(),
+        };
 
         // Sample up to 10k vectors for training
         let sample_size = vectors.len().min(10000);
+
+        // TQ4 level placement needs a sample of the rotated marginal. The
+        // marginal is the same one dimensional distribution in every
+        // coordinate, so a bounded number of rows is enough and the cost stays
+        // independent of the corpus size.
+        let max_level_rows = if bits == 4 { sample_size.min(1024) } else { 0 };
+        let mut level_sample: Vec<f32> = Vec::with_capacity(max_level_rows * dim);
+
         for i in 0..sample_size {
             let mut rotated = vectors[i].clone();
             if metric == VectorMetric::Cosine {
@@ -150,16 +357,12 @@ impl BenoQuantEncoder {
                     rotated.fill(inv_sqrt_d);
                 }
             }
-            // Pad to power of 2 for FWHT if necessary
-            if !rotated.len().is_power_of_two() {
-                let next_pow2 = rotated.len().next_power_of_two();
-                rotated.resize(next_pow2, 0.0);
+            rotated.resize(rotation.padded_len(dim), 0.0);
+            rotation_only.forward_rotate(&mut rotated);
+
+            if i < max_level_rows {
+                level_sample.extend_from_slice(&rotated);
             }
-            // Deterministic Rademacher sign modulation: eliminates DC spike on non-negative domains
-            for (j, val) in rotated.iter_mut().enumerate() {
-                *val *= rademacher_sign(j);
-            }
-            fwht(&mut rotated);
 
             for &val in &rotated {
                 if val < global_min {
@@ -177,6 +380,16 @@ impl BenoQuantEncoder {
             ((1 << bits) - 1) as f32 / (global_max - global_min)
         };
 
+        let levels = if bits == 4 {
+            lloyd_max_levels(&mut level_sample, 16, 32).unwrap_or_else(|| {
+                (0..16)
+                    .map(|i| global_min + (global_max - global_min) * i as f32 / 15.0)
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             dim,
             bits,
@@ -184,6 +397,8 @@ impl BenoQuantEncoder {
             scale,
             metric,
             use_rademacher: true,
+            rotation,
+            levels,
         })
     }
 
@@ -227,12 +442,9 @@ impl BenoQuantEncoder {
             }
         }
 
-        let n = self.dim.next_power_of_two();
+        let n = self.padded_dim();
         rotated_query.resize(n, 0.0);
-        for (j, val) in rotated_query.iter_mut().enumerate() {
-            *val *= rademacher_sign(j);
-        }
-        fwht(&mut rotated_query);
+        self.forward_rotate(&mut rotated_query);
 
         let q_norm_sq = rotated_query.iter().map(|x| x * x).sum::<f32>();
         let inv_scale = if self.scale.abs() < 1e-10 {
@@ -240,8 +452,14 @@ impl BenoQuantEncoder {
         } else {
             1.0 / self.scale
         };
-        let inv_n = 1.0 / (n.max(1) as f32);
-        let q_scaled = if self.bits != 4
+        // The blocked transform is orthogonal up to a factor of eight, so the
+        // calibrated L2 distance divides by eight rather than by the padded
+        // width. The global transform divides by the whole padded width.
+        let inv_n = match self.rotation {
+            RotationKind::GlobalPow2 => 1.0 / (n.max(1) as f32),
+            RotationKind::Blocked8 => 1.0 / 8.0,
+        };
+        let q_scaled = if !self.has_renorm()
             && !matches!(metric, VectorMetric::Cosine | VectorMetric::InnerProduct)
         {
             let eff_scale = 1.0 / inv_scale;
@@ -420,6 +638,46 @@ unsafe fn scan_l2_u8_codes_avx2<F>(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn scan_l2_u8_scaled_codes_avx2<F>(
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    count: usize,
+    inv_scale: f32,
+    offset: f32,
+    inv_n: f32,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    let mut threshold = initial_threshold;
+    let mut raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+    for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
+        // SAFETY: `chunks_exact(code_len)` yields exactly `code_len` bytes, and
+        // the caller derived `count` from the padded dimension so `count + 2`
+        // (payload plus the f16 scalar) fits inside `code_len`.
+        let (payload, alpha) = split_u8_code(code.get_unchecked(..code_len), count);
+        let step = alpha * inv_scale;
+        let base = alpha * offset;
+        let raw_sq = l2_sq_f32_u8_scaled_avx2(
+            rotated_query.get_unchecked(..count),
+            payload.get_unchecked(..count),
+            step,
+            base,
+        );
+        if raw_sq <= raw_sq_threshold {
+            let dist = (raw_sq * inv_n).max(0.0).sqrt();
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+                raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn l2_sq_f32_u8_scalar(q_scaled: &[f32], code: &[u8]) -> f32 {
@@ -429,6 +687,75 @@ fn l2_sq_f32_u8_scalar(q_scaled: &[f32], code: &[u8]) -> f32 {
         sum += d * d;
     }
     sum
+}
+
+/// Squared L2 between the rotated query and one `u8` code decoded through a
+/// per-vector affine map, `decoded = code * step + base`.
+///
+/// The blocked rotation carries a renormalization scalar at 8 bit, so the
+/// decode slope differs between codes and cannot be hoisted into the query the
+/// way the uniform-scale path does.
+#[inline]
+fn l2_sq_f32_u8_scaled_scalar(rq: &[f32], code: &[u8], step: f32, base: f32) -> f32 {
+    let mut sum = 0.0f32;
+    for (&q, &c) in rq.iter().zip(code.iter()) {
+        let d = q - (c as f32 * step + base);
+        sum += d * d;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn l2_sq_f32_u8_scaled_avx2(
+    rotated_query: &[f32],
+    code: &[u8],
+    step: f32,
+    base: f32,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let len = code.len().min(rotated_query.len());
+    let step_v = _mm256_set1_ps(step);
+    let base_v = _mm256_set1_ps(base);
+    let mut sum0 = _mm256_setzero_ps();
+    let mut sum1 = _mm256_setzero_ps();
+    let mut sum2 = _mm256_setzero_ps();
+    let mut sum3 = _mm256_setzero_ps();
+    let q_ptr = rotated_query.as_ptr();
+    let c_ptr = code.as_ptr();
+    let mut i = 0usize;
+
+    macro_rules! step8 {
+        ($offset:expr, $acc:ident) => {{
+            let raw = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i + $offset) as *const __m128i,
+            )));
+            let dec = _mm256_fmadd_ps(raw, step_v, base_v);
+            let d = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + $offset)), dec);
+            $acc = _mm256_fmadd_ps(d, d, $acc);
+        }};
+    }
+
+    while i + 32 <= len {
+        step8!(0, sum0);
+        step8!(8, sum1);
+        step8!(16, sum2);
+        step8!(24, sum3);
+        i += 32;
+    }
+    while i + 8 <= len {
+        step8!(0, sum0);
+        i += 8;
+    }
+
+    let paired = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+    let mut total = hsum256_ps(paired);
+    while i < len {
+        let d = *q_ptr.add(i) - ((*c_ptr.add(i) as f32) * step + base);
+        total += d * d;
+        i += 1;
+    }
+    total
 }
 
 /// ARM64 NEON squared L2 distance over pre-scaled query and 8-bit codes.
@@ -463,6 +790,51 @@ unsafe fn l2_sq_f32_u8_neon(q_scaled: &[f32], code: &[u8]) -> f32 {
     let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
     while i < len {
         let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32);
+        total += d * d;
+        i += 1;
+    }
+    total
+}
+
+/// ARM64 NEON variant of [`l2_sq_f32_u8_scaled_scalar`]: 8-bit codes decoded
+/// through a per-vector affine map, eight dimensions per iteration.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn l2_sq_f32_u8_scaled_neon(
+    rotated_query: &[f32],
+    code: &[u8],
+    step: f32,
+    base: f32,
+) -> f32 {
+    use std::arch::aarch64::*;
+    let len = rotated_query.len().min(code.len());
+    let step_v = vdupq_n_f32(step);
+    let base_v = vdupq_n_f32(base);
+    let mut sum0 = vdupq_n_f32(0.0);
+    let mut sum1 = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    let q_ptr = rotated_query.as_ptr();
+    let c_ptr = code.as_ptr();
+
+    while i + 8 <= len {
+        let c8 = vld1_u8(c_ptr.add(i));
+        let c16 = vmovl_u8(c8);
+        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+        let dec0 = vfmaq_f32(base_v, c0, step_v);
+        let d0 = vsubq_f32(vld1q_f32(q_ptr.add(i)), dec0);
+        sum0 = vfmaq_f32(sum0, d0, d0);
+
+        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+        let dec1 = vfmaq_f32(base_v, c1, step_v);
+        let d1 = vsubq_f32(vld1q_f32(q_ptr.add(i + 4)), dec1);
+        sum1 = vfmaq_f32(sum1, d1, d1);
+
+        i += 8;
+    }
+
+    let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
+    while i < len {
+        let d = *q_ptr.add(i) - ((*c_ptr.add(i) as f32) * step + base);
         total += d * d;
         i += 1;
     }
@@ -871,6 +1243,211 @@ unsafe fn dot_norm_f32_u4_avx2(
     (dot, v_norm_sq)
 }
 
+/// Squared L2 in rotated space for 4-bit codes that index a fitted 16 level
+/// codebook. `levels` must contain 16 ascending values.
+#[inline]
+fn l2_sq_f32_u4_levels_scalar(
+    rotated_query: &[f32],
+    nibble_bytes: &[u8],
+    levels: &[f32],
+    alpha: f32,
+) -> f32 {
+    let n = rotated_query.len().min(nibble_bytes.len() * 2);
+    let mut sum = 0.0f32;
+    let mut idx = 0usize;
+    for &b in nibble_bytes {
+        if idx >= n {
+            break;
+        }
+        let d = rotated_query[idx] - levels[(b & 0x0F) as usize] * alpha;
+        sum += d * d;
+        idx += 1;
+        if idx < n {
+            let d = rotated_query[idx] - levels[((b >> 4) & 0x0F) as usize] * alpha;
+            sum += d * d;
+            idx += 1;
+        }
+    }
+    sum
+}
+
+/// Dot product and decoded squared norm for 4-bit codes that index a fitted
+/// 16 level codebook. The scalar cosine distance is invariant to the positive
+/// renormalization scalar, so callers may pass 1.0 for `alpha`.
+#[inline]
+fn dot_norm_f32_u4_levels_scalar(
+    rotated_query: &[f32],
+    nibble_bytes: &[u8],
+    levels: &[f32],
+    alpha: f32,
+) -> (f32, f32) {
+    let n = rotated_query.len().min(nibble_bytes.len() * 2);
+    let mut dot = 0.0f32;
+    let mut norm = 0.0f32;
+    let mut idx = 0usize;
+    for &b in nibble_bytes {
+        if idx >= n {
+            break;
+        }
+        let dec = levels[(b & 0x0F) as usize] * alpha;
+        dot += rotated_query[idx] * dec;
+        norm += dec * dec;
+        idx += 1;
+        if idx < n {
+            let dec = levels[((b >> 4) & 0x0F) as usize] * alpha;
+            dot += rotated_query[idx] * dec;
+            norm += dec * dec;
+            idx += 1;
+        }
+    }
+    (dot, norm)
+}
+
+/// Look up 16 float levels from 8 lane indices. AVX2 has no `vpermi2ps`, so
+/// the two halves are permuted separately and blended on bit 3 of the index.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn permute16_ps(
+    levels: &[f32],
+    idx: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_loadu_ps(levels.as_ptr());
+    let hi = _mm256_loadu_ps(levels.as_ptr().add(8));
+    let high_mask = _mm256_cmpgt_epi32(idx, _mm256_set1_epi32(7));
+    let lane = _mm256_and_si256(idx, _mm256_set1_epi32(7));
+    let a = _mm256_permutevar8x32_ps(lo, lane);
+    let b = _mm256_permutevar8x32_ps(hi, lane);
+    _mm256_blendv_ps(a, b, _mm256_castsi256_ps(high_mask))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn l2_sq_f32_u4_levels_avx2(
+    rotated_query: &[f32],
+    nibble_bytes: &[u8],
+    levels: &[f32],
+    alpha: f32,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let n = rotated_query
+        .len()
+        .min(nibble_bytes.len().saturating_mul(2));
+    let alpha_v = _mm256_set1_ps(alpha);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mut sum0 = _mm256_setzero_ps();
+    let mut sum1 = _mm256_setzero_ps();
+    let q_ptr = rotated_query.as_ptr();
+    let c_ptr = nibble_bytes.as_ptr();
+    let mut byte_i = 0usize;
+    let mut dim_i = 0usize;
+
+    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+        let lo = _mm_and_si128(packed, mask_0f);
+        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+        let interleaved = _mm_unpacklo_epi8(lo, hi);
+
+        let idx0 = _mm256_cvtepu8_epi32(interleaved);
+        let dec0 = _mm256_mul_ps(permute16_ps(levels, idx0), alpha_v);
+        let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i)), dec0);
+        sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+
+        let hi64 = _mm_srli_si128::<8>(interleaved);
+        let idx1 = _mm256_cvtepu8_epi32(hi64);
+        let dec1 = _mm256_mul_ps(permute16_ps(levels, idx1), alpha_v);
+        let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i + 8)), dec1);
+        sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+
+        byte_i += 8;
+        dim_i += 16;
+    }
+
+    let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
+    while dim_i < n && byte_i < nibble_bytes.len() {
+        let b = *c_ptr.add(byte_i);
+        let dec_low = levels[(b & 0x0F) as usize] * alpha;
+        let diff_low = *q_ptr.add(dim_i) - dec_low;
+        total += diff_low * diff_low;
+        dim_i += 1;
+        if dim_i < n {
+            let dec_high = levels[((b >> 4) & 0x0F) as usize] * alpha;
+            let diff_high = *q_ptr.add(dim_i) - dec_high;
+            total += diff_high * diff_high;
+            dim_i += 1;
+        }
+        byte_i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_norm_f32_u4_levels_avx2(
+    rotated_query: &[f32],
+    nibble_bytes: &[u8],
+    levels: &[f32],
+    alpha: f32,
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let n = rotated_query
+        .len()
+        .min(nibble_bytes.len().saturating_mul(2));
+    let alpha_v = _mm256_set1_ps(alpha);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mut dot0 = _mm256_setzero_ps();
+    let mut dot1 = _mm256_setzero_ps();
+    let mut norm0 = _mm256_setzero_ps();
+    let mut norm1 = _mm256_setzero_ps();
+    let q_ptr = rotated_query.as_ptr();
+    let c_ptr = nibble_bytes.as_ptr();
+    let mut byte_i = 0usize;
+    let mut dim_i = 0usize;
+
+    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+        let lo = _mm_and_si128(packed, mask_0f);
+        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+        let interleaved = _mm_unpacklo_epi8(lo, hi);
+
+        let dec0 = _mm256_mul_ps(
+            permute16_ps(levels, _mm256_cvtepu8_epi32(interleaved)),
+            alpha_v,
+        );
+        let q0 = _mm256_loadu_ps(q_ptr.add(dim_i));
+        dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
+        norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
+
+        let hi64 = _mm_srli_si128::<8>(interleaved);
+        let dec1 = _mm256_mul_ps(permute16_ps(levels, _mm256_cvtepu8_epi32(hi64)), alpha_v);
+        let q1 = _mm256_loadu_ps(q_ptr.add(dim_i + 8));
+        dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
+        norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
+
+        byte_i += 8;
+        dim_i += 16;
+    }
+
+    let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
+    let mut norm = hsum256_ps(_mm256_add_ps(norm0, norm1));
+    while dim_i < n && byte_i < nibble_bytes.len() {
+        let b = *c_ptr.add(byte_i);
+        let dec_low = levels[(b & 0x0F) as usize] * alpha;
+        dot += *q_ptr.add(dim_i) * dec_low;
+        norm += dec_low * dec_low;
+        dim_i += 1;
+        if dim_i < n {
+            let dec_high = levels[((b >> 4) & 0x0F) as usize] * alpha;
+            dot += *q_ptr.add(dim_i) * dec_high;
+            norm += dec_high * dec_high;
+            dim_i += 1;
+        }
+        byte_i += 1;
+    }
+    (dot, norm)
+}
+
 #[inline]
 fn split_u4_code(encoded: &[u8], packed_len: usize, encoder_dim: usize) -> (&[u8], f32) {
     let (nibble_bytes, alpha) = if encoded.len() >= packed_len + 2 {
@@ -886,6 +1463,21 @@ fn split_u4_code(encoded: &[u8], packed_len: usize, encoder_dim: usize) -> (&[u8
     };
     let alpha = if alpha.is_finite() { alpha } else { 1.0 };
     (nibble_bytes, alpha)
+}
+
+/// Split an 8-bit code from its trailing f16 renormalization scalar. The
+/// blocked format carries the scalar at 8 bit as well; the legacy format did
+/// not, so a short code simply has no tail.
+#[inline]
+fn split_u8_code(encoded: &[u8], packed_len: usize) -> (&[u8], f32) {
+    if encoded.len() >= packed_len + 2 {
+        let tail = encoded.len();
+        let alpha = f16_bytes_to_f32([encoded[tail - 2], encoded[tail - 1]]);
+        let alpha = if alpha.is_finite() { alpha } else { 1.0 };
+        (&encoded[..packed_len], alpha)
+    } else {
+        (encoded, 1.0)
+    }
 }
 
 impl<'a> PreparedBenoQuantQuery<'a> {
@@ -906,142 +1498,236 @@ impl<'a> PreparedBenoQuantQuery<'a> {
             let step = alpha * self.inv_scale;
             let base = alpha * self.encoder.offset;
 
-            match self.metric {
-                VectorMetric::Cosine | VectorMetric::InnerProduct => {
-                    let (dot, v_norm_sq) = {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            // SAFETY: NEON is mandatory baseline on aarch64.
-                            unsafe {
-                                dot_norm_f32_u4_neon(&self.rotated_query, nibble_bytes, step, base)
-                            }
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
+            if let Some(levels) = self.encoder.level_codebook() {
+                match self.metric {
+                    VectorMetric::Cosine | VectorMetric::InnerProduct => {
+                        let (dot, v_norm_sq) = {
                             #[cfg(target_arch = "x86_64")]
-                            if self.use_avx2 {
-                                // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
+                            {
+                                if self.use_avx2 {
+                                    // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
+                                    unsafe {
+                                        dot_norm_f32_u4_levels_avx2(
+                                            &self.rotated_query,
+                                            nibble_bytes,
+                                            levels,
+                                            alpha,
+                                        )
+                                    }
+                                } else {
+                                    dot_norm_f32_u4_levels_scalar(
+                                        &self.rotated_query,
+                                        nibble_bytes,
+                                        levels,
+                                        alpha,
+                                    )
+                                }
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                dot_norm_f32_u4_levels_scalar(
+                                    &self.rotated_query,
+                                    nibble_bytes,
+                                    levels,
+                                    alpha,
+                                )
+                            }
+                        };
+                        let denom = (self.q_norm_sq * v_norm_sq).sqrt();
+                        if denom > 1e-12 {
+                            (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                        } else {
+                            1.0
+                        }
+                    }
+                    _ => {
+                        let dist_sq = {
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                if self.use_avx2 {
+                                    // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
+                                    unsafe {
+                                        l2_sq_f32_u4_levels_avx2(
+                                            &self.rotated_query,
+                                            nibble_bytes,
+                                            levels,
+                                            alpha,
+                                        )
+                                    }
+                                } else {
+                                    l2_sq_f32_u4_levels_scalar(
+                                        &self.rotated_query,
+                                        nibble_bytes,
+                                        levels,
+                                        alpha,
+                                    )
+                                }
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                l2_sq_f32_u4_levels_scalar(
+                                    &self.rotated_query,
+                                    nibble_bytes,
+                                    levels,
+                                    alpha,
+                                )
+                            }
+                        };
+                        (dist_sq * self.inv_n).max(0.0).sqrt()
+                    }
+                }
+            } else {
+                match self.metric {
+                    VectorMetric::Cosine | VectorMetric::InnerProduct => {
+                        let (dot, v_norm_sq) = {
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                // SAFETY: NEON is mandatory baseline on aarch64.
                                 unsafe {
-                                    dot_norm_f32_u4_avx2(
+                                    dot_norm_f32_u4_neon(
                                         &self.rotated_query,
                                         nibble_bytes,
                                         step,
                                         base,
                                     )
                                 }
-                            } else {
-                                let mut dot = 0.0f32;
-                                let mut v_norm_sq = 0.0f32;
-                                let mut idx = 0usize;
-                                for &b in nibble_bytes {
-                                    if idx >= n {
-                                        break;
-                                    }
-                                    let decoded_low = ((b & 0x0F) as f32) * step + base;
-                                    dot += self.rotated_query[idx] * decoded_low;
-                                    v_norm_sq += decoded_low * decoded_low;
-                                    idx += 1;
-                                    if idx < n {
-                                        let decoded_high = (((b >> 4) & 0x0F) as f32) * step + base;
-                                        dot += self.rotated_query[idx] * decoded_high;
-                                        v_norm_sq += decoded_high * decoded_high;
-                                        idx += 1;
-                                    }
-                                }
-                                (dot, v_norm_sq)
                             }
-                            #[cfg(not(target_arch = "x86_64"))]
+                            #[cfg(not(target_arch = "aarch64"))]
                             {
-                                let mut dot = 0.0f32;
-                                let mut v_norm_sq = 0.0f32;
-                                let mut idx = 0usize;
-                                for &b in nibble_bytes {
-                                    if idx >= n {
-                                        break;
+                                #[cfg(target_arch = "x86_64")]
+                                if self.use_avx2 {
+                                    // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
+                                    unsafe {
+                                        dot_norm_f32_u4_avx2(
+                                            &self.rotated_query,
+                                            nibble_bytes,
+                                            step,
+                                            base,
+                                        )
                                     }
-                                    let decoded_low = ((b & 0x0F) as f32) * step + base;
-                                    dot += self.rotated_query[idx] * decoded_low;
-                                    v_norm_sq += decoded_low * decoded_low;
-                                    idx += 1;
-                                    if idx < n {
-                                        let decoded_high = (((b >> 4) & 0x0F) as f32) * step + base;
-                                        dot += self.rotated_query[idx] * decoded_high;
-                                        v_norm_sq += decoded_high * decoded_high;
+                                } else {
+                                    let mut dot = 0.0f32;
+                                    let mut v_norm_sq = 0.0f32;
+                                    let mut idx = 0usize;
+                                    for &b in nibble_bytes {
+                                        if idx >= n {
+                                            break;
+                                        }
+                                        let decoded_low = ((b & 0x0F) as f32) * step + base;
+                                        dot += self.rotated_query[idx] * decoded_low;
+                                        v_norm_sq += decoded_low * decoded_low;
                                         idx += 1;
+                                        if idx < n {
+                                            let decoded_high =
+                                                (((b >> 4) & 0x0F) as f32) * step + base;
+                                            dot += self.rotated_query[idx] * decoded_high;
+                                            v_norm_sq += decoded_high * decoded_high;
+                                            idx += 1;
+                                        }
                                     }
+                                    (dot, v_norm_sq)
                                 }
-                                (dot, v_norm_sq)
+                                #[cfg(not(target_arch = "x86_64"))]
+                                {
+                                    let mut dot = 0.0f32;
+                                    let mut v_norm_sq = 0.0f32;
+                                    let mut idx = 0usize;
+                                    for &b in nibble_bytes {
+                                        if idx >= n {
+                                            break;
+                                        }
+                                        let decoded_low = ((b & 0x0F) as f32) * step + base;
+                                        dot += self.rotated_query[idx] * decoded_low;
+                                        v_norm_sq += decoded_low * decoded_low;
+                                        idx += 1;
+                                        if idx < n {
+                                            let decoded_high =
+                                                (((b >> 4) & 0x0F) as f32) * step + base;
+                                            dot += self.rotated_query[idx] * decoded_high;
+                                            v_norm_sq += decoded_high * decoded_high;
+                                            idx += 1;
+                                        }
+                                    }
+                                    (dot, v_norm_sq)
+                                }
                             }
+                        };
+                        let denom = (self.q_norm_sq * v_norm_sq).sqrt();
+                        if denom > 1e-12 {
+                            (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                        } else {
+                            1.0
                         }
-                    };
-                    let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                    if denom > 1e-12 {
-                        (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
-                    } else {
-                        1.0
                     }
-                }
-                _ => {
-                    let dist_sq = {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            // SAFETY: NEON is mandatory baseline on aarch64.
-                            unsafe {
-                                l2_sq_f32_u4_neon(&self.rotated_query, nibble_bytes, step, base)
-                            }
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            #[cfg(target_arch = "x86_64")]
-                            if self.use_avx2 {
-                                // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
-                                unsafe {
-                                    l2_sq_f32_u4_avx2(&self.rotated_query, nibble_bytes, step, base)
-                                }
-                            } else {
-                                let mut dist_sq = 0.0f32;
-                                let mut idx = 0usize;
-                                for &b in nibble_bytes {
-                                    if idx >= n {
-                                        break;
-                                    }
-                                    let decoded_low = ((b & 0x0F) as f32) * step + base;
-                                    let diff_low = self.rotated_query[idx] - decoded_low;
-                                    dist_sq += diff_low * diff_low;
-                                    idx += 1;
-                                    if idx < n {
-                                        let decoded_high = (((b >> 4) & 0x0F) as f32) * step + base;
-                                        let diff_high = self.rotated_query[idx] - decoded_high;
-                                        dist_sq += diff_high * diff_high;
-                                        idx += 1;
-                                    }
-                                }
-                                dist_sq
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
+                    _ => {
+                        let dist_sq = {
+                            #[cfg(target_arch = "aarch64")]
                             {
-                                let mut dist_sq = 0.0f32;
-                                let mut idx = 0usize;
-                                for &b in nibble_bytes {
-                                    if idx >= n {
-                                        break;
-                                    }
-                                    let decoded_low = ((b & 0x0F) as f32) * step + base;
-                                    let diff_low = self.rotated_query[idx] - decoded_low;
-                                    dist_sq += diff_low * diff_low;
-                                    idx += 1;
-                                    if idx < n {
-                                        let decoded_high = (((b >> 4) & 0x0F) as f32) * step + base;
-                                        let diff_high = self.rotated_query[idx] - decoded_high;
-                                        dist_sq += diff_high * diff_high;
-                                        idx += 1;
-                                    }
+                                // SAFETY: NEON is mandatory baseline on aarch64.
+                                unsafe {
+                                    l2_sq_f32_u4_neon(&self.rotated_query, nibble_bytes, step, base)
                                 }
-                                dist_sq
                             }
-                        }
-                    };
-                    (dist_sq * self.inv_n).max(0.0).sqrt()
+                            #[cfg(not(target_arch = "aarch64"))]
+                            {
+                                #[cfg(target_arch = "x86_64")]
+                                if self.use_avx2 {
+                                    // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
+                                    unsafe {
+                                        l2_sq_f32_u4_avx2(
+                                            &self.rotated_query,
+                                            nibble_bytes,
+                                            step,
+                                            base,
+                                        )
+                                    }
+                                } else {
+                                    let mut dist_sq = 0.0f32;
+                                    let mut idx = 0usize;
+                                    for &b in nibble_bytes {
+                                        if idx >= n {
+                                            break;
+                                        }
+                                        let decoded_low = ((b & 0x0F) as f32) * step + base;
+                                        let diff_low = self.rotated_query[idx] - decoded_low;
+                                        dist_sq += diff_low * diff_low;
+                                        idx += 1;
+                                        if idx < n {
+                                            let decoded_high =
+                                                (((b >> 4) & 0x0F) as f32) * step + base;
+                                            let diff_high = self.rotated_query[idx] - decoded_high;
+                                            dist_sq += diff_high * diff_high;
+                                            idx += 1;
+                                        }
+                                    }
+                                    dist_sq
+                                }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                {
+                                    let mut dist_sq = 0.0f32;
+                                    let mut idx = 0usize;
+                                    for &b in nibble_bytes {
+                                        if idx >= n {
+                                            break;
+                                        }
+                                        let decoded_low = ((b & 0x0F) as f32) * step + base;
+                                        let diff_low = self.rotated_query[idx] - decoded_low;
+                                        dist_sq += diff_low * diff_low;
+                                        idx += 1;
+                                        if idx < n {
+                                            let decoded_high =
+                                                (((b >> 4) & 0x0F) as f32) * step + base;
+                                            let diff_high = self.rotated_query[idx] - decoded_high;
+                                            dist_sq += diff_high * diff_high;
+                                            idx += 1;
+                                        }
+                                    }
+                                    dist_sq
+                                }
+                            }
+                        };
+                        (dist_sq * self.inv_n).max(0.0).sqrt()
+                    }
                 }
             }
         } else {
@@ -1109,32 +1795,90 @@ impl<'a> PreparedBenoQuantQuery<'a> {
                     }
                 }
                 _ => {
-                    let count = self.q_scaled.len().min(encoded.len());
-                    let factor = self.inv_scale * self.inv_scale * self.inv_n;
-                    let raw_sq = {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            // SAFETY: NEON is mandatory baseline on aarch64.
-                            unsafe { l2_sq_f32_u8_neon(&self.q_scaled[..count], &encoded[..count]) }
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            #[cfg(target_arch = "x86_64")]
-                            if self.use_avx2 {
-                                // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
-                                unsafe {
-                                    l2_sq_f32_u8_avx2(&self.q_scaled[..count], &encoded[..count])
-                                }
-                            } else {
-                                l2_sq_f32_u8_scalar(&self.q_scaled[..count], &encoded[..count])
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
+                    if self.encoder.has_renorm() {
+                        let (code, alpha) = split_u8_code(encoded, n);
+                        let count = n.min(code.len());
+                        let step = alpha * self.inv_scale;
+                        let base = alpha * self.encoder.offset;
+                        let raw_sq = {
+                            #[cfg(target_arch = "aarch64")]
                             {
-                                l2_sq_f32_u8_scalar(&self.q_scaled[..count], &encoded[..count])
+                                // SAFETY: NEON is mandatory baseline on aarch64.
+                                unsafe {
+                                    l2_sq_f32_u8_scaled_neon(
+                                        &self.rotated_query[..count],
+                                        &code[..count],
+                                        step,
+                                        base,
+                                    )
+                                }
                             }
-                        }
-                    };
-                    (raw_sq * factor).max(0.0).sqrt()
+                            #[cfg(not(target_arch = "aarch64"))]
+                            {
+                                #[cfg(target_arch = "x86_64")]
+                                if self.use_avx2 {
+                                    // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
+                                    unsafe {
+                                        l2_sq_f32_u8_scaled_avx2(
+                                            &self.rotated_query[..count],
+                                            &code[..count],
+                                            step,
+                                            base,
+                                        )
+                                    }
+                                } else {
+                                    l2_sq_f32_u8_scaled_scalar(
+                                        &self.rotated_query[..count],
+                                        &code[..count],
+                                        step,
+                                        base,
+                                    )
+                                }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                {
+                                    l2_sq_f32_u8_scaled_scalar(
+                                        &self.rotated_query[..count],
+                                        &code[..count],
+                                        step,
+                                        base,
+                                    )
+                                }
+                            }
+                        };
+                        (raw_sq * self.inv_n).max(0.0).sqrt()
+                    } else {
+                        let count = self.q_scaled.len().min(encoded.len());
+                        let factor = self.inv_scale * self.inv_scale * self.inv_n;
+                        let raw_sq = {
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                // SAFETY: NEON is mandatory baseline on aarch64.
+                                unsafe {
+                                    l2_sq_f32_u8_neon(&self.q_scaled[..count], &encoded[..count])
+                                }
+                            }
+                            #[cfg(not(target_arch = "aarch64"))]
+                            {
+                                #[cfg(target_arch = "x86_64")]
+                                if self.use_avx2 {
+                                    // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
+                                    unsafe {
+                                        l2_sq_f32_u8_avx2(
+                                            &self.q_scaled[..count],
+                                            &encoded[..count],
+                                        )
+                                    }
+                                } else {
+                                    l2_sq_f32_u8_scalar(&self.q_scaled[..count], &encoded[..count])
+                                }
+                                #[cfg(not(target_arch = "x86_64"))]
+                                {
+                                    l2_sq_f32_u8_scalar(&self.q_scaled[..count], &encoded[..count])
+                                }
+                            }
+                        };
+                        (raw_sq * factor).max(0.0).sqrt()
+                    }
                 }
             }
         };
@@ -1233,6 +1977,197 @@ impl<'a> PreparedBenoQuantQuery<'a> {
         }
     }
 
+    /// Scan contiguous 8-bit codes whose decode slope varies per vector because
+    /// each carries a renormalization scalar. The payload is still `n` bytes;
+    /// the trailing two bytes are the f16 scalar, so the stride is `n + 2`.
+    pub fn scan_l2_u8_scaled_codes<F>(
+        &self,
+        codes: &[u8],
+        code_len: usize,
+        initial_threshold: f32,
+        mut on_hit: F,
+    ) where
+        F: FnMut(usize, f32) -> f32,
+    {
+        let count = self.rotated_query.len();
+        if count == 0 || code_len < count + 2 {
+            return;
+        }
+        let q = &self.rotated_query[..count];
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut threshold = initial_threshold;
+            let mut raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
+            for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
+                let (payload, alpha) = split_u8_code(&code[..code_len], count);
+                let step = alpha * self.inv_scale;
+                let base = alpha * self.encoder.offset;
+                // SAFETY: NEON is mandatory baseline on aarch64.
+                let raw_sq = unsafe { l2_sq_f32_u8_scaled_neon(q, &payload[..count], step, base) };
+                if raw_sq <= raw_sq_threshold {
+                    let dist = (raw_sq * self.inv_n).max(0.0).sqrt();
+                    if dist.is_finite() && dist < threshold {
+                        threshold = on_hit(local_id, dist);
+                        raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    // SAFETY: `avx2` and `fma` were detected immediately above,
+                    // and the caller validated `code_len >= count + 2`.
+                    unsafe {
+                        scan_l2_u8_scaled_codes_avx2(
+                            q,
+                            codes,
+                            code_len,
+                            count,
+                            self.inv_scale,
+                            self.encoder.offset,
+                            self.inv_n,
+                            initial_threshold,
+                            &mut on_hit,
+                        );
+                    }
+                    return;
+                }
+            }
+
+            let mut threshold = initial_threshold;
+            let mut raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
+            for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
+                let (payload, alpha) = split_u8_code(&code[..code_len], count);
+                let step = alpha * self.inv_scale;
+                let base = alpha * self.encoder.offset;
+                let raw_sq = l2_sq_f32_u8_scaled_scalar(q, &payload[..count], step, base);
+                if raw_sq <= raw_sq_threshold {
+                    let dist = (raw_sq * self.inv_n).max(0.0).sqrt();
+                    if dist.is_finite() && dist < threshold {
+                        threshold = on_hit(local_id, dist);
+                        raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scan contiguous 4-bit codes that index a fitted 16 level codebook.
+    /// Cosine is invariant to the positive renormalization scalar; L2 applies
+    /// it to the decoded values, so both paths share the per-code alpha.
+    pub fn scan_l2_u4_levels_codes<F>(
+        &self,
+        codes: &[u8],
+        code_len: usize,
+        initial_threshold: f32,
+        mut on_hit: F,
+    ) where
+        F: FnMut(usize, f32) -> f32,
+    {
+        let Some(levels) = self.encoder.level_codebook() else {
+            return;
+        };
+        let n = self.rotated_query.len();
+        let packed_len = n.div_ceil(2);
+        if n == 0 || code_len < packed_len + 2 {
+            return;
+        }
+        let is_cosine = matches!(
+            self.metric,
+            VectorMetric::Cosine | VectorMetric::InnerProduct
+        );
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        let mut threshold = initial_threshold;
+        let mut raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
+
+        for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
+            let (nibble_bytes, alpha) =
+                split_u4_code(&code[..code_len], packed_len, self.encoder.dim);
+            let dist = if is_cosine {
+                let (dot, v_norm_sq) = {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if use_avx2 {
+                            // SAFETY: `avx2` and `fma` were detected above.
+                            unsafe {
+                                dot_norm_f32_u4_levels_avx2(
+                                    &self.rotated_query,
+                                    nibble_bytes,
+                                    levels,
+                                    alpha,
+                                )
+                            }
+                        } else {
+                            dot_norm_f32_u4_levels_scalar(
+                                &self.rotated_query,
+                                nibble_bytes,
+                                levels,
+                                alpha,
+                            )
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        dot_norm_f32_u4_levels_scalar(
+                            &self.rotated_query,
+                            nibble_bytes,
+                            levels,
+                            alpha,
+                        )
+                    }
+                };
+                let denom = (self.q_norm_sq * v_norm_sq).sqrt();
+                if denom > 1e-12 {
+                    (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                } else {
+                    1.0
+                }
+            } else {
+                let raw_sq = {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if use_avx2 {
+                            // SAFETY: `avx2` and `fma` were detected above.
+                            unsafe {
+                                l2_sq_f32_u4_levels_avx2(
+                                    &self.rotated_query,
+                                    nibble_bytes,
+                                    levels,
+                                    alpha,
+                                )
+                            }
+                        } else {
+                            l2_sq_f32_u4_levels_scalar(
+                                &self.rotated_query,
+                                nibble_bytes,
+                                levels,
+                                alpha,
+                            )
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        l2_sq_f32_u4_levels_scalar(&self.rotated_query, nibble_bytes, levels, alpha)
+                    }
+                };
+                if raw_sq > raw_sq_threshold {
+                    continue;
+                }
+                (raw_sq * self.inv_n).max(0.0).sqrt()
+            };
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+                raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
+            }
+        }
+    }
+
     /// Unified SIMD-accelerated batch scan over contiguous BenoQuant codes
     /// (8-bit and 4-bit, L2 and Cosine/IP). Uses hoisted AVX2+FMA on x86_64
     /// and native NEON on aarch64 (Apple Silicon / AWS Graviton), pruning L2
@@ -1259,6 +2194,14 @@ impl<'a> PreparedBenoQuantQuery<'a> {
             self.metric,
             VectorMetric::Cosine | VectorMetric::InnerProduct
         );
+        if self.encoder.bits == 4 && self.encoder.has_levels() {
+            self.scan_l2_u4_levels_codes(codes, code_len, initial_threshold, on_hit);
+            return;
+        }
+        if self.encoder.bits != 4 && self.encoder.has_renorm() && !is_cosine {
+            self.scan_l2_u8_scaled_codes(codes, code_len, initial_threshold, on_hit);
+            return;
+        }
 
         let mut threshold = initial_threshold;
 
@@ -1461,92 +2404,110 @@ impl Quantizer for BenoQuantEncoder {
                 rotated.fill(inv_sqrt_d);
             }
         }
-        // Pad to power of 2
-        if !rotated.len().is_power_of_two() {
-            let next_pow2 = rotated.len().next_power_of_two();
-            rotated.resize(next_pow2, 0.0);
-        }
-        // Deterministic Rademacher sign modulation: eliminates DC spike on non-negative domains
-        for (j, val) in rotated.iter_mut().enumerate() {
-            *val *= rademacher_sign(j);
-        }
-        fwht(&mut rotated);
+        rotated.resize(self.padded_dim(), 0.0);
+        self.forward_rotate(&mut rotated);
 
         let max_val = ((1 << self.bits) - 1) as f32;
-        let quantized: Vec<u8> = rotated
-            .iter()
-            .map(|&val| {
-                let q = ((val - self.offset) * self.scale).round();
-                q.clamp(0.0, max_val) as u8
-            })
-            .collect();
+        let quantized: Vec<u8> = if let Some(levels) = self.level_codebook() {
+            // Nearest of 16 sorted levels. Midpoint boundaries give the
+            // minimum distance partition for the fitted codebook.
+            let bounds: [f32; 15] = std::array::from_fn(|i| (levels[i] + levels[i + 1]) * 0.5);
+            rotated
+                .iter()
+                .map(|&val| bounds.partition_point(|&b| b < val) as u8)
+                .collect()
+        } else {
+            rotated
+                .iter()
+                .map(|&val| {
+                    let q = ((val - self.offset) * self.scale).round();
+                    q.clamp(0.0, max_val) as u8
+                })
+                .collect()
+        };
 
-        if self.bits == 4 {
-            // Compute optimal 2-byte least-squares length renormalization scalar:
-            // alpha = <y, y_hat> / ||y_hat||^2
+        let alpha_bytes = if self.has_renorm() {
+            // Least-squares length renormalization: alpha = <y, y_hat> / ||y_hat||^2.
+            // TQ4 has always carried this; the blocked format carries it at 8 bit
+            // too, where uniform quantization otherwise shrinks every vector.
             let mut dot = 0.0f32;
             let mut norm_sq = 0.0f32;
-            let inv_scale = 1.0 / self.scale;
-            for (&y, &q) in rotated.iter().zip(quantized.iter()) {
-                let y_hat = (q as f32 * inv_scale) + self.offset;
-                dot += y * y_hat;
-                norm_sq += y_hat * y_hat;
+            if let Some(levels) = self.level_codebook() {
+                for (&y, &q) in rotated.iter().zip(quantized.iter()) {
+                    let y_hat = levels[q as usize];
+                    dot += y * y_hat;
+                    norm_sq += y_hat * y_hat;
+                }
+            } else {
+                let inv_scale = 1.0 / self.scale;
+                for (&y, &q) in rotated.iter().zip(quantized.iter()) {
+                    let y_hat = (q as f32 * inv_scale) + self.offset;
+                    dot += y * y_hat;
+                    norm_sq += y_hat * y_hat;
+                }
             }
             let alpha = if norm_sq > 1e-12 {
                 (dot / norm_sq).clamp(0.01, 100.0)
             } else {
                 1.0
             };
-            let alpha_bytes = f32_to_f16_bytes(alpha);
+            Some(f32_to_f16_bytes(alpha))
+        } else {
+            None
+        };
 
-            // Pack two 4-bit nibbles into one byte
-            let mut packed = Vec::with_capacity(quantized.len().div_ceil(2) + 2);
+        if self.bits == 4 {
+            // Pack two 4-bit nibbles into one byte.
+            let mut packed = Vec::with_capacity(self.packed_len());
             for chunk in quantized.chunks(2) {
                 let low = chunk[0] & 0x0F;
                 let high = if chunk.len() > 1 { chunk[1] & 0x0F } else { 0 };
                 packed.push(low | (high << 4));
             }
-            // Append 2-byte float16 scalar
-            packed.extend_from_slice(&alpha_bytes);
+            if let Some(alpha_bytes) = alpha_bytes {
+                packed.extend_from_slice(&alpha_bytes);
+            }
             packed
         } else {
-            quantized
+            let mut packed = quantized;
+            if let Some(alpha_bytes) = alpha_bytes {
+                packed.extend_from_slice(&alpha_bytes);
+            }
+            packed
         }
     }
 
     fn decode(&self, bytes: &[u8]) -> Vec<f32> {
-        let (decoded_bytes, alpha) = if self.bits == 4 {
-            // Check for trailing 2-byte f16 scalar
-            let (nibble_bytes, alpha) = if bytes.len() >= 2 && (bytes.len() - 2) * 2 >= self.dim {
-                let alpha_bytes = [bytes[bytes.len() - 2], bytes[bytes.len() - 1]];
-                (&bytes[..bytes.len() - 2], f16_bytes_to_f32(alpha_bytes))
+        let n = self.padded_dim();
+        let mut rotated: Vec<f32> = if self.bits == 4 {
+            let (nibble_bytes, alpha) = split_u4_code(bytes, n.div_ceil(2), self.dim);
+            let mut out = Vec::with_capacity(nibble_bytes.len() * 2);
+            if let Some(levels) = self.level_codebook() {
+                for &b in nibble_bytes {
+                    out.push(levels[(b & 0x0F) as usize] * alpha);
+                    out.push(levels[((b >> 4) & 0x0F) as usize] * alpha);
+                }
             } else {
-                (bytes, 1.0f32)
-            };
-            let mut unpacked = Vec::with_capacity(nibble_bytes.len() * 2);
-            for &b in nibble_bytes {
-                unpacked.push(b & 0x0F);
-                unpacked.push((b >> 4) & 0x0F);
+                for &b in nibble_bytes {
+                    out.push((((b & 0x0F) as f32 / self.scale) + self.offset) * alpha);
+                    out.push(((((b >> 4) & 0x0F) as f32 / self.scale) + self.offset) * alpha);
+                }
             }
-            (unpacked, alpha)
+            out
+        } else if self.has_renorm() {
+            let (code, alpha) = split_u8_code(bytes, n);
+            code[..n.min(code.len())]
+                .iter()
+                .map(|&b| (((b as f32) / self.scale) + self.offset) * alpha)
+                .collect()
         } else {
-            (bytes.to_vec(), 1.0f32)
+            bytes[..n.min(bytes.len())]
+                .iter()
+                .map(|&b| ((b as f32) / self.scale) + self.offset)
+                .collect()
         };
-
-        let mut rotated: Vec<f32> = decoded_bytes
-            .iter()
-            .map(|&b| ((b as f32 / self.scale) + self.offset) * alpha)
-            .collect();
-
-        // Invert FWHT (FWHT is self-inverse up to scaling by 1/N)
-        fwht(&mut rotated);
-        let n = rotated.len() as f32;
-        rotated.iter_mut().for_each(|x| *x /= n);
-
-        // Invert Rademacher sign modulation: s_j * s_j = 1
-        for (j, val) in rotated.iter_mut().enumerate() {
-            *val *= rademacher_sign(j);
-        }
+        rotated.resize(n, 0.0);
+        self.inverse_rotate(&mut rotated);
 
         // Truncate to original dimension
         rotated.truncate(self.dim);
@@ -1671,12 +2632,10 @@ mod tests {
         let exact_top10: std::collections::HashSet<usize> =
             exact_dists.iter().take(10).map(|(i, _)| *i).collect();
 
-        let q_encoded = encoder.encode(&q);
-        let dist_fn = crate::core::index::distance::DistL2u8;
         let mut bq_dists: Vec<(usize, f32)> = encoded
             .iter()
             .enumerate()
-            .map(|(i, v)| (i, dist_fn.distance(&q_encoded, v)))
+            .map(|(i, v)| (i, encoder.distance_adc(&q, v)))
             .collect();
         bq_dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
         let bq_top10: std::collections::HashSet<usize> =
@@ -1727,17 +2686,12 @@ mod tests {
         let q_encoded = encoder.encode(&q);
         assert_eq!(q_encoded.len(), dim / 2 + 2);
 
-        let dist_fn = crate::core::index::distance::DistL2u4;
-        let self_dist = dist_fn.distance(&q_encoded, &q_encoded);
-        assert!(
-            self_dist.abs() < 1e-4,
-            "Self distance should be ~0, got {self_dist}"
-        );
+        let prep = encoder.prepare_query(&q, VectorMetric::L2);
 
         let mut bq_dists: Vec<(usize, f32)> = encoded
             .iter()
             .enumerate()
-            .map(|(i, v)| (i, dist_fn.distance(&q_encoded, v)))
+            .map(|(i, v)| (i, prep.distance(v)))
             .collect();
         bq_dists.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
         let bq_top10: std::collections::HashSet<usize> =
@@ -1841,10 +2795,10 @@ mod tests {
 
             let q = vectors[13].clone();
             let prep = enc.prepare_query(&q, VectorMetric::L2);
-            assert!(prep.is_fast_l2_u8());
+            assert!(!prep.is_fast_l2_u8());
 
             let mut scanned = Vec::new();
-            prep.scan_l2_u8_codes(&flat, code_len, f32::INFINITY, |id, dist| {
+            prep.scan_codes(&flat, code_len, f32::INFINITY, |id, dist| {
                 scanned.push((id, dist));
                 f32::INFINITY
             });
@@ -1901,20 +2855,25 @@ mod tests {
                     // `distance()` or `scan_codes()`).
                     let scalar_ref = if bits == 4 {
                         let (nb, alpha) = split_u4_code(code, packed_len, enc.dim);
+                        let levels = enc.level_codebook();
                         let step = alpha * prep.inv_scale;
                         let base = alpha * enc.offset;
+                        let dec = |nib: u8| match levels {
+                            Some(l) => l[nib as usize] * alpha,
+                            None => (nib as f32) * step + base,
+                        };
                         if metric == VectorMetric::Cosine {
                             let (mut dot, mut v2, mut idx) = (0.0f32, 0.0f32, 0usize);
                             for &b in nb {
                                 if idx >= n {
                                     break;
                                 }
-                                let lo = ((b & 0x0F) as f32) * step + base;
+                                let lo = dec(b & 0x0F);
                                 dot += prep.rotated_query[idx] * lo;
                                 v2 += lo * lo;
                                 idx += 1;
                                 if idx < n {
-                                    let hi = (((b >> 4) & 0x0F) as f32) * step + base;
+                                    let hi = dec((b >> 4) & 0x0F);
                                     dot += prep.rotated_query[idx] * hi;
                                     v2 += hi * hi;
                                     idx += 1;
@@ -1932,13 +2891,11 @@ mod tests {
                                 if idx >= n {
                                     break;
                                 }
-                                let lo = ((b & 0x0F) as f32) * step + base;
-                                let d0 = prep.rotated_query[idx] - lo;
+                                let d0 = prep.rotated_query[idx] - dec(b & 0x0F);
                                 sq += d0 * d0;
                                 idx += 1;
                                 if idx < n {
-                                    let hi = (((b >> 4) & 0x0F) as f32) * step + base;
-                                    let d1 = prep.rotated_query[idx] - hi;
+                                    let d1 = prep.rotated_query[idx] - dec((b >> 4) & 0x0F);
                                     sq += d1 * d1;
                                     idx += 1;
                                 }
@@ -1967,6 +2924,175 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The 8-bit L2 scan path now decodes through a per-vector renormalization
+    /// scalar, so the batch scan must agree with both the single-code ADC path
+    /// and a decode-then-Euclidean reference that shares no kernel with either.
+    #[test]
+    fn test_scan_codes_tq8_l2_scaled_matches_distance() {
+        for dim in [8usize, 12, 100, 768] {
+            let mut rng_state: u64 = 7777 + dim as u64;
+            let mut rand_f32 = || {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((rng_state >> 33) as f32 / (1u32 << 31) as f32) * 10.0 - 5.0
+            };
+            let vectors: Vec<Vec<f32>> = (0..32)
+                .map(|_| (0..dim).map(|_| rand_f32()).collect())
+                .collect();
+            let enc = BenoQuantEncoder::train(&vectors, 8, VectorMetric::L2).unwrap();
+            let encoded: Vec<Vec<u8>> = vectors.iter().map(|v| enc.encode(v)).collect();
+            assert_eq!(enc.rotation, RotationKind::Blocked8);
+            assert_eq!(encoded[0].len(), enc.packed_len());
+
+            let q = vectors[5].clone();
+            let prep = enc.prepare_query(&q, VectorMetric::L2);
+            let code_len = encoded[0].len();
+            let mut flat = Vec::with_capacity(encoded.len() * code_len);
+            for c in &encoded {
+                flat.extend_from_slice(c);
+            }
+
+            let mut scanned = Vec::new();
+            prep.scan_codes(&flat, code_len, f32::INFINITY, |id, dist| {
+                scanned.push((id, dist));
+                f32::INFINITY
+            });
+            assert_eq!(scanned.len(), vectors.len());
+
+            for (id, dist) in scanned {
+                let decoded = enc.decode(&encoded[id]);
+                let euclid = crate::core::index::distance::l2_distance(&q, &decoded);
+                let adc = prep.distance(&encoded[id]);
+                assert!(
+                    (dist - adc).abs() < 1e-3,
+                    "dim={dim} id={id}: scan {dist} != adc {adc}"
+                );
+                assert!(
+                    (dist - euclid).abs() < 0.05 * (1.0 + euclid),
+                    "dim={dim} id={id}: scan {dist} != decode reference {euclid}"
+                );
+            }
+        }
+    }
+
+    /// The power-of-two padding is gone only for the blocked format. Stride is
+    /// `ceil(dim/8) * bits / 8` plus the two-byte scalar, and it must match the
+    /// bytes `encode` actually produces.
+    #[test]
+    fn test_blocked_code_width_matches_arithmetic() {
+        for dim in [8usize, 12, 100, 384, 768] {
+            for bits in [4usize, 8usize] {
+                let vectors = vec![vec![0.25f32; dim]];
+                let enc = BenoQuantEncoder::train(&vectors, bits, VectorMetric::L2).unwrap();
+                let padded = dim.div_ceil(8) * 8;
+                let expected = if bits == 4 {
+                    padded / 2 + 2
+                } else {
+                    padded + 2
+                };
+                assert_eq!(
+                    enc.packed_len(),
+                    expected,
+                    "dim={dim} bits={bits}: padded_len={}, packed_len={}",
+                    enc.padded_dim(),
+                    enc.packed_len()
+                );
+                assert_eq!(enc.encode(&vectors[0]).len(), expected);
+                if bits == 4 {
+                    assert!(enc.has_levels(), "dim={dim}: TQ4 should carry a codebook");
+                } else {
+                    assert!(!enc.has_levels(), "dim={dim}: TQ8 does not use a codebook");
+                }
+            }
+        }
+        // The numbers from the issue: 768-D TQ4 is 386 bytes and TQ8 is 770,
+        // against 514 and 1024 with power-of-two padding.
+        let tq4 = BenoQuantEncoder::train(&[vec![0.0f32; 768]], 4, VectorMetric::L2).unwrap();
+        let tq8 = BenoQuantEncoder::train(&[vec![0.0f32; 768]], 8, VectorMetric::L2).unwrap();
+        assert_eq!(tq4.packed_len(), 386);
+        assert_eq!(tq8.packed_len(), 770);
+    }
+
+    /// Encoders serialized before the `rotation` field existed must deserialize
+    /// as `GlobalPow2` and keep producing power-of-two codes, so Puffin blobs
+    /// written by v0.18.x remain readable.
+    #[test]
+    fn test_legacy_encoder_keeps_power_of_two_layout() {
+        let legacy: BenoQuantEncoder = serde_json::from_str(
+            r#"{"dim":12,"bits":8,"offset":-2.0,"scale":0.5,"metric":"L2","use_rademacher":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.rotation, RotationKind::GlobalPow2);
+        assert_eq!(legacy.padded_dim(), 16);
+        assert_eq!(legacy.packed_len(), 16);
+        let code = legacy.encode(&[1.0f32; 12]);
+        assert_eq!(code.len(), 16);
+        let decoded = legacy.decode(&code);
+        assert_eq!(decoded.len(), 12);
+
+        // A legacy TQ4 encoder already carried the f16 scalar.
+        let legacy4: BenoQuantEncoder = serde_json::from_str(
+            r#"{"dim":12,"bits":4,"offset":-2.0,"scale":0.5,"metric":"L2","use_rademacher":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy4.padded_dim(), 16);
+        assert_eq!(legacy4.packed_len(), 10);
+    }
+
+    /// TQ4 codes index a fitted 16 level codebook. The graph build distance
+    /// must decode both codes through that codebook, and the result must agree
+    /// with a decode then Euclidean reference up to rotation scaling.
+    #[test]
+    fn test_tq4_levels_and_graph_distance_agree_with_decode() {
+        let dim = 96;
+        let mut state: u64 = 0xDEADBEEF;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 33) as f32 / (1u32 << 31) as f32) * 4.0 - 2.0
+        };
+        // A skewed marginal makes the fitted levels visibly different from a
+        // uniform grid: half the coordinates are large outliers.
+        let vectors: Vec<Vec<f32>> = (0..256)
+            .map(|i| {
+                (0..dim)
+                    .map(|j| {
+                        if (i + j) % 7 == 0 {
+                            next() * 20.0
+                        } else {
+                            next()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let enc = BenoQuantEncoder::train(&vectors, 4, VectorMetric::L2).unwrap();
+        assert!(enc.has_levels());
+        let levels = enc.level_codebook().unwrap();
+        assert_eq!(levels.len(), 16);
+        assert!(levels.windows(2).all(|w| w[0] < w[1]));
+        // A uniform grid has equal spacing; the fitted marginal puts wide gaps
+        // in the sparse tails and narrow gaps where the density is high.
+        let gaps: Vec<f32> = levels.windows(2).map(|w| w[1] - w[0]).collect();
+        let min_gap = gaps.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_gap = gaps.iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            max_gap > 2.0 * min_gap,
+            "levels should be non-uniform, gaps {gaps:?}"
+        );
+
+        let a = enc.encode(&vectors[0]);
+        let b = enc.encode(&vectors[1]);
+        let decoded_sq =
+            crate::core::index::distance::l2_distance_squared(&enc.decode(&a), &enc.decode(&b));
+        // The blocked rotation is orthogonal up to a factor of eight.
+        let decoded_sq = decoded_sq * 8.0;
+        let graph = crate::core::index::distance::DistL2u4::from_levels(Some(levels));
+        let code_dist = graph.distance(&a, &b);
+        assert!(
+            (code_dist - decoded_sq).abs() < 1e-3 * (1.0 + decoded_sq),
+            "codebook distance {code_dist} != decode reference {decoded_sq}"
+        );
     }
 
     /// Every width must agree with the scalar reference: the 4-accumulator main
@@ -2149,6 +3275,121 @@ mod tests {
             assert_eq!(sink_a, 0.0);
             assert_eq!(sink_b, 0.0);
             assert_eq!(sink_c, 0.0);
+        }
+    }
+
+    /// Diagnostic: recall@10 of the blocked rotation against the legacy
+    /// power-of-two transform at the same bit width. Run with
+    /// `cargo test --lib -- --ignored --nocapture diag_blocked_vs_global_recall`.
+    #[test]
+    #[ignore = "recall diagnostic, not a gate"]
+    fn diag_blocked_vs_global_recall() {
+        fn train_with_rotation(
+            vectors: &[Vec<f32>],
+            bits: usize,
+            metric: VectorMetric,
+            rotation: RotationKind,
+        ) -> BenoQuantEncoder {
+            let dim = vectors[0].len();
+            let mut global_min = f32::MAX;
+            let mut global_max = f32::MIN;
+            let probe = BenoQuantEncoder {
+                dim,
+                bits,
+                offset: 0.0,
+                scale: 1.0,
+                metric,
+                use_rademacher: true,
+                rotation,
+                levels: Vec::new(),
+            };
+            for v in vectors.iter().take(10_000) {
+                let mut r = v.clone();
+                if metric == VectorMetric::Cosine {
+                    let norm = r.iter().map(|x| x * x).sum::<f32>().sqrt();
+                    if norm > 1e-12 {
+                        r.iter_mut().for_each(|x| *x /= norm);
+                    }
+                }
+                r.resize(rotation.padded_len(dim), 0.0);
+                probe.forward_rotate(&mut r);
+                for &val in &r {
+                    global_min = global_min.min(val);
+                    global_max = global_max.max(val);
+                }
+            }
+            let scale = ((1 << bits) - 1) as f32 / (global_max - global_min).max(1e-10);
+            BenoQuantEncoder {
+                offset: global_min,
+                scale,
+                ..probe
+            }
+        }
+
+        fn recall(
+            enc: &BenoQuantEncoder,
+            train: &[Vec<f32>],
+            queries: &[Vec<f32>],
+            k: usize,
+        ) -> f32 {
+            let codes: Vec<Vec<u8>> = train.iter().map(|v| enc.encode(v)).collect();
+            let mut hits = 0usize;
+            for q in queries {
+                let mut exact: Vec<(usize, f32)> = train
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| (i, crate::core::index::distance::l2_distance(q, v)))
+                    .collect();
+                exact.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let want: std::collections::HashSet<usize> =
+                    exact.iter().take(k).map(|(i, _)| *i).collect();
+                let prep = enc.prepare_query(q, VectorMetric::L2);
+                let mut got: Vec<(usize, f32)> = codes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i, prep.distance(c)))
+                    .collect();
+                got.sort_by(|a, b| a.1.total_cmp(&b.1));
+                hits += got.iter().take(k).filter(|(i, _)| want.contains(i)).count();
+            }
+            hits as f32 / (queries.len() * k) as f32
+        }
+
+        let mut state: u64 = 0x5DEECE66D;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32) / ((1u32 << 31) as f32)
+        };
+        let dim = 768;
+        for (name, gaussian) in [("gaussian", true), ("nonnegative", false)] {
+            let mut vectors = Vec::new();
+            for _ in 0..2000 {
+                let mut v = Vec::with_capacity(dim);
+                for _ in 0..dim {
+                    // Box-Muller for a Gaussian marginal; the second arm draws
+                    // from a half-normal, which resembles embedded text.
+                    let u1 = next().max(1e-7);
+                    let u2 = next();
+                    let g = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
+                    v.push(if gaussian { g } else { g.abs() });
+                }
+                vectors.push(v);
+            }
+            let (train, queries) = vectors.split_at(1500);
+            for bits in [4usize, 8usize] {
+                let global =
+                    train_with_rotation(train, bits, VectorMetric::L2, RotationKind::GlobalPow2);
+                let blocked = BenoQuantEncoder::train(train, bits, VectorMetric::L2).unwrap();
+                println!(
+                    "{name:12} dim={dim} tq{bits}: global={:.4} blocked={:.4} (stride {} vs {})",
+                    recall(&global, train, queries, 10),
+                    recall(&blocked, train, queries, 10),
+                    global.packed_len(),
+                    blocked.packed_len(),
+                );
+            }
         }
     }
 }

@@ -588,16 +588,16 @@ import benodb as bdb
 
 table = bdb.Table("s3://bucket/my-table")
 
-# TurboQuant 8-bit quantization (Optimal for Power-of-2 dimensions: 128, 512, 1024)
+# TurboQuant 8-bit quantization (default for any dimension multiple of 8)
 # 4x compression, isotropic variance equalization via Walsh-Hadamard transform
 table.add_index("embedding", "hnsw_tq8")  # or shorthand: "tq8"
 
-# Scalar Quantization 8-bit (Optimal for Non-Power-of-2 dimensions: 384, 768, 1536)
-# Native coordinate encoding with zero padding overhead and 2x faster index build
+# Scalar Quantization 8-bit (when build time dominates or no rotation is wanted)
+# Native coordinate encoding with no rotation and 2x faster index build
 table.add_index("embedding", "hnsw_sq8")  # or shorthand: "sq8"
 
 # TurboQuant 4-bit quantization (Maximum compression for ultra-large datasets)
-# 8x compression, nibble packing centered at 7.5
+# 8x compression, nibble packing with a fitted 16 level codebook
 table.add_index("embedding", "hnsw_tq4")  # or shorthand: "tq4"
 
 # Custom HNSW parameters (uncompressed Float32)
@@ -620,44 +620,73 @@ table.add_index(
 )
 ```
 
-### Quantization Architecture: Power-of-Two ($2^k$) vs. Non-Power-of-Two Dimensions
+### Quantization Architecture: Blocked Rotation and Eight Coordinate Padding
 
-When configuring vector indexes, selecting between **TurboQuant (`hnsw_tq8`)** and **Scalar Quantization (`hnsw_sq8`)** depends primarily on the dimensionality ($D$) of the embedding model and the retrieval architecture:
+BenoQuant mixes coordinates with a block diagonal Walsh-Hadamard transform
+before scalar quantization. Each block holds eight coordinates, so the transform
+is exact for any dimension that is a multiple of eight and pads only to the next
+multiple of eight. A 768-dimensional vector stays 768 codes; it no longer
+becomes 1,024.
 
-```mermaid
-flowchart TD
-    Dim["Embedding Dimension (D)"] --> Check{"Is D a power of 2? (128, 256, 512, 1024, 2048)"}
-    Check -- Yes --> TQ["Use hnsw_tq8 / hnsw_tq4<br/>• 0% padding overhead<br/>• Isotropic variance equalization<br/>• Eliminates hubness in dense spaces"]
-    Check -- No (384, 768, 1536) --> SQ["Use hnsw_sq8<br/>• 0% padding overhead (saves 25-33% RAM)<br/>• 2x faster index construction<br/>• 768 independent coordinate scales"]
-    TQ --> Retrieval["Retrieval Mode"]
-    SQ --> Retrieval
-    Retrieval --> Single["Single-Stage (Fastest QPS)"]
-    Retrieval --> TwoStage["Two-Stage Rerank (refine_factor=4)<br/>• Peak Recall@10 (>0.95)<br/>• Exact SIMD F32 rescore from Parquet"]
-```
+The blocked transform is orthogonal up to a factor of eight,
+$\|H_8 z\|^2 = 8\|z\|^2$. Distance evaluation rotates the query the same way and
+divides by eight, so calibrated L2 distances remain comparable across segments
+that were trained on different ranges.
 
-#### The Fast Walsh-Hadamard Transform ($H \cdot D$) & The Padding Constraint
-TurboQuant (`hnsw_tq8` / `hnsw_tq4`) applies a randomized Fast Walsh-Hadamard Transform to rotate anisotropic vector spaces onto an isotropic sphere. This equalizes dimensional variance and eliminates coordinate outliers across dense embeddings. 
+| Dimension | TQ4 bytes/vector before | TQ4 after | TQ8 bytes/vector before | TQ8 after |
+| :--- | ---: | ---: | ---: | ---: |
+| 384 | 258 | 194 | 512 | 386 |
+| 768 | 514 | 386 | 1,024 | 770 |
+| 1,536 | 1,026 | 770 | 2,048 | 1,538 |
 
-However, the recursive butterfly matrix decomposition of FWHT **strictly requires the dimension $D$ to be a power of 2 ($2^k$)**:
-* **Power-of-Two Dimensions ($D \in \{128, 256, 512, 1024, 2048, 4096\}$):** Zero padding is required. Vectors fit the exact coordinate envelope (e.g. 128 bytes for 128-D, 1,024 bytes for 1,024-D), achieving maximum throughput and variance equalization without memory waste.
-* **Non-Power-of-Two Dimensions ($D \notin 2^k$, e.g. 384, 768, 1536):** The engine must zero-pad coordinates up to `D.next_power_of_two()`. For 768-D vectors (Cohere-768, BERT), this pads to 1,024 dimensions:
-  * **Memory Footprint:** Adds a deterministic **+33.3% memory and storage bloat** (a 10M-vector index requires 12.39 GB in TQ8 vs. 10.01 GB in SQ8).
-  * **Index Construction Compute:** Performing FWHT butterfly operations on 1,024 dimensions costs 10,240 operations per vector $\times$ 10M vectors = **102.4 billion floating-point operations**, causing index build time to double (**26.3 minutes for TQ8 vs. 12.7 minutes for SQ8**).
+The after column includes the two byte f16 renormalization scalar, which both
+bit widths now carry. At 8 bit the scalar removes the length shrinkage that
+uniform quantization introduces. At 4 bit it was already present.
 
-#### Single-Stage vs. Two-Stage Retrieve-and-Rerank (`refine_factor`)
-* **Single-Stage Evaluation:** For non-power-of-two embeddings, `hnsw_sq8` delivers significantly higher raw distance fidelity when searching compressed vectors directly (e.g. 0.83 Recall@10 vs. 0.57 on Cohere-10M) because SQ8 fits independent `(min, max, scale)` ranges per coordinate, avoiding zero-padding bin dilution.
-* **Two-Stage Retrieve-and-Rerank:** When high recall ($>0.95$) is required, both quantizers act as fast candidate generators. By configuring `refine_factor=4`, the engine fetches $M = K \times \text{refine\_factor}$ candidates from the compressed index and performs exact uncompressed F32 SIMD rescoring directly against Parquet. Exact reranking recovers ground-truth nearest neighbors that may have been slightly perturbed by quantization noise, narrowing the final recall difference between SQ8 and TQ8.
+#### Level placement at 4 bit
 
-#### Quantization Selection Decision Matrix
+Uniform levels spread over the global minimum and maximum spend much of the
+code space on sparse tails. TQ4 now stores a 16 level Lloyd-Max codebook fitted
+to the rotated marginal, which is the same one dimensional distribution in every
+coordinate. Encoding picks the nearest level, decoding multiplies that level by
+the per vector renormalization scalar, and the graph build distance decodes
+through the same codebook. TQ8 keeps uniform levels, where the gap to optimal
+placement is small.
 
-| Embedding Model | Dimension ($D$) | Power of 2 ($2^k$)? | Recommended Index | Architectural Rationale |
-| :--- | :--- | :--- | :--- | :--- |
-| **SIFT, BigANN** | 128 | **Yes ($2^7$)** | `hnsw_tq8` / `hnsw_tq4` | 0% padding waste. Optimal isotropic throughput and variance equalization. |
-| **BGE-large, E5-large, Cohere v3 (1024), Snowflake-Arctic** | 1,024 | **Yes ($2^{10}$)** | `hnsw_tq8` / `hnsw_tq4` | Perfect power of 2. Zero padding bloat; equalizes variance across wide transformer embeddings. |
-| **MiniLM-L6-v2** | 384 | **No** (next $2^k=512$) | `hnsw_sq8` | Eliminates +33% zero-padding; reduces index memory footprint by 25%. |
-| **BERT, RoBERTa, Cohere-768, Nomic** | 768 | **No** (next $2^k=1024$) | `hnsw_sq8` | Eliminates 256-dim zero-padding; $2.07\times$ faster index build; 10.01 GB vs 12.39 GB on 10M vectors. |
-| **OpenAI `text-embedding-3-small`, `ada-002`** | 1,536 | **No** (next $2^k=2048$) | `hnsw_sq8` | Avoids 512-dim zero padding per vector; preserves exact coordinate scale/offset boundaries. |
-| **OpenAI `text-embedding-3-large`** | 3,072 | **No** (next $2^k=4096$) | `hnsw_sq8` | Multiple of 1,024 but not a power of 2; avoids 1,024-dim zero padding per vector. |
+#### Measured recall
+
+Setup: the first 6,000 vectors of each ann-benchmarks corpus train the encoder,
+the first 200 test vectors are queries, $k = 10$, and the reference ranking is
+the exact distance over the same 6,000 vectors. The L2 corpora use L2; glove
+uses cosine.
+
+| Corpus | $D$ | TQ4 before | TQ4 after | TQ8 before | TQ8 after |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| sift-128-euclidean | 128 | 0.8340 | 0.8775 | 0.9875 | 0.9865 |
+| glove-100-angular | 100 | 0.8340 | 0.8710 | 0.9845 | 0.9875 |
+| fashion-mnist-784-euclidean | 784 | 0.8135 | 0.9125 | 0.9930 | 0.9905 |
+
+The TQ4 gain comes from the codebook, not from the blocked rotation alone.
+Blocked rotation with uniform levels measured 0.8195, 0.8005, and 0.7165 on the
+same three corpora. That is why the codebook landed with the format change
+instead of after it.
+
+#### Choosing between TQ8, TQ4, and SQ8
+
+`hnsw_tq8` is the default recommendation at every dimension that is a multiple
+of eight. `hnsw_tq4` gives up about four recall points on SIFT and GloVe and
+about eight on Fashion-MNIST for half the code width. `hnsw_sq8` skips the
+rotation and fits one scale and offset per coordinate. It remains the better
+choice when index build time dominates, because ingest performs no transform
+per vector, or when a column must stay interpretable coordinate by coordinate.
+The older argument that SQ8 avoids 25 to 33 percent padding bloat no longer
+applies: blocked TQ8 carries no power of two padding at 384, 768, or 1,536.
+
+A dimension that is not a multiple of eight still pads to the next multiple:
+100 becomes 104, a 4 percent overhead, and 1,002 becomes 1,008. Two stage
+retrieval with `refine_factor` remains the way to push recall above 0.95
+regardless of quantizer: the compressed index supplies candidates and exact
+Float32 rescoring from Parquet decides the final order.
 
 ```python
 # Querying with Two-Stage Exact Rescoring in Python:
