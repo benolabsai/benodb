@@ -541,5 +541,140 @@ mod tests {
         assert_eq!(two.len(), 1);
         assert_eq!(two[0].len(), 5);
         assert_eq!(one[0][0].row_id, two[0][0].row_id);
+
+        let mut batch_values = Vec::with_capacity(2 * dim);
+        batch_values.extend((0..dim).map(|i| i as f32));
+        batch_values.extend((0..dim).map(|i| ((i + 1) % dim) as f32));
+        let batch = cpu_tensor(batch_values, (2, dim));
+        let multi = table
+            .vector_search_candle_async("embedding", &batch, 5, None, 2)
+            .await
+            .expect("batch search");
+        assert_eq!(multi.len(), 2, "one result set per query row");
+        assert_eq!(multi[0].len(), 5);
+        assert_eq!(multi[1].len(), 5);
+    }
+
+    fn vector_only_schema(dim: usize) -> Arc<Schema> {
+        let item = Arc::new(Field::new("item", DataType::Float32, false));
+        Arc::new(Schema::new(vec![Field::new(
+            "embedding",
+            DataType::FixedSizeList(item, dim as i32),
+            false,
+        )]))
+    }
+
+    #[tokio::test]
+    async fn candle_write_without_ids_works_on_a_vector_only_schema() {
+        let dir = tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().to_str().unwrap());
+        let table = Table::create_async(uri, vector_only_schema(2))
+            .await
+            .expect("table");
+        let vectors = cpu_tensor(vec![1.0, 2.0, 3.0, 4.0], (2, 2));
+        table
+            .write_candle_tensor_async(None, "embedding", &vectors)
+            .await
+            .expect("write");
+        table.commit_async().await.expect("commit");
+        let exported = table
+            .to_candle_tensors_async(None, None)
+            .await
+            .expect("export");
+        assert_eq!(exported.get("embedding").unwrap().dims(), &[2, 2]);
+    }
+
+    #[tokio::test]
+    async fn candle_write_converts_f64_and_rejects_bad_shapes() {
+        let dir = tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().to_str().unwrap());
+        let table = Table::create_async(uri, schema(3)).await.expect("table");
+        let ids = Tensor::from_vec(vec![1i64, 2], (2,), &Device::Cpu).unwrap();
+        let f64_vectors =
+            Tensor::from_vec(vec![1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0], (2, 3), &Device::Cpu).unwrap();
+        table
+            .write_candle_tensor_async(Some(&ids), "embedding", &f64_vectors)
+            .await
+            .expect("f64 vectors convert to float32");
+        table.commit_async().await.expect("commit");
+        let exported = table
+            .to_candle_tensors_async(None, Some(&["embedding"]))
+            .await
+            .expect("export");
+        assert_eq!(exported.get("embedding").unwrap().dims(), &[2, 3]);
+
+        let rank_3 = Tensor::from_vec(vec![0f32; 6], (1, 2, 3), &Device::Cpu).unwrap();
+        assert!(
+            table
+                .write_candle_tensor_async(None, "embedding", &rank_3)
+                .await
+                .is_err(),
+            "rank 3 vectors must be rejected"
+        );
+        let rank_1 = Tensor::from_vec(vec![0f32; 3], (3,), &Device::Cpu).unwrap();
+        assert!(
+            table
+                .write_candle_tensor_async(None, "embedding", &rank_1)
+                .await
+                .is_err(),
+            "rank 1 vectors must be rejected"
+        );
+        let vectors = cpu_tensor(vec![0.0f32; 6], (2, 3));
+        let short_ids = Tensor::from_vec(vec![1i64], (1,), &Device::Cpu).unwrap();
+        assert!(
+            table
+                .write_candle_tensor_async(Some(&short_ids), "embedding", &vectors)
+                .await
+                .is_err(),
+            "id length must match the batch"
+        );
+        let matrix_ids = Tensor::from_vec(vec![1i64, 2, 3, 4], (2, 2), &Device::Cpu).unwrap();
+        assert!(
+            table
+                .write_candle_tensor_async(Some(&matrix_ids), "embedding", &vectors)
+                .await
+                .is_err(),
+            "id tensor must be rank 1"
+        );
+    }
+
+    #[test]
+    fn candle_accumulator_handles_primitives_and_rejects_nulls() {
+        use arrow::array::{Float64Array, Int32Array, UInt32Array, UInt8Array};
+
+        let mut f64_acc = Accumulator::new("f64", &DataType::Float64).unwrap();
+        let f64_array: Arc<dyn Array> = Arc::new(Float64Array::from(vec![1.0, 2.0]));
+        f64_acc.append(&f64_array).unwrap();
+        let tensor = f64_acc.into_tensor().unwrap();
+        assert_eq!(tensor.dims(), &[2]);
+        assert_eq!(
+            tensor.flatten_all().unwrap().to_vec1::<f64>().unwrap(),
+            vec![1.0, 2.0]
+        );
+
+        let mut i32_acc = Accumulator::new("i32", &DataType::Int32).unwrap();
+        let i32_array: Arc<dyn Array> = Arc::new(Int32Array::from(vec![-1, 7]));
+        i32_acc.append(&i32_array).unwrap();
+        assert_eq!(i32_acc.into_tensor().unwrap().dims(), &[2]);
+
+        let mut u32_acc = Accumulator::new("u32", &DataType::UInt32).unwrap();
+        let u32_array: Arc<dyn Array> = Arc::new(UInt32Array::from(vec![3u32, 9]));
+        u32_acc.append(&u32_array).unwrap();
+        assert_eq!(u32_acc.into_tensor().unwrap().dims(), &[2]);
+
+        let mut u8_acc = Accumulator::new("u8", &DataType::UInt8).unwrap();
+        let u8_array: Arc<dyn Array> = Arc::new(UInt8Array::from(vec![0u8, 255]));
+        u8_acc.append(&u8_array).unwrap();
+        assert_eq!(u8_acc.into_tensor().unwrap().dims(), &[2]);
+
+        assert!(Accumulator::new("text", &DataType::Utf8).is_err());
+
+        let mut f32_acc = Accumulator::new("f32", &DataType::Float32).unwrap();
+        let wrong_type: Arc<dyn Array> = Arc::new(Int32Array::from(vec![1, 2]));
+        assert!(f32_acc.append(&wrong_type).is_err());
+
+        let nulls: Arc<dyn Array> = Arc::new(Float32Array::from(vec![Some(1.0f32), None]));
+        let mut null_acc = Accumulator::new("nullable", &DataType::Float32).unwrap();
+        assert!(null_acc.append(&nulls).is_err());
     }
 }
