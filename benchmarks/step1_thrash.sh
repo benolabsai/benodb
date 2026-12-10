@@ -14,7 +14,7 @@ set -uo pipefail
 
 PY=/home/ralbright/projects/benodb/.venv/bin/python
 BENCH=/home/ralbright/.roo/worktrees/benodb-40t48/benchmarks
-OUT=$BENCH/scratch_thrash
+OUT=${OUT_DIR:-$BENCH/scratch_thrash}
 QF=${QF:-/home/ralbright/data/datasets/bigann/query.public.10K.u8bin}
 MEM=${MEM:-2G}
 PROBES=${PROBES:-16}

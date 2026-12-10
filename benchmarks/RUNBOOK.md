@@ -224,6 +224,13 @@ rm -rf benchmarks/scratch_100m
 
 ## Gotchas that cost time
 
+- **`/tmp` is tmpfs here (61 GB), and a 100M cluster build spills about 112 GB.** The
+  build fails fast with a shortage message rather than thrashing, but the cells will then
+  run without an artifact and silently fall back to brute force scans, which look like a
+  stall. Always set `BDB_CLUSTER_BUILD_TMPDIR` to a directory on the real filesystem:
+  `export BDB_CLUSTER_BUILD_TMPDIR=$BIG/tmp`. This cost 33 minutes of a brute force cell
+  before it was noticed.
+
 - **The image is not the engine.** `docker-compose.neurips.yml` mounts `${WHEEL_DIR:-../dist}`
   and installs from it, so the engine comes from a host built wheel, not the baked image.
 - **A stale `cargo-fuzz` tree holds the cargo build lock** and can deadlock two concurrent

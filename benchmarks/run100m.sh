@@ -16,10 +16,19 @@ BIG=$B/scratch_100m
 DATA=/home/ralbright/data/datasets/bigann
 mkdir -p "$BIG"
 
+# The cluster build spills buckets and shards through a temp directory. /tmp here
+# is tmpfs (RAM backed, 61 GB), and a 100M build needs about 112 GB of spill, so
+# the default fails fast with a clear shortage message. Point it at the real
+# filesystem, where the scratch tree already lives.
+export BDB_CLUSTER_BUILD_TMPDIR=${BDB_CLUSTER_BUILD_TMPDIR:-$BIG/tmp}
+mkdir -p "$BDB_CLUSTER_BUILD_TMPDIR"
+
 export BDB_ALLOW_UNVERIFIED=1
 export OUT_DIR=$BIG
 
 say() { echo "[$(date -Is)] $*"; }
+
+say "cluster build tmpdir: $BDB_CLUSTER_BUILD_TMPDIR ($(df -h "$BDB_CLUSTER_BUILD_TMPDIR" | tail -1 | awk '{print $4}') available)"
 
 if [ "${SKIP_INGEST:-0}" != "1" ]; then
   say "=== ingest 100M at SQ8 (about 20 min, 48 GB Parquet) ==="
