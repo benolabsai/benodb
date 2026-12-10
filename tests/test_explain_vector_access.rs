@@ -113,6 +113,7 @@ async fn explain_reports_tq4_index_access_path() -> anyhow::Result<()> {
             metric: "l2".to_string(),
             complexity: 16,
             quality: 8,
+            calibrate: false,
         },
         "HNSW-TQ4 Cluster Index",
     )

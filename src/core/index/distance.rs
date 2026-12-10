@@ -654,6 +654,8 @@ pub struct DistL2u4 {
     /// Fitted 16 level TQ4 codebook. `None` keeps the legacy uniform decode,
     /// where nibble indices are comparable as bytes.
     levels: Option<std::sync::Arc<[f32; 16]>>,
+    /// Per coordinate shift and scale, stored as `[shift.., scale..]`.
+    calibration: Option<std::sync::Arc<[f32]>>,
 }
 
 impl DistL2u4 {
@@ -663,14 +665,32 @@ impl DistL2u4 {
         let levels = levels
             .and_then(|l| <&[f32; 16]>::try_from(l).ok())
             .map(|l| std::sync::Arc::new(*l));
-        Self { levels }
+        Self {
+            levels,
+            calibration: None,
+        }
+    }
+
+    /// Build the distance from an encoder, carrying both the codebook and the
+    /// optional per coordinate calibration.
+    pub fn from_encoder(encoder: &crate::core::index::benoquant::BenoQuantEncoder) -> Self {
+        let mut distance = Self::from_levels(encoder.level_codebook());
+        if distance.levels.is_some() {
+            if let Some(calibration) = encoder.calibration_payload() {
+                distance.calibration = Some(std::sync::Arc::from(calibration));
+            }
+        }
+        distance
     }
 
     #[inline(always)]
     pub fn distance(&self, a: &[u8], b: &[u8]) -> f32 {
-        match &self.levels {
-            Some(levels) => l2_distance_u4_levels(a, b, levels),
-            None => l2_distance_u4(a, b),
+        match (&self.levels, &self.calibration) {
+            (Some(levels), Some(calibration)) => {
+                l2_distance_u4_calibrated(a, b, levels, calibration)
+            }
+            (Some(levels), None) => l2_distance_u4_levels(a, b, levels),
+            (None, _) => l2_distance_u4(a, b),
         }
     }
 }
@@ -703,6 +723,48 @@ pub fn l2_distance_u4_levels(a: &[u8], b: &[u8], levels: &[f32; 16]) -> f32 {
         let d_high = alpha_a * levels[((x >> 4) & 0x0F) as usize]
             - alpha_b * levels[((y >> 4) & 0x0F) as usize];
         sum += d_high * d_high;
+    }
+    sum
+}
+
+/// L2 distance between two calibrated TQ4 codes. `calibration` is
+/// `[shift_0..shift_n-1, scale_0..scale_n-1]` over nibbles, so the decoded
+/// value is `alpha * (levels[code] * scale[i] + shift[i])`.
+#[inline]
+pub fn l2_distance_u4_calibrated(
+    a: &[u8],
+    b: &[u8],
+    levels: &[f32; 16],
+    calibration: &[f32],
+) -> f32 {
+    let (slice_a, slice_b, alpha_a, alpha_b) =
+        if a.len() == b.len() && a.len() >= 4 && (a.len() - 2).is_multiple_of(2) {
+            let n = a.len() - 2;
+            let aa = crate::core::index::benoquant::f16_bytes_to_f32([a[n], a[n + 1]]);
+            let ab = crate::core::index::benoquant::f16_bytes_to_f32([b[n], b[n + 1]]);
+            (&a[..n], &b[..n], aa, ab)
+        } else {
+            (a, b, 1.0f32, 1.0f32)
+        };
+    let dims = slice_a.len() * 2;
+    if calibration.len() != 2 * dims {
+        return l2_distance_u4_levels(a, b, levels);
+    }
+    let (shift, scale) = calibration.split_at(dims);
+
+    let mut sum = 0.0f32;
+    let mut i = 0usize;
+    for (&x, &y) in slice_a.iter().zip(slice_b.iter()) {
+        let x_low = levels[(x & 0x0F) as usize] * scale[i] + shift[i];
+        let y_low = levels[(y & 0x0F) as usize] * scale[i] + shift[i];
+        let d_low = alpha_a * x_low - alpha_b * y_low;
+        sum += d_low * d_low;
+        i += 1;
+        let x_high = levels[((x >> 4) & 0x0F) as usize] * scale[i] + shift[i];
+        let y_high = levels[((y >> 4) & 0x0F) as usize] * scale[i] + shift[i];
+        let d_high = alpha_a * x_high - alpha_b * y_high;
+        sum += d_high * d_high;
+        i += 1;
     }
     sum
 }

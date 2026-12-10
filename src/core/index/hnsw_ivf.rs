@@ -781,7 +781,7 @@ fn build_bucket_graph(
                         c_vectors.len(),
                         max_layers,
                         ef_construction,
-                        crate::core::index::distance::DistL2u4::from_levels(tq.level_codebook()),
+                        crate::core::index::distance::DistL2u4::from_encoder(tq),
                     ))
                 } else {
                     HnswGraph::TurboQuant8(Hnsw::new(
@@ -1210,9 +1210,13 @@ impl HnswIvfIndex {
             IndexAlgorithm::HnswSq8 { .. } => Some(QuantizerImpl::Sq(
                 crate::core::index::sq::SqEncoder::train(&vectors_sampled, 8, metric)?,
             )),
-            IndexAlgorithm::HnswTq4 { .. } => Some(QuantizerImpl::BenoQuant(
-                BenoQuantEncoder::train(&vectors_sampled, 4, metric)?,
-            )),
+            IndexAlgorithm::HnswTq4 { calibrate, .. } => {
+                let mut encoder = BenoQuantEncoder::train(&vectors_sampled, 4, metric)?;
+                if *calibrate {
+                    encoder.calibrate(&vectors_sampled)?;
+                }
+                Some(QuantizerImpl::BenoQuant(encoder))
+            }
             IndexAlgorithm::HnswPq { compression, .. } => {
                 let subspaces = dim / compression;
                 let config = PqConfig {
@@ -1469,9 +1473,13 @@ impl HnswIvfIndex {
             IndexAlgorithm::HnswSq8 { .. } => Some(QuantizerImpl::Sq(
                 crate::core::index::sq::SqEncoder::train(&vectors_sampled, 8, metric)?,
             )),
-            IndexAlgorithm::HnswTq4 { .. } => Some(QuantizerImpl::BenoQuant(
-                BenoQuantEncoder::train(&vectors_sampled, 4, metric)?,
-            )),
+            IndexAlgorithm::HnswTq4 { calibrate, .. } => {
+                let mut encoder = BenoQuantEncoder::train(&vectors_sampled, 4, metric)?;
+                if *calibrate {
+                    encoder.calibrate(&vectors_sampled)?;
+                }
+                Some(QuantizerImpl::BenoQuant(encoder))
+            }
             IndexAlgorithm::HnswPq { compression, .. } => {
                 let subspaces = dim / compression;
                 let config = PqConfig {
@@ -1784,9 +1792,13 @@ impl HnswIvfIndex {
             IndexAlgorithm::HnswSq8 { .. } => Some(QuantizerImpl::Sq(
                 crate::core::index::sq::SqEncoder::train(&vectors, 8, metric)?,
             )),
-            IndexAlgorithm::HnswTq4 { .. } => Some(QuantizerImpl::BenoQuant(
-                BenoQuantEncoder::train(&vectors, 4, metric)?,
-            )),
+            IndexAlgorithm::HnswTq4 { calibrate, .. } => {
+                let mut encoder = BenoQuantEncoder::train(&vectors, 4, metric)?;
+                if *calibrate {
+                    encoder.calibrate(&vectors)?;
+                }
+                Some(QuantizerImpl::BenoQuant(encoder))
+            }
             IndexAlgorithm::HnswPq { compression, .. } => {
                 let subspaces = dim / compression;
                 let config = PqConfig {
@@ -1870,9 +1882,7 @@ impl HnswIvfIndex {
                                     vecs.len(),
                                     max_layers,
                                     ef_construction,
-                                    crate::core::index::distance::DistL2u4::from_levels(
-                                        tq.level_codebook(),
-                                    ),
+                                    crate::core::index::distance::DistL2u4::from_encoder(tq),
                                 ))
                             } else {
                                 HnswGraph::TurboQuant8(Hnsw::new(
@@ -2088,9 +2098,7 @@ impl HnswIvfIndex {
                         HnswGraph::TurboQuant4Arrow(
                             crate::core::index::hnsw_rs::arrow_hnsw::ArrowHnsw::load_from_bytes_owned(
                                 graph_bytes,
-                                crate::core::index::distance::DistL2u4::from_levels(
-                                    q.level_codebook(),
-                                ),
+                                crate::core::index::distance::DistL2u4::from_encoder(q),
                             )
                             .map_err(|e| anyhow::anyhow!("HNSW load failed: {}", e))?,
                         )
@@ -3437,9 +3445,7 @@ impl HnswIvfIndex {
                             HnswGraph::TurboQuant4Arrow(
                                 crate::core::index::hnsw_rs::arrow_hnsw::ArrowHnsw::load_from_bytes(
                                     &graph_bytes,
-                                    crate::core::index::distance::DistL2u4::from_levels(
-                                        q.level_codebook(),
-                                    ),
+                                    crate::core::index::distance::DistL2u4::from_encoder(q),
                                 )
                                 .map_err(|e| anyhow::anyhow!("ArrowHnsw load failed: {}", e))?,
                             )

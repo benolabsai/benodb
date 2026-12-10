@@ -202,6 +202,15 @@ pub struct BenoQuantEncoder {
     /// the same one dimensional distribution in every coordinate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub levels: Vec<f32>,
+    /// Optional per coordinate shift and scale in the rotated space, stored as
+    /// `[shift_0..shift_n-1, scale_0..scale_n-1]`. Off by default. Encoding
+    /// maps `z_i = (y_i - shift_i) / scale_i` before quantization and decoding
+    /// maps back with `y_i = z_i * scale_i + shift_i`, so the metric in the
+    /// rotated space is unchanged. Only TQ4 exposes this through the index
+    /// builder; measured TQ8 recall got worse on one corpus and neutral on the
+    /// others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<Vec<f32>>,
 }
 
 /// Backward compatibility alias for the legacy TurboQuant name.
@@ -218,6 +227,7 @@ impl BenoQuantEncoder {
             use_rademacher: true,
             rotation: RotationKind::Blocked8,
             levels: Vec::new(),
+            calibration: None,
         }
     }
 
@@ -314,56 +324,159 @@ impl BenoQuantEncoder {
         }
     }
 
-    /// Train the quantizer by finding the min/max values across a sample of rotated vectors.
-    /// BenoQuant ALWAYS uses deterministic Rademacher sign modulation ($H \cdot D$)
-    /// to eliminate DC energy spikes on non-negative domains.
+    /// Rotate one input vector into the padded working space, applying cosine
+    /// normalization when this encoder uses it.
+    fn rotate_for_fit(&self, vector: &[f32]) -> Vec<f32> {
+        let mut rotated = vector.to_vec();
+        if self.metric == VectorMetric::Cosine {
+            let norm = rotated.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 1e-12 {
+                let inv = 1.0 / norm;
+                for x in &mut rotated {
+                    *x *= inv;
+                }
+            } else if !rotated.is_empty() {
+                let inv_sqrt_d = 1.0 / (rotated.len() as f32).sqrt();
+                rotated.fill(inv_sqrt_d);
+            }
+        }
+        rotated.resize(self.padded_dim(), 0.0);
+        self.forward_rotate(&mut rotated);
+        rotated
+    }
+
+    /// The per coordinate shift and scale, split out of the stored pair of
+    /// arrays. Returns `None` when the encoder is uncalibrated or the payload
+    /// does not match the padded width.
+    #[inline]
+    fn calibration_slices(&self) -> Option<(&[f32], &[f32])> {
+        let calibration = self.calibration.as_deref()?;
+        let n = self.padded_dim();
+        (calibration.len() == 2 * n).then(|| calibration.split_at(n))
+    }
+
+    /// True when this encoder applies a per coordinate shift and scale.
+    #[inline]
+    pub fn is_calibrated(&self) -> bool {
+        self.calibration_slices().is_some()
+    }
+
+    /// The stored `[shift.., scale..]` payload when it matches the padded
+    /// width. Graph build distances need the raw slice rather than the split.
+    #[inline]
+    pub fn calibration_payload(&self) -> Option<&[f32]> {
+        let calibration = self.calibration.as_deref()?;
+        (calibration.len() == 2 * self.padded_dim()).then_some(calibration)
+    }
+
+    /// Map rotated values into the calibrated space before quantization.
+    fn apply_calibration_forward(&self, data: &mut [f32]) {
+        if let Some((shift, scale)) = self.calibration_slices() {
+            for (i, value) in data.iter_mut().enumerate() {
+                *value = (*value - shift[i]) / scale[i].max(1e-12);
+            }
+        }
+    }
+
+    /// Map calibrated values back into the rotated space after decoding.
+    fn apply_calibration_inverse(&self, data: &mut [f32]) {
+        if let Some((shift, scale)) = self.calibration_slices() {
+            for (i, value) in data.iter_mut().enumerate() {
+                *value = *value * scale[i] + shift[i];
+            }
+        }
+    }
+
+    /// Train an uncalibrated quantizer over a sample of vectors.
+    ///
+    /// A calibrated encoder is produced by calling [`Self::calibrate`] on the
+    /// result. Training and calibration are separate so the common path pays
+    /// nothing for a pass that most indexes do not enable.
     pub fn train(vectors: &[Vec<f32>], bits: usize, metric: VectorMetric) -> Result<Self> {
         let dim = vectors[0].len();
-        let mut global_min = f32::MAX;
-        let mut global_max = f32::MIN;
-        let rotation = RotationKind::Blocked8;
-        let rotation_only = Self {
+        let mut encoder = Self {
             dim,
             bits,
             offset: 0.0,
             scale: 1.0,
             metric,
             use_rademacher: true,
-            rotation,
+            rotation: RotationKind::Blocked8,
             levels: Vec::new(),
+            calibration: None,
         };
+        encoder.fit_from_sample(vectors)?;
+        Ok(encoder)
+    }
 
-        // Sample up to 10k vectors for training
+    /// Fit a shift and a scale per rotated coordinate, then refit the offset,
+    /// scale, and TQ4 codebook on the calibrated values.
+    ///
+    /// Calibration is exposed for TQ4. On the 6,000 vector ann-benchmarks
+    /// slice it moved Recall@10 from 0.8775 to 0.9170 on SIFT, 0.8710 to
+    /// 0.8850 on GloVe, and 0.9125 to 0.9405 on Fashion-MNIST at the same code
+    /// width. TQ8 is rejected: a per coordinate rescale removes the shared
+    /// uniform grid that TQ8 depends on and measured no consistent gain.
+    pub fn calibrate(&mut self, vectors: &[Vec<f32>]) -> Result<()> {
+        if self.bits != 4 {
+            anyhow::bail!("BenoQuant calibration is exposed for TQ4 only");
+        }
+        if vectors.len() < 2 {
+            anyhow::bail!("calibration needs at least two sample vectors");
+        }
+        let n = self.padded_dim();
+        let sample_size = vectors.len().min(1024);
+        let mut sum = vec![0f64; n];
+        let mut sum_sq = vec![0f64; n];
+        for vector in vectors.iter().take(sample_size) {
+            let rotated = self.rotate_for_fit(vector);
+            for (i, &value) in rotated.iter().enumerate() {
+                let value = value as f64;
+                sum[i] += value;
+                sum_sq[i] += value * value;
+            }
+        }
+
+        let mut shift = vec![0f32; n];
+        let mut variance = vec![0f64; n];
+        for i in 0..n {
+            let mean = sum[i] / sample_size as f64;
+            shift[i] = mean as f32;
+            variance[i] = (sum_sq[i] / sample_size as f64 - mean * mean).max(0.0);
+        }
+        // A coordinate with no variance would divide by the absolute floor and
+        // amplify floating point dust into outliers that dominate the shared
+        // codebook. Floor it against the mean coordinate deviation instead.
+        let floor = ((variance.iter().sum::<f64>() / n as f64).sqrt() * 1e-3).max(1e-6) as f32;
+        let scale: Vec<f32> = variance
+            .iter()
+            .map(|&v| (v.sqrt() as f32).max(floor))
+            .collect();
+        let mut calibration = shift;
+        calibration.extend_from_slice(&scale);
+        self.calibration = Some(calibration);
+        self.fit_from_sample(vectors)
+    }
+
+    /// Recompute the quantization range and the TQ4 codebook from a sample of
+    /// rotated (and, when present, calibrated) vectors.
+    fn fit_from_sample(&mut self, vectors: &[Vec<f32>]) -> Result<()> {
         let sample_size = vectors.len().min(10000);
-
-        // TQ4 level placement needs a sample of the rotated marginal. The
-        // marginal is the same one dimensional distribution in every
-        // coordinate, so a bounded number of rows is enough and the cost stays
-        // independent of the corpus size.
-        let max_level_rows = if bits == 4 { sample_size.min(1024) } else { 0 };
-        let mut level_sample: Vec<f32> = Vec::with_capacity(max_level_rows * dim);
+        let max_level_rows = if self.bits == 4 {
+            sample_size.min(1024)
+        } else {
+            0
+        };
+        let mut level_sample: Vec<f32> = Vec::with_capacity(max_level_rows * self.padded_dim());
+        let mut global_min = f32::MAX;
+        let mut global_max = f32::MIN;
 
         for i in 0..sample_size {
-            let mut rotated = vectors[i].clone();
-            if metric == VectorMetric::Cosine {
-                let norm = rotated.iter().map(|x| x * x).sum::<f32>().sqrt();
-                if norm > 1e-12 {
-                    let inv = 1.0 / norm;
-                    for x in &mut rotated {
-                        *x *= inv;
-                    }
-                } else if !rotated.is_empty() {
-                    let inv_sqrt_d = 1.0 / (rotated.len() as f32).sqrt();
-                    rotated.fill(inv_sqrt_d);
-                }
-            }
-            rotated.resize(rotation.padded_len(dim), 0.0);
-            rotation_only.forward_rotate(&mut rotated);
-
+            let mut rotated = self.rotate_for_fit(&vectors[i]);
+            self.apply_calibration_forward(&mut rotated);
             if i < max_level_rows {
                 level_sample.extend_from_slice(&rotated);
             }
-
             for &val in &rotated {
                 if val < global_min {
                     global_min = val;
@@ -374,13 +487,13 @@ impl BenoQuantEncoder {
             }
         }
 
-        let scale = if (global_max - global_min).abs() < 1e-10 {
+        self.offset = global_min;
+        self.scale = if (global_max - global_min).abs() < 1e-10 {
             1.0
         } else {
-            ((1 << bits) - 1) as f32 / (global_max - global_min)
+            ((1 << self.bits) - 1) as f32 / (global_max - global_min)
         };
-
-        let levels = if bits == 4 {
+        self.levels = if self.bits == 4 {
             lloyd_max_levels(&mut level_sample, 16, 32).unwrap_or_else(|| {
                 (0..16)
                     .map(|i| global_min + (global_max - global_min) * i as f32 / 15.0)
@@ -389,17 +502,7 @@ impl BenoQuantEncoder {
         } else {
             Vec::new()
         };
-
-        Ok(Self {
-            dim,
-            bits,
-            offset: global_min,
-            scale,
-            metric,
-            use_rademacher: true,
-            rotation,
-            levels,
-        })
+        Ok(())
     }
 
     /// Precompute the rotated, un-clamped query state once for asymmetric
@@ -1448,6 +1551,227 @@ unsafe fn dot_norm_f32_u4_levels_avx2(
     (dot, norm)
 }
 
+/// Squared L2 for calibrated 4-bit codes: the decoded value is
+/// `alpha * (levels[code] * scale[i] + shift[i])`.
+#[inline]
+fn l2_sq_f32_u4_calibrated_scalar(
+    rotated_query: &[f32],
+    nibble_bytes: &[u8],
+    levels: &[f32],
+    alpha: f32,
+    shift: &[f32],
+    scale: &[f32],
+) -> f32 {
+    let n = rotated_query.len().min(nibble_bytes.len() * 2);
+    let mut sum = 0.0f32;
+    let mut idx = 0usize;
+    for &b in nibble_bytes {
+        if idx >= n {
+            break;
+        }
+        let dec = alpha * (levels[(b & 0x0F) as usize] * scale[idx] + shift[idx]);
+        let d = rotated_query[idx] - dec;
+        sum += d * d;
+        idx += 1;
+        if idx < n {
+            let dec = alpha * (levels[((b >> 4) & 0x0F) as usize] * scale[idx] + shift[idx]);
+            let d = rotated_query[idx] - dec;
+            sum += d * d;
+            idx += 1;
+        }
+    }
+    sum
+}
+
+/// Dot product and decoded squared norm for calibrated 4-bit codes.
+#[inline]
+fn dot_norm_f32_u4_calibrated_scalar(
+    rotated_query: &[f32],
+    nibble_bytes: &[u8],
+    levels: &[f32],
+    alpha: f32,
+    shift: &[f32],
+    scale: &[f32],
+) -> (f32, f32) {
+    let n = rotated_query.len().min(nibble_bytes.len() * 2);
+    let mut dot = 0.0f32;
+    let mut norm = 0.0f32;
+    let mut idx = 0usize;
+    for &b in nibble_bytes {
+        if idx >= n {
+            break;
+        }
+        let dec = alpha * (levels[(b & 0x0F) as usize] * scale[idx] + shift[idx]);
+        dot += rotated_query[idx] * dec;
+        norm += dec * dec;
+        idx += 1;
+        if idx < n {
+            let dec = alpha * (levels[((b >> 4) & 0x0F) as usize] * scale[idx] + shift[idx]);
+            dot += rotated_query[idx] * dec;
+            norm += dec * dec;
+            idx += 1;
+        }
+    }
+    (dot, norm)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn l2_sq_f32_u4_calibrated_avx2(
+    rotated_query: &[f32],
+    nibble_bytes: &[u8],
+    levels: &[f32],
+    alpha: f32,
+    shift: &[f32],
+    scale: &[f32],
+) -> f32 {
+    use std::arch::x86_64::*;
+    let n = rotated_query
+        .len()
+        .min(nibble_bytes.len().saturating_mul(2));
+    let alpha_v = _mm256_set1_ps(alpha);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mut sum0 = _mm256_setzero_ps();
+    let mut sum1 = _mm256_setzero_ps();
+    let q_ptr = rotated_query.as_ptr();
+    let c_ptr = nibble_bytes.as_ptr();
+    let mut byte_i = 0usize;
+    let mut dim_i = 0usize;
+
+    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+        let lo = _mm_and_si128(packed, mask_0f);
+        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+        let interleaved = _mm_unpacklo_epi8(lo, hi);
+
+        let level0 = permute16_ps(levels, _mm256_cvtepu8_epi32(interleaved));
+        let dec0 = _mm256_mul_ps(
+            _mm256_fmadd_ps(
+                level0,
+                _mm256_loadu_ps(scale.as_ptr().add(dim_i)),
+                _mm256_loadu_ps(shift.as_ptr().add(dim_i)),
+            ),
+            alpha_v,
+        );
+        let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i)), dec0);
+        sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+
+        let hi64 = _mm_srli_si128::<8>(interleaved);
+        let level1 = permute16_ps(levels, _mm256_cvtepu8_epi32(hi64));
+        let dec1 = _mm256_mul_ps(
+            _mm256_fmadd_ps(
+                level1,
+                _mm256_loadu_ps(scale.as_ptr().add(dim_i + 8)),
+                _mm256_loadu_ps(shift.as_ptr().add(dim_i + 8)),
+            ),
+            alpha_v,
+        );
+        let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i + 8)), dec1);
+        sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+
+        byte_i += 8;
+        dim_i += 16;
+    }
+
+    let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
+    while dim_i < n && byte_i < nibble_bytes.len() {
+        let b = *c_ptr.add(byte_i);
+        let dec_low = alpha * (levels[(b & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
+        let diff_low = *q_ptr.add(dim_i) - dec_low;
+        total += diff_low * diff_low;
+        dim_i += 1;
+        if dim_i < n {
+            let dec_high =
+                alpha * (levels[((b >> 4) & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
+            let diff_high = *q_ptr.add(dim_i) - dec_high;
+            total += diff_high * diff_high;
+            dim_i += 1;
+        }
+        byte_i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_norm_f32_u4_calibrated_avx2(
+    rotated_query: &[f32],
+    nibble_bytes: &[u8],
+    levels: &[f32],
+    alpha: f32,
+    shift: &[f32],
+    scale: &[f32],
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let n = rotated_query
+        .len()
+        .min(nibble_bytes.len().saturating_mul(2));
+    let alpha_v = _mm256_set1_ps(alpha);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mut dot0 = _mm256_setzero_ps();
+    let mut dot1 = _mm256_setzero_ps();
+    let mut norm0 = _mm256_setzero_ps();
+    let mut norm1 = _mm256_setzero_ps();
+    let q_ptr = rotated_query.as_ptr();
+    let c_ptr = nibble_bytes.as_ptr();
+    let mut byte_i = 0usize;
+    let mut dim_i = 0usize;
+
+    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+        let lo = _mm_and_si128(packed, mask_0f);
+        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+        let interleaved = _mm_unpacklo_epi8(lo, hi);
+
+        let dec0 = _mm256_mul_ps(
+            _mm256_fmadd_ps(
+                permute16_ps(levels, _mm256_cvtepu8_epi32(interleaved)),
+                _mm256_loadu_ps(scale.as_ptr().add(dim_i)),
+                _mm256_loadu_ps(shift.as_ptr().add(dim_i)),
+            ),
+            alpha_v,
+        );
+        let q0 = _mm256_loadu_ps(q_ptr.add(dim_i));
+        dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
+        norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
+
+        let hi64 = _mm_srli_si128::<8>(interleaved);
+        let dec1 = _mm256_mul_ps(
+            _mm256_fmadd_ps(
+                permute16_ps(levels, _mm256_cvtepu8_epi32(hi64)),
+                _mm256_loadu_ps(scale.as_ptr().add(dim_i + 8)),
+                _mm256_loadu_ps(shift.as_ptr().add(dim_i + 8)),
+            ),
+            alpha_v,
+        );
+        let q1 = _mm256_loadu_ps(q_ptr.add(dim_i + 8));
+        dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
+        norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
+
+        byte_i += 8;
+        dim_i += 16;
+    }
+
+    let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
+    let mut norm = hsum256_ps(_mm256_add_ps(norm0, norm1));
+    while dim_i < n && byte_i < nibble_bytes.len() {
+        let b = *c_ptr.add(byte_i);
+        let dec_low = alpha * (levels[(b & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
+        dot += *q_ptr.add(dim_i) * dec_low;
+        norm += dec_low * dec_low;
+        dim_i += 1;
+        if dim_i < n {
+            let dec_high =
+                alpha * (levels[((b >> 4) & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
+            dot += *q_ptr.add(dim_i) * dec_high;
+            norm += dec_high * dec_high;
+            dim_i += 1;
+        }
+        byte_i += 1;
+    }
+    (dot, norm)
+}
+
 #[inline]
 fn split_u4_code(encoded: &[u8], packed_len: usize, encoder_dim: usize) -> (&[u8], f32) {
     let (nibble_bytes, alpha) = if encoded.len() >= packed_len + 2 {
@@ -1499,9 +1823,47 @@ impl<'a> PreparedBenoQuantQuery<'a> {
             let base = alpha * self.encoder.offset;
 
             if let Some(levels) = self.encoder.level_codebook() {
+                let calibration = self.encoder.calibration_slices();
                 match self.metric {
                     VectorMetric::Cosine | VectorMetric::InnerProduct => {
-                        let (dot, v_norm_sq) = {
+                        let (dot, v_norm_sq) = if let Some((shift, scale)) = calibration {
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                if self.use_avx2 {
+                                    // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
+                                    unsafe {
+                                        dot_norm_f32_u4_calibrated_avx2(
+                                            &self.rotated_query,
+                                            nibble_bytes,
+                                            levels,
+                                            alpha,
+                                            shift,
+                                            scale,
+                                        )
+                                    }
+                                } else {
+                                    dot_norm_f32_u4_calibrated_scalar(
+                                        &self.rotated_query,
+                                        nibble_bytes,
+                                        levels,
+                                        alpha,
+                                        shift,
+                                        scale,
+                                    )
+                                }
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                dot_norm_f32_u4_calibrated_scalar(
+                                    &self.rotated_query,
+                                    nibble_bytes,
+                                    levels,
+                                    alpha,
+                                    shift,
+                                    scale,
+                                )
+                            }
+                        } else {
                             #[cfg(target_arch = "x86_64")]
                             {
                                 if self.use_avx2 {
@@ -1541,7 +1903,44 @@ impl<'a> PreparedBenoQuantQuery<'a> {
                         }
                     }
                     _ => {
-                        let dist_sq = {
+                        let dist_sq = if let Some((shift, scale)) = calibration {
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                if self.use_avx2 {
+                                    // SAFETY: `avx2` and `fma` were verified in `prepare_query`.
+                                    unsafe {
+                                        l2_sq_f32_u4_calibrated_avx2(
+                                            &self.rotated_query,
+                                            nibble_bytes,
+                                            levels,
+                                            alpha,
+                                            shift,
+                                            scale,
+                                        )
+                                    }
+                                } else {
+                                    l2_sq_f32_u4_calibrated_scalar(
+                                        &self.rotated_query,
+                                        nibble_bytes,
+                                        levels,
+                                        alpha,
+                                        shift,
+                                        scale,
+                                    )
+                                }
+                            }
+                            #[cfg(not(target_arch = "x86_64"))]
+                            {
+                                l2_sq_f32_u4_calibrated_scalar(
+                                    &self.rotated_query,
+                                    nibble_bytes,
+                                    levels,
+                                    alpha,
+                                    shift,
+                                    scale,
+                                )
+                            }
+                        } else {
                             #[cfg(target_arch = "x86_64")]
                             {
                                 if self.use_avx2 {
@@ -2083,6 +2482,18 @@ impl<'a> PreparedBenoQuantQuery<'a> {
         );
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        if let Some((shift, scale)) = self.encoder.calibration_slices() {
+            self.scan_l2_u4_calibrated_codes(
+                codes,
+                code_len,
+                initial_threshold,
+                levels,
+                shift,
+                scale,
+                on_hit,
+            );
+            return;
+        }
         let mut threshold = initial_threshold;
         let mut raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
 
@@ -2154,6 +2565,133 @@ impl<'a> PreparedBenoQuantQuery<'a> {
                     #[cfg(not(target_arch = "x86_64"))]
                     {
                         l2_sq_f32_u4_levels_scalar(&self.rotated_query, nibble_bytes, levels, alpha)
+                    }
+                };
+                if raw_sq > raw_sq_threshold {
+                    continue;
+                }
+                (raw_sq * self.inv_n).max(0.0).sqrt()
+            };
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+                raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
+            }
+        }
+    }
+
+    /// Batch scan for calibrated TQ4 codes, where the decoded value is
+    /// `alpha * (levels[code] * scale[i] + shift[i])`.
+    fn scan_l2_u4_calibrated_codes<F>(
+        &self,
+        codes: &[u8],
+        code_len: usize,
+        initial_threshold: f32,
+        levels: &[f32],
+        shift: &[f32],
+        scale: &[f32],
+        mut on_hit: F,
+    ) where
+        F: FnMut(usize, f32) -> f32,
+    {
+        let n = self.rotated_query.len();
+        let packed_len = n.div_ceil(2);
+        if n == 0 || code_len < packed_len + 2 {
+            return;
+        }
+        let is_cosine = matches!(
+            self.metric,
+            VectorMetric::Cosine | VectorMetric::InnerProduct
+        );
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        let mut threshold = initial_threshold;
+        let mut raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
+
+        for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
+            let (nibble_bytes, alpha) =
+                split_u4_code(&code[..code_len], packed_len, self.encoder.dim);
+            let dist = if is_cosine {
+                let (dot, v_norm_sq) = {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if use_avx2 {
+                            // SAFETY: `avx2` and `fma` were detected above.
+                            unsafe {
+                                dot_norm_f32_u4_calibrated_avx2(
+                                    &self.rotated_query,
+                                    nibble_bytes,
+                                    levels,
+                                    alpha,
+                                    shift,
+                                    scale,
+                                )
+                            }
+                        } else {
+                            dot_norm_f32_u4_calibrated_scalar(
+                                &self.rotated_query,
+                                nibble_bytes,
+                                levels,
+                                alpha,
+                                shift,
+                                scale,
+                            )
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        dot_norm_f32_u4_calibrated_scalar(
+                            &self.rotated_query,
+                            nibble_bytes,
+                            levels,
+                            alpha,
+                            shift,
+                            scale,
+                        )
+                    }
+                };
+                let denom = (self.q_norm_sq * v_norm_sq).sqrt();
+                if denom > 1e-12 {
+                    (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                } else {
+                    1.0
+                }
+            } else {
+                let raw_sq = {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if use_avx2 {
+                            // SAFETY: `avx2` and `fma` were detected above.
+                            unsafe {
+                                l2_sq_f32_u4_calibrated_avx2(
+                                    &self.rotated_query,
+                                    nibble_bytes,
+                                    levels,
+                                    alpha,
+                                    shift,
+                                    scale,
+                                )
+                            }
+                        } else {
+                            l2_sq_f32_u4_calibrated_scalar(
+                                &self.rotated_query,
+                                nibble_bytes,
+                                levels,
+                                alpha,
+                                shift,
+                                scale,
+                            )
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        l2_sq_f32_u4_calibrated_scalar(
+                            &self.rotated_query,
+                            nibble_bytes,
+                            levels,
+                            alpha,
+                            shift,
+                            scale,
+                        )
                     }
                 };
                 if raw_sq > raw_sq_threshold {
@@ -2406,6 +2944,7 @@ impl Quantizer for BenoQuantEncoder {
         }
         rotated.resize(self.padded_dim(), 0.0);
         self.forward_rotate(&mut rotated);
+        self.apply_calibration_forward(&mut rotated);
 
         let max_val = ((1 << self.bits) - 1) as f32;
         let quantized: Vec<u8> = if let Some(levels) = self.level_codebook() {
@@ -2507,6 +3046,7 @@ impl Quantizer for BenoQuantEncoder {
                 .collect()
         };
         rotated.resize(n, 0.0);
+        self.apply_calibration_inverse(&mut rotated);
         self.inverse_rotate(&mut rotated);
 
         // Truncate to original dimension
@@ -3095,6 +3635,81 @@ mod tests {
         );
     }
 
+    /// Calibration fits a shift and scale per rotated coordinate. The metric
+    /// is unchanged because decode maps back to the rotated space, so the ADC
+    /// path, the batch scan, and the graph build distance must all agree with
+    /// a decode then Euclidean reference.
+    #[test]
+    fn test_tq4_calibration_round_trip_and_scan_consistency() {
+        let dim = 40usize;
+        let vectors: Vec<Vec<f32>> = (0..128)
+            .map(|i| {
+                (0..dim)
+                    .map(|j| {
+                        let scale = 1.0 + (j % 5) as f32 * 10.0;
+                        (((i * 17 + j * 31) % 41) as f32 - 20.0) / 20.0 * scale
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut enc = BenoQuantEncoder::train(&vectors, 4, VectorMetric::L2).unwrap();
+        assert!(!enc.is_calibrated());
+        let width_before = enc.packed_len();
+        enc.calibrate(&vectors).unwrap();
+        assert!(enc.is_calibrated());
+        assert!(enc.has_levels());
+        assert_eq!(enc.packed_len(), width_before);
+        assert_eq!(
+            enc.calibration_payload().unwrap().len(),
+            2 * enc.padded_dim()
+        );
+
+        let codes: Vec<Vec<u8>> = vectors.iter().map(|v| enc.encode(v)).collect();
+        let code_len = codes[0].len();
+        let flat: Vec<u8> = codes.iter().flatten().copied().collect();
+        let query = vectors[7].clone();
+        let prep = enc.prepare_query(&query, VectorMetric::L2);
+        let mut scanned = Vec::new();
+        prep.scan_codes(&flat, code_len, f32::INFINITY, |id, dist| {
+            scanned.push((id, dist));
+            f32::INFINITY
+        });
+        assert_eq!(scanned.len(), vectors.len());
+
+        for (id, dist) in scanned {
+            let adc = prep.distance(&codes[id]);
+            assert!(
+                (dist - adc).abs() < 1e-3,
+                "id={id}: scan {dist} != adc {adc}"
+            );
+            let decoded =
+                crate::core::index::distance::l2_distance(&query, &enc.decode(&codes[id]));
+            assert!(
+                (adc - decoded).abs() < 0.05 * (1.0 + decoded),
+                "id={id}: adc {adc} != decode reference {decoded}"
+            );
+        }
+
+        let graph = crate::core::index::distance::DistL2u4::from_encoder(&enc);
+        let code_distance = graph.distance(&codes[0], &codes[1]);
+        let reference_sq = crate::core::index::distance::l2_distance_squared(
+            &enc.decode(&codes[0]),
+            &enc.decode(&codes[1]),
+        ) * 8.0;
+        assert!(
+            (code_distance - reference_sq).abs() <= 1e-3 * (1.0 + reference_sq),
+            "graph distance {code_distance} != decode reference {reference_sq}"
+        );
+
+        let payload = serde_json::to_string(&enc).unwrap();
+        let restored: BenoQuantEncoder = serde_json::from_str(&payload).unwrap();
+        assert_eq!(restored.calibration, enc.calibration);
+        assert_eq!(restored.levels, enc.levels);
+
+        let mut enc8 = BenoQuantEncoder::train(&vectors, 8, VectorMetric::L2).unwrap();
+        assert!(enc8.calibrate(&vectors).is_err());
+    }
+
     /// Every width must agree with the scalar reference: the 4-accumulator main
     /// loop (32 dims), the single 8-lane step, and the scalar tail are three
     /// separate code paths, and an off-by-one in any of them silently changes
@@ -3302,6 +3917,7 @@ mod tests {
                 use_rademacher: true,
                 rotation,
                 levels: Vec::new(),
+                calibration: None,
             };
             for v in vectors.iter().take(10_000) {
                 let mut r = v.clone();

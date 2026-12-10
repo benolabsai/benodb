@@ -254,6 +254,7 @@ async fn differential_ann_tq4_recall() -> anyhow::Result<()> {
             metric: "l2".to_string(),
             complexity: 16,
             quality: 8,
+            calibrate: false,
         },
         "tq4",
     )
