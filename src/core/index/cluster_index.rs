@@ -348,20 +348,19 @@ fn configured_residency_probe_enabled() -> bool {
     })
 }
 
-/// Whether to fetch non resident codes spans with one explicit read instead of
-/// letting them arrive as one page fault per 4 KiB (`BDB_CLUSTER_STREAMING=1`).
+/// Whether to warm non-resident local shard spans with coalesced sequential
+/// reads instead of letting them arrive as 4-KiB page faults (`BDB_CLUSTER_STREAMING=0`
+/// disables it for A/B ablations; defaults to enabled).
 ///
 /// The measured motivation: in the out of core regime the device served 4.6 KiB
 /// requests at about 20,000 IOPS and 90 MB/s, with a queue depth near one, while
-/// the same device does 1,739 MB/s at QD1 on large sequential reads. The bytes
-/// are already needed; only the request size is wrong.
+/// the same device does 1,739 MB/s at QD1 on large sequential reads. Warming only
+/// the non-resident spans into the OS page cache keeps the `mmap` view zero-copy
+/// with zero duplicate anonymous heap retention.
 fn configured_streaming_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
-        parse_bool_flag(
-            std::env::var("BDB_CLUSTER_STREAMING").ok().as_deref(),
-            false,
-        )
+        parse_bool_flag(std::env::var("BDB_CLUSTER_STREAMING").ok().as_deref(), true)
     })
 }
 
@@ -517,24 +516,42 @@ fn span_covers(start: usize, len: usize, blob: (usize, usize)) -> bool {
     blob_off >= start && blob_off + blob_len <= start + len
 }
 
-/// Resident and non resident bytes of `[off, off + len)` in a mapped container.
-///
-/// This is the predicate a streaming reader needs: bytes already resident should
-/// be scanned through the mapping with no I/O, and only the remainder is worth
-/// issuing as a large read. Reported in bytes, page rounded, so the counters can
-/// be compared directly against measured `read_bytes` per query.
+/// Residency breakdown and coalesced non-resident runs for a mapped slice.
 #[cfg(unix)]
-fn span_residency(container: &Bytes, off: usize, len: usize) -> Option<(u64, u64)> {
+struct SpanResidency {
+    resident_bytes: u64,
+    fault_bytes: u64,
+    missing_runs: Vec<(usize, usize)>,
+}
+
+/// Cached OS page size in bytes.
+#[cfg(unix)]
+fn os_page_size() -> Option<usize> {
+    static PAGE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        // SAFETY: sysconf has no preconditions and only reports a constant.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        (page_size > 0).then_some(page_size as usize)
+    })
+}
+
+/// Resident and non-resident bytes of a mapped slice, plus coalesced file runs
+/// for any non-resident pages when `collect_runs` is true.
+///
+/// Uses a small stack buffer up to 1 MiB (256 x 4 KiB pages) so resident
+/// probes on small clusters avoid heap allocations altogether.
+#[cfg(unix)]
+fn probe_span_residency(
+    slice: &[u8],
+    file_off: usize,
+    collect_runs: bool,
+) -> Option<SpanResidency> {
+    let len = slice.len();
     if len == 0 {
         return None;
     }
-    // SAFETY: sysconf has no preconditions and only reports a constant.
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page_size <= 0 {
-        return None;
-    }
-    let page = page_size as usize;
-    let base = (container.as_ptr() as usize).checked_add(off)?;
+    let page = os_page_size()?;
+    let base = slice.as_ptr() as usize;
     let start = base & !(page - 1);
     let end = base.checked_add(len)?.checked_add(page - 1)? & !(page - 1);
     let span = end.checked_sub(start)?;
@@ -542,7 +559,14 @@ fn span_residency(container: &Bytes, off: usize, len: usize) -> Option<(u64, u64
         return None;
     }
     let pages = span / page;
-    let mut status = vec![0u8; pages];
+    let mut stack = [0u8; 256];
+    let mut heap = Vec::new();
+    let status: &mut [u8] = if pages <= stack.len() {
+        &mut stack[..pages]
+    } else {
+        heap.resize(pages, 0);
+        &mut heap[..]
+    };
     // SAFETY: `start` is page aligned, `span` covers whole pages inside the
     // mapping, and mincore writes exactly one status byte per page.
     let rc = unsafe {
@@ -557,35 +581,70 @@ fn span_residency(container: &Bytes, off: usize, len: usize) -> Option<(u64, u64
     }
     let resident = status.iter().filter(|s| **s & 1 == 1).count() as u64;
     let total = pages as u64;
-    Some((resident * page as u64, (total - resident) * page as u64))
+    let fault_pages = total - resident;
+    let missing_runs = if collect_runs && fault_pages > 0 {
+        let mut raw_runs = Vec::new();
+        let mut i = 0;
+        while i < pages {
+            if status[i] & 1 == 1 {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < pages && status[i] & 1 == 0 {
+                i += 1;
+            }
+            let page_start_va = start + run_start * page;
+            let page_end_va = start + i * page;
+            let rel_start = page_start_va.saturating_sub(base);
+            let rel_end = page_end_va.saturating_sub(base).min(len);
+            if rel_end > rel_start {
+                raw_runs.push((file_off + rel_start, rel_end - rel_start));
+            }
+        }
+        coalesce_spans(raw_runs, PREFETCH_MERGE_GAP)
+    } else {
+        Vec::new()
+    };
+    Some(SpanResidency {
+        resident_bytes: resident * page as u64,
+        fault_bytes: fault_pages * page as u64,
+        missing_runs,
+    })
 }
 
-#[cfg(not(unix))]
-fn span_residency(_container: &Bytes, _off: usize, _len: usize) -> Option<(u64, u64)> {
-    None
-}
-
-/// One explicit read of `[off, off + len)` from a shard file.
+/// Warm non-resident shard byte ranges into the OS page cache in sequential
+/// buffered reads, dropping the transient scratch buffer immediately.
 ///
-/// Buffered rather than direct: `read_exact_at` still populates page cache, but it
-/// issues a single request of the requested size instead of one fault per page.
-/// Moving the request size is the entire point, so `O_DIRECT` is not required to
-/// gain the win and is deliberately not used here.
+/// Buffered rather than direct: `read_exact_at` populates the kernel page cache
+/// while issuing large sequential device requests instead of 4-KiB page faults.
+/// Dropping the scratch buffer keeps `CachedClusterCodes` as a zero-copy `mmap`
+/// slice with zero anonymous heap duplication alongside page cache.
 #[cfg(unix)]
-fn pread_span(path: &std::path::Path, off: usize, len: usize) -> std::io::Result<Bytes> {
+fn warm_shard_spans(file: &std::fs::File, spans: &[(usize, usize)]) -> std::io::Result<u64> {
     use std::os::unix::fs::FileExt;
-    let file = std::fs::File::open(path)?;
-    let mut buf = vec![0u8; len];
-    file.read_exact_at(&mut buf, off as u64)?;
-    Ok(Bytes::from(buf))
-}
-
-#[cfg(not(unix))]
-fn pread_span(_path: &std::path::Path, _off: usize, _len: usize) -> std::io::Result<Bytes> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "explicit span reads are unix only",
-    ))
+    const MAX_CHUNK: usize = 4 * 1024 * 1024;
+    let max_buf = spans
+        .iter()
+        .map(|(_, l)| *l)
+        .max()
+        .unwrap_or(0)
+        .min(MAX_CHUNK);
+    if max_buf == 0 {
+        return Ok(0);
+    }
+    let mut scratch = vec![0u8; max_buf];
+    let mut total_bytes = 0u64;
+    for &(off, len) in spans {
+        let mut pos = 0;
+        while pos < len {
+            let chunk = (len - pos).min(MAX_CHUNK);
+            file.read_exact_at(&mut scratch[..chunk], (off + pos) as u64)?;
+            pos += chunk;
+            total_bytes += chunk as u64;
+        }
+    }
+    Ok(total_bytes)
 }
 
 /// Byte budget for the deserialized cluster cache, in KiB.
@@ -648,6 +707,9 @@ struct CachedClusterCodes {
     num_vectors: usize,
     /// Fixed byte stride per vector code.
     code_len: usize,
+    /// `(shard_idx, file_offset)` for local `mmap` slices so Moka cache hits
+    /// can still detect kernel page-cache eviction and warm missing pages.
+    file_origin: Option<(usize, usize)>,
 }
 
 impl CachedClusterCodes {
@@ -835,6 +897,7 @@ fn parse_codes_blob(bytes: Bytes) -> Result<CachedClusterCodes> {
         bytes,
         num_vectors,
         code_len,
+        file_origin: None,
     })
 }
 
@@ -1031,6 +1094,8 @@ pub struct ClusterIndex {
     /// which only a local store has; remote stores keep `None` and rely on the
     /// object store's own range reads.
     local_root: Option<std::path::PathBuf>,
+    /// Lazily opened read-only file handles for local shards, indexed by `shard_idx`.
+    local_files: Vec<std::sync::OnceLock<Option<std::fs::File>>>,
     /// Unified byte-weighed cache for cluster graphs, flat codes blobs, and
     /// per-cluster node metadata tables.
     cache: moka::sync::Cache<ClusterCacheKey, CachedClusterEntry>,
@@ -1865,6 +1930,9 @@ impl ClusterIndex {
             .filter(|(_, s)| !s.cluster_slices.is_empty())
             .map(|(i, s)| (i, Arc::new(s.cluster_slices.clone())))
             .collect();
+        let local_files = (0..shards.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
         Ok(Self {
             column,
             dim,
@@ -1877,6 +1945,7 @@ impl ClusterIndex {
             shards,
             cluster_to_shard,
             local_root: None,
+            local_files,
             // Byte weighed, because an entry count says nothing about memory: one
             // 100M cluster is megabytes of graph and metadata, so `64` was either
             // 0.1% of the index or an OOM depending on the dataset.
@@ -3553,21 +3622,26 @@ impl ClusterIndex {
         self.advise_shard_spans(per_shard);
     }
 
+    /// Lazily open and cache the local read-only file handle for `shard_idx`.
+    fn local_shard_file(&self, shard_idx: usize) -> Option<&std::fs::File> {
+        let root = self.local_root.as_ref()?;
+        let slot = self.local_files.get(shard_idx)?;
+        slot.get_or_init(|| {
+            let rel = self.shards.get(shard_idx)?.file_path.as_deref()?;
+            std::fs::File::open(root.join(rel)).ok()
+        })
+        .as_ref()
+    }
+
     fn advise_shard_spans(&self, per_shard: HashMap<usize, Vec<(usize, usize)>>) {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let Some(root) = self.local_root.as_ref() else {
+            if self.local_root.is_none() {
                 return;
-            };
+            }
             for (shard_idx, spans) in per_shard {
-                let Some(shard) = self.shards.get(shard_idx) else {
-                    continue;
-                };
-                let Some(relative) = shard.file_path.as_deref() else {
-                    continue;
-                };
-                let Ok(file) = std::fs::File::open(root.join(relative)) else {
+                let Some(file) = self.local_shard_file(shard_idx) else {
                     continue;
                 };
                 let fd = file.as_raw_fd();
@@ -3639,6 +3713,92 @@ impl ClusterIndex {
         }
     }
 
+    /// Probe residency of a local mapped codes slice and warm any non-resident
+    /// pages into the OS page cache in large sequential reads.
+    ///
+    /// Keeps the `mmap` view zero-copy (no duplicate heap allocation in Moka)
+    /// and skips gracefully when `local_root` is `None` (remote/owned indexes).
+    fn ensure_codes_resident(
+        &self,
+        slice: &[u8],
+        shard_idx: usize,
+        file_off: usize,
+        record_residency: bool,
+    ) {
+        #[cfg(unix)]
+        {
+            if self.local_root.is_none() {
+                return;
+            }
+            let streaming = configured_streaming_enabled();
+            let probe = configured_residency_probe_enabled();
+            if !streaming && !(probe && record_residency) {
+                return;
+            }
+            let Some(residency) = probe_span_residency(slice, file_off, streaming) else {
+                return;
+            };
+            if record_residency && (probe || streaming) {
+                stats::CLUSTER_SPAN_RESIDENT_BYTES
+                    .fetch_add(residency.resident_bytes, AtomicOrdering::Relaxed);
+                stats::CLUSTER_SPAN_FAULT_BYTES
+                    .fetch_add(residency.fault_bytes, AtomicOrdering::Relaxed);
+            }
+            if !streaming {
+                return;
+            }
+            if residency.missing_runs.is_empty() {
+                stats::CLUSTER_STREAM_RESIDENT_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
+                return;
+            }
+            match self
+                .local_shard_file(shard_idx)
+                .map(|file| warm_shard_spans(file, &residency.missing_runs))
+            {
+                Some(Ok(bytes)) => {
+                    stats::CLUSTER_STREAM_READS.fetch_add(1, AtomicOrdering::Relaxed);
+                    stats::CLUSTER_STREAM_BYTES.fetch_add(bytes, AtomicOrdering::Relaxed);
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(
+                        shard_idx,
+                        file_off,
+                        error = %e,
+                        "cluster_index: codes stream warm failed, falling back to mapping"
+                    );
+                    stats::CLUSTER_STREAM_FALLBACKS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                None => {
+                    stats::CLUSTER_STREAM_FALLBACKS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (slice, shard_idx, file_off, record_residency);
+    }
+
+    /// Warm missing pages of a local mapped slice (used for `node_meta` misses)
+    /// without mutating codes-specific streaming counters.
+    fn warm_local_slice(&self, slice: &[u8], shard_idx: usize, file_off: usize) {
+        #[cfg(unix)]
+        {
+            if self.local_root.is_none() || !configured_streaming_enabled() {
+                return;
+            }
+            let Some(residency) = probe_span_residency(slice, file_off, true) else {
+                return;
+            };
+            if residency.missing_runs.is_empty() {
+                return;
+            }
+            if let Some(file) = self.local_shard_file(shard_idx) {
+                let _ = warm_shard_spans(file, &residency.missing_runs);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (slice, shard_idx, file_off);
+    }
+
     /// Load a cluster's flat codes blob from cache or its local mapped shard,
     /// coalescing concurrent local misses via `moka::sync::Cache::optionally_get_with`.
     fn get_codes(&self, cluster_id: usize) -> Option<Arc<CachedClusterCodes>> {
@@ -3657,56 +3817,15 @@ impl ClusterIndex {
             }
             let slices = shard.cluster_slices.get(&cluster_id)?;
             let (off, len) = slices.codes?;
-            // One residency probe serves both jobs: streaming needs it to decide
-            // whether to read, and the probe only mode wants it to size the win.
-            // It runs before the slice is scanned, because scanning is what faults
-            // the pages in. On a cache hit this closure never runs at all, which is
-            // correct: a hit means no bytes are needed.
-            let streaming = configured_streaming_enabled();
-            let codes_bytes = if streaming || configured_residency_probe_enabled() {
-                let residency = span_residency(&shard.container, off, len);
-                if let Some((resident, fault)) = residency {
-                    stats::CLUSTER_SPAN_RESIDENT_BYTES
-                        .fetch_add(resident, AtomicOrdering::Relaxed);
-                    stats::CLUSTER_SPAN_FAULT_BYTES.fetch_add(fault, AtomicOrdering::Relaxed);
-                }
-                let fully_resident = matches!(residency, Some((_, 0)));
-                if !streaming || fully_resident {
-                    if streaming {
-                        stats::CLUSTER_STREAM_RESIDENT_SKIPS
-                            .fetch_add(1, AtomicOrdering::Relaxed);
-                    }
-                    shard.container.slice(off..off + len)
-                } else {
-                    let path = self.local_root.as_ref().and_then(|root| {
-                        shard.file_path.as_deref().map(|rel| root.join(rel))
-                    });
-                    match path.map(|p| pread_span(&p, off, len)) {
-                        Some(Ok(bytes)) => {
-                            stats::CLUSTER_STREAM_READS
-                                .fetch_add(1, AtomicOrdering::Relaxed);
-                            stats::CLUSTER_STREAM_BYTES
-                                .fetch_add(len as u64, AtomicOrdering::Relaxed);
-                            bytes
-                        }
-                        Some(Err(e)) => {
-                            tracing::warn!(cluster_id, error = %e, "cluster_index: codes stream read failed, falling back to the mapping");
-                            stats::CLUSTER_STREAM_FALLBACKS
-                                .fetch_add(1, AtomicOrdering::Relaxed);
-                            shard.container.slice(off..off + len)
-                        }
-                        None => {
-                            stats::CLUSTER_STREAM_FALLBACKS
-                                .fetch_add(1, AtomicOrdering::Relaxed);
-                            shard.container.slice(off..off + len)
-                        }
-                    }
-                }
-            } else {
-                shard.container.slice(off..off + len)
-            };
+            let codes_bytes = shard.container.slice(off..off + len);
+            self.ensure_codes_resident(&codes_bytes, shard_idx, off, true);
             match parse_codes_blob(codes_bytes) {
-                Ok(parsed) => Some(CachedClusterEntry::Codes(Arc::new(parsed))),
+                Ok(mut parsed) => {
+                    if self.local_root.is_some() {
+                        parsed.file_origin = Some((shard_idx, off));
+                    }
+                    Some(CachedClusterEntry::Codes(Arc::new(parsed)))
+                }
                 Err(e) => {
                     tracing::warn!(cluster_id, shard_idx, error = %e, "cluster_index: codes parse failed");
                     None
@@ -3715,6 +3834,11 @@ impl ClusterIndex {
         })?;
         if was_cached {
             stats::CLUSTER_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+            if let CachedClusterEntry::Codes(ref c) = entry {
+                if let Some((shard_idx, off)) = c.file_origin {
+                    self.ensure_codes_resident(&c.bytes, shard_idx, off, false);
+                }
+            }
         } else {
             stats::CLUSTER_CODES_FILLS.fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -3738,6 +3862,7 @@ impl ClusterIndex {
             let meta_bytes = shard
                 .container
                 .slice(slices.node_meta.0..slices.node_meta.0 + slices.node_meta.1);
+            self.warm_local_slice(&meta_bytes, shard_idx, slices.node_meta.0);
             let raw_len = meta_bytes.len();
             match node_meta_from_parquet(meta_bytes) {
                 Ok(entries) => {
@@ -4871,6 +4996,7 @@ mod tests {
             bytes: Bytes::from(vec![0u8; 128 * 1024]),
             num_vectors: 1000,
             code_len: 128,
+            file_origin: None,
         });
         assert_eq!(cache_entry_kib(&CachedClusterEntry::Codes(codes)), 128);
     }
@@ -5706,6 +5832,111 @@ mod tests {
             result.is_err(),
             "a corrupt index artifact must degrade to an error, not unwind"
         );
+    }
+
+    #[test]
+    fn warm_shard_spans_reads_exact_byte_totals_across_chunks() {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            let payload = vec![0xABu8; 5 * 1024 * 1024 + 123];
+            tmp.write_all(&payload).unwrap();
+            tmp.flush().unwrap();
+            let file = std::fs::File::open(tmp.path()).unwrap();
+
+            // Exercises both a small partial range and a >4 MiB multi-chunk range.
+            let spans = vec![(64, 4096), (4096, 4 * 1024 * 1024 + 8192)];
+            let read_bytes = warm_shard_spans(&file, &spans).unwrap();
+            assert_eq!(read_bytes, (4096 + 4 * 1024 * 1024 + 8192) as u64);
+            assert_eq!(warm_shard_spans(&file, &[]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn probe_span_residency_bounds_runs_to_requested_slice() {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            let data = vec![7u8; 64 * 1024];
+            tmp.write_all(&data).unwrap();
+            tmp.as_file().sync_all().unwrap();
+            let file = std::fs::File::open(tmp.path()).unwrap();
+            let mmap = unsafe { memmap2::MmapOptions::new().map(&file).unwrap() };
+
+            let file_off = 123usize;
+            let len = 32 * 1024 + 500;
+            let slice = &mmap[file_off..file_off + len];
+            let res = probe_span_residency(slice, file_off, true).unwrap();
+            let page = os_page_size().unwrap() as u64;
+            assert_eq!((res.resident_bytes + res.fault_bytes) % page, 0);
+            assert!(res.resident_bytes + res.fault_bytes >= len as u64);
+            for (run_off, run_len) in res.missing_runs {
+                assert!(run_off >= file_off);
+                assert!(run_off + run_len <= file_off + len);
+                assert!(run_len > 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_mmap_codes_cache_aliases_shard_without_heap_duplication() {
+        use object_store::local::LocalFileSystem;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+
+        let dim = 16usize;
+        let records = blob(160, dim, 0.0);
+        let built = ClusterIndex::build_from_records_with_target(
+            records,
+            segments(),
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            6,
+            16,
+            64,
+            6_000,
+        )
+        .unwrap();
+        let saved_paths = built.save(store.clone(), "idx/local.puffin").await.unwrap();
+        assert!(saved_paths.len() >= 2);
+
+        let local_idx = ClusterIndex::load_sharded(store, &saved_paths, "embedding", 1)
+            .await
+            .unwrap();
+        assert!(local_idx.local_root.is_some());
+
+        // First lookup populates Moka with a zero-copy mmap alias (not an owned Vec).
+        let cid = 0usize;
+        let shard_idx = local_idx.cluster_to_shard[&cid];
+        let shard = &local_idx.shards[shard_idx];
+        let shard_start = shard.container.as_ptr() as usize;
+        let shard_end = shard_start + shard.container.len();
+
+        let first = local_idx.get_codes(cid).unwrap();
+        let first_ptr = first.bytes.as_ptr() as usize;
+        assert!(
+            first_ptr >= shard_start && first_ptr + first.bytes.len() <= shard_end,
+            "cached codes must alias the shard mmap without copying onto the heap"
+        );
+        assert_eq!(
+            first.file_origin,
+            Some((shard_idx, shard.cluster_slices[&cid].codes.unwrap().0))
+        );
+
+        // Second lookup hits Moka and gracefully re-checks residency on the same alias.
+        let second = local_idx.get_codes(cid).unwrap();
+        assert_eq!(second.bytes.as_ptr(), first.bytes.as_ptr());
+
+        // End-to-end codes search works identically through the local mmap + streaming path.
+        let query = vec![0.5f32; dim];
+        let hits = local_idx
+            .search_with_options(&query, 5, 6, Some(64), ClusterSearchMode::Codes, true)
+            .unwrap();
+        assert_eq!(hits.len(), 5);
     }
 
     /// Wrap a single blob in a minimal Puffin container for reader tests.
