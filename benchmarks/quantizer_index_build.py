@@ -77,7 +77,13 @@ def main() -> int:
     print(f"   segment tier ready in {time.time() - t0:.1f}s", flush=True)
 
     t0 = time.time()
-    table.rebuild_cluster_index(column, k=clusters, m=m, ef_construction=efc)
+    table.rebuild_cluster_index(
+        column,
+        k=clusters,
+        m=m,
+        ef_construction=efc,
+        algorithm={"type": idx_type, "complexity": m, "quality": efc, "metric": metric},
+    )
     print(f"   table artifact rebuilt in {time.time() - t0:.1f}s", flush=True)
 
     marker = {

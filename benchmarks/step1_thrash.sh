@@ -15,36 +15,48 @@ set -uo pipefail
 PY=/home/ralbright/projects/benodb/.venv/bin/python
 BENCH=/home/ralbright/.roo/worktrees/benodb-40t48/benchmarks
 OUT=${OUT_DIR:-$BENCH/scratch_thrash}
+DB=${DB_DIR:-$OUT/db}
 QF=${QF:-/home/ralbright/data/datasets/bigann/query.public.10K.u8bin}
 MEM=${MEM:-2G}
 PROBES=${PROBES:-16}
 NQ=${NQ:-50}
 K=${K:-2048}
 DIM=${DIM:-128}
+MODE=${MODE:-}
 
 say() { echo "[$(date -Is)] $*"; }
 
-say "=== step 1: rebuild cluster artifact k=$K (m=4, ef=10) ==="
+say "=== step 1: rebuild cluster artifact k=$K mode=${MODE:-manifest} (m=4, ef=10) ==="
 if [ "${SKIP_REBUILD:-0}" = "1" ]; then
   say "SKIP_REBUILD=1, reusing the existing artifact"
 else
-"$PY" - "$OUT/db" "$K" <<'PY'
+"$PY" - "$DB" "$K" "$MODE" <<'PY'
 import sys
 import time
 
 import benodb as b
 
-db, k = sys.argv[1], int(sys.argv[2])
+db, k, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3].strip().lower()
+mode_map = {
+    "f32": "hnsw",
+    "sq8": "hnsw_sq8",
+    "tq8": "hnsw_tq8",
+    "tq4": "hnsw_tq4",
+    "pq": "hnsw_pq",
+}
+algo = mode_map.get(mode, mode) if mode else None
 table = b.Table(db)
 start = time.perf_counter()
-result = table.rebuild_cluster_index(column="embedding", k=k, m=4, ef_construction=10)
-print("rebuild:", result, "secs", round(time.perf_counter() - start, 1))
+result = table.rebuild_cluster_index(
+    column="embedding", k=k, m=4, ef_construction=10, algorithm=algo
+)
+print("rebuild:", algo or "manifest", result, "secs", round(time.perf_counter() - start, 1))
 PY
 say "rebuild exit=$?"
 fi
 
 say "=== artifact files ==="
-find "$OUT/db" -name '*.puffin' | wc -l
+find "$DB" -name '*.puffin' | wc -l
 
 say "=== cache budget under ${MEM} (default derivation) ==="
 echo "BDB_CACHE_GB=${BDB_CACHE_GB:-unset} BDB_CLUSTER_CACHE_KIB=${BDB_CLUSTER_CACHE_KIB:-unset}"
@@ -57,7 +69,7 @@ systemd-run --user --scope --unit=bdb-step1-$$ \
   -p MemoryMax="$MEM" -p MemorySwapMax=0 -p CPUQuota=800% --quiet \
   env BDB_INDEX_RESIDENCY_PROBE="${BDB_INDEX_RESIDENCY_PROBE:-0}" \
       BDB_CLUSTER_STREAMING="${BDB_CLUSTER_STREAMING:-0}" \
-  "$PY" "$BENCH/thrash_cell.py" "$OUT/db" "$QF" "$DIM" "$PROBES" "$NQ" "${THREADS:-1}" "${WARMUP:-0}"
+  "$PY" "$BENCH/thrash_cell.py" "$DB" "$QF" "$DIM" "$PROBES" "$NQ" "${THREADS:-1}" "${WARMUP:-0}"
 RC=$?
 kill "$IOSTAT_PID" 2>/dev/null
 sleep 1

@@ -43,6 +43,7 @@ CPUS="${CPUS:-8}"
 MEMORY="${MEMORY:-32g}"
 HARDWARE="${HARDWARE:-d8s}"
 CACHE_GB="${CACHE_GB:-16}"
+MODE="${MODE:-tq8}"
 
 # GPU selection: GPU=1 enables passthrough, GPU_IDS picks devices (all / 0 / 0,1).
 GPU="${GPU:-0}"
@@ -179,6 +180,6 @@ exec docker run --rm "${DOCKER_TTY_ARGS[@]}" \
     --strict-hardware \
     --threads "$CPUS" \
     --cache-gb "$CACHE_GB" \
-    --mode tq8 \
+    --mode "$MODE" \
     "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}" \
     "$@"

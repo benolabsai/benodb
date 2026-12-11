@@ -1,8 +1,10 @@
-## [0.19.0] - 2026-12-10
+## [0.19.0] - 2026-12-11
 
 v0.19.0 changes the BenoQuant code format, adds native tensor adapters over the
-DLPack boundary, and moves the CUDA backend to `cudarc 0.19` with a two stream
-pipeline. A Puffin blob written by v0.18.x still loads: a payload without the
+DLPack boundary, moves the CUDA backend to `cudarc 0.19` with a two stream
+pipeline, enables sequential page cache warming by default on local cluster
+reads, and lets table rebuilds select quantizers (`tq4`, `sq8`, `tq8`, `pq`,
+`f32`) explicitly. A Puffin blob written by v0.18.x still loads: a payload without the
 new rotation and codebook fields is decoded as the legacy layout. The tensor
 work covers Candle and PyTorch on CPU, and Candle staging through a CUDA
 device. On the GPU side, single query distance now stays on the CPU on this
@@ -60,7 +62,7 @@ queries per corpus:
   `Device::Cuda`; the adapter stages it to CPU before ingest, so write,
   export, and search keep the CPU path.
 - **Candle on two devices.** A CUDA tensor and a CUDA id tensor write,
-  export, and search through the staging path on both RTX 5070 Ti devices.
+  export, and search through the staging path on both CUDA devices.
 - **`Table.to_torch` exports DLPack capsules** for `float32`, `float16`,
   `int64`, `uint8`, and `FixedSizeList<Float32>` columns. The default is zero
   copy and the tensors alias read only Arrow buffers; `copy=True` returns
@@ -109,7 +111,60 @@ queries per corpus:
   `BDB_NVRTC_PATH` is now a true override, and preflight reports both
   versions when no compatible NVRTC exists.
 
+### Cluster Index Zero Copy Streaming and Read Instrumentation
+
+- **Sequential warming enabled by default (`BDB_CLUSTER_STREAMING`).** Local
+  cluster reads probe memory residency with `mincore` (`probe_span_residency`,
+  using a 256 page / 1-MiB stack buffer before heap fallback), coalesce missing
+  page runs across gaps up to 256 KiB (`PREFETCH_MERGE_GAP`), and warm those
+  byte ranges into the OS page cache via buffered `read_exact_at` transfers up
+  to 4 MiB (`warm_shard_spans`). The transient scratch buffer is dropped right
+  after warming, so `CachedClusterCodes` stays a zero copy `mmap` slice with
+  zero duplicate anonymous heap retention. Set `BDB_CLUSTER_STREAMING=0` to
+  revert to kernel demand paging for ablations.
+- **Cache hit eviction handling and handle reuse.** Cached entries carry
+  `file_origin: Option<(usize, usize)>`, so Moka cache hits on local shards
+  re-probe residency in `ensure_codes_resident` and re-warm pages evicted from
+  the OS page cache instead of faulting one page at a time. Shards cache read
+  only file descriptors lazily in `OnceLock<Option<File>>`, `node_meta` misses
+  warm evicted ranges through `warm_local_slice`, and remote or in memory
+  indexes (`local_root == None`) bypass local warming cleanly.
+- **Reader residency and streaming counters (`bdb.reader_stats()`).** Adds
+  `cluster_codes_fills`, `cluster_codes_fill_skips`,
+  `cluster_span_resident_bytes`, `cluster_span_fault_bytes`,
+  `cluster_stream_reads`, `cluster_stream_bytes`,
+  `cluster_stream_resident_skips`, and `cluster_stream_fallbacks` across both
+  local and object store hydration paths.
+
+### Cluster Index Quantizer Overrides and Benchmark Tooling
+
+- **Direct algorithm selection on `rebuild_cluster_index`.**
+  `Table::rebuild_cluster_index_with_options` (Rust) and
+  `Table.rebuild_cluster_index(..., algorithm=None)` (`src/python/table.rs`,
+  `python/benodb/__init__.py`) accept an explicit algorithm string or config
+  dictionary (including `hnsw_tq4` / `tq4`, `hnsw_sq8` / `sq8`, `hnsw_tq8` /
+  `tq8`, `hnsw_pq` / `pq`, and `hnsw` / `f32`). Rebuilds update `schemas`,
+  `table_indexes`, and `index_configs` atomically without spawning per segment
+  HNSW backfills, and preserve the existing column metric when the caller does
+  not supply an explicit `"metric"` override.
+- **Deduplication before first commit.** `deduplicate_column_indexes` and
+  `Table::record_virtual_column_index` (`src/core/table/index_config.rs`) replace
+  any existing entry in the same unique index family (vector, BM25, Bloom, CSR)
+  so consecutive `add_index` calls before the first write keep the latest
+  quantizer rather than stacking prior configurations.
+- **Benchmark harness and container propagation.** Parameterizes quantizer
+  selection end to end in `benchmarks/run100m.sh`, `benchmarks/step1_thrash.sh`,
+  `benchmarks/sweep100m.sh`, `benchmarks/run_neurips_bigann.py`,
+  `benchmarks/quantizer_index_build.py`, `benchmarks/rerun_all_envelopes.sh`,
+  `benchmarks/run_musique_docker.sh`, `benchmarks/docker-compose.neurips.yml`,
+  `benchmarks/docker-compose.musique.yml`, `benchmarks/Dockerfile.neurips.local`,
+  and `benchmarks/competitors/docker_bench.sh` (`benodb_tq4`), and adds
+  `benchmarks/RUNBOOK.md`.
+
 ### Boundaries
+
+- `POSIX_FADV_DONTNEED` eviction is a no-op on Linux `tmpfs`; page cache
+  thrashing measurements require a block backed filesystem such as `ext4`.
 
 - `tch-rs` is not in this release. It needs a LibTorch installation and a CPU
   test lane, and neither exists in the repository yet.

@@ -60,7 +60,8 @@ services:
     # Passed to run_neurips_bigann.py by the entrypoint. The envelope comes from
     # the profile, whose strict preflight aborts when the cgroup limits are
     # missing, so an unconstrained and therefore meaningless run cannot silently
-    # produce a number.
+    # produce a number. Use COMMAND="compact --reindex" (or set REINDEX=--reindex)
+    # when switching quantizer modes on an existing DB.
     command: >
       ${COMMAND:-ingest}
       --dataset ${DATASET:-10m}
@@ -71,3 +72,4 @@ services:
       --profile ${PROFILE:-d8lds}
       --modes ${MODES:-f32,tq8,tq4,sq8,pq}
       --grid ${GRID:-256/32,128/16,64/8,64/4}
+      ${REINDEX:-}
