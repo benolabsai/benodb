@@ -89,11 +89,12 @@ pub static CLUSTER_CODES_FILL_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub static CLUSTER_SPAN_RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of a probed codes span that were not resident, i.e. the real demand.
 pub static CLUSTER_SPAN_FAULT_BYTES: AtomicU64 = AtomicU64::new(0);
-/// Codes blobs fetched with one explicit read instead of single page faults.
+/// Codes blobs warmed with explicit sequential reads instead of single page faults.
 ///
-/// Behind `BDB_CLUSTER_STREAMING=1`. On a device that serves 4 KiB requests at
-/// about 20,000 IOPS, one read of `len` bytes replaces `len / 4096` faults and
-/// takes the request size from a page to a megabyte, which is the whole point.
+/// Controlled by `BDB_CLUSTER_STREAMING` (enabled by default; set `0` to
+/// disable). On a device that serves 4 KiB requests at about 20,000 IOPS, one
+/// coalesced read replaces `len / 4096` faults and takes the request size from
+/// a page to megabytes, which is the whole point.
 pub static CLUSTER_STREAM_READS: AtomicU64 = AtomicU64::new(0);
 /// Bytes those explicit reads fetched.
 pub static CLUSTER_STREAM_BYTES: AtomicU64 = AtomicU64::new(0);

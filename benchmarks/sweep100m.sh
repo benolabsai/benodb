@@ -1,0 +1,44 @@
+#!/bin/bash
+# Measure one 100M index directory across the memory limits, both access arms.
+#
+# The index lives in its own directory per encoding, so a TQ4 arm and an SQ8 arm
+# can sit side by side and neither rebuild disturbs the other:
+#
+#   DB_DIR=scratch_100m/db       ./sweep100m.sh    # SQ8, about 128 B per vector
+#   DB_DIR=scratch_100m/db_tq4   ./sweep100m.sh    # TQ4, about 64 B per vector
+#
+# Measurement options are held fixed so the two arms are comparable, and match
+# the 20M gate protocol: WARMUP=80, NQ=100, THREADS=8, PROBES=16, residency
+# probe on, artifact evicted and sync'd before each pass.
+set -uo pipefail
+
+B=/home/ralbright/.roo/worktrees/benodb-40t48/benchmarks
+DB_DIR=${DB_DIR:?set DB_DIR to the index directory to measure}
+LABEL=${LABEL:-$(basename "$DB_DIR")}
+MEM_LIST=${MEM_LIST:-"16G 12G 8G 4G"}
+PROBES=${PROBES:-16}
+WARMUP=${WARMUP:-80}
+NQ=${NQ:-100}
+THREADS=${THREADS:-8}
+
+export DB_DIR OUT_DIR
+OUT_DIR=$(dirname "$DB_DIR")
+
+say() { echo "[$(date -Is)] $*"; }
+
+say "=== sweep $LABEL ($DB_DIR) ==="
+if [ ! -d "$DB_DIR" ]; then
+  say "ERROR: $DB_DIR does not exist"; exit 1
+fi
+say "artifacts: $(find "$DB_DIR" -name '*.puffin' | wc -l), segments: $(find "$DB_DIR" -name '*.parquet' | wc -l)"
+
+for mem in $MEM_LIST; do
+  for arm in 0 1; do
+    say "--- $LABEL mem=$mem streaming=$arm probes=$PROBES ---"
+    MEM="$mem" SKIP_REBUILD=1 PROBES="$PROBES" WARMUP="$WARMUP" NQ="$NQ" THREADS="$THREADS" \
+      BDB_CLUSTER_STREAMING="$arm" BDB_INDEX_RESIDENCY_PROBE=1 \
+      "$B/step1_thrash.sh" 2>&1 \
+      | grep -E '"qps"|"p50_ms"|"p99_ms"|"bytes_per_query"|"rchar_per_query"|"syscalls_per_query"|"stream_reads"|"stream_bytes"|"stream_resident_skips"|"cluster_span_resident_bytes"|"cluster_span_fault_bytes"|"warmup_queries"|"threads"'
+  done
+done
+say "=== $LABEL sweep complete ==="

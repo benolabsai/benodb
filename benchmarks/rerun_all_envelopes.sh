@@ -89,14 +89,13 @@ run_neurips() {
         -v "$SCRATCH:/work/scratch" \
         -v "$WHEELS:/wheels:ro" \
         -e TMPDIR=/work/scratch/tmp \
+        -e BDB_BENCH_SCRATCH=/work/scratch \
+        -e BDB_BENCH_TMP=/work/scratch/tmp \
         "$NEURIPS_IMAGE" \
-        --data-dir /data/vectors \
-        --scratch-dir /work/scratch \
-        --db-dir "/work/scratch/${flavour}_db" \
-        --out /work/scratch/results \
-        --hardware d8lds --strict-hardware \
         "$@"
 }
+
+NEURIPS_GRID="32/4,32/8,32/16,32/32,64/4,64/8,64/16,64/32,128/4,128/8,128/16,128/32,256/4,256/8,256/16,256/32"
 
 neurips_10m() {
     require_dataset "$BDB_DATA_ROOT/bigann" \
@@ -104,8 +103,9 @@ neurips_10m() {
     prepare
     # Matches bigann_10m_10000k_20261101T201843Z: modes sq8+pq, full sweep.
     run_neurips 10m "$BDB_DATA_ROOT/bigann" \
-        --dataset 10m --limit 0 --queries 10000 --stage both \
-        --modes sq8,pq --flush-every 5000000 --sweep \
+        --profile d8lds --dataset 10m --data-dir /data/vectors \
+        --db-dir /work/scratch/10m_db --out /work/scratch/results \
+        --limit 0 --queries 10000 --modes sq8,pq --grid "$NEURIPS_GRID" \
         2>&1 | tee "$LOGS/bench_neurips_10m.log"
 }
 
@@ -116,10 +116,15 @@ cohere_10m() {
     # index compaction on with k=1024. Cohere ships `.fbin` files, not `.u8bin`,
     # and lives in its own directory (the harness derives the file names from the
     # dataset tag).
-    run_neurips cohere "$BDB_DATA_ROOT/cohere" \
-        --dataset cohere-10m --limit 0 --queries 1000 --stage both \
-        --mode sq8 --index-compaction --compaction-k 1024 --flush-every 5000000 --sweep \
+    run_neurips cohere-ingest "$BDB_DATA_ROOT/cohere" \
+        ingest --profile d8lds --dataset cohere-10m --data-dir /data/vectors \
+        --db-dir /work/scratch/cohere_db --out /work/scratch/results --limit 0 \
         2>&1 | tee "$LOGS/bench_cohere_10m.log"
+    run_neurips cohere "$BDB_DATA_ROOT/cohere" \
+        compact --reindex --profile d8lds --dataset cohere-10m --data-dir /data/vectors \
+        --db-dir /work/scratch/cohere_db --out /work/scratch/results \
+        --limit 0 --queries 1000 --modes sq8 --compaction-k 1024 --grid "$NEURIPS_GRID" \
+        2>&1 | tee -a "$LOGS/bench_cohere_10m.log"
 }
 
 musique_parity() {

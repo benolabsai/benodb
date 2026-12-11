@@ -852,9 +852,9 @@ pub fn reader_stats(py: Python<'_>) -> PyResult<Py<PyAny>> {
         "cluster_span_fault_bytes",
         counters.cluster_span_fault_bytes,
     )?;
-    // Streaming path, behind BDB_CLUSTER_STREAMING=1: explicit reads issued,
-    // bytes they fetched, spans skipped because mincore said they were resident,
-    // and reads that fell back to the mapping.
+    // Streaming path (enabled by default, disable with BDB_CLUSTER_STREAMING=0):
+    // explicit sequential reads issued, bytes warmed, spans skipped because
+    // mincore said they were resident, and reads that fell back to the mapping.
     out.set_item("cluster_stream_reads", counters.cluster_stream_reads)?;
     out.set_item("cluster_stream_bytes", counters.cluster_stream_bytes)?;
     out.set_item(

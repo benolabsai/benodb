@@ -20,7 +20,68 @@ use std::collections::HashMap;
 use super::Table;
 use object_store::ObjectStoreExt as _;
 
+/// Deduplicate a column's configured index list before inserting `algorithm`.
+///
+/// Unique index families (vector, BM25, Bloom, CSR) replace prior entries in
+/// the same family. Non-unique variants return `false` when an identical entry
+/// is already present so callers avoid appending duplicates.
+pub(crate) fn deduplicate_column_indexes(
+    algs: &mut Vec<IndexAlgorithm>,
+    algorithm: &IndexAlgorithm,
+) -> bool {
+    match algorithm {
+        IndexAlgorithm::Hnsw { .. }
+        | IndexAlgorithm::HnswPq { .. }
+        | IndexAlgorithm::HnswTq4 { .. }
+        | IndexAlgorithm::HnswTq8 { .. }
+        | IndexAlgorithm::HnswSq8 { .. } => {
+            algs.retain(|idx| {
+                !matches!(
+                    idx,
+                    IndexAlgorithm::Hnsw { .. }
+                        | IndexAlgorithm::HnswPq { .. }
+                        | IndexAlgorithm::HnswTq4 { .. }
+                        | IndexAlgorithm::HnswTq8 { .. }
+                        | IndexAlgorithm::HnswSq8 { .. }
+                )
+            });
+            true
+        }
+        IndexAlgorithm::Bm25 { .. } => {
+            algs.retain(|idx| !matches!(idx, IndexAlgorithm::Bm25 { .. }));
+            true
+        }
+        IndexAlgorithm::Bloom { .. } => {
+            algs.retain(|idx| !matches!(idx, IndexAlgorithm::Bloom { .. }));
+            true
+        }
+        IndexAlgorithm::CsrGraph { .. } => {
+            algs.retain(|idx| !matches!(idx, IndexAlgorithm::CsrGraph { .. }));
+            true
+        }
+        _ => !algs.contains(algorithm),
+    }
+}
+
 impl Table {
+    fn record_virtual_column_index(&self, column: &str, algorithm: &IndexAlgorithm) {
+        let mut index_configs = self.indexing.index_configs.write();
+        let config = index_configs.entry(column.to_string()).or_insert_with(|| {
+            crate::core::table::state::ColumnIndexConfig {
+                enabled: true,
+                ..Default::default()
+            }
+        });
+        config.enabled = true;
+        if deduplicate_column_indexes(&mut config.algorithms, algorithm) {
+            config.algorithms.push(algorithm.clone());
+        }
+        let mut index_cols = self.indexing.index_columns.write();
+        if !index_cols.contains(&column.to_string()) {
+            index_cols.push(column.to_string());
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Indexed column management
     // -----------------------------------------------------------------------
@@ -114,19 +175,7 @@ impl Table {
             None => {
                 // Update in-memory state if no manifest/schema exists yet.
                 // This allows pre-configuring indexes before the first write.
-                let mut index_configs = self.indexing.index_configs.write();
-                let config = index_configs.entry(column.clone()).or_insert_with(|| {
-                    crate::core::table::state::ColumnIndexConfig {
-                        enabled: true,
-                        ..Default::default()
-                    }
-                });
-                config.algorithms.push(algorithm);
-
-                let mut index_cols = self.indexing.index_columns.write();
-                if !index_cols.contains(&column) {
-                    index_cols.push(column);
-                }
+                self.record_virtual_column_index(&column, &algorithm);
                 return Ok(());
             }
         };
@@ -149,56 +198,11 @@ impl Table {
 
         let mut next_indexes = field.indexes.clone();
 
-        // Deduplicate by type for unique algorithms (Vector families, BM25, Bloom)
-        match &algorithm {
-            IndexAlgorithm::Hnsw { .. }
-            | IndexAlgorithm::HnswPq { .. }
-            | IndexAlgorithm::HnswTq4 { .. }
-            | IndexAlgorithm::HnswTq8 { .. }
-            | IndexAlgorithm::HnswSq8 { .. } => {
-                // Vector index family - replace existing ones
-                next_indexes.retain(|idx| {
-                    !matches!(
-                        idx,
-                        IndexAlgorithm::Hnsw { .. }
-                            | IndexAlgorithm::HnswPq { .. }
-                            | IndexAlgorithm::HnswTq4 { .. }
-                            | IndexAlgorithm::HnswTq8 { .. }
-                            | IndexAlgorithm::HnswSq8 { .. }
-                    )
-                });
+        if !deduplicate_column_indexes(&mut next_indexes, &algorithm) {
+            if target_col != column && !matches!(algorithm, IndexAlgorithm::CsrGraph { .. }) {
+                self.record_virtual_column_index(&column, &algorithm);
             }
-            IndexAlgorithm::Bm25 { .. } => {
-                next_indexes.retain(|idx| !matches!(idx, IndexAlgorithm::Bm25 { .. }));
-            }
-            IndexAlgorithm::Bloom { .. } => {
-                next_indexes.retain(|idx| !matches!(idx, IndexAlgorithm::Bloom { .. }));
-            }
-            IndexAlgorithm::CsrGraph { .. } => {
-                next_indexes.retain(|idx| !matches!(idx, IndexAlgorithm::CsrGraph { .. }));
-            }
-            _ => {
-                if !next_indexes.contains(&algorithm) {
-                    next_indexes.push(algorithm.clone());
-                    let mut updates = HashMap::new();
-                    updates.insert(target_col.clone(), next_indexes);
-                    self.set_index_columns(updates).await?;
-
-                    if target_col != column {
-                        let mut index_configs = self.indexing.index_configs.write();
-                        let config = index_configs.entry(column.clone()).or_default();
-                        config.enabled = true;
-                        if !config.algorithms.contains(&algorithm) {
-                            config.algorithms.push(algorithm.clone());
-                        }
-                        let mut index_cols = self.indexing.index_columns.write();
-                        if !index_cols.contains(&column) {
-                            index_cols.push(column);
-                        }
-                    }
-                    return Ok(());
-                }
-            }
+            return Ok(());
         }
 
         next_indexes.push(algorithm.clone());
@@ -217,16 +221,7 @@ impl Table {
         // follow the wrong direction. Composite indexes still need the virtual
         // `column` entry, so only CsrGraph is excluded here.
         if target_col != column && !matches!(algorithm, IndexAlgorithm::CsrGraph { .. }) {
-            let mut index_configs = self.indexing.index_configs.write();
-            let config = index_configs.entry(column.clone()).or_default();
-            config.enabled = true;
-            if !config.algorithms.contains(&algorithm) {
-                config.algorithms.push(algorithm);
-            }
-            let mut index_cols = self.indexing.index_columns.write();
-            if !index_cols.contains(&column) {
-                index_cols.push(column);
-            }
+            self.record_virtual_column_index(&column, &algorithm);
         }
 
         Ok(())
@@ -1388,5 +1383,19 @@ mod backfill_tests {
             .iter()
             .any(|(col, ty)| !entry_has_index(&entry, col, ty));
         assert!(!needs_build, "fully-indexed segment must be skipped");
+    }
+
+    #[test]
+    fn deduplicate_column_indexes_replaces_prior_vector_algorithm() {
+        let mut algs = vec![IndexAlgorithm::Bitmap, tq8()];
+        let tq4 = IndexAlgorithm::hnsw_tq4();
+        assert!(deduplicate_column_indexes(&mut algs, &tq4));
+        algs.push(tq4.clone());
+        assert_eq!(algs, vec![IndexAlgorithm::Bitmap, tq4]);
+        // Identical non-unique algorithms must not be pushed twice.
+        assert!(!deduplicate_column_indexes(
+            &mut algs,
+            &IndexAlgorithm::Bitmap
+        ));
     }
 }

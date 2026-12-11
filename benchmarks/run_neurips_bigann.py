@@ -645,35 +645,39 @@ def reindex_and_preload(bdb, args, mode: str):
         )
         skip = False
 
+    cluster_only = os.environ.get("BDB_BENCH_CLUSTER_ONLY", "").strip() == "1" and getattr(
+        args, "index_compaction", False
+    )
+    algo_spec = {
+        "type": idx_type,
+        "complexity": args.m,
+        "quality": args.ef_construction,
+        "metric": getattr(args, "metric", "l2"),
+    }
+
     if skip or (has_existing_index and not force):
         print(f"    -> Reusing existing index on disk ({mode.upper()}) at {db_path}", flush=True)
         reindex_s = 0.0
+    elif cluster_only:
+        print(
+            f"    -> Skipping per-segment HNSW backfill for {mode.upper()} (cluster-index-only build)",
+            flush=True,
+        )
+        reindex_s = 0.0
+        write_index_mode(db_path, mode, idx_type, args)
     else:
         print(f"    -> Reindexing 'embedding' from stored data ({mode.upper()}) into {db_path} ...", flush=True)
         t_idx = time.time()
-        table.add_index(
-            "embedding",
-            {
-                "type": idx_type,
-                "complexity": args.m,
-                "quality": args.ef_construction,
-                "metric": getattr(args, "metric", "l2"),
-            },
-        )
-        if os.environ.get("BDB_BENCH_CLUSTER_ONLY", "").strip() == "1" and getattr(
-            args, "index_compaction", False
-        ):
-            print("    -> Skipping per-segment HNSW rebuild (cluster-index-only build)", flush=True)
-        else:
-            table.rebuild_index("embedding")
-            table.wait_for_background_tasks()
-            if hasattr(table, "compact_indexes"):
-                print("    -> Compacting index sidecars into Voronoi shards ...", flush=True)
-                try:
-                    cstats = table.compact_indexes("embedding")
-                    print(f"    -> Compaction complete: {cstats}", flush=True)
-                except Exception as e:
-                    print(f"    [!] compaction note: {e}", flush=True)
+        table.add_index("embedding", algo_spec)
+        table.rebuild_index("embedding")
+        table.wait_for_background_tasks()
+        if hasattr(table, "compact_indexes"):
+            print("    -> Compacting index sidecars into Voronoi shards ...", flush=True)
+            try:
+                cstats = table.compact_indexes("embedding")
+                print(f"    -> Compaction complete: {cstats}", flush=True)
+            except Exception as e:
+                print(f"    [!] compaction note: {e}", flush=True)
         reindex_s = time.time() - t_idx
         write_index_mode(db_path, mode, idx_type, args)
 
@@ -690,7 +694,7 @@ def reindex_and_preload(bdb, args, mode: str):
     if getattr(args, "index_compaction", False):
         print(
             f"    -> Index compaction: building table-level cluster artifact "
-            f"(k={args.compaction_k}, m={args.compaction_m}, "
+            f"(mode={mode}, k={args.compaction_k}, m={args.compaction_m}, "
             f"ef_c={args.compaction_ef_construction}) ...",
             flush=True,
         )
@@ -701,6 +705,7 @@ def reindex_and_preload(bdb, args, mode: str):
             m=args.compaction_m,
             ef_construction=args.compaction_ef_construction,
             target_shard_bytes=getattr(args, "compaction_target_shard_bytes", None),
+            algorithm=algo_spec,
         )
         compaction_s = time.time() - t_comp
         compaction_stats = {
@@ -1839,7 +1844,8 @@ def main():
                 manifest = read_index_mode(check_dir)
                 mismatch = []
                 if not manifest:
-                    mismatch.append(f"no index manifest at {index_mode_marker(check_dir)}")
+                    if args.command != "compact":
+                        mismatch.append(f"no index manifest at {index_mode_marker(check_dir)}")
                 else:
                     for key, want in (("mode", mode), ("complexity", args.m),
                                       ("quality", args.ef_construction),

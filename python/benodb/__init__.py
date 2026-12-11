@@ -4119,6 +4119,7 @@ class Table:
         m: int = 16,
         ef_construction: int = 200,
         target_shard_bytes: Optional[int] = None,
+        algorithm: Optional[Any] = None,
     ):
         """Build table-level cluster-keyed Puffin artifact across Voronoi shards."""
         return self._inner.rebuild_cluster_index(
@@ -4127,6 +4128,7 @@ class Table:
             m=m,
             ef_construction=ef_construction,
             target_shard_bytes=target_shard_bytes,
+            algorithm=algorithm,
         )
 
     def warmup(self, n_probes: Optional[int] = None, max_memory_gb: Optional[float] = None):
