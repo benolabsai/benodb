@@ -599,7 +599,8 @@ impl PyTable {
     ///     m: HNSW graph degree (default 16)
     ///     ef_construction: HNSW construction beam (default 200)
     ///     target_shard_bytes: optional target size per sequential Puffin shard (default: 512 MiB)
-    #[pyo3(signature = (column, k=1024, m=16, ef_construction=200, target_shard_bytes=None))]
+    ///     algorithm: optional index algorithm override (e.g. "tq4", "sq8", "tq8", or dict)
+    #[pyo3(signature = (column, k=1024, m=16, ef_construction=200, target_shard_bytes=None, algorithm=None))]
     fn rebuild_cluster_index(
         &mut self,
         py: Python<'_>,
@@ -608,14 +609,27 @@ impl PyTable {
         m: usize,
         ef_construction: usize,
         target_shard_bytes: Option<usize>,
+        algorithm: Option<Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let (rust_alg, override_metric) = if let Some(algo_obj) = algorithm {
+            let has_explicit_metric = algo_obj
+                .cast::<PyDict>()
+                .ok()
+                .map(|d| d.contains("metric").unwrap_or(false))
+                .unwrap_or(false);
+            (Some(parse_index_algorithm(algo_obj)?), has_explicit_metric)
+        } else {
+            (None, false)
+        };
         py.detach(|| {
-            TOKIO_RUNTIME.block_on(self.table.rebuild_cluster_index_with_target(
+            TOKIO_RUNTIME.block_on(self.table.rebuild_cluster_index_with_options(
                 column,
                 k,
                 m,
                 ef_construction,
                 target_shard_bytes,
+                rust_alg,
+                override_metric,
             ))
         })
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))

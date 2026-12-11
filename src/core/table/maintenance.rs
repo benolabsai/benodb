@@ -1413,6 +1413,35 @@ impl Table {
         ef_construction: usize,
         target_shard_bytes: Option<usize>,
     ) -> Result<()> {
+        self.rebuild_cluster_index_with_options(
+            column,
+            k,
+            m,
+            ef_construction,
+            target_shard_bytes,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Rebuild the table-level cluster index with optional shard size and vector
+    /// algorithm overrides.
+    ///
+    /// When `algorithm` is provided, it overrides any configured algorithm on
+    /// `column` and updates the column's schema spec atomically in the manifest
+    /// without triggering a per-segment HNSW backfill.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rebuild_cluster_index_with_options(
+        &self,
+        column: String,
+        k: usize,
+        m: usize,
+        ef_construction: usize,
+        target_shard_bytes: Option<usize>,
+        algorithm: Option<crate::core::manifest::IndexAlgorithm>,
+        override_metric: bool,
+    ) -> Result<()> {
         let _maintenance_guard = self.locks.maintenance_lock.write().await;
         let _ = self.wait_for_background_tasks_async().await;
 
@@ -1422,30 +1451,47 @@ impl Table {
             anyhow::bail!("rebuild_cluster_index: table has no data files");
         }
 
-        let algo = self.vector_algorithm_for(&column);
+        let configured_algo = self.configured_vector_algorithm(&column, &manifest);
+        let mut algo = algorithm
+            .clone()
+            .or_else(|| configured_algo.clone())
+            .unwrap_or_else(crate::core::manifest::IndexAlgorithm::hnsw_tq8);
+
+        let existing_metric = configured_algo
+            .as_ref()
+            .and_then(vector_algorithm_metric)
+            .and_then(|s| s.parse::<crate::core::index::VectorMetric>().ok())
+            .or_else(|| {
+                manifest
+                    .table_indexes
+                    .iter()
+                    .find(|idx| idx.column_name == column && idx.index_category == "vector")
+                    .and_then(|idx| idx.metric.parse::<crate::core::index::VectorMetric>().ok())
+            });
+        let algo_metric = vector_algorithm_metric(&algo)
+            .and_then(|s| s.parse::<crate::core::index::VectorMetric>().ok());
+        let metric = if override_metric {
+            algo_metric
+                .or(existing_metric)
+                .unwrap_or(crate::core::index::VectorMetric::L2)
+        } else {
+            existing_metric
+                .or(algo_metric)
+                .unwrap_or(crate::core::index::VectorMetric::L2)
+        };
+        if algorithm.is_some() && !override_metric {
+            set_vector_algorithm_metric(&mut algo, metric.as_str());
+        }
+
         tracing::info!(
             column = %column,
+            algorithm = %algo.name(),
+            metric = %metric,
             clusters = k,
             m = m,
             ef_construction = ef_construction,
             segments = entries.len(),
             "rebuild_cluster_index: building table-level cluster artifact"
-        );
-
-        // Build in the metric the column's segment indexes use. The algorithm
-        // cannot answer this (an `IndexAlgorithm` carries no metric), and the
-        // old L2 default built a cosine column's centroids, quantizer, and
-        // cluster assignment in a different space than the vectors themselves.
-        let metric = manifest
-            .table_indexes
-            .iter()
-            .find(|idx| idx.column_name == column && idx.index_category == "vector")
-            .and_then(|idx| idx.metric.parse::<crate::core::index::VectorMetric>().ok())
-            .unwrap_or(crate::core::index::VectorMetric::L2);
-        tracing::info!(
-            column = %column,
-            metric = %metric,
-            "rebuild_cluster_index: using the configured vector metric"
         );
 
         let vector_store = self
@@ -1494,6 +1540,37 @@ impl Table {
         new_manifest.prev_version = Some(version);
         new_manifest.timestamp_ms = chrono::Utc::now().timestamp_millis();
 
+        if algorithm.is_some() {
+            if let Some(current_schema) = new_manifest.schemas.last().cloned() {
+                let mut new_fields = current_schema.fields.clone();
+                let mut schema_changed = false;
+                for field in &mut new_fields {
+                    if field.name == column {
+                        let mut next_indexes = field.indexes.clone();
+                        if crate::core::table::index_config::deduplicate_column_indexes(
+                            &mut next_indexes,
+                            &algo,
+                        ) {
+                            next_indexes.push(algo.clone());
+                        }
+                        if field.indexes != next_indexes {
+                            field.indexes = next_indexes;
+                            schema_changed = true;
+                        }
+                    }
+                }
+                if schema_changed {
+                    let next_schema_id = current_schema.schema_id + 1;
+                    new_manifest.schemas.push(crate::core::manifest::Schema {
+                        schema_id: next_schema_id,
+                        fields: new_fields,
+                        identifier_field_ids: current_schema.identifier_field_ids,
+                    });
+                    new_manifest.current_schema_id = next_schema_id;
+                }
+            }
+        }
+
         new_manifest
             .table_indexes
             .retain(|idx| idx.column_name != column);
@@ -1512,6 +1589,28 @@ impl Table {
         manager.commit_manifest(new_manifest.clone()).await?;
         self.publish_snapshot_async(&new_manifest, "replace")
             .await?;
+
+        if algorithm.is_some() {
+            let mut index_cols = self.indexing.index_columns.write();
+            if !index_cols.contains(&column) {
+                index_cols.push(column.clone());
+                index_cols.sort();
+            }
+            let mut index_configs = self.indexing.index_configs.write();
+            let config = index_configs.entry(column.clone()).or_insert_with(|| {
+                crate::core::table::state::ColumnIndexConfig {
+                    enabled: true,
+                    ..Default::default()
+                }
+            });
+            config.enabled = true;
+            if crate::core::table::index_config::deduplicate_column_indexes(
+                &mut config.algorithms,
+                &algo,
+            ) {
+                config.algorithms.push(algo.clone());
+            }
+        }
 
         // Do NOT delete the superseded cluster index shards immediately: prior
         // manifest versions still reference them for `at_version()` time travel
@@ -1626,8 +1725,12 @@ impl Table {
         columns
     }
 
-    /// The vector algorithm configured for `column`, or the default TQ8 index.
-    fn vector_algorithm_for(&self, column: &str) -> crate::core::manifest::IndexAlgorithm {
+    /// The vector algorithm configured on `column` in memory or the manifest schema.
+    fn configured_vector_algorithm(
+        &self,
+        column: &str,
+        manifest: &crate::core::manifest::Manifest,
+    ) -> Option<crate::core::manifest::IndexAlgorithm> {
         self.indexing
             .index_configs
             .read()
@@ -1638,7 +1741,39 @@ impl Table {
                     .find(|a| is_vector_algorithm(a))
                     .cloned()
             })
-            .unwrap_or_else(crate::core::manifest::IndexAlgorithm::hnsw_tq8)
+            .or_else(|| {
+                manifest
+                    .schemas
+                    .last()
+                    .and_then(|s| s.fields.iter().find(|f| f.name == column))
+                    .and_then(|f| f.indexes.iter().find(|a| is_vector_algorithm(a)).cloned())
+            })
+    }
+}
+
+/// Extract the metric string from a vector [`IndexAlgorithm`].
+fn vector_algorithm_metric(algo: &crate::core::manifest::IndexAlgorithm) -> Option<&str> {
+    match algo {
+        crate::core::manifest::IndexAlgorithm::Hnsw { metric, .. }
+        | crate::core::manifest::IndexAlgorithm::HnswPq { metric, .. }
+        | crate::core::manifest::IndexAlgorithm::HnswTq4 { metric, .. }
+        | crate::core::manifest::IndexAlgorithm::HnswTq8 { metric, .. }
+        | crate::core::manifest::IndexAlgorithm::HnswSq8 { metric, .. } => Some(metric.as_str()),
+        _ => None,
+    }
+}
+
+/// Rewrite the metric string on a vector [`IndexAlgorithm`].
+fn set_vector_algorithm_metric(algo: &mut crate::core::manifest::IndexAlgorithm, new_metric: &str) {
+    match algo {
+        crate::core::manifest::IndexAlgorithm::Hnsw { metric, .. }
+        | crate::core::manifest::IndexAlgorithm::HnswPq { metric, .. }
+        | crate::core::manifest::IndexAlgorithm::HnswTq4 { metric, .. }
+        | crate::core::manifest::IndexAlgorithm::HnswTq8 { metric, .. }
+        | crate::core::manifest::IndexAlgorithm::HnswSq8 { metric, .. } => {
+            *metric = new_metric.to_string();
+        }
+        _ => {}
     }
 }
 
@@ -1765,5 +1900,102 @@ impl Table {
             crate::core::cache::HNSW_IVF_CACHE.invalidate(&key).await;
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod cluster_override_tests {
+    use crate::core::index::Quantizer;
+    use crate::core::manifest::IndexAlgorithm;
+    use crate::core::table::Table;
+    use arrow::array::{FixedSizeListArray, Float32Array, Int64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn rebuild_cluster_index_honors_explicit_tq4_and_preserves_metric() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().display());
+        let dim = 16usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "embedding",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                false,
+            ),
+        ]));
+        let table = Table::create_async(uri.clone(), schema.clone())
+            .await
+            .unwrap();
+
+        let n = 64usize;
+        let mut flat = Vec::with_capacity(n * dim);
+        for i in 0..n {
+            for d in 0..dim {
+                flat.push(((i * 7 + d * 3) % 29) as f32 * 0.1 + 0.05);
+            }
+        }
+        let ids = Arc::new(Int64Array::from_iter_values(0..n as i64));
+        let fsl = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+                Arc::new(Float32Array::from(flat)),
+                None,
+            )
+            .unwrap(),
+        );
+        let batch = RecordBatch::try_new(schema, vec![ids, fsl]).unwrap();
+        table.write_async(vec![batch]).await.unwrap();
+        table.commit_async().await.unwrap();
+
+        // First configure sq8 with inner_product (pre-existing metric on the column).
+        table
+            .add_index(
+                "embedding".to_string(),
+                IndexAlgorithm::HnswSq8 {
+                    metric: "inner_product".to_string(),
+                    complexity: 16,
+                    quality: 64,
+                },
+            )
+            .await
+            .unwrap();
+        table.wait_for_background_tasks_async().await.unwrap();
+
+        // Override directly with bare tq4 (`override_metric=false` -> keep inner_product).
+        table
+            .rebuild_cluster_index_with_options(
+                "embedding".to_string(),
+                4,
+                4,
+                16,
+                None,
+                Some(IndexAlgorithm::hnsw_tq4()),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Reopen in a fresh Table handle and verify manifest + ClusterIndex state.
+        let reopened = Table::new_async(uri).await.unwrap();
+        let manifest = reopened.manifest().await.unwrap();
+        assert_eq!(manifest.table_indexes.len(), 1);
+        assert_eq!(manifest.table_indexes[0].algorithm, "hnsw_tq4");
+        // VectorMetric::InnerProduct serializes canonically as "ip" in TableIndexFile.
+        assert_eq!(manifest.table_indexes[0].metric, "ip");
+
+        let ci = reopened
+            .ensure_cluster_index("embedding")
+            .await
+            .unwrap()
+            .expect("cluster index must load");
+        assert_eq!(ci.quantizer.as_ref().map(|q| q.bits()), Some(4));
+        assert_eq!(ci.metric, crate::core::index::VectorMetric::InnerProduct);
     }
 }
