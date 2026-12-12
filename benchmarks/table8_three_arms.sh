@@ -26,6 +26,7 @@ QUERIES=${QUERIES:-200}
 REPEAT=${REPEAT:-3}
 MEM=${MEM:-16G}
 K=${K:-512}
+TQ4_REFINE_FACTOR=${TQ4_REFINE_FACTOR:-4}
 FORCE=${FORCE:-0}
 
 export BDB_CLUSTER_BUILD_TMPDIR=${BDB_CLUSTER_BUILD_TMPDIR:-$BIG/tmp}
@@ -116,13 +117,18 @@ run_arm() {
   got=$(measure_width "$db")
   say "pre-run width $arm = $got B/vector (want $want)"
 
+  local refine_args=()
+  if [ "$arm" = "tq4" ] && [ "${TQ4_REFINE_FACTOR}" -gt 1 ]; then
+    refine_args=(--refine-factor "$TQ4_REFINE_FACTOR")
+  fi
+
   if [ "$FORCE" = "1" ] || [ "$got" != "$want.00" ]; then
     say "compact: build the cluster artifact, then measure $arm under MemoryMax=$MEM"
     scoped "$arm" env BDB_BENCH_CLUSTER_ONLY=1 BDB_CLUSTER_STREAMING=0 "$PY" \
       "$B/run_neurips_bigann.py" compact --reindex --dataset 100m --profile d8lds \
       --allow-dirty --db-dir "$db" --out "$OUT" \
       --queries "$QUERIES" --repeat "$REPEAT" --threads 8 --grid "$GRID" --modes "$arm" \
-      --compaction-k "$K" --compaction-m 4 --compaction-ef-construction 10 >>"$log" 2>&1
+      --compaction-k "$K" --compaction-m 4 --compaction-ef-construction 10 "${refine_args[@]}" >>"$log" 2>&1
     say "compact exit=$?"
   else
     say "artifact already $want B/vector, measuring only with the query stage"
@@ -130,6 +136,7 @@ run_arm() {
       "$B/run_neurips_bigann.py" query --dataset 100m --profile d8lds \
       --allow-dirty --db-dir "$db" --out "$OUT" \
       --queries "$QUERIES" --repeat "$REPEAT" --threads 8 --grid "$GRID" --modes "$arm" \
+      "${refine_args[@]}" \
       >>"$log" 2>&1
     say "query exit=$?"
   fi

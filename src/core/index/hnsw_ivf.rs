@@ -789,7 +789,7 @@ fn build_bucket_graph(
                         c_vectors.len(),
                         max_layers,
                         ef_construction,
-                        crate::core::index::distance::DistL2u8,
+                        crate::core::index::distance::DistL2u8::from_encoder(tq),
                     ))
                 }
             }
@@ -1890,7 +1890,7 @@ impl HnswIvfIndex {
                                     vecs.len(),
                                     max_layers,
                                     ef_construction,
-                                    crate::core::index::distance::DistL2u8,
+                                    crate::core::index::distance::DistL2u8::from_encoder(tq),
                                 ))
                             }
                         }
@@ -2106,7 +2106,7 @@ impl HnswIvfIndex {
                         HnswGraph::TurboQuant8Arrow(
                             crate::core::index::hnsw_rs::arrow_hnsw::ArrowHnsw::load_from_bytes_owned(
                                 graph_bytes,
-                                crate::core::index::distance::DistL2u8,
+                                crate::core::index::distance::DistL2u8::from_encoder(q),
                             )
                             .map_err(|e| anyhow::anyhow!("HNSW load failed: {}", e))?,
                         )
@@ -3453,7 +3453,7 @@ impl HnswIvfIndex {
                             HnswGraph::TurboQuant8Arrow(
                                 crate::core::index::hnsw_rs::arrow_hnsw::ArrowHnsw::load_from_bytes(
                                     &graph_bytes,
-                                    crate::core::index::distance::DistL2u8,
+                                    crate::core::index::distance::DistL2u8::from_encoder(q),
                                 )
                                 .map_err(|e| anyhow::anyhow!("ArrowHnsw load failed: {}", e))?,
                             )

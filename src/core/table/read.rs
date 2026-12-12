@@ -828,10 +828,16 @@ impl Table {
                                 )
                                 .await?;
 
+                            let effective_refine = vp.refine_factor.unwrap_or_else(|| {
+                                index
+                                    .quantizer
+                                    .as_ref()
+                                    .map_or(1, |q| q.default_refine_factor())
+                            });
                             tracing::info!(
                                 column = %vp.column,
                                 probes = probes,
-                                refine_factor = vp.refine_factor.unwrap_or(1),
+                                refine_factor = effective_refine,
                                 hits = scored.len(),
                                 "cluster_index: served query from the table-level artifact"
                             );
@@ -1766,7 +1772,11 @@ impl Table {
         iceberg_schema: Option<crate::core::manifest::Schema>,
         config: QueryConfig,
     ) -> Result<Vec<ScoredResult>> {
-        let refine = refine_factor.unwrap_or(1).max(1);
+        let default_refine = index
+            .quantizer
+            .as_ref()
+            .map_or(1, |q| q.default_refine_factor());
+        let refine = refine_factor.unwrap_or(default_refine).max(1);
         let k_fetch = if refine > 1 {
             k.saturating_mul(refine)
         } else {

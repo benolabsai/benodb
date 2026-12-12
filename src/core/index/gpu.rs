@@ -344,11 +344,16 @@ fn adaptive_crossover(g1: f64, g2: f64, c1: f64, c2: f64, n1: usize, n2: usize) 
     if !(a.is_finite() && b.is_finite() && c.is_finite()) {
         return None;
     }
-    if c <= b || a <= 0.0 {
+    if c <= b {
         // The measurement says the device does not overtake the CPU at a
         // realistic batch size. Keep everything on the CPU rather than
         // dispatching on a stale constant.
         return Some(1_000_000);
+    }
+    if a <= 0.0 {
+        // GPU per-vector slope beats CPU and the fitted launch intercept is
+        // non-positive, so GPU already wins at the minimum calibrated batch.
+        return Some(1_000);
     }
     let crossover = (a / (c - b)).ceil();
     if !crossover.is_finite() {
@@ -2337,6 +2342,11 @@ mod tests {
         assert_eq!(
             adaptive_crossover(500_000.0, 900_000.0, 50_000.0, 400_000.0, 1_000, 8_000),
             Some(1_000_000)
+        );
+        // GPU per-vector slope wins with non-positive intercept -> minimum batch.
+        assert_eq!(
+            adaptive_crossover(50_000.0, 100_000.0, 100_000.0, 800_000.0, 1_000, 8_000),
+            Some(1_000)
         );
         // A degenerate sample is not a measurement.
         assert_eq!(adaptive_crossover(1.0, 2.0, 1.0, 2.0, 8_000, 1_000), None);

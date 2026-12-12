@@ -98,6 +98,16 @@ impl QuantizerImpl {
             QuantizerImpl::Pq(q) => PreparedQuantizedQuery::Pq(q.prepare_query(query, metric)),
         }
     }
+
+    /// Default two-stage exact rescoring factor when `refine_factor` is omitted.
+    /// 4-bit codes (`tq4`) cap out around ~0.77 recall@10 without rescoring, so
+    /// defaulting to `4` recovers 8-bit parity while honoring explicit `refine_factor=1`.
+    pub fn default_refine_factor(&self) -> usize {
+        match self {
+            QuantizerImpl::BenoQuant(q) if q.bits == 4 => 4,
+            _ => 1,
+        }
+    }
 }
 
 impl<'a> PreparedQuantizedQuery<'a> {

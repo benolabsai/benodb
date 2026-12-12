@@ -960,7 +960,13 @@ impl HybridReader {
         }
 
         // --- FAST PATH: no filter, use HNSW-IVF index ---
-        let effective_refine = refine_factor.unwrap_or(1);
+        let has_tq4 = self.config.index_files.iter().any(|f| {
+            f.index_category == "vector"
+                && f.column_name == column
+                && self.config.is_index_valid(f)
+                && matches!(f.algorithm.as_str(), "tq4" | "hnsw_tq4")
+        });
+        let effective_refine = refine_factor.unwrap_or(if has_tq4 { 4 } else { 1 }).max(1);
         let search_k = if effective_refine > 1 {
             k.saturating_mul(effective_refine)
         } else {

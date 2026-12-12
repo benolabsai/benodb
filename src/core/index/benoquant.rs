@@ -211,6 +211,13 @@ pub struct BenoQuantEncoder {
     /// others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration: Option<Vec<f32>>,
+    /// Saved compatibility flag for trailing `f16` per-vector renormalization.
+    /// `None` preserves the legacy rule (`rotation.has_renorm(bits)`) so
+    /// already-written `Blocked8` 8-bit indexes keep reading their `dim + 2`
+    /// byte layout, while newly created 8-bit encoders store `Some(false)` to
+    /// enable the pre-scaled `q_scaled` L2 fast path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renorm: Option<bool>,
 }
 
 /// Backward compatibility alias for the legacy TurboQuant name.
@@ -228,6 +235,7 @@ impl BenoQuantEncoder {
             rotation: RotationKind::Blocked8,
             levels: Vec::new(),
             calibration: None,
+            renorm: Some(bits == 4),
         }
     }
 
@@ -245,7 +253,8 @@ impl BenoQuantEncoder {
     /// True when the code carries a trailing f16 renormalization scalar.
     #[inline]
     pub fn has_renorm(&self) -> bool {
-        self.rotation.has_renorm(self.bits)
+        self.renorm
+            .unwrap_or_else(|| self.rotation.has_renorm(self.bits))
     }
 
     /// True when TQ4 codes index a fitted level codebook instead of the legacy
@@ -404,6 +413,7 @@ impl BenoQuantEncoder {
             rotation: RotationKind::Blocked8,
             levels: Vec::new(),
             calibration: None,
+            renorm: Some(bits == 4),
         };
         encoder.fit_from_sample(vectors)?;
         Ok(encoder)
@@ -1152,7 +1162,7 @@ unsafe fn dot_norm_f32_u4_neon(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+pub(crate) unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::*;
     let mut lanes = [0.0f32; 8];
     _mm256_storeu_ps(lanes.as_mut_ptr(), v);
@@ -1411,7 +1421,7 @@ fn dot_norm_f32_u4_levels_scalar(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn permute16_ps(
+pub(crate) unsafe fn permute16_ps(
     levels: &[f32],
     idx: std::arch::x86_64::__m256i,
 ) -> std::arch::x86_64::__m256 {
@@ -3335,7 +3345,7 @@ mod tests {
 
             let q = vectors[13].clone();
             let prep = enc.prepare_query(&q, VectorMetric::L2);
-            assert!(!prep.is_fast_l2_u8());
+            assert!(prep.is_fast_l2_u8());
 
             let mut scanned = Vec::new();
             prep.scan_codes(&flat, code_len, f32::INFINITY, |id, dist| {
@@ -3348,6 +3358,32 @@ mod tests {
                 assert!(
                     (dist - ref_dist).abs() < 1e-3,
                     "dim={dim} id={id}: batch scan {dist} != ref {ref_dist}"
+                );
+            }
+
+            // Legacy v0.19.0 Blocked8 TQ8 with renorm=true must still take the scaled path cleanly.
+            let mut enc_renorm = enc.clone();
+            enc_renorm.renorm = Some(true);
+            let encoded_renorm: Vec<Vec<u8>> =
+                vectors.iter().map(|v| enc_renorm.encode(v)).collect();
+            let renorm_len = encoded_renorm[0].len();
+            let mut flat_renorm = Vec::with_capacity(encoded_renorm.len() * renorm_len);
+            for c in &encoded_renorm {
+                flat_renorm.extend_from_slice(c);
+            }
+            let prep_renorm = enc_renorm.prepare_query(&q, VectorMetric::L2);
+            assert!(!prep_renorm.is_fast_l2_u8());
+            let mut scanned_renorm = Vec::new();
+            prep_renorm.scan_codes(&flat_renorm, renorm_len, f32::INFINITY, |id, dist| {
+                scanned_renorm.push((id, dist));
+                f32::INFINITY
+            });
+            assert_eq!(scanned_renorm.len(), vectors.len());
+            for (id, dist) in scanned_renorm {
+                let ref_dist = prep_renorm.distance(&encoded_renorm[id]);
+                assert!(
+                    (dist - ref_dist).abs() < 1e-3,
+                    "renorm dim={dim} id={id}: batch scan {dist} != ref {ref_dist}"
                 );
             }
         }
@@ -3516,9 +3552,9 @@ mod tests {
         }
     }
 
-    /// The power-of-two padding is gone only for the blocked format. Stride is
-    /// `ceil(dim/8) * bits / 8` plus the two-byte scalar, and it must match the
-    /// bytes `encode` actually produces.
+    /// The power-of-two padding is gone for the blocked format. Stride is
+    /// `ceil(dim/8) * bits / 8` (plus the two-byte scalar for 4-bit codes), and
+    /// it must match the bytes `encode` actually produces.
     #[test]
     fn test_blocked_code_width_matches_arithmetic() {
         for dim in [8usize, 12, 100, 384, 768] {
@@ -3526,11 +3562,7 @@ mod tests {
                 let vectors = vec![vec![0.25f32; dim]];
                 let enc = BenoQuantEncoder::train(&vectors, bits, VectorMetric::L2).unwrap();
                 let padded = dim.div_ceil(8) * 8;
-                let expected = if bits == 4 {
-                    padded / 2 + 2
-                } else {
-                    padded + 2
-                };
+                let expected = if bits == 4 { padded / 2 + 2 } else { padded };
                 assert_eq!(
                     enc.packed_len(),
                     expected,
@@ -3546,12 +3578,12 @@ mod tests {
                 }
             }
         }
-        // The numbers from the issue: 768-D TQ4 is 386 bytes and TQ8 is 770,
+        // 768-D TQ4 is 386 bytes (384 nibbles + 2-byte f16 scalar) and TQ8 is 768 bytes,
         // against 514 and 1024 with power-of-two padding.
         let tq4 = BenoQuantEncoder::train(&[vec![0.0f32; 768]], 4, VectorMetric::L2).unwrap();
         let tq8 = BenoQuantEncoder::train(&[vec![0.0f32; 768]], 8, VectorMetric::L2).unwrap();
         assert_eq!(tq4.packed_len(), 386);
-        assert_eq!(tq8.packed_len(), 770);
+        assert_eq!(tq8.packed_len(), 768);
     }
 
     /// Encoders serialized before the `rotation` field existed must deserialize
@@ -3819,6 +3851,7 @@ mod tests {
             rotation: RotationKind::GlobalPow2,
             levels: Vec::new(),
             calibration: None,
+            renorm: None,
         };
         assert_eq!(enc.padded_dim(), 32);
         assert_eq!(enc.packed_len(), 32);
@@ -3831,6 +3864,31 @@ mod tests {
         let decoded = enc.decode(&code);
         assert_eq!(decoded.len(), dim);
         assert!(decoded.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_new_blocked8_tq8_uses_fast_l2_while_legacy_json_keeps_renorm() {
+        let enc = BenoQuantEncoder::new(768, 8, -1.0, 100.0);
+        assert!(!enc.has_renorm());
+        assert_eq!(enc.packed_len(), 768);
+        let q = vec![0.25f32; 768];
+        assert!(enc.prepare_query(&q, VectorMetric::L2).is_fast_l2_u8());
+
+        // Legacy serialized Blocked8 encoder without `"renorm"` must still decode
+        // its 770-byte codes safely.
+        let legacy_json = serde_json::json!({
+            "dim": 768,
+            "bits": 8,
+            "offset": -1.0,
+            "scale": 100.0,
+            "metric": "L2",
+            "use_rademacher": true,
+            "rotation": "blocked8"
+        });
+        let legacy: BenoQuantEncoder = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.renorm, None);
+        assert!(legacy.has_renorm());
+        assert_eq!(legacy.packed_len(), 770);
     }
 
     /// Every width must agree with the scalar reference: the 4-accumulator main
@@ -4041,6 +4099,7 @@ mod tests {
                 rotation,
                 levels: Vec::new(),
                 calibration: None,
+                renorm: Some(bits == 4),
             };
             for v in vectors.iter().take(10_000) {
                 let mut r = v.clone();

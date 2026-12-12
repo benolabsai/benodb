@@ -633,12 +633,26 @@ pub fn l2_distance_u4(a: &[u8], b: &[u8]) -> f32 {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct DistL2u8;
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DistL2u8 {
+    /// Byte length of quantized coordinates before any trailing `f16` renorm scalar.
+    /// `None` compares the full slice (unrenormalized codes).
+    payload_len: Option<usize>,
+}
 
 impl DistL2u8 {
+    pub fn from_encoder(tq: &crate::core::index::benoquant::TurboQuantEncoder) -> Self {
+        Self {
+            payload_len: tq.has_renorm().then(|| tq.padded_dim()),
+        }
+    }
+
     #[inline(always)]
     pub fn distance(&self, a: &[u8], b: &[u8]) -> f32 {
+        let (a, b) = match self.payload_len {
+            Some(n) if a.len() >= n && b.len() >= n => (&a[..n], &b[..n]),
+            _ => (a, b),
+        };
         l2_distance_u8(a, b)
     }
 }
@@ -716,6 +730,27 @@ pub fn l2_distance_u4_levels(a: &[u8], b: &[u8], levels: &[f32; 16]) -> f32 {
             (a, b, 1.0f32, 1.0f32)
         };
 
+    #[cfg(target_arch = "x86_64")]
+    if slice_a.len() >= 8
+        && slice_a.len() == slice_b.len()
+        && is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+    {
+        // SAFETY: `avx2` and `fma` were verified above, and `slice_a.len() == slice_b.len()`.
+        return unsafe { l2_distance_u4_levels_avx2(slice_a, slice_b, levels, alpha_a, alpha_b) };
+    }
+
+    l2_distance_u4_levels_scalar(slice_a, slice_b, levels, alpha_a, alpha_b)
+}
+
+#[inline]
+fn l2_distance_u4_levels_scalar(
+    slice_a: &[u8],
+    slice_b: &[u8],
+    levels: &[f32; 16],
+    alpha_a: f32,
+    alpha_b: f32,
+) -> f32 {
     let mut sum = 0.0f32;
     for (&x, &y) in slice_a.iter().zip(slice_b.iter()) {
         let d_low = alpha_a * levels[(x & 0x0F) as usize] - alpha_b * levels[(y & 0x0F) as usize];
@@ -725,6 +760,74 @@ pub fn l2_distance_u4_levels(a: &[u8], b: &[u8], levels: &[f32; 16]) -> f32 {
         sum += d_high * d_high;
     }
     sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn l2_distance_u4_levels_avx2(
+    slice_a: &[u8],
+    slice_b: &[u8],
+    levels: &[f32; 16],
+    alpha_a: f32,
+    alpha_b: f32,
+) -> f32 {
+    use std::arch::x86_64::*;
+
+    let len = slice_a.len().min(slice_b.len());
+    let alpha_a_v = _mm256_set1_ps(alpha_a);
+    let alpha_b_v = _mm256_set1_ps(alpha_b);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mut sum0 = _mm256_setzero_ps();
+    let mut sum1 = _mm256_setzero_ps();
+
+    let a_ptr = slice_a.as_ptr();
+    let b_ptr = slice_b.as_ptr();
+    let mut i = 0usize;
+
+    while i + 8 <= len {
+        let pa = _mm_loadl_epi64(a_ptr.add(i) as *const __m128i);
+        let pb = _mm_loadl_epi64(b_ptr.add(i) as *const __m128i);
+
+        let a_lo = _mm_and_si128(pa, mask_0f);
+        let a_hi = _mm_and_si128(_mm_srli_epi16(pa, 4), mask_0f);
+        let a_interleaved = _mm_unpacklo_epi8(a_lo, a_hi);
+
+        let b_lo = _mm_and_si128(pb, mask_0f);
+        let b_hi = _mm_and_si128(_mm_srli_epi16(pb, 4), mask_0f);
+        let b_interleaved = _mm_unpacklo_epi8(b_lo, b_hi);
+
+        let va0 = crate::core::index::benoquant::permute16_ps(
+            levels,
+            _mm256_cvtepu8_epi32(a_interleaved),
+        );
+        let vb0 = crate::core::index::benoquant::permute16_ps(
+            levels,
+            _mm256_cvtepu8_epi32(b_interleaved),
+        );
+        let d0 = _mm256_fmsub_ps(alpha_a_v, va0, _mm256_mul_ps(alpha_b_v, vb0));
+        sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+
+        let a_hi64 = _mm_srli_si128::<8>(a_interleaved);
+        let b_hi64 = _mm_srli_si128::<8>(b_interleaved);
+        let va1 = crate::core::index::benoquant::permute16_ps(levels, _mm256_cvtepu8_epi32(a_hi64));
+        let vb1 = crate::core::index::benoquant::permute16_ps(levels, _mm256_cvtepu8_epi32(b_hi64));
+        let d1 = _mm256_fmsub_ps(alpha_a_v, va1, _mm256_mul_ps(alpha_b_v, vb1));
+        sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+
+        i += 8;
+    }
+
+    let mut total = crate::core::index::benoquant::hsum256_ps(_mm256_add_ps(sum0, sum1));
+    if i < len {
+        total += l2_distance_u4_levels_scalar(
+            &slice_a[i..len],
+            &slice_b[i..len],
+            levels,
+            alpha_a,
+            alpha_b,
+        );
+    }
+    total
 }
 
 /// L2 distance between two calibrated TQ4 codes. `calibration` is
@@ -825,6 +928,63 @@ mod sparse_dense_equivalence_tests {
             (sparse - dense).abs() < 1e-6,
             "sparse={sparse} dense={dense}"
         );
+    }
+
+    #[test]
+    fn u4_levels_simd_matches_scalar_with_renorm_and_tail() {
+        let levels: [f32; 16] = [
+            -2.1, -1.5, -1.1, -0.8, -0.5, -0.3, -0.15, -0.05, 0.05, 0.15, 0.3, 0.5, 0.8, 1.1, 1.5,
+            2.1,
+        ];
+        // 64 payload bytes (128 dims) + 2 f16 alpha bytes, and a 12-byte (24 dims) tail test.
+        for payload_len in [64usize, 12usize] {
+            let mut a = vec![0u8; payload_len + 2];
+            let mut b = vec![0u8; payload_len + 2];
+            for i in 0..payload_len {
+                a[i] = (((i * 7 + 3) & 0x0F) | (((i * 5 + 1) & 0x0F) << 4)) as u8;
+                b[i] = (((i * 3 + 9) & 0x0F) | (((i * 11 + 2) & 0x0F) << 4)) as u8;
+            }
+            // Non-unit f16 alphas: 1.25 (0x3D00) and 0.75 (0x3A00) in little-endian.
+            a[payload_len] = 0x00;
+            a[payload_len + 1] = 0x3D;
+            b[payload_len] = 0x00;
+            b[payload_len + 1] = 0x3A;
+
+            let got = l2_distance_u4_levels(&a, &b, &levels);
+            let want = l2_distance_u4_levels_scalar(
+                &a[..payload_len],
+                &b[..payload_len],
+                &levels,
+                crate::core::index::benoquant::f16_bytes_to_f32([
+                    a[payload_len],
+                    a[payload_len + 1],
+                ]),
+                crate::core::index::benoquant::f16_bytes_to_f32([
+                    b[payload_len],
+                    b[payload_len + 1],
+                ]),
+            );
+            assert!(
+                (got - want).abs() < 1e-4,
+                "payload_len={payload_len}: got={got} want={want}"
+            );
+        }
+    }
+
+    #[test]
+    fn dist_l2_u8_from_encoder_ignores_trailing_f16_renorm_bytes() {
+        let mut tq = crate::core::index::benoquant::BenoQuantEncoder::new(16, 8, -1.0, 100.0);
+        tq.renorm = Some(true);
+        let dist = DistL2u8::from_encoder(&tq);
+        let mut a = vec![10u8; 18];
+        let mut b = vec![10u8; 18];
+        // Corrupt only the 2 trailing f16 renorm bytes; coordinate distance must stay 0.
+        a[16] = 0x00;
+        a[17] = 0x3C;
+        b[16] = 0xFF;
+        b[17] = 0x7B;
+        assert_eq!(dist.distance(&a, &b), 0.0);
+        assert!(DistL2u8::default().distance(&a, &b) > 0.0);
     }
 }
 

@@ -4321,7 +4321,7 @@ fn build_graph_from_encoded(
                     encoded.len(),
                     max_layers,
                     ef_construction,
-                    crate::core::index::distance::DistL2u8,
+                    crate::core::index::distance::DistL2u8::from_encoder(tq),
                 ))
             }
         }
@@ -4382,7 +4382,7 @@ fn build_graph(
                         vectors.len(),
                         max_layers,
                         ef_construction,
-                        crate::core::index::distance::DistL2u8,
+                        crate::core::index::distance::DistL2u8::from_encoder(tq),
                     ))
                 }
             }
@@ -4490,7 +4490,7 @@ fn deserialize_graph(
                     HnswGraph::TurboQuant8Arrow(
                         ArrowHnsw::load_from_bytes_owned(
                             bytes,
-                            crate::core::index::distance::DistL2u8,
+                            crate::core::index::distance::DistL2u8::from_encoder(tq),
                         )
                         .map_err(|e| anyhow::anyhow!("HNSW load failed: {e}"))?,
                     )

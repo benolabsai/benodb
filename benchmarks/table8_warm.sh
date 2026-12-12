@@ -18,6 +18,7 @@ WARMUP=${WARMUP:-1000}
 QUERIES=${QUERIES:-200}
 REPEAT=${REPEAT:-3}
 MEM=${MEM:-16G}
+TQ4_REFINE_FACTOR=${TQ4_REFINE_FACTOR:-4}
 DATA=${DATA:-/home/ralbright/data/datasets/bigann}
 
 mkdir -p "$OUT" "$LOGS"
@@ -36,6 +37,10 @@ for arm in $ARMS; do
     say "skip $arm: no indexes at $db"
     continue
   fi
+  refine_args=()
+  if [ "$arm" = "tq4" ] && [ "${TQ4_REFINE_FACTOR}" -gt 1 ]; then
+    refine_args=(--refine-factor "$TQ4_REFINE_FACTOR")
+  fi
   for cell in $CELLS; do
     tag=$(echo "$cell" | tr '/' '_')
     log=$LOGS/warm_${arm}_${tag}.log
@@ -43,9 +48,10 @@ for arm in $ARMS; do
     systemd-run --user --scope --unit="bdb-warm-$arm-$tag-$$" \
       -p MemoryMax="$MEM" -p MemorySwapMax=0 -p CPUQuota=800% --quiet \
       env BDB_BENCH_WARMUP_QUERIES="$WARMUP" "$PY" \
-      "$B/run_neurips_bigann.py" query --dataset 100m --profile d8lds --allow-dirty \
+      "$B/run_neurips_bigann.py" query --skip-reindex --dataset 100m --profile d8lds --allow-dirty \
       --db-dir "$db" --out "$OUT" --data-dir "$DATA" \
       --queries "$QUERIES" --repeat "$REPEAT" --threads 8 --grid "$cell" --modes "$arm" \
+      "${refine_args[@]}" \
       >>"$log" 2>&1
     say "cell exit=$? (log $log)"
   done

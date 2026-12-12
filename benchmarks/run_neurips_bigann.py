@@ -619,7 +619,15 @@ def reindex_and_preload(bdb, args, mode: str):
         else:
             parquets = [f for f in os.listdir(db_path) if f.endswith(".parquet")]
             puffins = [f for f in os.listdir(db_path) if f.endswith(".puffin")]
-            index_present = len(parquets) > 0 and len(puffins) >= len(parquets)
+            idx_dir = os.path.join(db_path, "indexes")
+            cluster_puffins = (
+                [f for f in os.listdir(idx_dir) if f.endswith(".puffin")]
+                if os.path.isdir(idx_dir)
+                else []
+            )
+            index_present = len(parquets) > 0 and (
+                len(puffins) >= len(parquets) or len(cluster_puffins) > 0
+            )
 
         if index_present:
             if marker.get("mode") == mode:
