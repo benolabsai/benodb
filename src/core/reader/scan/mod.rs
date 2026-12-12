@@ -33,6 +33,18 @@ mod reader_factory;
 mod stats_prune;
 mod vector_helpers;
 
+/// Restrict `bitmap` to row IDs strictly below `total_rows`.
+///
+/// Dropping the out-of-bounds tail runs in O(containers) instead of allocating
+/// and populating a `0..total_rows` bitmap on every hydration read.
+pub(super) fn clamp_bitmap_to_rows(bitmap: &mut RoaringBitmap, total_rows: usize) {
+    if total_rows == 0 {
+        bitmap.clear();
+    } else if let Ok(limit) = u32::try_from(total_rows) {
+        bitmap.remove_range(limit..);
+    }
+}
+
 /// Heuristic selectivity rank for AND-conjunct ordering (issue #95).
 ///
 /// Lower ranks are materialized first. Equality and IN predicates pin the
@@ -1958,7 +1970,7 @@ impl HybridReader {
         if total_rows == 0 {
             return Ok(vec![]);
         }
-        bitmap &= RoaringBitmap::from_iter(0..(total_rows as u32));
+        clamp_bitmap_to_rows(&mut bitmap, total_rows);
         if bitmap.is_empty() {
             return Ok(vec![]);
         }
@@ -2365,7 +2377,7 @@ impl HybridReader {
         let deleted = self.load_merged_deletes().await?;
         let eq_deletes = self.load_equality_deletes().await?;
         let mut merged = bitmap.clone();
-        merged &= RoaringBitmap::from_iter(0..(num_rows as u32));
+        clamp_bitmap_to_rows(&mut merged, num_rows);
         if !deleted.is_empty() {
             merged -= &deleted;
         }
@@ -2544,7 +2556,7 @@ impl HybridReader {
             return Ok(None);
         }
         let mut clamped_bitmap = bitmap.clone();
-        clamped_bitmap &= RoaringBitmap::from_iter(0..(total_rows as u32));
+        clamp_bitmap_to_rows(&mut clamped_bitmap, total_rows);
         if clamped_bitmap.is_empty() {
             return Ok(None);
         }

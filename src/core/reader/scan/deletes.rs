@@ -62,7 +62,7 @@ impl HybridReader {
             return Ok(RoaringBitmap::new());
         }
         let mut target_bitmap = candidate_bitmap.clone();
-        target_bitmap &= RoaringBitmap::from_iter(0..(total_rows as u32));
+        super::clamp_bitmap_to_rows(&mut target_bitmap, total_rows);
         if target_bitmap.is_empty() {
             return Ok(RoaringBitmap::new());
         }
