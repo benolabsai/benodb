@@ -221,3 +221,119 @@ async fn preload_respects_type_filters() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Build a cluster-only table: no per-segment HNSW sidecars (`entry.index_files`
+/// stays empty), only a table-level `ClusterIndex` registered in `Manifest::table_indexes`.
+async fn build_cluster_only_table() -> anyhow::Result<(tempfile::TempDir, Table)> {
+    let dir = tempdir()?;
+    let uri = format!("file://{}", dir.path().to_str().unwrap());
+    let dim = 16usize;
+
+    let table = Table::new_async(uri.clone()).await?;
+    table.set_autocommit(false);
+    table
+        .write_async(vec![batch(schema(dim), 128, dim)?])
+        .await?;
+    table.commit_async().await?;
+
+    table
+        .rebuild_cluster_index_with_options(
+            "embedding".to_string(),
+            4,
+            4,
+            16,
+            None,
+            Some(IndexAlgorithm::hnsw_sq8()),
+            false,
+        )
+        .await?;
+
+    // Reopen fresh so neither `cluster_indexes` nor `moka` cache is pre-populated.
+    drop(table);
+    let reopened = Table::new_async(uri).await?;
+    Ok((dir, reopened))
+}
+
+#[tokio::test]
+async fn preload_and_warmup_recognize_cluster_only_artifact() -> anyhow::Result<()> {
+    let (_dir, table) = build_cluster_only_table().await?;
+
+    assert!(
+        table.has_vector_or_graph_indices().await?,
+        "cluster-only artifact must report has_vector_or_graph_indices == true"
+    );
+
+    let stats = table
+        .preload_indexes_async(PreloadOptions {
+            max_memory_bytes: 1 << 30,
+            spill_to_disk: false,
+            ..PreloadOptions::default()
+        })
+        .await?;
+    assert_eq!(
+        stats.indexes_seen, 1,
+        "expected 1 table-level cluster index discovered, got {stats:?}"
+    );
+    assert_eq!(
+        stats.indexes_warmed, 1,
+        "expected table-level cluster index warmed, got {stats:?}"
+    );
+    assert!(
+        stats.bytes_in_memory > 0,
+        "expected non-zero .codes bytes accounted in memory, got {stats:?}"
+    );
+    assert!(
+        stats.last_error.is_none(),
+        "preload must not error on cluster-only table: {:?}",
+        stats.last_error
+    );
+
+    // Zero-budget spill test must count on disk instead of skipping or reporting 0 seen.
+    let (_dir2, table2) = build_cluster_only_table().await?;
+    let zero_stats = table2
+        .preload_indexes_async(PreloadOptions {
+            max_memory_bytes: 0,
+            spill_to_disk: true,
+            ..PreloadOptions::default()
+        })
+        .await?;
+    assert_eq!(zero_stats.indexes_seen, 1);
+    assert_eq!(zero_stats.indexes_warmed, 1);
+    assert_eq!(zero_stats.bytes_in_memory, 0);
+    assert!(zero_stats.bytes_on_disk > 0);
+
+    // Centroid warmup on cluster-only artifact must probe its centroids directly.
+    let warm = table2.warmup_from_centroids_async(8, None).await?;
+    assert!(
+        warm.has_vector_indices,
+        "cluster-only warmup must see vector indices: {warm:?}"
+    );
+    assert_eq!(warm.probes_run, 4, "all 4 centroids should be probed");
+    assert_eq!(warm.clusters_warmed, 4);
+
+    // Explain and stats must report the cluster index rather than Brute Force / empty.
+    let plan = table
+        .explain(
+            None,
+            Some(vec![VectorSearchParams::new(
+                "embedding",
+                VectorValue::Float32(vec![0.0; 16]),
+                5,
+            )]),
+        )
+        .await;
+    assert!(
+        plan.contains("HNSW-SQ8 Cluster Index"),
+        "explain() should recognize cluster-only SQ8 artifact, got:\n{plan}"
+    );
+    let table_stats = table.get_table_statistics_async().await?;
+    assert!(
+        table_stats
+            .index_coverage
+            .vector_indexed_columns
+            .contains(&"embedding".to_string()),
+        "table statistics must report cluster-indexed column: {:?}",
+        table_stats.index_coverage
+    );
+    Ok(())
+}

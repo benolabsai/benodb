@@ -739,10 +739,13 @@ def reindex_and_preload(bdb, args, mode: str):
         )
 
     # Invalidate engine internal caches and evict unneeded Parquet build data from OS page cache
-    evict_dirs = [db_path, getattr(args, "scratch_dir", None)]
-    if overlay_dir and base_db not in evict_dirs:
-        evict_dirs.append(base_db)
-    clear_evaluation_caches(table, evict_dirs, label=f"pre-warm-{mode.upper()}")
+    if os.environ.get("BDB_BENCH_SKIP_EVICT", "").strip() == "1":
+        print(f"    -> Skipping cache eviction for pre-warm-{mode.upper()} (BDB_BENCH_SKIP_EVICT=1)", flush=True)
+    else:
+        evict_dirs = [db_path, getattr(args, "scratch_dir", None)]
+        if overlay_dir and base_db not in evict_dirs:
+            evict_dirs.append(base_db)
+        clear_evaluation_caches(table, evict_dirs, label=f"pre-warm-{mode.upper()}")
 
     print("    -> Preloading index into RAM cache ...", flush=True)
     warm = table.preload_indexes(
@@ -1868,23 +1871,23 @@ def main():
             nw_target = int(warmup_override) if warmup_override else getattr(args, "warmup_queries", 500)
             nw = min(nw_target, len(test_queries))
             if nw > 0:
+                ran_native_warmup = False
                 if hasattr(table, "warmup"):
                     print(f"    -> Warming index cache via native Tier C centroid probing ({nw} probes) ...", flush=True)
                     t_warm_start = time.time()
                     wstats = table.warmup(n_probes=nw, max_memory_gb=args.preload_gb)
                     print(f"    -> Warmed in {time.time() - t_warm_start:.2f}s: {wstats}", flush=True)
-                else:
-                    print(f"    -> Warming index cache with {nw} untimed query probes ...", flush=True)
+                    ran_native_warmup = (wstats or {}).get("probes_run", 0) > 0
+                if not ran_native_warmup:
+                    warm_probes = max((npr for _, npr in grid), default=32)
+                    print(f"    -> Warming cluster cache with {nw} untimed query probes (probes={warm_probes}) ...", flush=True)
                     t_warm_start = time.time()
-                    warm_subset = [test_queries[i].tolist() for i in range(nw)]
+                    warm_subset = [test_queries[i % len(test_queries)].tolist() for i in range(nw)]
+                    def _warm_one(q_vec):
+                        vf = {"column": "embedding", "query": q_vec, "k": args.k, "ef_search": 64, "probes": warm_probes}
+                        table.to_arrow(vector_filter=vf, columns=["id"])
                     with ThreadPoolExecutor(max_workers=args.threads) as executor:
-                        list(executor.map(
-                            lambda q_vec: table.to_arrow(
-                                vector_filter={"column": "embedding", "query": q_vec, "k": args.k, "ef_search": 64},
-                                columns=["id"]
-                            ),
-                            warm_subset
-                        ))
+                        list(executor.map(_warm_one, warm_subset))
                     print(f"    -> Warmed in {time.time() - t_warm_start:.2f}s", flush=True)
 
             for ef, npr in grid:

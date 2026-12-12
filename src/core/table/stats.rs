@@ -831,6 +831,49 @@ impl Table {
         Ok(stream.boxed())
     }
 
+    fn build_table_statistics(
+        manifest: &Manifest,
+        all_entries: &[ManifestEntry],
+    ) -> TableStatistics {
+        let row_count = all_entries.iter().map(|e| e.record_count).sum::<i64>() as u64;
+        let total_size = all_entries.iter().map(|e| e.file_size_bytes).sum::<i64>() as u64;
+
+        let mut scalar_idx = std::collections::HashSet::new();
+        let mut vector_idx = std::collections::HashSet::new();
+
+        for entry in all_entries {
+            for idx in &entry.index_files {
+                let col = &idx.column_name;
+                if idx.index_category == "scalar" || idx.is_lexical() {
+                    scalar_idx.insert(col.clone());
+                } else if idx.index_category == "vector" || idx.index_category == "hnsw" {
+                    vector_idx.insert(col.clone());
+                }
+            }
+        }
+
+        let current_segments = super::preload::bare_segment_ids(all_entries);
+        for tidx in &manifest.table_indexes {
+            if tidx.is_valid_base_for(&current_segments) && tidx.index_category == "vector" {
+                vector_idx.insert(tidx.column_name.clone());
+            }
+        }
+
+        let index_coverage = IndexCoverage {
+            scalar_indexed_columns: scalar_idx.clone().into_iter().collect(),
+            vector_indexed_columns: vector_idx.into_iter().collect(),
+            inverted_indexed_columns: scalar_idx.into_iter().collect(),
+            total_index_size_bytes: 0,
+        };
+
+        TableStatistics {
+            row_count,
+            file_count: all_entries.len(),
+            total_size_bytes: total_size,
+            index_coverage,
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Table statistics
     // -----------------------------------------------------------------------
@@ -839,85 +882,16 @@ impl Table {
     pub fn get_table_statistics(&self) -> Result<TableStatistics> {
         self.runtime().block_on(async {
             let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
-            let (_manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
-
-            let row_count = all_entries.iter().map(|e| e.record_count).sum::<i64>() as u64;
-            let total_size = all_entries.iter().map(|e| e.file_size_bytes).sum::<i64>() as u64;
-
-            // Calculate basic index coverage
-            let mut scalar_idx = std::collections::HashSet::new();
-            let mut vector_idx = std::collections::HashSet::new();
-
-            let total_index_size = 0;
-
-            for entry in &all_entries {
-                for idx in &entry.index_files {
-                    let col = &idx.column_name;
-                    {
-                        if idx.index_category == "scalar" || idx.is_lexical() {
-                            scalar_idx.insert(col.clone());
-                        } else if idx.index_category == "vector" || idx.index_category == "hnsw" {
-                            vector_idx.insert(col.clone());
-                        }
-                    }
-                }
-            }
-
-            let index_coverage = IndexCoverage {
-                scalar_indexed_columns: scalar_idx.clone().into_iter().collect(),
-                vector_indexed_columns: vector_idx.into_iter().collect(),
-                inverted_indexed_columns: scalar_idx.into_iter().collect(),
-                total_index_size_bytes: total_index_size,
-            };
-
-            Ok(TableStatistics {
-                row_count,
-                file_count: all_entries.len(),
-                total_size_bytes: total_size,
-                index_coverage,
-            })
+            let (manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
+            Ok(Self::build_table_statistics(&manifest, &all_entries))
         })
     }
 
     /// Get table-level statistics (Asynchronous)
     pub async fn get_table_statistics_async(&self) -> Result<TableStatistics> {
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
-        let (_manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
-
-        let row_count = all_entries.iter().map(|e| e.record_count).sum::<i64>() as u64;
-        let total_size = all_entries.iter().map(|e| e.file_size_bytes).sum::<i64>() as u64;
-
-        let mut scalar_idx = std::collections::HashSet::new();
-        let mut vector_idx = std::collections::HashSet::new();
-
-        let total_index_size = 0;
-
-        for entry in &all_entries {
-            for idx in &entry.index_files {
-                let col = &idx.column_name;
-                {
-                    if idx.index_category == "scalar" || idx.is_lexical() {
-                        scalar_idx.insert(col.clone());
-                    } else if idx.index_category == "vector" || idx.index_category == "hnsw" {
-                        vector_idx.insert(col.clone());
-                    }
-                }
-            }
-        }
-
-        let index_coverage = IndexCoverage {
-            scalar_indexed_columns: scalar_idx.clone().into_iter().collect(),
-            vector_indexed_columns: vector_idx.into_iter().collect(),
-            inverted_indexed_columns: scalar_idx.into_iter().collect(),
-            total_index_size_bytes: total_index_size,
-        };
-
-        Ok(TableStatistics {
-            row_count,
-            file_count: all_entries.len(),
-            total_size_bytes: total_size,
-            index_coverage,
-        })
+        let (manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
+        Ok(Self::build_table_statistics(&manifest, &all_entries))
     }
 
     // -----------------------------------------------------------------------

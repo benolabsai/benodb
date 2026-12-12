@@ -797,8 +797,8 @@ impl Table {
         // Refresh the freshness gauges from the post-backfill manifest. This is
         // one extra manifest read per backfill (a rare, explicit operation) and
         // is what clears `bdb_index_unindexed_segments` after `add_index`.
-        if let Ok((_, entries, version)) = manager.load_latest_full().await {
-            self.observe_index_freshness(&entries, version);
+        if let Ok((manifest, entries, version)) = manager.load_latest_full().await {
+            self.observe_index_freshness_for_manifest(&manifest, &entries, version);
             if entries.iter().all(|e| !e.index_files.is_empty()) {
                 self.mark_indexes_current(version);
             }

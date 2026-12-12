@@ -32,7 +32,7 @@ use std::time::Instant;
 
 use super::Table;
 use crate::core::cache::{DiskCache, INVERTED_INDEX_CACHE};
-use crate::core::manifest::IndexFile;
+use crate::core::manifest::{IndexFile, ManifestEntry, TableIndexFile};
 use object_store::ObjectStoreExt as _;
 
 /// Options controlling an index preload pass.
@@ -132,22 +132,87 @@ impl Table {
         let mut stats = PreloadStats::default();
 
         let manager = self.manifest_manager();
-        let (_manifest, entries, version) = manager.load_latest_full().await?;
+        let (manifest, entries, version) = manager.load_latest_full_arc().await?;
         // Startup is the first place an operator can observe index freshness, so
         // publish it before warming rather than waiting for the first query.
-        self.observe_index_freshness(&entries, version);
+        self.observe_index_freshness_for_manifest(&manifest, &entries, version);
+
+        let current_segments = bare_segment_ids(&entries);
+        let mut seen_table_indexes: HashSet<(String, String)> = HashSet::new();
+        let valid_table_indexes: Vec<TableIndexFile> = manifest
+            .table_indexes
+            .iter()
+            .filter(|tidx| {
+                tidx.is_valid_base_for(&current_segments)
+                    && seen_table_indexes
+                        .insert((tidx.column_name.clone(), tidx.index_category.clone()))
+            })
+            .cloned()
+            .collect();
 
         // Collect (rel_entry_path, index_file) pairs. The index file path may be
         // relative to the segment's data-file directory or already relative
         // to the table root; resolve both the same way the reader does.
         let mut work: Vec<(String, IndexFile)> = Vec::new();
-        for entry in &entries {
+        for entry in entries.iter() {
             let rel_entry = crate::core::segment::relativize_against(&self.uri, &entry.file_path);
             for idx in &entry.index_files {
                 work.push((rel_entry.clone(), idx.clone()));
             }
         }
-        stats.indexes_seen = work.len();
+        stats.indexes_seen = valid_table_indexes.len() + work.len();
+
+        for tidx in valid_table_indexes {
+            let kind = table_index_kind(&tidx);
+            if !kind_wanted(kind, &opts) {
+                stats.indexes_skipped += 1;
+                continue;
+            }
+            let remaining = opts.max_memory_bytes.saturating_sub(stats.bytes_in_memory);
+            if remaining == 0 && !opts.spill_to_disk {
+                stats.indexes_skipped += 1;
+                continue;
+            }
+            match self
+                .ensure_cluster_index_for(&tidx.column_name, &manifest, &entries, version)
+                .await
+            {
+                Ok(Some(ci)) => {
+                    let (warmed_bytes, total_bytes) = ci.preload_codes(remaining);
+                    if remaining > 0 && warmed_bytes > 0 {
+                        stats.indexes_warmed += 1;
+                        stats.bytes_in_memory = stats.bytes_in_memory.saturating_add(warmed_bytes);
+                        if opts.spill_to_disk && total_bytes > warmed_bytes {
+                            stats.bytes_on_disk = stats
+                                .bytes_on_disk
+                                .saturating_add(total_bytes - warmed_bytes);
+                        }
+                    } else if opts.spill_to_disk {
+                        stats.indexes_warmed += 1;
+                        stats.bytes_on_disk = stats.bytes_on_disk.saturating_add(total_bytes);
+                    } else if total_bytes == 0 {
+                        stats.indexes_warmed += 1;
+                    } else {
+                        stats.indexes_skipped += 1;
+                    }
+                }
+                Ok(None) => {
+                    stats.indexes_skipped += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        column = %tidx.column_name,
+                        path = %tidx.file_path,
+                        error = %e,
+                        "preload: table-level cluster index warm failed"
+                    );
+                    if stats.last_error.is_none() {
+                        stats.last_error = Some(format!("{}: {e}", tidx.file_path));
+                    }
+                    stats.indexes_skipped += 1;
+                }
+            }
+        }
 
         let disk_cache = DiskCache::new(self.store.clone());
         let cache_root = self.cache_root();
@@ -307,17 +372,24 @@ impl Table {
         Ok(stats)
     }
 
-    /// Check whether the current table contains any vector or graph index files.
+    /// Check whether the current table contains any vector or graph index files
+    /// (per-segment or table-level cluster artifacts).
     /// If false, the table is a generic tabular/relational Iceberg table and all vector
     /// warming/allocation is bypassed.
     pub async fn has_vector_or_graph_indices(&self) -> Result<bool> {
         let manager = self.manifest_manager();
-        let (_manifest, entries, _version) = manager.load_latest_full().await?;
-        Ok(entries.iter().any(|e| {
+        let (manifest, entries, _version) = manager.load_latest_full_arc().await?;
+        let current_segments = bare_segment_ids(&entries);
+        let has_segment_idx = entries.iter().any(|e| {
             e.index_files
                 .iter()
                 .any(|idx| idx.index_category == "vector" || idx.index_category == "graph")
-        }))
+        });
+        let has_table_idx = manifest.table_indexes.iter().any(|tidx| {
+            (tidx.index_category == "vector" || tidx.index_category == "graph")
+                && tidx.is_valid_base_for(&current_segments)
+        });
+        Ok(has_segment_idx || has_table_idx)
     }
 
     /// 3-Tier Warmup:
@@ -332,7 +404,7 @@ impl Table {
     ) -> Result<WarmupStats> {
         let t0 = Instant::now();
         let manager = self.manifest_manager();
-        let (_manifest, entries, _version) = match manager.load_latest_full().await {
+        let (manifest, entries, version) = match manager.load_latest_full_arc().await {
             Ok(v) => v,
             Err(_) => {
                 return Ok(WarmupStats {
@@ -344,13 +416,22 @@ impl Table {
             }
         };
 
+        let current_segments = bare_segment_ids(&entries);
+
         // 1. Conditionality Check: Generic Iceberg table gatekeeper
         let mut vector_cols_set = std::collections::HashSet::new();
-        for e in &entries {
+        for e in entries.iter() {
             for idx in &e.index_files {
                 if idx.index_category == "vector" || idx.index_category == "graph" {
                     vector_cols_set.insert(idx.column_name.clone());
                 }
+            }
+        }
+        for tidx in &manifest.table_indexes {
+            if (tidx.index_category == "vector" || tidx.index_category == "graph")
+                && tidx.is_valid_base_for(&current_segments)
+            {
+                vector_cols_set.insert(tidx.column_name.clone());
             }
         }
 
@@ -371,7 +452,7 @@ impl Table {
             std::collections::HashMap::new();
         {
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for e in &entries {
+            for e in entries.iter() {
                 let rel_entry = crate::core::segment::relativize_against(&self.uri, &e.file_path);
                 for idx in &e.index_files {
                     if idx.blob_offset.is_none() {
@@ -393,6 +474,57 @@ impl Table {
         let mut total_clusters = 0;
 
         for col in vector_cols_set {
+            if let Ok(Some(ci)) = self
+                .ensure_cluster_index_for(&col, &manifest, &entries, version)
+                .await
+            {
+                let n_centroids = ci.centroids.len();
+                if n_centroids == 0 {
+                    continue;
+                }
+                let requested = n_probes.min(n_centroids);
+                let stride = if n_centroids > requested {
+                    n_centroids / requested
+                } else {
+                    1
+                };
+                let total_bytes = {
+                    let c = ci.total_codes_bytes();
+                    if c > 0 {
+                        c
+                    } else {
+                        ci.total_shard_bytes()
+                    }
+                };
+                let per_cluster = total_bytes.checked_div(n_centroids as u64).unwrap_or(0);
+                let budget_clusters = match (max_memory_bytes, per_cluster) {
+                    (Some(budget), pc) if pc > 0 => (budget / pc).max(1) as usize,
+                    _ => requested,
+                };
+                let probes_to_run = requested.min(budget_clusters);
+                let search_mode = crate::core::index::cluster_index::configured_search_mode();
+                for step in 0..probes_to_run {
+                    if let Some(centroid) = ci.centroids.get(step * stride) {
+                        if ci
+                            .search_async_with_mode(
+                                &self.store,
+                                centroid,
+                                10,
+                                1,
+                                Some(32),
+                                search_mode,
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            total_clusters += 1;
+                        }
+                        total_probes += 1;
+                    }
+                }
+                continue;
+            }
+
             // Tier 1: Ensure router is built and resident in memory (< 1 ms)
             if let Ok(Some(router)) = self.ensure_vector_router(&col).await {
                 let n_centroids = router.len();
@@ -656,17 +788,7 @@ impl Table {
         entries: &[crate::core::manifest::ManifestEntry],
         version: u64,
     ) -> Result<Option<Arc<crate::core::index::ClusterIndex>>> {
-        // The set of live data files, normalised to bare segment ids. Both the
-        // cached-artifact check and the manifest-artifact check compare against
-        // this same set.
-        let current_segments: Vec<String> = entries
-            .iter()
-            .map(|e| {
-                let name = e.file_path.rsplit('/').next().unwrap_or(&e.file_path);
-                let name = name.strip_suffix(".puffin").unwrap_or(name);
-                name.strip_suffix(".parquet").unwrap_or(name).to_string()
-            })
-            .collect();
+        let current_segments = bare_segment_ids(entries);
 
         // Validate a cached artifact against the *current* segment set before
         // serving it. The in-process cache is only invalidated by this process's
@@ -1032,6 +1154,35 @@ fn classify(idx: &IndexFile) -> IndexKind {
         return IndexKind::Inverted;
     }
     IndexKind::Other
+}
+
+/// Normalize manifest entry file paths into bare segment identifiers.
+pub(crate) fn bare_segment_ids(entries: &[ManifestEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|e| {
+            let name = e.file_path.rsplit('/').next().unwrap_or(&e.file_path);
+            let name = name.strip_suffix(".puffin").unwrap_or(name);
+            name.strip_suffix(".parquet").unwrap_or(name).to_string()
+        })
+        .collect()
+}
+
+fn table_index_kind(tidx: &TableIndexFile) -> IndexKind {
+    match tidx.index_category.as_str() {
+        "vector" => IndexKind::Vector,
+        "graph" => IndexKind::Graph,
+        _ => IndexKind::Other,
+    }
+}
+
+fn kind_wanted(kind: IndexKind, opts: &PreloadOptions) -> bool {
+    match kind {
+        IndexKind::Vector => opts.include_vector,
+        IndexKind::Inverted => opts.include_inverted,
+        IndexKind::Graph => opts.include_graph,
+        IndexKind::Other => false,
+    }
 }
 
 fn cache_key_for(root_uri: &str, full_path: &str, idx: &IndexFile) -> String {

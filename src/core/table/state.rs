@@ -115,12 +115,25 @@ impl Table {
     /// no index artifacts at all. `bdb_index_lag_versions` is how many manifest
     /// versions have landed since the newest fully-indexed version; it is zero
     /// when every segment is indexed.
-    pub(crate) fn observe_index_freshness(
+    pub(crate) fn observe_index_freshness_for_manifest(
         &self,
+        manifest: &crate::core::manifest::Manifest,
         entries: &[crate::core::manifest::ManifestEntry],
         manifest_version: u64,
     ) {
-        let unindexed = entries.iter().filter(|e| e.index_files.is_empty()).count();
+        let current_segments = super::preload::bare_segment_ids(entries);
+        let covered_segments: std::collections::HashSet<&str> = manifest
+            .table_indexes
+            .iter()
+            .filter(|tidx| tidx.is_valid_base_for(&current_segments))
+            .flat_map(|tidx| tidx.source_segments.iter().map(String::as_str))
+            .collect();
+
+        let unindexed = entries
+            .iter()
+            .zip(current_segments.iter())
+            .filter(|(e, seg)| e.index_files.is_empty() && !covered_segments.contains(seg.as_str()))
+            .count();
         crate::telemetry::metrics::INDEX_UNINDEXED_SEGMENTS_GAUGE.set(unindexed as i64);
 
         let lag = if unindexed == 0 {

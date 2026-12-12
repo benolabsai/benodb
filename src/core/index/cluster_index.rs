@@ -282,7 +282,7 @@ fn parse_search_mode(raw: Option<&str>) -> ClusterSearchMode {
 /// Resolved once per process. The mode exists for A/B benchmarking and is set
 /// before process start, so caching does not change that workflow; it removes
 /// an environment read and string compare from every search.
-fn configured_search_mode() -> ClusterSearchMode {
+pub(crate) fn configured_search_mode() -> ClusterSearchMode {
     static CACHED: std::sync::OnceLock<ClusterSearchMode> = std::sync::OnceLock::new();
     *CACHED
         .get_or_init(|| parse_search_mode(std::env::var("BDB_CLUSTER_SEARCH_MODE").ok().as_deref()))
@@ -2355,6 +2355,101 @@ impl ClusterIndex {
                 .collect()
         };
         self.to_table_index_file_with_shards(path, shard_files, manifest_version, algorithm)
+    }
+
+    /// Sum of `cluster-codes` payload bytes across all loaded shards.
+    pub(crate) fn total_codes_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .flat_map(|s| s.cluster_slices.values())
+            .filter_map(|sl| sl.codes.map(|(_, len)| len as u64))
+            .sum()
+    }
+
+    /// Sum of mapped/loaded container bytes across all shards.
+    pub(crate) fn total_shard_bytes(&self) -> u64 {
+        self.shards.iter().map(|s| s.container.len() as u64).sum()
+    }
+
+    /// Warm `cluster-codes` blobs sequentially into cache and OS page cache up to `budget_bytes`.
+    ///
+    /// Returns `(warmed_bytes, total_bytes)` where `total_bytes` is the total `cluster-codes`
+    /// footprint (falling back to shard container size for legacy graph-only artifacts).
+    pub(crate) fn preload_codes(&self, budget_bytes: u64) -> (u64, u64) {
+        let codes_total = self.total_codes_bytes();
+        let total_bytes = if codes_total > 0 {
+            codes_total
+        } else {
+            self.total_shard_bytes()
+        };
+        if budget_bytes == 0 || codes_total == 0 || self.local_root.is_none() {
+            return (0, total_bytes);
+        }
+
+        let mut warmed_bytes = 0u64;
+        #[cfg(unix)]
+        let mut per_shard_spans: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+
+        for cluster_id in 0..self.centroids.len() {
+            let Some(&shard_idx) = self.cluster_to_shard.get(&cluster_id) else {
+                continue;
+            };
+            let Some(shard) = self.shards.get(shard_idx) else {
+                continue;
+            };
+            if shard.container.is_empty() {
+                continue;
+            }
+            let Some(slices) = shard.cluster_slices.get(&cluster_id) else {
+                continue;
+            };
+            let Some((off, len)) = slices.codes else {
+                continue;
+            };
+            let len_u64 = len as u64;
+            if warmed_bytes.saturating_add(len_u64) > budget_bytes {
+                break;
+            }
+
+            let codes_bytes = shard.container.slice(off..off + len);
+            let key = ClusterCacheKey::Codes(cluster_id);
+            let _ = self.cache.optionally_get_with(key, || {
+                let mut parsed = parse_codes_blob(codes_bytes.clone()).ok()?;
+                parsed.file_origin = Some((shard_idx, off));
+                Some(CachedClusterEntry::Codes(Arc::new(parsed)))
+            });
+
+            #[cfg(unix)]
+            if let Some(residency) = probe_span_residency(&codes_bytes, off, true) {
+                per_shard_spans
+                    .entry(shard_idx)
+                    .or_default()
+                    .extend(residency.missing_runs);
+            }
+
+            warmed_bytes = warmed_bytes.saturating_add(len_u64);
+        }
+
+        #[cfg(unix)]
+        {
+            let mut shard_ids: Vec<usize> = per_shard_spans.keys().copied().collect();
+            shard_ids.sort_unstable();
+            for shard_idx in shard_ids {
+                let Some(spans) = per_shard_spans.remove(&shard_idx) else {
+                    continue;
+                };
+                if spans.is_empty() {
+                    continue;
+                }
+                let Some(file) = self.local_shard_file(shard_idx) else {
+                    continue;
+                };
+                let merged = coalesce_spans(spans, PREFETCH_MERGE_GAP);
+                let _ = warm_shard_spans(file, &merged);
+            }
+        }
+
+        (warmed_bytes, total_bytes)
     }
 
     /// Describe this artifact as a manifest [`TableIndexFile`] with explicit shard files.

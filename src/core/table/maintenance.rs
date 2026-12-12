@@ -1998,4 +1998,108 @@ mod cluster_override_tests {
         assert_eq!(ci.quantizer.as_ref().map(|q| q.bits()), Some(4));
         assert_eq!(ci.metric, crate::core::index::VectorMetric::InnerProduct);
     }
+
+    /// A persisted spec must drive the cluster build in a handle that never
+    /// called `add_index`.
+    ///
+    /// This is the failure the 100M Table 8 runs hit: the benchmark path builds
+    /// the cluster artifact in a fresh process, the in-memory `index_configs`
+    /// map is empty, and the builder fell back to its TQ8 default. Every arm
+    /// then produced 130 byte codes at 128 dimensions, including the arms
+    /// labeled SQ8 and TQ4, so the measurements were mislabeled rather than
+    /// wrong at the query layer. Resolving the algorithm from the manifest
+    /// schema, not only from the in-memory map, is what this asserts.
+    #[tokio::test]
+    async fn rebuild_cluster_index_uses_persisted_spec_without_in_process_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().display());
+        let dim = 16usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "embedding",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    dim as i32,
+                ),
+                false,
+            ),
+        ]));
+        let table = Table::create_async(uri.clone(), schema.clone())
+            .await
+            .unwrap();
+
+        let n = 64usize;
+        let mut flat = Vec::with_capacity(n * dim);
+        for i in 0..n {
+            for d in 0..dim {
+                flat.push(((i * 5 + d * 3) % 23) as f32 * 0.1 + 0.05);
+            }
+        }
+        let ids = Arc::new(Int64Array::from_iter_values(0..n as i64));
+        let fsl = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+                Arc::new(Float32Array::from(flat)),
+                None,
+            )
+            .unwrap(),
+        );
+        let batch = RecordBatch::try_new(schema, vec![ids, fsl]).unwrap();
+        table.write_async(vec![batch]).await.unwrap();
+        table.commit_async().await.unwrap();
+
+        // Persist a tq4 spec, then let go of the handle.
+        table
+            .add_index(
+                "embedding".to_string(),
+                IndexAlgorithm::HnswTq4 {
+                    metric: "l2".to_string(),
+                    complexity: 16,
+                    quality: 64,
+                    calibrate: false,
+                },
+            )
+            .await
+            .unwrap();
+        table.wait_for_background_tasks_async().await.unwrap();
+        drop(table);
+
+        // Fresh handle: index_configs starts empty, so only the manifest can
+        // answer which encoding this column asked for.
+        let reopened = Table::new_async(uri).await.unwrap();
+        reopened
+            .rebuild_cluster_index_with_options(
+                "embedding".to_string(),
+                4,
+                4,
+                16,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let ci = reopened
+            .ensure_cluster_index("embedding")
+            .await
+            .unwrap()
+            .expect("cluster index must load");
+        assert_eq!(
+            ci.quantizer.as_ref().map(|q| q.bits()),
+            Some(4),
+            "a persisted tq4 spec must drive the cluster build; the TQ8 default silently replaced it"
+        );
+
+        let manifest = reopened.manifest().await.unwrap();
+        assert!(
+            manifest
+                .table_indexes
+                .iter()
+                .any(|t| t.column_name == "embedding" && t.algorithm == "hnsw_tq4"),
+            "the persisted spec must still read hnsw_tq4 after the rebuild"
+        );
+    }
 }
