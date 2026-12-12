@@ -1,6 +1,5 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use crate::core::reader::object_store_reader::ObjectStoreReader;
 use crate::SegmentConfig;
 use anyhow::Result;
 use object_store::ObjectStoreExt as _;
@@ -280,11 +279,16 @@ impl HybridReader {
 
     pub async fn get_parquet_metadata(&self) -> Result<Arc<ParquetMetaData>> {
         let (path, store) = self.resolve_object_location("parquet");
-        let options = ArrowReaderOptions::new()
-            .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
-        let mut reader = ObjectStoreReader::new(store, path);
-        let metadata = ArrowReaderMetadata::load_async(&mut reader, options).await?;
-        Ok(metadata.metadata().clone())
+        // Serve from `PARQUET_META_CACHE` instead of a fresh
+        // `ArrowReaderMetadata::load_async`. The uncached load re-reads and
+        // re-parses the footer, plus the optional page indexes, of the segment
+        // on every call: about 22 ms per 5M-row segment, paid once per winning
+        // segment per query. Winner hydration at the 100M arm scattered 10
+        // rows over 8 segments and spent 176 ms of a 188 ms query in this one
+        // call, while the codes scan itself cost 3 ms. The cached loader keeps
+        // the same `PageIndexPolicy::Optional` semantics.
+        let (meta, _size) = self.load_cached_parquet_meta(&path, &store).await?;
+        Ok(meta.metadata().clone())
     }
 
     pub async fn get_arrow_schema(&self) -> Result<arrow::datatypes::SchemaRef> {

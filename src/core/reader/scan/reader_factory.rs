@@ -101,7 +101,7 @@ impl HybridReader {
         Box::new(ObjectStoreReader::new(store.clone(), path.clone()))
     }
 
-    pub(super) async fn load_cached_parquet_meta(
+    pub(crate) async fn load_cached_parquet_meta(
         &self,
         pq_path: &Path,
         store: &Arc<dyn ObjectStore>,

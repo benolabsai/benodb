@@ -559,24 +559,33 @@ impl Table {
             // `{seg}.{col}.tq8.cluster_*.hnsw.graph`, so a `{seg}.{col}.cluster_*`
             // glob silently misses them and misreports a full scan.
             let mut access_mode = "Brute Force Scan (No Index)";
+            let has_deletes = !manifest.delete_files.is_empty()
+                || all_entries.iter().any(|e| !e.delete_files.is_empty());
+            let current_segments = super::preload::bare_segment_ids(&all_entries);
+            let algo_label = |alg: &str| match alg.strip_prefix("cluster_").unwrap_or(alg) {
+                "tq8" | "hnsw_tq8" => "HNSW-TQ8 Cluster Index",
+                "tq4" | "hnsw_tq4" => "HNSW-TQ4 Cluster Index",
+                "sq8" | "hnsw_sq8" => "HNSW-SQ8 Cluster Index",
+                "pq" | "hnsw_pq" => "HNSW-PQ Cluster Index",
+                _ => "HNSW-IVF Cluster Index",
+            };
             for vs in vss {
+                if expr.is_none() && !has_deletes {
+                    if let Some(tidx) = manifest.table_indexes.iter().find(|t| {
+                        t.index_category == "vector"
+                            && t.column_name == vs.column.as_str()
+                            && t.is_valid_base_for(&current_segments)
+                    }) {
+                        access_mode = algo_label(&tidx.algorithm);
+                        break;
+                    }
+                }
                 if let Some(f) = pruned_entries
                     .iter()
                     .flat_map(|(e, _)| e.index_files.iter())
                     .find(|f| f.index_category == "vector" && f.column_name == vs.column.as_str())
                 {
-                    // `algorithm` is the concrete quantization id ("tq8",
-                    // "tq4", "pq", "hnsw"); `blob_type` is the Puffin blob type
-                    // (e.g. "org.apache.iceberg.vector.hnsw-tq8"). Match on the
-                    // algorithm so the report is independent of the storage
-                    // container.
-                    access_mode = match f.algorithm.as_str() {
-                        "tq8" | "hnsw_tq8" => "HNSW-TQ8 Cluster Index",
-                        "tq4" | "hnsw_tq4" => "HNSW-TQ4 Cluster Index",
-                        "sq8" | "hnsw_sq8" => "HNSW-SQ8 Cluster Index",
-                        "pq" | "hnsw_pq" => "HNSW-PQ Cluster Index",
-                        _ => "HNSW-IVF Cluster Index",
-                    };
+                    access_mode = algo_label(&f.algorithm);
                     break;
                 }
             }
@@ -2381,6 +2390,15 @@ impl Table {
             .or_else(|| manifest.schemas.last())
             .cloned();
 
+        // Hydrate the winning segments concurrently. Each segment read is
+        // independent I/O over its covering row groups, and a top-k that
+        // scatters one or two rows across N segments otherwise pays N
+        // sequential round trips. Measured on the 100M sq8 arm: 8 segments at
+        // about 22 ms each, 176 ms of a 188 ms query, while the codes scan
+        // itself costs 3 ms. `try_join_all` preserves the first-appearance
+        // segment order, so the result stream stays deterministic.
+        let rank_by_score = std::sync::Arc::new(rank_by_score);
+        let mut hydrate_futures = Vec::with_capacity(by_segment.len());
         for (seg_id, rows) in by_segment {
             if seg_id == "vector_path" {
                 continue;
@@ -2402,9 +2420,14 @@ impl Table {
 
             // Convert fused row IDs and scores to RecordBatch, then restore the
             // rank order the caller asked for.
-            let batch = reader.read_rows_by_id(rows, columns).await?;
-            final_batches.push(reorder_by_rank(batch, &rank_by_score)?);
+            let rank_by_score = std::sync::Arc::clone(&rank_by_score);
+            hydrate_futures.push(async move {
+                let batch = reader.read_rows_by_id(rows, columns).await?;
+                reorder_by_rank(batch, &rank_by_score)
+            });
         }
+        let hydrated: Vec<RecordBatch> = futures::future::try_join_all(hydrate_futures).await?;
+        final_batches.extend(hydrated);
 
         Ok(final_batches)
     }
