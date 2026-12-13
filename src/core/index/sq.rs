@@ -517,11 +517,18 @@ impl<'a> PreparedSqQuery<'a> {
                         }
                     }
                 };
-                let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                if denom > 1e-12 {
-                    (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                if self.metric == VectorMetric::InnerProduct {
+                    // True MIPS ranking (issue #150): higher dot wins, so the
+                    // distance is negative dot and the ascending threshold
+                    // logic is unchanged. Cosine keeps the angular conversion.
+                    -dot
                 } else {
-                    1.0
+                    let denom = (self.q_norm_sq * v_norm_sq).sqrt();
+                    if denom > 1e-12 {
+                        (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                    } else {
+                        1.0
+                    }
                 }
             }
             VectorMetric::L1 => {
@@ -668,11 +675,15 @@ impl<'a> PreparedSqQuery<'a> {
                         // SAFETY: NEON is mandatory baseline on aarch64.
                         let (dot, v_norm_sq) =
                             unsafe { sq8_dot_norm_neon(query, inv_scales, offsets, &code[..n]) };
-                        let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                        let dist = if denom > 1e-12 {
-                            (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                        let dist = if self.metric == VectorMetric::InnerProduct {
+                            -dot
                         } else {
-                            1.0
+                            let denom = (self.q_norm_sq * v_norm_sq).sqrt();
+                            if denom > 1e-12 {
+                                (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                            } else {
+                                1.0
+                            }
                         };
                         if dist.is_finite() && dist < threshold {
                             threshold = on_hit(local_id, dist);
@@ -734,11 +745,15 @@ impl<'a> PreparedSqQuery<'a> {
                                 let (dot, v_norm_sq) = unsafe {
                                     sq8_dot_norm_avx2(query, inv_scales, offsets, &code[..n])
                                 };
-                                let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                                let dist = if denom > 1e-12 {
-                                    (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                                let dist = if self.metric == VectorMetric::InnerProduct {
+                                    -dot
                                 } else {
-                                    1.0
+                                    let denom = (self.q_norm_sq * v_norm_sq).sqrt();
+                                    if denom > 1e-12 {
+                                        (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                                    } else {
+                                        1.0
+                                    }
                                 };
                                 if dist.is_finite() && dist < threshold {
                                     threshold = on_hit(local_id, dist);
@@ -902,6 +917,67 @@ impl Distance<u8> for DistSq8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #150 conformance: on an unnormalized corpus declared as
+    /// inner_product, the quantized scan must rank by true dot product so
+    /// Stage 1 and the exact Stage 2 rescore agree. The pre-fix behavior
+    /// ranked by cosine here, which scrambles the top-k against the rescore
+    /// whenever vector norms vary.
+    #[test]
+    fn test_sq8_scan_inner_product_ranks_by_true_dot() {
+        let dim = 32;
+        let mut rng_state: u64 = 777;
+        let mut rand_f32 = || {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng_state >> 33) as f32 / (1u32 << 31) as f32) - 1.0
+        };
+        // Norms spread over an order of magnitude so IP and cosine orderings
+        // genuinely differ.
+        let vectors: Vec<Vec<f32>> = (0..128)
+            .map(|i| {
+                let norm = 1.0 + i as f32 * 0.15;
+                let v: Vec<f32> = (0..dim).map(|_| rand_f32()).collect();
+                let cur = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                v.into_iter().map(|x| x * norm / cur).collect()
+            })
+            .collect();
+        let enc = SqEncoder::train(&vectors, 8, VectorMetric::InnerProduct).unwrap();
+        let encoded: Vec<Vec<u8>> = vectors.iter().map(|v| enc.encode(v)).collect();
+        let code_len = encoded[0].len();
+        let mut flat = Vec::with_capacity(encoded.len() * code_len);
+        for c in &encoded {
+            flat.extend_from_slice(c);
+        }
+
+        let q = vectors[3].clone();
+        let prep = enc.prepare_query(&q, VectorMetric::InnerProduct);
+        let mut scanned = Vec::new();
+        prep.scan_codes(&flat, code_len, f32::INFINITY, |id, dist| {
+            scanned.push((id, dist));
+            f32::INFINITY
+        });
+        assert_eq!(scanned.len(), vectors.len());
+
+        // Exact Float32 inner products, as distances (what the Stage 2
+        // rescore computes and sorts ascending).
+        let mut exact: Vec<(usize, f32)> = vectors
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i, -crate::core::index::distance::dot_product(v, &q)))
+            .collect();
+        exact.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        let exact_ids: Vec<usize> = exact.iter().take(10).map(|(i, _)| *i).collect();
+
+        scanned.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        let scan_ids: Vec<usize> = scanned.iter().take(10).map(|(i, _)| *i).collect();
+
+        let overlap = exact_ids.iter().filter(|id| scan_ids.contains(id)).count();
+        assert!(
+            overlap >= 8,
+            "SQ8 IP scan top-10 overlaps exact IP top-10 in only {overlap}/10; \
+             the scan is not ranking by true dot product (scan={scan_ids:?} exact={exact_ids:?})"
+        );
+    }
 
     #[test]
     fn test_sq8_encode_decode_roundtrip() {
