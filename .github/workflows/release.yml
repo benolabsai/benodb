@@ -517,9 +517,9 @@ jobs:
             .maven
             .java
             ~/.m2/repository
-          key: connectors-${{ runner.os }}-mvn3.9.6-jdk21-${{ hashFiles('build-connectors.sh', '**/pom.xml') }}
+          key: connectors-${{ runner.os }}-mvn3.9.6-jdk17-jdk25-${{ hashFiles('build-connectors.sh', '**/pom.xml') }}
           restore-keys: |
-            connectors-${{ runner.os }}-mvn3.9.6-jdk21-
+            connectors-${{ runner.os }}-mvn3.9.6-jdk17-jdk25-
       - name: Setup Java 17 (for Spark)
         uses: actions/setup-java@v6
         with:
@@ -527,13 +527,15 @@ jobs:
           java-version: '17'
       - name: Save Java 17 Home
         run: echo "JAVA_17_HOME=$JAVA_HOME" >> $GITHUB_ENV
-      - name: Setup Java 25 (for Trino)
+      - name: Setup Java 25 (for Spark 4.2 and Trino)
         uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '25'
       - name: Save Java 25 Home
-        run: echo "JAVA_TRINO_HOME=$JAVA_HOME" >> $GITHUB_ENV
+        run: |
+          echo "JAVA_TRINO_HOME=$JAVA_HOME" >> $GITHUB_ENV
+          echo "JAVA_25_HOME=$JAVA_HOME" >> $GITHUB_ENV
       - name: Build Java Connectors (Spark, Trino)
         shell: bash
         env:

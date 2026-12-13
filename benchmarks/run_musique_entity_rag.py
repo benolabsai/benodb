@@ -482,7 +482,11 @@ def evaluate(passages_table, entities_table, relations_table, mentions_table,
                 pool = collect_passages(mentions_table, visited, candidates)
                 candidate_texts = [id_to_text.get(pid) or id_to_key.get(pid, "") or str(pid)
                                    for pid in pool]
-                scores = m.cross_encoder_scores(reranker_model, q_text, candidate_texts)
+                scores = (
+                    m.reranker_scores("jev", q_text, candidate_texts)
+                    if reranker == "jev"
+                    else m.cross_encoder_scores(reranker_model, q_text, candidate_texts)
+                )
                 order = np.argsort(-scores, kind="stable") if scores.size else np.arange(len(pool))
                 retrieved = [pool[int(j)] for j in order[:top_k]]
 
@@ -572,9 +576,16 @@ def main():
                         help="Maximum entities visited by the BFS (default: 64).")
     parser.add_argument("--candidates", type=int, default=24,
                         help="Passage pool size passed to the reranker (default: 24).")
-    parser.add_argument("--reranker", choices=["none", "minilm", "bge"],
+    parser.add_argument("--reranker", choices=["none", "minilm", "bge", "jev"],
                         default="bge",
-                        help="Cross-encoder for the entity_rag strategy (default: bge).")
+                        help="Stage-2 reranker for the entity_rag strategy (default: bge; "
+                             "jev = OpenRouter Decisions API).")
+    parser.add_argument("--jev-model", type=str, default=m.DEFAULT_JEV_MODEL,
+                        help=f"OpenRouter Decisions model when --reranker jev (default: {m.DEFAULT_JEV_MODEL}).")
+    parser.add_argument("--jev-workers", type=int, default=8,
+                        help="Concurrent OpenRouter requests per query when --reranker jev (default: 8).")
+    parser.add_argument("--openrouter-api-key", type=str, default="",
+                        help="OpenRouter API key override (defaults to OPENROUTER_API_KEY env var).")
     parser.add_argument("--mode", choices=["f32", "tq8", "tq4", "sq8"], default="f32",
                         help="Vector index quantizer mode (default: f32).")
     parser.add_argument("--ef-search", type=int, default=m.DEFAULT_EF_SEARCH,
@@ -605,6 +616,14 @@ def main():
     )
     m.apply_hardware(hw)
     m.configure_rerank_device("auto")
+    if args.reranker == "jev":
+        jev_id = m.configure_jev_reranker(
+            model=args.jev_model,
+            api_key=args.openrouter_api_key,
+            workers=args.jev_workers,
+        )
+        print(f"[entity_rag] Jev reranker configured via OpenRouter: {jev_id} (workers={args.jev_workers})",
+              flush=True)
     backend = m.configure_embedding(args.embed_model, device=args.embed_device,
                                     dtype="auto", max_seq_length=0)
     print(f"[entity_rag] Retrieval embedder: {backend.describe()}", flush=True)
@@ -612,7 +631,9 @@ def main():
     import benodb as bdb
 
     dataset_path = m.ensure_dataset(args.data_dir)
-    records = m.load_musique_records(dataset_path, args.max_questions)
+    # A sample manifest selects from the whole split; first-N truncation before the
+    # manifest filter would silently drop most of the manifest's questions.
+    records = m.load_musique_records(dataset_path, 0 if args.sample_manifest else args.max_questions)
     print(f"[entity_rag] Loaded {len(records):,} MuSiQue questions.", flush=True)
 
     if args.sample_manifest:

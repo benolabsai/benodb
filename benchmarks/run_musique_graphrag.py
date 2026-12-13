@@ -73,8 +73,10 @@ import shutil
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import psutil
 import pyarrow as pa
@@ -376,6 +378,15 @@ _RERANK_DEVICE = "auto"
 
 MINILM_RERANKER_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 BGE_RERANKER_NAME = "BAAI/bge-reranker-base"
+OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
+DEFAULT_JEV_MODEL = "typesafe/jev-1.13"
+_JEV_CONFIG = {
+    "model": DEFAULT_JEV_MODEL,
+    "api_key": "",
+    "url": OPENROUTER_DECISIONS_URL,
+    "workers": 8,
+    "timeout": 30.0,
+}
 
 
 def _model_device():
@@ -879,7 +890,95 @@ def cross_encoder_scores(encoder, query: str, candidate_texts: list) -> np.ndarr
     return np.asarray(raw, dtype=np.float64).reshape(-1)
 
 
+def configure_jev_reranker(
+    model: str = DEFAULT_JEV_MODEL,
+    api_key: str = "",
+    workers: int = 8,
+    url: str = OPENROUTER_DECISIONS_URL,
+    timeout: float = 30.0,
+) -> str:
+    """Validate and store OpenRouter Decisions API settings for Jev reranking."""
+    resolved_key = (api_key or os.environ.get("OPENROUTER_API_KEY", "")).strip()
+    if not resolved_key:
+        raise SystemExit(
+            "[ERROR] --reranker jev requires OPENROUTER_API_KEY in the environment "
+            "(or pass --openrouter-api-key)."
+        )
+    _JEV_CONFIG.update({
+        "model": (model or DEFAULT_JEV_MODEL).strip(),
+        "api_key": resolved_key,
+        "url": url,
+        "workers": max(1, int(workers)),
+        "timeout": float(timeout),
+    })
+    return _JEV_CONFIG["model"]
+
+
+def _score_one_jev(query: str, passage_text: str) -> float:
+    """Score one query-passage pair via OpenRouter's /api/alpha/decisions endpoint."""
+    payload = {
+        "model": _JEV_CONFIG["model"],
+        "state": f"Question: {query}\n\nPassage:\n{passage_text}",
+        "questions": {
+            "relevance": {
+                "type": "score",
+                "instructions": "Rate how relevant this passage is for answering the multi-hop question.",
+                "criteria": [
+                    "0_irrelevant: Does not mention or help answer any part of the question.",
+                    "1_partial: Mentions a related entity or provides partial bridge context.",
+                    "2_supporting: Directly supports answering the question or supplies a critical bridge fact.",
+                ],
+            }
+        },
+    }
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {_JEV_CONFIG['api_key']}",
+        "Content-Type": "application/json",
+    }
+    last_err = None
+    for attempt in range(4):
+        req = urllib.request.Request(_JEV_CONFIG["url"], data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=_JEV_CONFIG["timeout"]) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            ans = (data.get("answers") or {}).get("relevance") or {}
+            if "score" in ans:
+                return float(ans["score"])
+            probs = ans.get("probabilities") or {}
+            if probs:
+                return float(sum(float(k) * float(v) for k, v in probs.items()))
+            raise RuntimeError(f"Unexpected Jev response payload: {data}")
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 3:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            raise RuntimeError(f"OpenRouter Jev HTTP {exc.code}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            last_err = exc
+            if attempt < 3:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise RuntimeError(f"OpenRouter Jev request failed: {exc}") from exc
+    raise RuntimeError(f"OpenRouter Jev request failed after retries: {last_err}")
+
+
+def jev_scores(query: str, candidate_texts: list) -> np.ndarray:
+    if not candidate_texts:
+        return np.zeros(0, dtype=np.float64)
+    workers = min(_JEV_CONFIG["workers"], len(candidate_texts))
+    if workers <= 1:
+        return np.asarray([_score_one_jev(query, text) for text in candidate_texts], dtype=np.float64)
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        scores = list(ex.map(lambda text: _score_one_jev(query, text), candidate_texts))
+    return np.asarray(scores, dtype=np.float64)
+
+
 def reranker_scores(backend: str, query: str, candidate_texts: list) -> np.ndarray:
+    if backend == "jev":
+        return jev_scores(query, candidate_texts)
     encoder = get_minilm_reranker() if backend == "minilm" else get_bge_reranker()
     return cross_encoder_scores(encoder, query, candidate_texts)
 
@@ -922,6 +1021,8 @@ def two_stage_rerank(mode: str, query: str, candidate_texts: list) -> np.ndarray
     variant = reranker_variant(mode)
     if variant == "ensemble":
         return ensemble_rerank_scores(query, candidate_texts)
+    if variant == "jev":
+        return reranker_scores("jev", query, candidate_texts)
     return reranker_scores("minilm" if variant == "minilm" else "bge", query, candidate_texts)
 
 
@@ -929,10 +1030,8 @@ def active_reranker_backends(mode: str) -> list:
     variant = reranker_variant(mode)
     if variant == "ensemble":
         return ["minilm", "bge"]
-    if variant == "minilm":
-        return ["minilm"]
-    if variant == "bge":
-        return ["bge"]
+    if variant in ("minilm", "bge", "jev"):
+        return [variant]
     return []
 
 
@@ -941,6 +1040,9 @@ def reranker_backend_label(mode: str) -> str:
         return "none"
     resolved = []
     for rerank_backend in active_reranker_backends(mode):
+        if rerank_backend == "jev":
+            resolved.append(f"jev:{_JEV_CONFIG['model']}@openrouter")
+            continue
         encoder = get_minilm_reranker() if rerank_backend == "minilm" else get_bge_reranker()
         resolved.append(
             f"{rerank_backend}:cross-encoder" if encoder is not None
@@ -1575,6 +1677,8 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
         variants.append("minilm")
     if reranker in ("bge", "all"):
         variants.append("bge")
+    if reranker == "jev":
+        variants.append("jev")
     if reranker in ("both", "ensemble", "all"):
         variants = ["minilm", "bge", "ensemble"]
 
@@ -1600,6 +1704,8 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
         # embedder for the whole run.
         stage2_backends = active_reranker_backends(mode)
         for rerank_backend in stage2_backends:
+            if rerank_backend == "jev":
+                continue
             encoder = get_minilm_reranker() if rerank_backend == "minilm" else get_bge_reranker()
             if encoder is not None:
                 encoder.predict([("warmup question", "warmup passage")], show_progress_bar=False)
@@ -1914,9 +2020,11 @@ def save_report(results: dict, top_k: int, out_dir: str, corpus_meta: dict | Non
         "two_stage_minilm": "Two-Stage Merge + MiniLM-L6 Cross-Encoder (in-process)",
         "two_stage_bge": "Two-Stage Merge + BGE-base Cross-Encoder (in-process)",
         "two_stage_ensemble": "**Two-Stage Merge + MiniLM/BGE Ensemble (in-process)**",
+        "two_stage_jev": f"Two-Stage Merge + Jev ({_JEV_CONFIG['model']} via OpenRouter)",
         "ppr_rerank_minilm": "PPR Candidate Set + MiniLM-L6 Rerank (in-process)",
         "ppr_rerank_bge": "PPR Candidate Set + BGE-base Rerank (in-process)",
         "ppr_rerank_ensemble": "**PPR Candidate Set + MiniLM/BGE Ensemble Rerank**",
+        "ppr_rerank_jev": f"PPR Candidate Set + Jev ({_JEV_CONFIG['model']} via OpenRouter)",
     }
 
     md = [
@@ -2116,11 +2224,18 @@ def main():
     # MiniLM 0.5230 Recall@5 at 97 ms p50, BGE-base 0.5370 at 668 ms p50, ensemble
     # 0.5200 at 724 ms. BGE buys +0.014 recall for ~7x the latency and the ensemble
     # buys nothing, so neither belongs in the default path.
-    parser.add_argument("--reranker", choices=["none", "minilm", "bge", "both", "ensemble"],
+    parser.add_argument("--reranker", choices=["none", "minilm", "bge", "both", "ensemble", "jev"],
                         default="minilm",
                         help="Stage-2 reranker set: none = baselines only, minilm = MiniLM-L6 only "
                              "(default), bge = BGE-base only, both/ensemble = both plus a fused "
-                             "ensemble. BGE measured ~7x MiniLM latency for +0.014 Recall@5")
+                             "ensemble, jev = OpenRouter Decisions API (typesafe/jev-1.13). "
+                             "BGE measured ~7x MiniLM latency for +0.014 Recall@5")
+    parser.add_argument("--jev-model", type=str, default=DEFAULT_JEV_MODEL,
+                        help=f"OpenRouter Decisions model when --reranker jev (default: {DEFAULT_JEV_MODEL})")
+    parser.add_argument("--jev-workers", type=int, default=8,
+                        help="Concurrent OpenRouter requests per query when --reranker jev (default: 8)")
+    parser.add_argument("--openrouter-api-key", type=str, default="",
+                        help="OpenRouter API key override (defaults to OPENROUTER_API_KEY env var)")
     parser.add_argument("--seed-k", type=int, default=2,
                         help="Number of HNSW seeds expanded through the entity graph in Stage 1 (default: 2)")
     parser.add_argument("--expand-hops", type=int, default=1,
@@ -2177,8 +2292,16 @@ def main():
     # Enforce hardware constraints and export caching env vars BEFORE importing benodb
     apply_hardware(args)
 
-    # Fail fast on an unavailable accelerator rather than mid-way through a run.
+    # Fail fast on an unavailable accelerator or missing Jev API key rather than mid-way through a run.
     configure_rerank_device(args.rerank_device)
+    if args.reranker == "jev":
+        jev_id = configure_jev_reranker(
+            model=args.jev_model,
+            api_key=args.openrouter_api_key,
+            workers=args.jev_workers,
+        )
+        print(f"[musique] Jev reranker configured via OpenRouter: {jev_id} (workers={args.jev_workers})",
+              flush=True)
 
     backend = configure_embedding(
         args.embed_model,
@@ -2204,7 +2327,12 @@ def main():
     import benodb as bdb
 
     dataset_path = ensure_dataset(args.data_dir)
-    records = load_musique_records(dataset_path, args.max_questions)
+    # A sample manifest selects its own question set from the whole split, so
+    # the truncation limit must not run before the manifest filter: the
+    # manifest's questions are scattered across the dev file, and first-N
+    # truncation would silently drop most of them.
+    manifest_load_limit = 0 if args.sample_manifest else args.max_questions
+    records = load_musique_records(dataset_path, manifest_load_limit)
     print(f"Loaded {len(records):,} MuSiQue evaluation questions.")
 
     if args.sample_manifest:

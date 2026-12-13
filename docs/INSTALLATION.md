@@ -423,7 +423,7 @@ df = bdb.Table("s3://bucket/table").query().execute()
 The Spark and Trino connectors require building shaded "fat" JARs that bundle the native Rust core.
 
 ### Matrix Build
-We provide a script to build a full matrix of connectors (Java 17/21, Spark 3.5/4.0):
+We provide a script to build Spark 3.5 on Java 17/21, Spark 4.0 on Java 17/21, Spark 4.2 on Java 25, and Trino on Java 25:
 ```bash
 ./build-connectors.sh
 ```
@@ -437,7 +437,7 @@ We provide a script to build a full matrix of connectors (Java 17/21, Spark 3.5/
   ```
 
 ### Portable Toolchain
-The build script automatically downloads a project-local Maven and JDK 21 if they are missing from your system, ensuring a consistent build environment.
+The build script automatically downloads project-local Maven, JDK 21, and JDK 25 when missing. Java 25 is used with Spark 4.2 and Trino; the older Spark profiles retain their supported JDK lanes.
 
 ### Artifacts
 Final JARs and ZIPs are collected in the `connector-artifacts/` directory.

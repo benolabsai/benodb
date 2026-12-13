@@ -609,8 +609,8 @@ jobs:
   #   * Trino publishes no LTS and no SPI compatibility, so each supported band
   #     is compiled and fully tested against its own SPI. See
   #     docs/integrations/TRINO_VERSION_BANDS.md.
-  #   * Trino 482+ compiles to release 23, while Spark compiles to release 17,
-  #     so the toolchains differ per connector.
+  #   * Trino 482+ compiles to release 23; Spark targets Java 17/21 for legacy
+  #     profiles and Java 25 for Spark 4.2.
   #########################
   connectors:
     name: ${{ matrix.connector }} — ${{ matrix.label }}
@@ -636,9 +636,14 @@ jobs:
             # Spark 3.5 is supported/tested on Java 17. On Java 21 the Arrow 12
             # build it ships fails in `MemoryUtil` with "sun.misc.Unsafe or
             # java.nio.DirectByteBuffer.<init>(long, int) not available", which
-            # surfaces as a task failure during INSERT. 4.0 runs on 21.
+            # surfaces as a task failure during INSERT. Spark 4.0 runs on 21;
+            # Spark 4.2 has a separate Java 25 lane below.
             java: "17"
             mvn-args: "-P spark-3.5"
+          - connector: spark
+            label: "4.2 / Java 25"
+            java: "25"
+            mvn-args: "-P spark-4.2"
     steps:
       - uses: actions/checkout@v7
 

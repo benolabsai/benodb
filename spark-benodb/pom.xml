@@ -31,6 +31,9 @@
         <!-- Bytecode target. Separate from the JDK the tests may run on: see the
              enforcer rule below, which bounds the test JVM. -->
         <java.release>17</java.release>
+        <spark.test.jdk.range>[17,24)</spark.test.jdk.range>
+        <hadoop.client.version>3.3.6</hadoop.client.version>
+        <netty.unsafe.option></netty.unsafe.option>
         <skipTests>false</skipTests>
     </properties>
 
@@ -54,6 +57,11 @@
             <properties>
                 <spark.version>4.2.0</spark.version>
                 <spark.major.version>4</spark.major.version>
+                <java.release>25</java.release>
+                <spark.test.jdk.range>[25,26)</spark.test.jdk.range>
+                <hadoop.client.version>3.5.0</hadoop.client.version>
+                <arrow.version>19.0.0</arrow.version>
+                <netty.unsafe.option>-Dio.netty.noUnsafe=false</netty.unsafe.option>
             </properties>
         </profile>
         <profile>
@@ -150,7 +158,7 @@
         <dependency>
             <groupId>org.apache.hadoop</groupId>
             <artifactId>hadoop-client</artifactId>
-            <version>3.3.6</version>
+            <version>${hadoop.client.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -174,13 +182,13 @@
                 org.apache.hadoop.security.UserGroupInformation.getCurrentUser,
                 which reads javax.security.auth.Subject.getSubject. JDK 24
                 removed that method, so on a newer runtime every test that builds
-                a SparkSession fails in setup with
+                a legacy Spark profile fails in setup with
 
                     UnsupportedOperationException: getSubject is not supported
 
-                before any assertion runs. That signature points at the test JVM,
-                not at the connector, so fail here with the reason stated rather
-                than leaving thirteen opaque errors behind.
+                before any assertion runs. Spark 4.2 uses Hadoop 3.5.0, which switched
+                to SubjectUtil.current(), and runs these tests on Java 25. Keep the
+                legacy JDK range scoped to the other Spark profiles.
             -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -195,8 +203,8 @@
                         <configuration>
                             <rules>
                                 <requireJavaVersion>
-                                    <version>[17,24)</version>
-                                    <message>Spark's UserGroupInformation calls Subject.getSubject, which JDK 24 removed. Run these tests on JDK 17 or 21.</message>
+                                    <version>${spark.test.jdk.range}</version>
+                                    <message>Use a JDK version supported by the selected Spark profile; Spark 4.2 requires JDK 25.</message>
                                 </requireJavaVersion>
                             </rules>
                         </configuration>
@@ -233,6 +241,7 @@
                              debug build produced by `cargo build` with the java
                              feature enabled. -->
                         -Djava.library.path=${project.basedir}/../target/debug
+                        ${netty.unsafe.option}
                         --add-opens=java.base/java.lang=ALL-UNNAMED
                         --add-opens=java.base/java.lang.invoke=ALL-UNNAMED
                         --add-opens=java.base/java.lang.reflect=ALL-UNNAMED

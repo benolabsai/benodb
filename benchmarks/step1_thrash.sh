@@ -12,8 +12,11 @@
 # the codes scan costs.
 set -uo pipefail
 
-PY=/home/ralbright/projects/benodb/.venv/bin/python
-BENCH=/home/ralbright/.roo/worktrees/benodb-40t48/benchmarks
+PY=${PY:-/tmp/venv-t8/bin/python}
+BENCH=/home/ralbright/projects/benodb/benchmarks
+export PYTHONPATH="/home/ralbright/projects/benodb/python${PYTHONPATH:+:$PYTHONPATH}"
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 OUT=${OUT_DIR:-$BENCH/scratch_thrash}
 DB=${DB_DIR:-$OUT/db}
 QF=${QF:-/home/ralbright/data/datasets/bigann/query.public.10K.u8bin}
@@ -67,7 +70,8 @@ iostat -x 1 600 > /tmp/step1_iostat.log 2>&1 &
 IOSTAT_PID=$!
 systemd-run --user --scope --unit=bdb-step1-$$ \
   -p MemoryMax="$MEM" -p MemorySwapMax=0 -p CPUQuota=800% --quiet \
-  env BDB_INDEX_RESIDENCY_PROBE="${BDB_INDEX_RESIDENCY_PROBE:-0}" \
+  env PYTHONPATH="$PYTHONPATH" \
+      BDB_INDEX_RESIDENCY_PROBE="${BDB_INDEX_RESIDENCY_PROBE:-0}" \
       BDB_CLUSTER_STREAMING="${BDB_CLUSTER_STREAMING:-0}" \
   "$PY" "$BENCH/thrash_cell.py" "$DB" "$QF" "$DIM" "$PROBES" "$NQ" "${THREADS:-1}" "${WARMUP:-0}"
 RC=$?

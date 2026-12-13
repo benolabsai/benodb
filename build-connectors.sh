@@ -7,6 +7,7 @@ MAVEN_DIR=".maven"
 MVN_BIN="${MAVEN_DIR}/apache-maven-${MAVEN_VERSION}/bin/mvn"
 JAVA_DIR=".java"
 JDK_21_DIR="${JAVA_DIR}/jdk-21"
+JDK_25_DIR="${JAVA_DIR}/jdk-25"
 
 # Derive the connector version from the core engine's Cargo.toml (single source).
 CORE_VERSION="$(grep -m1 '^version = "' Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')"
@@ -62,6 +63,26 @@ if [ ! -d "$JDK_21_DIR" ]; then
     rm "${JAVA_DIR}/jdk21.tar.gz"
 fi
 
+# Spark 4.2 is the Java 25 runtime lane. Prefer the JDK supplied by CI or the
+# host; install a project-local Temurin JDK only when neither is available.
+if [ -z "${JAVA_25_HOME:-}" ]; then
+    for candidate in /usr/lib/jvm/java-25-openjdk-amd64 /usr/lib/jvm/java-1.25.0-openjdk-amd64 /usr/lib/jvm/default-java; do
+        if [ -x "$candidate/bin/javac" ] && "$candidate/bin/java" -version 2>&1 | grep -q 'version "25'; then
+            JAVA_25_HOME="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "${JAVA_25_HOME:-}" ] && [ ! -x "$JDK_25_DIR/bin/javac" ]; then
+    echo "Installing portable JDK 25..."
+    mkdir -p "$JAVA_DIR"
+    curl -L -o "${JAVA_DIR}/jdk25.tar.gz" "https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse?project=jdk"
+    mkdir -p "$JDK_25_DIR"
+    tar -xzf "${JAVA_DIR}/jdk25.tar.gz" -C "$JDK_25_DIR" --strip-components=1
+    rm "${JAVA_DIR}/jdk25.tar.gz"
+fi
+JAVA_25_HOME="${JAVA_25_HOME:-$(pwd)/${JDK_25_DIR}}"
+
 # Function to build with specific Java version
 build_with_java() {
     local java_home=$1
@@ -76,6 +97,8 @@ build_with_java() {
     local release_version="17"
     if [[ "$profile" == *"java-21"* ]]; then
         release_version="21"
+    elif [[ "$profile" == *"spark-4.2"* ]]; then
+        release_version="25"
     fi
     
     echo "Running Maven for $project_dir with release $release_version"
@@ -149,7 +172,13 @@ for java_version in "17" "21"; do
         build_with_java "$java_home" "spark-$spark_version,java-$java_version" "" "spark-benodb"
         cp spark-benodb/target/spark-benodb-*.jar "connector-artifacts/spark-benodb-spark-${spark_version}-java-${java_version}${ARTIFACT_SUFFIX}.jar"
     done
+
 done
+
+# Spark 4.2 explicitly supports Java 25 (25.0.3+); older Spark profiles retain
+# their tested Java 17/21 matrix above.
+build_with_java "$JAVA_25_HOME" "spark-4.2" "" "spark-benodb"
+cp spark-benodb/target/spark-benodb-*.jar "connector-artifacts/spark-benodb-spark-4.2-java-25${ARTIFACT_SUFFIX}.jar"
 
 # --- Trino Connector Matrix ---
 echo "--- Building Trino Connectors ---"

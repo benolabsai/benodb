@@ -8,8 +8,10 @@
 set -uo pipefail
 
 PY=${PY:-/tmp/venv-t8/bin/python}
-B=/home/ralbright/.roo/worktrees/benodb-40t48/benchmarks
+B=/home/ralbright/projects/benodb/benchmarks
 BIG=${BIG:-$B/scratch_100m}
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 OUT=$BIG/results
 LOGS=$BIG/logs
 ARMS=${ARMS:-"sq8 tq8 tq4"}
@@ -47,8 +49,8 @@ for arm in $ARMS; do
     say "=== warm cell $arm grid=$cell warmup=$WARMUP ==="
     systemd-run --user --scope --unit="bdb-warm-$arm-$tag-$$" \
       -p MemoryMax="$MEM" -p MemorySwapMax=0 -p CPUQuota=800% --quiet \
-      env BDB_BENCH_WARMUP_QUERIES="$WARMUP" "$PY" \
-      "$B/run_neurips_bigann.py" query --skip-reindex --dataset 100m --profile d8lds --allow-dirty \
+      env PYTHONPATH="/home/ralbright/projects/benodb/python${PYTHONPATH:+:$PYTHONPATH}" BDB_BENCH_WARMUP_QUERIES="$WARMUP" "$PY" \
+      "$B/run_neurips_bigann.py" query --dataset 100m --profile d8lds --allow-dirty \
       --db-dir "$db" --out "$OUT" --data-dir "$DATA" \
       --queries "$QUERIES" --repeat "$REPEAT" --threads 8 --grid "$cell" --modes "$arm" \
       "${refine_args[@]}" \

@@ -54,10 +54,16 @@ def main():
     parser.add_argument("--manifest-dataset", default="musique")
     parser.add_argument("--mode", choices=["f32", "tq8"], default="f32",
                         help="f32 for quality, tq8 for latency/throughput.")
-    parser.add_argument("--reranker", choices=["minilm", "bge", "both", "ensemble"],
+    parser.add_argument("--reranker", choices=["minilm", "bge", "both", "ensemble", "jev"],
                         default="minilm",
                         help="Stage-2 reranker: minilm (fast), bge (stronger), "
-                             "both/ensemble (all three variants).")
+                             "both/ensemble (all three variants), jev (OpenRouter Decisions API).")
+    parser.add_argument("--jev-model", type=str, default=m.DEFAULT_JEV_MODEL,
+                        help=f"OpenRouter Decisions model when --reranker jev (default: {m.DEFAULT_JEV_MODEL}).")
+    parser.add_argument("--jev-workers", type=int, default=8,
+                        help="Concurrent OpenRouter requests per query when --reranker jev (default: 8).")
+    parser.add_argument("--openrouter-api-key", type=str, default="",
+                        help="OpenRouter API key override (defaults to OPENROUTER_API_KEY env var).")
     parser.add_argument("--max-questions", type=int, default=0)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--candidates", type=int, default=24,
@@ -90,13 +96,23 @@ def main():
     )
     m.apply_hardware(hw)
     m.configure_rerank_device("auto")
+    if args.reranker == "jev":
+        jev_id = m.configure_jev_reranker(
+            model=args.jev_model,
+            api_key=args.openrouter_api_key,
+            workers=args.jev_workers,
+        )
+        print(f"[parity] Jev reranker configured via OpenRouter: {jev_id} (workers={args.jev_workers})",
+              flush=True)
     backend = m.configure_embedding("bge-large", device="auto", dtype="auto", max_seq_length=0)
     print(f"[parity] Retrieval embedder: {backend.describe()}", flush=True)
 
     import benodb as bdb
 
     dataset_path = m.ensure_dataset(args.data_dir)
-    records = m.load_musique_records(dataset_path, args.max_questions)
+    # A sample manifest selects from the whole split; first-N truncation before the
+    # manifest filter would silently drop most of the manifest's questions.
+    records = m.load_musique_records(dataset_path, 0 if args.sample_manifest else args.max_questions)
     print(f"[parity] Loaded {len(records):,} MuSiQue questions.", flush=True)
 
     if args.sample_manifest:

@@ -12,7 +12,7 @@
 # probe on, artifact evicted and sync'd before each pass.
 set -uo pipefail
 
-B=/home/ralbright/.roo/worktrees/benodb-40t48/benchmarks
+B=/home/ralbright/projects/benodb/benchmarks
 DB_DIR=${DB_DIR:?set DB_DIR to the index directory to measure}
 LABEL=${LABEL:-$(basename "$DB_DIR")}
 MEM_LIST=${MEM_LIST:-"16G 12G 8G 4G"}

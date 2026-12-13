@@ -9,7 +9,7 @@ There is **no Iceberg runtime dependency** for Spark 4.x builds. (Spark 3.5 pred
 ## Requirements
 
 * **Apache Spark**: 3.5.x, 4.0.x, 4.1.x, or 4.2.x
-* **Java**: 17 (required for Spark 3.5; supported on 4.x)
+* **Java**: 17 (Spark 3.5), 21 (Spark 4.0), or 25.0.3+ (Spark 4.2)
 * **Scala**: 2.12 (Spark 3.5) / 2.13 (Spark 4.x) — one artifact per Scala binary covers every Spark minor in that line
 * **BenoDB Native Library**: `libbenodb.so` (bundled in the JAR resources, or on `java.library.path`)
 
@@ -17,9 +17,14 @@ There is **no Iceberg runtime dependency** for Spark 4.x builds. (Spark 3.5 pred
 
 > **Running the connector's own tests:** `mvn test` loads the JNI library, so
 > build it first (`cargo build --features java` — the surefire `argLine` points
-> `java.library.path` at `../target/debug`) and use **JDK 17**. JDK 23+ removed
-> `Subject.getSubject`, which Spark still calls, so the Spark suites fail on a
-> newer JDK for reasons unrelated to this connector.
+> `java.library.path` at `../target/debug`). Use the JDK matching the profile:
+> Java 17 for Spark 3.5, Java 21 for Spark 4.0, and Java 25.0.3+ for Spark 4.2.
+> Spark 4.2 uses Hadoop 3.5.0 in tests, which uses the supported
+> `SubjectUtil.current()` API rather than removed `Subject.getSubject`.
+> For Spark 4.2 on Java 25, set
+> `-Dio.netty.noUnsafe=false` in driver and executor JVM options: Netty 4.2
+> disables Unsafe by default on Java 25+, while Spark's Arrow direct-memory
+> allocator requires the Unsafe-backed allocator.
 
 ## Building the Connector
 

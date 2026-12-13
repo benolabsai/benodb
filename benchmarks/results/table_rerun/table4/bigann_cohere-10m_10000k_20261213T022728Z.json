@@ -1,0 +1,182 @@
+{
+  "meta": {
+    "generated_utc": "2026-12-13T02:27:14Z",
+    "engine": {
+      "version": "0.19.0",
+      "git_rev": "5452214d7478354e8cdf2f69f05d0feef493fb81",
+      "git_rev_short": "5452214d",
+      "git_dirty": true,
+      "git_dirty_paths": 13
+    },
+    "dataset": {
+      "name": "cohere-10m",
+      "base": "/home/ralbright/data/datasets/cohere/base.fbin",
+      "queries": "/home/ralbright/data/datasets/cohere/queries.fbin",
+      "gt": "/home/ralbright/data/datasets/cohere/gt_100.fbin",
+      "gt_source": "official file",
+      "n_vectors": 10000000,
+      "dataset_vectors": 10000000,
+      "dim": 768,
+      "metric": "l2"
+    },
+    "artifacts": {
+      "base": {
+        "sha256": "bc3dd9582b1a8243920946bc515fe1004cb3b3541c78577368751b169fc0f210",
+        "bytes": 30720000008
+      },
+      "queries": {
+        "sha256": "3354589282e7101db13aeece923968423c6394d6a7fe5ede86100d894bc6ce2d",
+        "bytes": 3072008
+      },
+      "gt": {
+        "sha256": "b77077e01f94f6b87539a6eee67a93ad2919fd98bf906b72d93a6541fb933191",
+        "bytes": 800008
+      }
+    },
+    "memory": {
+      "cgroup": {
+        "peak_bytes": 6055718912,
+        "current_bytes": 4134178816,
+        "limit_bytes": 17179869184,
+        "anon_bytes": 191655936,
+        "file_bytes": 3927162880,
+        "file_mapped_bytes": 0,
+        "inactive_file_bytes": 3927162880,
+        "active_file_bytes": 16384,
+        "slab_bytes": 9768488
+      },
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0
+      },
+      "swap": {
+        "current_bytes": 0,
+        "peak_bytes": 0
+      },
+      "process": {
+        "rss_bytes": 287150080,
+        "maxrss_bytes": 4812226560
+      }
+    },
+    "harness": {
+      "script": "run_neurips_bigann.py",
+      "metric_version": 2,
+      "stage": "query",
+      "all_modes": false,
+      "m": 16,
+      "ef_construction": 200,
+      "flush_every": 5000000,
+      "k": 10,
+      "queries": 1000,
+      "repeat": 3,
+      "parquet_page_bytes": 32768,
+      "parquet_row_group_rows": 1048576,
+      "reader_skip": true,
+      "reused_index": true,
+      "allow_dirty": true
+    },
+    "index_compaction": {
+      "enabled": false,
+      "k": 1024,
+      "m": 16,
+      "ef_construction": 200
+    },
+    "envelope": {
+      "hardware": "d8lds",
+      "threads": 8,
+      "cache_gb": 8,
+      "preload_gb": 8.0,
+      "storage": {
+        "path": "/home/ralbright/projects/benodb/benchmarks/scratch_d8lds",
+        "device": "nvme0n1",
+        "model": "PNY CS2130 2TB SSD",
+        "firmware": "CS213531",
+        "rotational": false,
+        "link_speed": "8.0 GT/s PCIe",
+        "link_width": "4",
+        "pcie_generation": 3,
+        "source": "/dev/nvme0n1p2",
+        "fstype": "ext4",
+        "mount": "/"
+      },
+      "storage_note": "Azure local NVMe (Standard_D8lds_v5)"
+    },
+    "grid": [
+      {
+        "ef_search": 32,
+        "n_probe": 16
+      }
+    ],
+    "envelope_verified": true
+  },
+  "records": [
+    {
+      "queries": 1000,
+      "k": 10,
+      "threads": 8,
+      "evict": "pass",
+      "cluster_ablation": {
+        "search_mode": "auto",
+        "prefetch": "1",
+        "selective_meta": "1",
+        "cluster_cache_kib": null
+      },
+      "ef_search": 32,
+      "n_probe": 16,
+      "refine_factor": 4,
+      "recall_at_k": 0.9689,
+      "pure_qps": 128.2,
+      "p50_ms": 61.1,
+      "p99_ms": 86.19,
+      "peak_rss_mb": 4589.3,
+      "rss_now_mb": 4165.9,
+      "cgroup_peak_mb": 5775.2,
+      "cgroup_current_mb": 5756.3,
+      "cgroup_limit_mb": 16384.0,
+      "cgroup_anon_mb": 330.7,
+      "cgroup_file_mb": 5386.3,
+      "cgroup_file_mapped_mb": 3745.2,
+      "swap_current_mb": 0.0,
+      "oom_kill": 0,
+      "bytes_read_physical": 0,
+      "chars_read_total": 1909232012,
+      "syscr": 50421,
+      "bytes_read_per_query": 1719853.1,
+      "chars_read_per_query": 2090508.9,
+      "rows_requested": 8041600000,
+      "rows_selected": 80000,
+      "rows_decoded": 80000,
+      "row_groups_read": 20104,
+      "row_groups_total": 20104,
+      "decoded_fraction": 9.948269001193792e-06,
+      "reader_skip_enabled": true,
+      "repeat": 3,
+      "pure_qps_iqr": 10.300000000000011,
+      "p50_ms_iqr": 4.759999999999998,
+      "p99_ms_iqr": 13.939999999999998,
+      "recall_at_k_iqr": 0.0,
+      "peak_rss_mb_iqr": 0.0,
+      "cgroup_peak_mb_iqr": 8.399999999999636,
+      "cgroup_current_mb_iqr": 16.600000000000364,
+      "bytes_read_physical_iqr": 1719853056,
+      "chars_read_total_iqr": 181276870,
+      "dataset": "cohere-10m-10000000",
+      "mode": "tq4",
+      "n_train": 10000000,
+      "dim": 768,
+      "metric": "l2",
+      "hardware": "d8lds",
+      "reindex_s": 0.0,
+      "compaction_s": 0.0,
+      "preload_ms": 4688,
+      "index_size_mb": 16783.49,
+      "data_size_mb": 29478.13,
+      "db_size_mb": 46262.39,
+      "envelope_verified": true
+    }
+  ]
+}

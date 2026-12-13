@@ -45,8 +45,12 @@ DEFAULT_DIM = 128
 DATASETS = {
     "10m": ("10M", 10_000_000, 128, "l2"),
     "100m": ("100M", 100_000_000, 128, "l2"),
-    "cohere-10m": ("10M", 10_000_000, 768, "inner_product"),
-    "cohere": ("10M", 10_000_000, 768, "inner_product"),
+    # The official Cohere 10M ground truth (gt_100.fbin, DiskANN release) ranks
+    # by Euclidean distance on the raw vectors: the exact L2 top-10 reproduces
+    # it id-for-id, while exact inner product overlaps only 2 of 10. Evaluate
+    # with l2 so Stage 1, Stage 2, and the ground truth share one metric.
+    "cohere-10m": ("10M", 10_000_000, 768, "l2"),
+    "cohere": ("10M", 10_000_000, 768, "l2"),
 }
 QUERY_SETS = {
     "public": ("query.public.10K.u8bin", 10_000),

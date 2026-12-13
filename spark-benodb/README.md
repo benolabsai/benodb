@@ -7,7 +7,7 @@ The BenoDB Spark connector is a **fully native** DataSource V2 connector: reads,
 ## Requirements
 
 - Apache Spark 3.5.x, 4.0.x, 4.1.x, or 4.2.x
-- Java 17 (required for Spark 3.5; supported on 4.x)
+- Java 17 for Spark 3.5, Java 21 for Spark 4.0, or Java 25.0.3+ for Spark 4.2
 - Scala 2.12 (Spark 3.5) / 2.13 (Spark 4.0–4.2) — one artifact per Scala binary covers every Spark minor
 - BenoDB core native library (`libbenodb.so`) bundled in the JAR resources or on `java.library.path`
 

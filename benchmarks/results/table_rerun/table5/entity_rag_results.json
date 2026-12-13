@@ -1,0 +1,54 @@
+{
+  "description": "Entity-level Vector Graph RAG on BenoDB (Passages + Entities + Relations + Mentions tables)",
+  "top_k": 5,
+  "seed_k": 2,
+  "hops": 2,
+  "entity_cap": 64,
+  "candidates": 24,
+  "reranker": "bge",
+  "passages": 11656,
+  "entities": 64982,
+  "graph_source": "HippoRAG OpenIE triplets",
+  "strategies": {
+    "vector": {
+      "evidence_recall_at_k": 0.5635833333333333,
+      "hit_rate_at_k": 0.931,
+      "all_hit_rate_at_k": 0.232,
+      "precision_at_k": 0.2794000000000001,
+      "qps": 450.58366491555137,
+      "p50_ms": 1.66715047089383,
+      "p99_ms": 2.173184829298407,
+      "queries_evaluated": 1000
+    },
+    "entity_seed": {
+      "evidence_recall_at_k": 0.3603333333333334,
+      "hit_rate_at_k": 0.754,
+      "all_hit_rate_at_k": 0.058,
+      "precision_at_k": 0.37510000000000004,
+      "qps": 109.95941808453846,
+      "p50_ms": 8.481975994072855,
+      "p99_ms": 10.336866350844502,
+      "queries_evaluated": 1000
+    },
+    "entity_bfs": {
+      "evidence_recall_at_k": 0.15375,
+      "hit_rate_at_k": 0.311,
+      "all_hit_rate_at_k": 0.033,
+      "precision_at_k": 0.09955,
+      "qps": 47.573618664250525,
+      "p50_ms": 20.645991433411837,
+      "p99_ms": 27.61773749953136,
+      "queries_evaluated": 1000
+    },
+    "entity_rag": {
+      "evidence_recall_at_k": 0.23741666666666666,
+      "hit_rate_at_k": 0.46,
+      "all_hit_rate_at_k": 0.066,
+      "precision_at_k": 0.13955,
+      "qps": 10.38184242857412,
+      "p50_ms": 105.12664850102738,
+      "p99_ms": 150.77732227975503,
+      "queries_evaluated": 1000
+    }
+  }
+}

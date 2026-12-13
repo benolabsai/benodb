@@ -14,9 +14,12 @@
 # to the measurement stage. FORCE=1 rebuilds regardless.
 set -uo pipefail
 
-PY=${PY:-/home/ralbright/projects/benodb/.venv/bin/python}
-B=/home/ralbright/.roo/worktrees/benodb-40t48/benchmarks
+PY=${PY:-/tmp/venv-t8/bin/python}
+B=/home/ralbright/projects/benodb/benchmarks
 BIG=${BIG:-$B/scratch_100m}
+export PYTHONPATH="/home/ralbright/projects/benodb/python${PYTHONPATH:+:$PYTHONPATH}"
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 DATA=${DATA:-/home/ralbright/data/datasets/bigann}
 OUT=$BIG/results
 LOGS=$BIG/logs
