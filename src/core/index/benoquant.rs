@@ -807,7 +807,10 @@ fn l2_sq_f32_u8_scalar(q_scaled: &[f32], code: &[u8]) -> f32 {
 ///
 /// The blocked rotation carries a renormalization scalar at 8 bit, so the
 /// decode slope differs between codes and cannot be hoisted into the query the
-/// way the uniform-scale path does.
+/// way the uniform-scale path does. Every call site sits inside a
+/// `cfg(not(target_arch = "aarch64"))` region; aarch64 decodes through
+/// [`l2_sq_f32_u8_scaled_neon`] instead.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn l2_sq_f32_u8_scaled_scalar(rq: &[f32], code: &[u8], step: f32, base: f32) -> f32 {
     let mut sum = 0.0f32;
