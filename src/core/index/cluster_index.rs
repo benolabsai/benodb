@@ -568,14 +568,14 @@ fn probe_span_residency(
         &mut heap[..]
     };
     // SAFETY: `start` is page aligned, `span` covers whole pages inside the
-    // mapping, and mincore writes exactly one status byte per page.
-    let rc = unsafe {
-        libc::mincore(
-            start as *mut libc::c_void,
-            span,
-            status.as_mut_ptr() as *mut libc::c_uchar,
-        )
-    };
+    // mapping, and mincore writes exactly one status byte per page. The vector
+    // parameter is `*mut c_uchar` on Linux and `*mut c_char` on Apple/BSD, so
+    // the cast follows the target.
+    #[cfg(target_os = "macos")]
+    let vec_ptr = status.as_mut_ptr() as *mut libc::c_char;
+    #[cfg(not(target_os = "macos"))]
+    let vec_ptr = status.as_mut_ptr() as *mut libc::c_uchar;
+    let rc = unsafe { libc::mincore(start as *mut libc::c_void, span, vec_ptr) };
     if rc != 0 {
         return None;
     }
