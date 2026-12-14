@@ -1,0 +1,30 @@
+name: Maven Central mirror
+description: >-
+  Route Maven Central traffic through the Google-hosted GCS mirror of Maven
+  Central. GitHub runner egress IPs are shared and Maven Central rate-limits
+  them (HTTP 429), which failed the v0.19.0 connector jobs through four full
+  retry rounds. The GCS mirror serves the same artifact set without the
+  per-client limit.
+
+runs:
+  using: composite
+  steps:
+    - name: Write ~/.m2/settings.xml with the GCS mirror
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.m2"
+        cat > "$HOME/.m2/settings.xml" <<'EOF'
+        <settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+                  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                  xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd">
+          <mirrors>
+            <mirror>
+              <id>google-maven-central</id>
+              <name>GCS mirror of Maven Central</name>
+              <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+              <mirrorOf>central</mirrorOf>
+            </mirror>
+          </mirrors>
+        </settings>
+        EOF
+        echo "Maven central mirrored through the GCS edge"

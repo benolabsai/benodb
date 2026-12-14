@@ -536,6 +536,10 @@ jobs:
         run: |
           echo "JAVA_TRINO_HOME=$JAVA_HOME" >> $GITHUB_ENV
           echo "JAVA_25_HOME=$JAVA_HOME" >> $GITHUB_ENV
+      # Runner egress IPs are shared, and Maven Central rate-limits them
+      # (HTTP 429). The v0.19.0 release failed this job through four full
+      # retry rounds on 429s alone, so pin central to the GCS mirror.
+      - uses: ./.github/actions/maven-mirror
       - name: Build Java Connectors (Spark, Trino)
         shell: bash
         env:

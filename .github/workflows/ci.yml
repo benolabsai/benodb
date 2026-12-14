@@ -673,6 +673,11 @@ jobs:
           restore-keys: |
             m2-${{ runner.os }}-${{ matrix.connector }}-
 
+      # Shared runner egress IPs get rate-limited by Maven Central (HTTP 429).
+      # Pin central to the GCS mirror so resolution never depends on the
+      # rate-limited edge.
+      - uses: ./.github/actions/maven-mirror
+
       - name: Build native library with JNI exports
         # `--features java` is required: without it src/core/ffi.rs is not
         # compiled and the bridge fails at the first native call.
