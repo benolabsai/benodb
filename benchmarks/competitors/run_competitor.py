@@ -815,8 +815,8 @@ class LanceDbAdapter(VectorAdapter):
                     qb = qb.refine_factor(_rf)
                 except (AttributeError, TypeError):
                     pass
-            rows = qb.to_list()
-            out.append([int(r["id"]) for r in rows])
+            rows = qb.to_arrow()["id"].to_numpy()
+            out.append(rows)
         return np.array(out)
 
     def search_full_row(self, handle, queries, k, ef_search, metric):
@@ -1014,8 +1014,12 @@ class QdrantAdapter(VectorAdapter):
             quantization_config=quant_config,
         )
         # 512-point synchronous batches meant ~19,500 round-trips at 10M. A
-        # larger batch amortises the per-call HTTP + HNSW-update cost by ~16x.
+        # larger batch amortises the per-call HTTP + HNSW-update cost by ~16x,
+        # capped so JSON payloads stay well under Qdrant's 32 MiB HTTP limit on
+        # high-dimensional datasets (256-D / 960-D).
         batch = int(os.environ.get("QDRANT_UPSERT_BATCH", "8192") or 8192)
+        dim = int(train.shape[1]) if hasattr(train, "shape") and len(train.shape) > 1 else 128
+        batch = min(batch, max(256, 1_000_000 // max(1, dim)))
         for start in range(0, len(train), batch):
             end = min(start + batch, len(train))
             client.upsert(

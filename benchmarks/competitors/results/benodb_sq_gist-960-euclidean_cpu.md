@@ -15,11 +15,11 @@
 | Cores | 8 |
 | RAM (GB) | 16.0 |
 | recall@10 | 0.9680 |
-| QPS | 399.9 |
-| Build time | 6.6s |
+| QPS | 919.2 |
+| Build time | 7.7s |
 | Index size | 179.7 MB |
-| p50 latency | 2.44 ms |
-| p99 latency | 3.49 ms |
-| Pure Index QPS | 453.5 |
-| Pure Index p50 latency | 2.18 ms |
-| Pure Index p99 latency | 3.03 ms |
+| p50 latency | 1.04 ms |
+| p99 latency | 1.75 ms |
+| Pure Index QPS | 1613.1 |
+| Pure Index p50 latency | 0.60 ms |
+| Pure Index p99 latency | 1.00 ms |

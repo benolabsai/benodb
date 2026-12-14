@@ -2,8 +2,8 @@
   "engine": "benodb",
   "workload": "maintenance_saturation",
   "concurrency": 8,
-  "baseline_p99_ms": 283.12,
-  "maintenance_p99_ms": 1064.7,
-  "inflation_factor": 3.76,
-  "queries_during_compaction": 774
+  "baseline_p99_ms": 1371.62,
+  "maintenance_p99_ms": 228.9,
+  "inflation_factor": 0.17,
+  "queries_during_compaction": 967
 }

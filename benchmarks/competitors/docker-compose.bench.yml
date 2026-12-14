@@ -111,6 +111,7 @@ services:
     environment:
       discovery.type: single-node
       plugins.security.disabled: "true"
+      cluster.routing.allocation.disk.threshold_enabled: "false"
       OPENSEARCH_INITIAL_ADMIN_PASSWORD: "Bench-passw0rd!"
       OPENSEARCH_JAVA_OPTS: "-Xms4g -Xmx4g"
     ulimits:
@@ -157,7 +158,7 @@ services:
     <<: *envelope
 
   weaviate:
-    image: semitechnologies/weaviate:1.28.4
+    image: semitechnologies/weaviate:1.32.2
     environment:
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
       DEFAULT_VECTORIZER_MODULE: "none"

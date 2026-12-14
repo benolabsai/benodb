@@ -56,7 +56,7 @@ KEEP_GOING="${KEEP_GOING:-1}"
 # A fresh clone has none of them, so the sweep starts them itself: that is what
 # makes `sweep_full_row.sh` the only command someone needs after checking out the
 # repository. `up -d` is idempotent, so an already-running stack is left alone.
-ENGINE_SERVICES="${ENGINE_SERVICES:-pgvector opensearch qdrant milvus weaviate neo4j clickhouse trino}"
+ENGINE_SERVICES="${ENGINE_SERVICES:-pgvector opensearch qdrant milvus weaviate neo4j}"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 SWEEP_START="$(date +%s)"
@@ -201,39 +201,9 @@ VECTOR_DATASETS=(
 # The vector width of each dataset, as the files actually store it.
 #
 # `lastfm-64-dot` is 65 wide in this HDF5, not 64 -- the name is the published
-# label, the array is the measurement. Guessing from the filename put a 65-wide
-# vector through width-dependent code paths, so the table is explicit.
-dataset_dim() {
-    case "$1" in
-        sift-128-euclidean) echo 128 ;;
-        nytimes-256-angular) echo 256 ;;
-        glove-100-angular) echo 100 ;;
-        glove-200-angular) echo 200 ;;
-        lastfm-64-dot) echo 65 ;;
-        fashion-mnist-784-euclidean | mnist-784-euclidean) echo 784 ;;
-        gist-960-euclidean) echo 960 ;;
-        *) echo 0 ;;
-    esac
-}
-
-# Exactly one quantized representation per dataset. TurboQuant's polar lattice
-# needs a power-of-two width and the engine does not pad, so on 100/200/65/784/960
-# it is not the applicable representation; measured anyway, it is slower on every
-# one of them (glove-200 642 vs 722 QPS, lastfm 889 vs 1017) and only wins where
-# the width fits (sift 868 vs 825, nytimes 643 vs 629). Scalar quantization is the
-# uniform 8-bit fallback and is what the table carries elsewhere.
-is_pow2() {
-    [ "$1" -gt 0 ] && [ $(( $1 & ($1 - 1) )) -eq 0 ]
-}
-
-# True when `$1` (an engine name) should be skipped for dataset `$2`.
-skip_quantized_engine() {
-    case "$1" in
-        benodb_tq8) is_pow2 "$(dataset_dim "$2")" && return 1 || return 0 ;;
-        benodb_sq) is_pow2 "$(dataset_dim "$2")" && return 0 || return 1 ;;
-        *) return 1 ;;
-    esac
-}
+# label, the array is the measurement. BenoQuant (tq8 and tq4) uses Blocked8
+# orthogonal rotations and supports every dataset width uniformly alongside
+# 8-bit scalar quantization (sq), so no quantized representation is skipped.
 
 # The full row: every engine the compose stack serves, on every dataset.
 #
@@ -256,6 +226,7 @@ skip_quantized_engine() {
 ROW_ENGINES=(
     benodb
     benodb_tq8
+    benodb_tq4
     benodb_sq
     faiss
     faiss_sq
@@ -306,7 +277,7 @@ ROW_ENGINES=(
 # 0.8874). Both measurements are kept and the report shows the better one per
 # engine and precision, so a refine that helps is visible and a refine that hurts
 # is not published as the engine's result.
-REFINE_ENGINES=" benodb_tq8 benodb_sq lancedb_sq "
+REFINE_ENGINES=" benodb_tq8 benodb_tq4 benodb_sq lancedb_sq "
 REFINE_FACTORS="${REFINE_FACTORS:-2}"
 
 # --- start the services every containerised section talks to ----------------
@@ -337,10 +308,10 @@ if section gpu_cdist results/gpu_cdist.json; then
     section_done
 fi
 
-# --- [2/9] vector ANN, per dataset, full precision and tq8 -------------------
+# --- [2/9] vector ANN, per dataset, full precision, tq8, and tq4 ------------
 if section vector_ann "ann_benchmarks/results/*"; then
     for ds in "${VECTOR_DATASETS[@]}"; do
-        for pair in "hnsw:" "hnsw_tq8:_tq8"; do
+        for pair in "hnsw:" "hnsw_tq8:_tq8" "hnsw_tq4:_tq4"; do
             idx="${pair%%:*}"
             suffix="${pair##*:}"
             step "$PYTHON" benchmarks/ann_benchmarks/run.py \
@@ -364,6 +335,7 @@ if section vector_matrix "competitors/results/*.json"; then
         --compatibility manylinux_2_28 -o dist
     for ds in "${VECTOR_DATASETS[@]}"; do
         step benchmarks/competitors/docker_bench.sh --both \
+            --up-engines "$ENGINE_SERVICES" \
             --cpus "$CPUS" --mem "$MEM" --dataset "$ds" --limit 20000 --queries 500 || break
     done
     section_done
@@ -378,15 +350,21 @@ if section vector_row "competitors/results/*.json"; then
     # fashion-mnist ended up with no BenoDB row while every competitor had one.
     for ds in "${VECTOR_DATASETS[@]}"; do
         for eng in "${ROW_ENGINES[@]}"; do
-            if skip_quantized_engine "$eng" "$ds"; then
-                echo "  skip $eng on $ds (dim $(dataset_dim "$ds"): one quantized representation per dataset)"
-                continue
+            cpu_json="$BENCH_DIR/competitors/results/${eng}_${ds}_cpu.json"
+            if [ "$DRY_RUN" != "1" ] && [ -e "$cpu_json" ] \
+                && [ "$(stat -c %Y "$cpu_json" 2>/dev/null || echo 0)" -ge $((SWEEP_START - 5)) ]; then
+                echo "  skip $eng on $ds (rf=1 already measured in this sweep)"
+            else
+                step env ENGINE="$eng" DATASET="$ds" LIMIT=20000 QUERIES=500 \
+                    docker compose -f "$HERE/docker-compose.bench.yml" \
+                    --project-directory "$HERE" --profile run run --rm bench
             fi
-            step env ENGINE="$eng" DATASET="$ds" LIMIT=20000 QUERIES=500 \
-                docker compose -f "$HERE/docker-compose.bench.yml" \
-                --project-directory "$HERE" --profile run run --rm bench
             case "$REFINE_ENGINES" in *" $eng "*)
-                for rf in $REFINE_FACTORS; do
+                rfs="$REFINE_FACTORS"
+                if [ "$eng" = "benodb_tq4" ]; then
+                    case " $rfs " in *" 4 "*) ;; *) rfs="$rfs 4" ;; esac
+                fi
+                for rf in $rfs; do
                     step env ENGINE="$eng" DATASET="$ds" LIMIT=20000 QUERIES=500 \
                         REFINE_FACTOR="$rf" \
                         docker compose -f "$HERE/docker-compose.bench.yml" \

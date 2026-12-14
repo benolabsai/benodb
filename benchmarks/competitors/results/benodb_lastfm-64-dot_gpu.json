@@ -1,0 +1,39 @@
+{
+  "engine": "benodb",
+  "index_type": "hnsw",
+  "dataset": "lastfm-64-dot",
+  "workload": "vector_ann",
+  "device": "cuda",
+  "requested_device": "gpu",
+  "refine_factor": 1,
+  "n": 20000,
+  "dim": 65,
+  "index": {
+    "type": "hnsw",
+    "m": 16,
+    "ef_construction": 200,
+    "ef_search": 200,
+    "refine_factor": 1,
+    "metric": "inner_product"
+  },
+  "queries": 500,
+  "k": 10,
+  "build_s": 4.656,
+  "index_mb": 22.08,
+  "recall_at_k": 0.9718,
+  "qps": 1596.9,
+  "p50_ms": 0.62,
+  "p99_ms": 0.753,
+  "pure_index_qps": 2211.3,
+  "pure_p50_ms": 0.447,
+  "pure_p99_ms": 0.573,
+  "env": {
+    "cpu_model": "AMD Ryzen 9 5900XT 16-Core Processor",
+    "cores": 32,
+    "ram_gb": 121.4,
+    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.41",
+    "python": "3.12.16",
+    "containerized": true,
+    "gpus": []
+  }
+}

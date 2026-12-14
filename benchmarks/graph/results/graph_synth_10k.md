@@ -6,12 +6,12 @@
 
 | Algorithm | Engine | Status | Build (s) | Execution Latency (ms) | Result Size | Speedup vs NetworkX |
 |---|---|---|---|---|---|---|
-| pagerank | benodb | ✅ Pass | 0.155s | 10.56 ms | 10000 | 7.40x |
-| pagerank | networkx | ✅ Pass | 0.083s | 78.16 ms | 10000 | 1.00x (baseline) |
-| pagerank | neo4j | ✅ Pass | 1.755s | 258.26 ms | 10000 | 3× slower |
-| connected_components | benodb | ✅ Pass | 0.163s | 2.45 ms | 1 | 2.84x |
-| connected_components | networkx | ✅ Pass | 0.093s | 6.95 ms | 1 | 1.00x (baseline) |
-| connected_components | neo4j | ✅ Pass | 1.755s | 211.91 ms | 10000 | 31× slower |
-| shortest_path | benodb | ✅ Pass | 0.158s | 0.04 ms | 3 | 9.70x |
-| shortest_path | networkx | ✅ Pass | 0.075s | 0.41 ms | 3 | 1.00x (baseline) |
-| shortest_path | neo4j | ✅ Pass | 1.755s | 75.05 ms | 1 | 185× slower |
+| pagerank | benodb | ✅ Pass | 0.160s | 10.38 ms | 10000 | 7.23x |
+| pagerank | networkx | ✅ Pass | 0.070s | 75.07 ms | 10000 | 1.00x (baseline) |
+| pagerank | neo4j | ✅ Pass | 3.117s | 338.44 ms | 10000 | 5× slower |
+| connected_components | benodb | ✅ Pass | 0.151s | 2.32 ms | 1 | 2.27x |
+| connected_components | networkx | ✅ Pass | 0.060s | 5.28 ms | 1 | 1.00x (baseline) |
+| connected_components | neo4j | ✅ Pass | 3.117s | 232.65 ms | 10000 | 44× slower |
+| shortest_path | benodb | ✅ Pass | 0.151s | 0.04 ms | 3 | 8.56x |
+| shortest_path | networkx | ✅ Pass | 0.069s | 0.37 ms | 3 | 1.00x (baseline) |
+| shortest_path | neo4j | ✅ Pass | 3.117s | 185.80 ms | 1 | 500× slower |

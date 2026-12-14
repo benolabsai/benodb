@@ -18,14 +18,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 226.6568,
-        "measured_at": "2026-11-12T21:52:44Z",
-        "random_gather_ns_per_access": 7.2026,
-        "triad_gbs": 12.9684
+        "matmul_gflops": 231.9171,
+        "measured_at": "2026-12-14T00:17:06Z",
+        "random_gather_ns_per_access": 6.3088,
+        "triad_gbs": 14.6159
       },
-      "captured_at": "2026-11-12T21:52:44Z",
+      "captured_at": "2026-12-14T00:17:06Z",
       "note": null,
-      "session": "8c5598405a7d"
+      "session": "6df9c59b5d29"
     },
     "filters": {
       "artifacts": [
@@ -34,14 +34,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 234.7571,
-        "measured_at": "2026-11-12T21:52:46Z",
-        "random_gather_ns_per_access": 7.6483,
-        "triad_gbs": 12.4908
+        "matmul_gflops": 281.1993,
+        "measured_at": "2026-12-13T23:15:36Z",
+        "random_gather_ns_per_access": 7.4349,
+        "triad_gbs": 15.1634
       },
-      "captured_at": "2026-11-12T21:52:46Z",
+      "captured_at": "2026-12-13T23:15:36Z",
       "note": null,
-      "session": "8c5598405a7d"
+      "session": "6df9c59b5d29"
     },
     "gpu_cdist": {
       "artifacts": [
@@ -49,14 +49,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 216.2111,
-        "measured_at": "2026-11-12T20:20:46Z",
-        "random_gather_ns_per_access": 7.6803,
-        "triad_gbs": 12.487
+        "matmul_gflops": 282.2887,
+        "measured_at": "2026-12-13T22:21:49Z",
+        "random_gather_ns_per_access": 7.1115,
+        "triad_gbs": 15.8167
       },
-      "captured_at": "2026-11-12T20:20:46Z",
+      "captured_at": "2026-12-13T22:21:49Z",
       "note": null,
-      "session": "8c5598405a7d"
+      "session": "6df9c59b5d29"
     },
     "graph": {
       "artifacts": [
@@ -69,14 +69,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 216.4289,
-        "measured_at": "2026-11-12T21:51:46Z",
-        "random_gather_ns_per_access": 7.2299,
-        "triad_gbs": 12.9667
+        "matmul_gflops": 248.3121,
+        "measured_at": "2026-12-13T23:15:29Z",
+        "random_gather_ns_per_access": 6.6369,
+        "triad_gbs": 15.2451
       },
-      "captured_at": "2026-11-12T21:51:46Z",
+      "captured_at": "2026-12-13T23:15:29Z",
       "note": null,
-      "session": "8c5598405a7d"
+      "session": "6df9c59b5d29"
     },
     "production": {
       "artifacts": [
@@ -91,14 +91,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 88.0079,
-        "measured_at": "2026-11-12T21:56:50Z",
-        "random_gather_ns_per_access": 8.7167,
-        "triad_gbs": 12.6183
+        "matmul_gflops": 93.3266,
+        "measured_at": "2026-12-13T23:18:38Z",
+        "random_gather_ns_per_access": 6.6548,
+        "triad_gbs": 15.1218
       },
-      "captured_at": "2026-11-12T21:56:50Z",
+      "captured_at": "2026-12-13T23:18:38Z",
       "note": null,
-      "session": "8c5598405a7d"
+      "session": "6df9c59b5d29"
     },
     "sql": {
       "artifacts": [
@@ -106,14 +106,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 69.7602,
-        "measured_at": "2026-11-12T21:51:49Z",
-        "random_gather_ns_per_access": 7.2473,
-        "triad_gbs": 12.6658
+        "matmul_gflops": 80.5958,
+        "measured_at": "2026-12-13T23:15:31Z",
+        "random_gather_ns_per_access": 6.9467,
+        "triad_gbs": 11.875
       },
-      "captured_at": "2026-11-12T21:51:49Z",
+      "captured_at": "2026-12-13T23:15:31Z",
       "note": null,
-      "session": "8c5598405a7d"
+      "session": "6df9c59b5d29"
     },
     "vector_ann": {
       "artifacts": [
@@ -148,18 +148,34 @@
         "ann_benchmarks/results/sift-128-euclidean_20k.json",
         "ann_benchmarks/results/sift-128-euclidean_20k.md",
         "ann_benchmarks/results/sift-128-euclidean_20k_tq8.json",
-        "ann_benchmarks/results/sift-128-euclidean_20k_tq8.md"
+        "ann_benchmarks/results/sift-128-euclidean_20k_tq8.md",
+        "ann_benchmarks/results/fashion-mnist-784-euclidean_20k_tq4.json",
+        "ann_benchmarks/results/fashion-mnist-784-euclidean_20k_tq4.md",
+        "ann_benchmarks/results/gist-960-euclidean_20k_tq4.json",
+        "ann_benchmarks/results/gist-960-euclidean_20k_tq4.md",
+        "ann_benchmarks/results/glove-100-angular_20k_tq4.json",
+        "ann_benchmarks/results/glove-100-angular_20k_tq4.md",
+        "ann_benchmarks/results/glove-200-angular_20k_tq4.json",
+        "ann_benchmarks/results/glove-200-angular_20k_tq4.md",
+        "ann_benchmarks/results/lastfm-64-dot_20k_tq4.json",
+        "ann_benchmarks/results/lastfm-64-dot_20k_tq4.md",
+        "ann_benchmarks/results/mnist-784-euclidean_20k_tq4.json",
+        "ann_benchmarks/results/mnist-784-euclidean_20k_tq4.md",
+        "ann_benchmarks/results/nytimes-256-angular_20k_tq4.json",
+        "ann_benchmarks/results/nytimes-256-angular_20k_tq4.md",
+        "ann_benchmarks/results/sift-128-euclidean_20k_tq4.json",
+        "ann_benchmarks/results/sift-128-euclidean_20k_tq4.md"
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 183.1402,
-        "measured_at": "2026-11-12T20:23:15Z",
-        "random_gather_ns_per_access": 8.0521,
-        "triad_gbs": 13.7225
+        "matmul_gflops": 222.7451,
+        "measured_at": "2026-12-13T23:31:17Z",
+        "random_gather_ns_per_access": 6.3636,
+        "triad_gbs": 16.0086
       },
-      "captured_at": "2026-11-12T20:23:15Z",
+      "captured_at": "2026-12-13T23:31:17Z",
       "note": null,
-      "session": "8c5598405a7d"
+      "session": "6df9c59b5d29"
     },
     "vector_matrix": {
       "artifacts": [
@@ -298,18 +314,50 @@
         "competitors/results/weaviate_sq_lastfm-64-dot_cpu.json",
         "competitors/results/weaviate_sq_mnist-784-euclidean_cpu.json",
         "competitors/results/weaviate_sq_nytimes-256-angular_cpu.json",
-        "competitors/results/weaviate_sq_sift-128-euclidean_cpu.json"
+        "competitors/results/weaviate_sq_sift-128-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_fashion-mnist-784-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_gist-960-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_glove-100-angular_cpu.json",
+        "competitors/results/benodb_tq4_glove-200-angular_cpu.json",
+        "competitors/results/benodb_tq4_lastfm-64-dot_cpu.json",
+        "competitors/results/benodb_tq4_mnist-784-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_nytimes-256-angular_cpu.json",
+        "competitors/results/benodb_tq4_sift-128-euclidean_cpu.json",
+        "competitors/results/milvus_hnsw_sq_fashion-mnist-784-euclidean_cpu.json",
+        "competitors/results/milvus_hnsw_sq_gist-960-euclidean_cpu.json",
+        "competitors/results/milvus_hnsw_sq_glove-100-angular_cpu.json",
+        "competitors/results/milvus_hnsw_sq_glove-200-angular_cpu.json",
+        "competitors/results/milvus_hnsw_sq_lastfm-64-dot_cpu.json",
+        "competitors/results/milvus_hnsw_sq_mnist-784-euclidean_cpu.json",
+        "competitors/results/milvus_hnsw_sq_nytimes-256-angular_cpu.json",
+        "competitors/results/milvus_hnsw_sq_sift-128-euclidean_cpu.json",
+        "competitors/results/benodb_fashion-mnist-784-euclidean_gpu.json",
+        "competitors/results/benodb_gist-960-euclidean_gpu.json",
+        "competitors/results/benodb_glove-100-angular_gpu.json",
+        "competitors/results/benodb_glove-200-angular_gpu.json",
+        "competitors/results/benodb_lastfm-64-dot_gpu.json",
+        "competitors/results/benodb_mnist-784-euclidean_gpu.json",
+        "competitors/results/benodb_nytimes-256-angular_gpu.json",
+        "competitors/results/benodb_sift-128-euclidean_gpu.json",
+        "competitors/results/benodb_tq8_fashion-mnist-784-euclidean_gpu.json",
+        "competitors/results/benodb_tq8_gist-960-euclidean_gpu.json",
+        "competitors/results/benodb_tq8_glove-100-angular_gpu.json",
+        "competitors/results/benodb_tq8_glove-200-angular_gpu.json",
+        "competitors/results/benodb_tq8_lastfm-64-dot_gpu.json",
+        "competitors/results/benodb_tq8_mnist-784-euclidean_gpu.json",
+        "competitors/results/benodb_tq8_nytimes-256-angular_gpu.json",
+        "competitors/results/benodb_tq8_sift-128-euclidean_gpu.json"
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 214.7457,
-        "measured_at": "2026-11-12T21:03:05Z",
-        "random_gather_ns_per_access": 7.5565,
-        "triad_gbs": 13.1127
+        "matmul_gflops": 79.5777,
+        "measured_at": "2026-12-14T00:07:45Z",
+        "random_gather_ns_per_access": 6.5335,
+        "triad_gbs": 15.3935
       },
-      "captured_at": "2026-11-12T21:03:05Z",
+      "captured_at": "2026-12-14T00:07:45Z",
       "note": null,
-      "session": "8c5598405a7d"
+      "session": "6df9c59b5d29"
     },
     "vector_row": {
       "artifacts": [
@@ -488,21 +536,160 @@
         "competitors/results/lancedb_sq_r4_mnist-784-euclidean_cpu.json",
         "competitors/results/lancedb_sq_r4_nytimes-256-angular_cpu.json",
         "competitors/results/lancedb_sq_r4_sift-128-euclidean_cpu.json",
-        "competitors/results/lancedb_sq_sift-128-euclidean_cpu.json"
+        "competitors/results/lancedb_sq_sift-128-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_r2_fashion-mnist-784-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_r2_gist-960-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_r2_glove-100-angular_cpu.json",
+        "competitors/results/benodb_tq4_r2_glove-200-angular_cpu.json",
+        "competitors/results/benodb_tq4_r2_lastfm-64-dot_cpu.json",
+        "competitors/results/benodb_tq4_r2_mnist-784-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_r2_nytimes-256-angular_cpu.json",
+        "competitors/results/benodb_tq4_r2_sift-128-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_r4_fashion-mnist-784-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_r4_gist-960-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_r4_glove-100-angular_cpu.json",
+        "competitors/results/benodb_tq4_r4_glove-200-angular_cpu.json",
+        "competitors/results/benodb_tq4_r4_lastfm-64-dot_cpu.json",
+        "competitors/results/benodb_tq4_r4_mnist-784-euclidean_cpu.json",
+        "competitors/results/benodb_tq4_r4_nytimes-256-angular_cpu.json",
+        "competitors/results/benodb_tq4_r4_sift-128-euclidean_cpu.json",
+        "competitors/results/benodb_tq8_gist-960-euclidean_gpu.json"
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 220.385,
-        "measured_at": "2026-11-12T21:42:34Z",
-        "random_gather_ns_per_access": 7.3676,
-        "triad_gbs": 12.5423
+        "matmul_gflops": 248.8513,
+        "measured_at": "2026-12-14T00:16:11Z",
+        "random_gather_ns_per_access": 6.5952,
+        "triad_gbs": 16.1502
       },
-      "captured_at": "2026-11-12T21:42:34Z",
+      "captured_at": "2026-12-14T00:16:11Z",
       "note": null,
-      "session": "8c5598405a7d"
+      "session": "6df9c59b5d29"
     }
   },
   "sessions": {
+    "6df9c59b5d29": {
+      "calibrations": [
+        {
+          "available": true,
+          "matmul_gflops": 282.2887,
+          "measured_at": "2026-12-13T22:21:49Z",
+          "random_gather_ns_per_access": 7.1115,
+          "triad_gbs": 15.8167
+        },
+        {
+          "available": true,
+          "matmul_gflops": 272.8265,
+          "measured_at": "2026-12-13T22:26:08Z",
+          "random_gather_ns_per_access": 6.8213,
+          "triad_gbs": 16.1454
+        },
+        {
+          "available": true,
+          "matmul_gflops": 272.0326,
+          "measured_at": "2026-12-13T22:55:17Z",
+          "random_gather_ns_per_access": 6.6402,
+          "triad_gbs": 15.8017
+        },
+        {
+          "available": true,
+          "matmul_gflops": 279.8804,
+          "measured_at": "2026-12-13T23:07:04Z",
+          "random_gather_ns_per_access": 7.0621,
+          "triad_gbs": 15.2214
+        },
+        {
+          "available": true,
+          "matmul_gflops": 248.3121,
+          "measured_at": "2026-12-13T23:15:29Z",
+          "random_gather_ns_per_access": 6.6369,
+          "triad_gbs": 15.2451
+        },
+        {
+          "available": true,
+          "matmul_gflops": 80.5958,
+          "measured_at": "2026-12-13T23:15:31Z",
+          "random_gather_ns_per_access": 6.9467,
+          "triad_gbs": 11.875
+        },
+        {
+          "available": true,
+          "matmul_gflops": 281.1993,
+          "measured_at": "2026-12-13T23:15:36Z",
+          "random_gather_ns_per_access": 7.4349,
+          "triad_gbs": 15.1634
+        },
+        {
+          "available": true,
+          "matmul_gflops": 93.3266,
+          "measured_at": "2026-12-13T23:18:38Z",
+          "random_gather_ns_per_access": 6.6548,
+          "triad_gbs": 15.1218
+        },
+        {
+          "available": true,
+          "matmul_gflops": 222.7451,
+          "measured_at": "2026-12-13T23:31:17Z",
+          "random_gather_ns_per_access": 6.3636,
+          "triad_gbs": 16.0086
+        },
+        {
+          "available": true,
+          "matmul_gflops": 79.5777,
+          "measured_at": "2026-12-14T00:07:45Z",
+          "random_gather_ns_per_access": 6.5335,
+          "triad_gbs": 15.3935
+        },
+        {
+          "available": true,
+          "matmul_gflops": 248.8513,
+          "measured_at": "2026-12-14T00:16:11Z",
+          "random_gather_ns_per_access": 6.5952,
+          "triad_gbs": 16.1502
+        },
+        {
+          "available": true,
+          "matmul_gflops": 231.9171,
+          "measured_at": "2026-12-14T00:17:06Z",
+          "random_gather_ns_per_access": 6.3088,
+          "triad_gbs": 14.6159
+        }
+      ],
+      "fingerprint": {
+        "cpu_cores": 32,
+        "cpu_freq_limits": {
+          "boost_disabled": false,
+          "driver": "amd-pstate-epp",
+          "hw_max_khz": 4981510,
+          "hw_min_khz": 570173,
+          "policy_max_khz": 4981510,
+          "policy_min_khz": 1740528
+        },
+        "cpu_model": "AMD Ryzen 9 5900XT 16-Core Processor",
+        "dimm_config": null,
+        "engine_version": "0.19.0",
+        "governor": "powersave",
+        "hostname": "desktop",
+        "kernel": "7.0.0-44-generic",
+        "mem_total_bytes": 130400055296,
+        "package_power_limits": null,
+        "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4"
+      },
+      "first_seen": "2026-12-13T22:21:49Z",
+      "last_seen": "2026-12-14T00:17:06Z",
+      "sections": [
+        "gpu_cdist",
+        "vector_ann",
+        "vector_matrix",
+        "vector_row",
+        "graph",
+        "sql",
+        "filters",
+        "production",
+        "beir"
+      ]
+    },
     "8c5598405a7d": {
       "calibrations": [
         {

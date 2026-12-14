@@ -6,44 +6,44 @@
     "nodes": 20000,
     "edges": 99975,
     "max_degree": 667,
-    "pagerank_ms": 21.96,
+    "pagerank_ms": 17.6,
     "strata": [
       {
         "stratum": "Low Degree (p25)",
         "avg_degree": 5.0,
-        "subgraph_p50_ms": 35.59,
-        "subgraph_p90_ms": 38.58,
-        "subgraph_p99_ms": 57.0,
+        "subgraph_p50_ms": 29.66,
+        "subgraph_p90_ms": 31.86,
+        "subgraph_p99_ms": 54.75,
         "avg_subgraph_edges": 239.0,
         "shortest_path_p50_ms": 0.04,
-        "shortest_path_p99_ms": 3.74
+        "shortest_path_p99_ms": 4.55
       },
       {
         "stratum": "Median Degree (p50)",
         "avg_degree": 6.5,
-        "subgraph_p50_ms": 34.97,
-        "subgraph_p90_ms": 37.89,
-        "subgraph_p99_ms": 38.72,
+        "subgraph_p50_ms": 29.24,
+        "subgraph_p90_ms": 31.48,
+        "subgraph_p99_ms": 32.59,
         "avg_subgraph_edges": 347.0,
         "shortest_path_p50_ms": 0.04,
-        "shortest_path_p99_ms": 0.08
+        "shortest_path_p99_ms": 0.11
       },
       {
         "stratum": "High Degree (p90)",
         "avg_degree": 10.6,
-        "subgraph_p50_ms": 35.92,
-        "subgraph_p90_ms": 39.53,
-        "subgraph_p99_ms": 41.51,
+        "subgraph_p50_ms": 29.95,
+        "subgraph_p90_ms": 31.38,
+        "subgraph_p99_ms": 32.71,
         "avg_subgraph_edges": 564.0,
         "shortest_path_p50_ms": 0.06,
-        "shortest_path_p99_ms": 0.35
+        "shortest_path_p99_ms": 0.34
       },
       {
         "stratum": "Supernode Hub (p99+)",
         "avg_degree": 92.9,
-        "subgraph_p50_ms": 36.56,
-        "subgraph_p90_ms": 39.65,
-        "subgraph_p99_ms": 41.75,
+        "subgraph_p50_ms": 30.4,
+        "subgraph_p90_ms": 32.18,
+        "subgraph_p99_ms": 34.64,
         "avg_subgraph_edges": 5676.0,
         "shortest_path_p50_ms": 0.08,
         "shortest_path_p99_ms": 0.21
@@ -53,13 +53,13 @@
   "relational": {
     "rows": 200000,
     "hot_key_mass_pct": 75.1,
-    "hot_p50_ms": 6.58,
-    "hot_p99_ms": 8.5,
-    "cold_p50_ms": 5.86,
-    "cold_p99_ms": 7.17,
-    "mixed_p50_ms": 6.42,
-    "mixed_p90_ms": 6.97,
-    "mixed_p99_ms": 7.98,
-    "tail_inflation_factor": 1.24
+    "hot_p50_ms": 5.1,
+    "hot_p99_ms": 6.34,
+    "cold_p50_ms": 4.8,
+    "cold_p99_ms": 5.82,
+    "mixed_p50_ms": 4.79,
+    "mixed_p90_ms": 5.19,
+    "mixed_p99_ms": 6.76,
+    "tail_inflation_factor": 1.41
   }
 }

@@ -1,4 +1,4 @@
-## [0.19.0] - 2026-12-11
+## [0.19.0] - 2026-12-14
 
 v0.19.0 changes the BenoQuant code format, adds native tensor adapters over the
 DLPack boundary, moves the CUDA backend to `cudarc 0.19` with a two stream
@@ -18,8 +18,21 @@ overlap upload with compute across two streams.
   for any dimension that is a multiple of eight. A 768-dimensional vector
   keeps 768 codes instead of padding to 1,024. At 768 dimensions the TQ4 code
   drops from 514 to 386 bytes and the TQ8 code from 1,024 to 770 bytes.
-- **Both widths carry an f16 renormalization scalar.** The two bytes remove
-  the shrinkage that uniform quantization introduces at 8 bit.
+- **TQ4 carries an f16 renormalization scalar; Blocked8 TQ8 drops it for the
+  fast L2 scan.** The two bytes remove the shrinkage that uniform
+  quantization introduces at 4 bit. At 8 bit the shrinkage is small enough
+  that the trailing scalar cost more in scan bandwidth than it recovered in
+  recall, so the default Blocked8 TQ8 code carries no scalar and serves from
+  the fast L2 u8 kernel; artifacts whose manifest sets `renorm=true` keep the
+  scalar and the scaled scan path.
+- **The fast L2 u8 kernel handles the trailing scalar.** `DistL2u8` reads the
+  f16 scale that follows the code bytes and folds it into the calibrated
+  distance, so a renorm carrying artifact scans through the same batch loop
+  as one without it.
+- **TQ4 defaults to Stage 2 refinement (`refine_factor = 4`).** 4 bit codes
+  cap out around 0.77 recall@10 without rescoring on the benchmark corpora;
+  the default now recovers 8 bit parity while an explicit
+  `refine_factor = 1` still honors the raw codes path.
 - **TQ4 stores a 16 level Lloyd-Max codebook** fitted to the rotated marginal.
   Uniform levels over the global minimum and maximum spend code space on
   sparse tails; the fitted codebook spends it where the coordinates live.
@@ -44,6 +57,25 @@ queries per corpus:
 | sift-128 | 0.8340 | 0.8775 | 0.9170 | 0.9875 | 0.9865 |
 | glove-100 | 0.8340 | 0.8710 | 0.8850 | 0.9845 | 0.9875 |
 | fashion-784 | 0.8135 | 0.9125 | 0.9405 | 0.9930 | 0.9905 |
+
+### Vector Search: InnerProduct Ranks by True Dot (#150)
+
+- **The quantized scans and the exact rescore now rank in the same space.**
+  The SQ8 and BenoQuant ADC scans grouped `Cosine | InnerProduct` into one arm
+  and computed cosine distance for both, while the Stage 2 exact rescore
+  implements true inner product (`-dot`). On an unnormalized corpus declared
+  as `inner_product` the two stages ranked in different spaces, and
+  `refine_factor > 1` actively degraded recall: Cohere 10M measured 0.9172
+  Recall@10 at `refine_factor = 1` and 0.4281 at `refine_factor = 4`, with
+  larger factors scoring worse. The fix splits the IP arm at every scan site;
+  the kernels already return `(dot, v_norm_sq)`, so IP ranks by `-dot` and the
+  ascending threshold logic is unchanged. The HNSW graph build already
+  implemented true IP, so codes mode and graph mode agree on one artifact.
+- **Conformance tests pin the property.** Both quantizers carry a test that
+  scans an unnormalized corpus with an order of magnitude norm spread and
+  asserts the scan's top 10 matches the exact IP top 10; an end to end probe
+  on a synthetic IP table confirms `refine_factor = 4` no longer degrades
+  recall.
 
 ### Tensor Interoperability (#138)
 
@@ -160,6 +192,31 @@ queries per corpus:
   `benchmarks/docker-compose.musique.yml`, `benchmarks/Dockerfile.neurips.local`,
   and `benchmarks/competitors/docker_bench.sh` (`benodb_tq4`), and adds
   `benchmarks/RUNBOOK.md`.
+
+### Connectors
+
+- **Spark 4.2 on Java 25 joins the matrix.** The CI lane builds and tests the
+  Spark connector against Spark 4.2 under Java 25 alongside the existing
+  Spark 3.5/4.0 on Java 17/21 lanes and the Trino Java 25 lane;
+  `build-connectors.sh` and the connector docs carry the same matrix.
+
+### Benchmark Reproducibility
+
+- **One script regenerates every paper table.**
+  `benchmarks/run_paper_tables.sh` runs the build, index, and query stages for
+  Tables 1 through 8 in table order inside the 8 vCPU / 16 GiB envelope, with a
+  guarded 100M build stage, and writes the per run JSON records under
+  `benchmarks/results/table_rerun/`.
+- **The Cohere harness evaluates in L2.** The official `gt_100.fbin` ranks by
+  Euclidean distance on the raw vectors: the exact L2 top 10 reproduces it id
+  for id, while the exact inner product top 10 overlaps 2 of 10. The dataset
+  default metric changes from `inner_product` to `l2` so Stage 1, Stage 2, and
+  the ground truth share one metric.
+- **The MuSiQue harness honors the sample manifest.** `--sample-manifest`
+  loaded the dev split's first N questions before intersecting the manifest,
+  which silently dropped 588 of the 1,000 manifest questions; the runners now
+  load the full split when a manifest is given. The OpenRouter Decisions
+  request sends its criteria as an array.
 
 ### Boundaries
 

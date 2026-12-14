@@ -10,20 +10,22 @@
 | device | cpu |
 | n | 20000 |
 | dim | 100 |
-| index | m=16, ef_construction=200, ef_search=200, metric=cosine |
+| index | m=16, ef_construction=200, ef_search=200, metric=cosine, nlist=1024, nprobe=0, pq_m=16, pq_nbits=8, refine=False, mmap_invlists=False |
 | queries | 500 |
 | k | 10 |
-| build_s | 8.544 |
+| build_s | 9.412 |
 | index_mb | 8.0 |
 | recall_at_k | 0.984 |
-| pure_index_qps | 504.3 |
+| pure_index_qps | 658.0 |
 | refine_factor | 1 |
-| pure_p50_ms | 1.635 |
-| pure_p99_ms | 2.615 |
-| full_row_qps | 464.3 |
-| full_p50_ms | 2.114 |
-| full_p99_ms | 2.774 |
-| qps | 504.3 |
-| p50_ms | 2.114 |
-| p99_ms | 2.774 |
-| env | cpu_model=AMD Ryzen 9 5900XT 16-Core Processor, cores=8.0, ram_gb=16.0, host_cores=32, host_ram_gb=121.4, os=Linux-7.0.0-42-generic-x86_64-with-glibc2.41, python=3.12.15, containerized=True, gpus=[] |
+| pure_p50_ms | 1.495 |
+| pure_p99_ms | 1.875 |
+| full_row_qps | 526.3 |
+| full_p50_ms | 1.87 |
+| full_p99_ms | 2.365 |
+| qps | 526.3 |
+| p50_ms | 1.87 |
+| p99_ms | 2.365 |
+| index_family | HNSW |
+| index_quantization | f32 |
+| env | cpu_model=AMD Ryzen 9 5900XT 16-Core Processor, cores=8.0, ram_gb=16.0, host_cores=32, host_ram_gb=121.4, os=Linux-7.0.0-44-generic-x86_64-with-glibc2.41, python=3.12.16, containerized=True, gpus=['NVIDIA GeForce RTX 5070 Ti, 16303 MiB', 'NVIDIA GeForce RTX 5070 Ti, 16303 MiB'] |

@@ -312,19 +312,17 @@ def main() -> None:
     k = args.k
 
     def _vector_filter(i: int) -> dict:
-        vf = {
+        rf = int(args.refine_factor or 1)
+        return {
             "column": "embedding",
             "query": test[i].tolist(),
             "k": k,
             "ef_search": args.ef_search,
+            # Pass refine_factor explicitly even when rf=1: indexes with a non-1
+            # implicit default (such as hnsw_tq4, whose default when omitted is 4)
+            # otherwise silently apply Stage 2 rescoring on the unrefined pass.
+            "refine_factor": rf,
         }
-        if args.refine_factor > 1:
-            # Two-stage exact rescoring: ask the graph for k*factor candidates, then
-            # re-rank them by exact distance from the uncompressed f32 payload in
-            # Parquet. The engine's `effective_refine` is `refine_factor.unwrap_or(1)`,
-            # so 1 means "off" and this key must be absent, not 1.
-            vf["refine_factor"] = args.refine_factor
-        return vf
 
     def _index_query(i: int) -> None:
         table._inner.vector_search_scored(
@@ -333,7 +331,7 @@ def main() -> None:
             k,
             metric,
             args.ef_search,
-            args.refine_factor if args.refine_factor > 1 else None,
+            int(args.refine_factor or 1),
         )
 
     # `id` plus the vector column: the competitor harness hydrates exactly this

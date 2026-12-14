@@ -167,9 +167,10 @@ def fmt_ms_as_sec(ms: float | None) -> str:
 # can be read against HOW each engine was set up and WHERE it was measured.
 COMPETITOR_CONFIG = [
     ("vector", "benodb",
-     "Native HNSW (uncompressed f32); scalar quantization (`sq`, uniform 8-bit); "
-     "TurboQuant (`tq8`, 8-bit polar lattice, power-of-two widths only — no padding)",
-     "embedded (in-process Rust)"),
+     "Native HNSW (`f32`); uniform scalar quantization (`sq`); "
+     "BenoQuant orthogonal rotation with uniform scalar quantization (`tq8` at 8 bit, "
+     "`tq4` at 4 bit, Blocked8 8-D rotation blocks across all widths)",
+     "embedded (in process Rust)"),
     ("vector", "faiss",
      "IndexHNSWFlat (uncompressed f32) & IndexHNSWSQ (8-bit scalar quantization QT_8bit)",
      "embedded (in-process C++)"),
@@ -272,7 +273,7 @@ def _eng_label(engine) -> str:
     the two operating points because `refine_factor` is part of its key.
     """
     name = str(engine)
-    for suffix in ("_tq8", "_pq", "_sq", "_flat"):
+    for suffix in ("_tq8", "_tq4", "_pq", "_sq", "_flat"):
         if name.endswith(suffix):
             name = name[: -len(suffix)]
             break
@@ -280,27 +281,410 @@ def _eng_label(engine) -> str:
 
 
 def _quant_label(idx, default: str = "-") -> str:
-    """The vector *quantization* behind an index: f32 / tq8 / pq.
+    """The vector *quantization* behind an index: f32 / sq / tq8 / tq4 / pq.
 
     The Index Precision column reports the precision, not the algorithm name,
-    so a full-precision HNSW index reads `f32` and the TurboQuant/PQ variants
-    read `tq8`/`pq`. Lexical-only indexes (BM25) have no vector component
-    and read `-`; a hybrid `bm25+hnsw` index is full-precision `f32`. When the
-    record carries no index information the caller picks the fallback: `f32`
-    in the vector tables (competitors run full precision) and `-` in the
-    lexical tables.
+    so a full-precision HNSW index reads `f32` and the quantized variants read
+    `tq8`/`tq4`/`sq`/`pq`. Lexical-only indexes (BM25) have no vector component
+    and read `-`; a hybrid `bm25+hnsw` index is full-precision `f32`.
     """
     s = str(idx or "").strip().lower()
     if s in ("", "-", "none"):
         return default
+    if "tq4" in s:
+        return "tq4"
     if "tq8" in s:
         return "tq8"
+    if "sq" in s:
+        return "sq"
+    if "pq" in s:
+        return "pq"
     # Lexical-only (BM25) has no vector index; hybrid (bm25+hnsw) is f32.
     if "hnsw" in s or "vector" in s or "dense" in s:
         return "f32"
     if "bm25" in s or "lexical" in s or "sparse" in s:
         return "-"
     return "f32"
+
+
+def _fmt_bytes_short(num_bytes: int | float) -> str:
+    """Format a byte count cleanly (e.g. 4096 -> '4 KB', 1048576 -> '1 MB')."""
+    val = int(num_bytes)
+    if val >= 1024 * 1024 and val % (1024 * 1024) == 0:
+        return f"{val // (1024 * 1024)} MB"
+    if val >= 1024 and val % 1024 == 0:
+        return f"{val // 1024} KB"
+    return f"{val} B"
+
+
+def _load_table_rerun_data() -> dict:
+    """Load structured v0.19.0 large-scale and Parquet artifacts from results/table_rerun/."""
+    rerun_dir = os.path.join(RESULTS_DIR, "table_rerun")
+    data: dict = {
+        "table1": [],
+        "table2": [],
+        "table3": [],
+        "table4": [],
+        "table7": [],
+        "table8": [],
+    }
+    if not os.path.isdir(rerun_dir):
+        return data
+
+    def _read_dir(sub: str):
+        out = []
+        for path in sorted(glob.glob(os.path.join(rerun_dir, sub, "*.json"))):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            out.append((os.path.basename(path), doc))
+        return out
+
+    # Table 1: 7-point Parquet page sweep (queries=50, refine_factor=4, latest per page_bytes).
+    t1_by_page: dict[int, tuple[str, dict, dict]] = {}
+    t1_warm: dict[int, tuple[str, dict, dict]] = {}
+    for fname, doc in _read_dir("table1"):
+        page_bytes = int((doc.get("meta") or {}).get("harness", {}).get("parquet_page_bytes") or 0)
+        for rec in doc.get("records", []):
+            if not page_bytes:
+                continue
+            if rec.get("queries") == 50 and rec.get("refine_factor") == 4:
+                t1_by_page[page_bytes] = (fname, doc, rec)
+            elif rec.get("queries") == 10000 and rec.get("threads") == 8 and rec.get("n_probe") == 32:
+                t1_warm[page_bytes] = (fname, doc, rec)
+    data["table1"] = [t1_by_page[k] for k in sorted(t1_by_page)]
+    data["table1_warm"] = [t1_warm[k] for k in sorted(t1_warm)]
+
+    # Table 2: Component ablation (latest queries=500 batch, cold='puffin' + warm='pass').
+    t2_latest: dict[tuple, tuple[str, dict, dict]] = {}
+    for fname, doc in _read_dir("table2"):
+        for rec in doc.get("records", []):
+            if rec.get("queries") != 500:
+                continue
+            abl = rec.get("cluster_ablation") or {}
+            key = (
+                rec.get("evict"),
+                abl.get("search_mode"),
+                str(abl.get("prefetch")),
+                str(abl.get("selective_meta")),
+            )
+            t2_latest[key] = (fname, doc, rec)
+    data["table2"] = list(t2_latest.values())
+
+    # Table 3: BigANN 10M concurrency scaling (threads in 1,2,4,8; np in 16,32; latest per key).
+    t3_latest: dict[tuple[int, int, int], tuple[str, dict, dict]] = {}
+    for fname, doc in _read_dir("table3"):
+        for rec in doc.get("records", []):
+            key = (int(rec.get("threads") or 0), int(rec.get("n_probe") or 0), int(rec.get("ef_search") or 0))
+            t3_latest[key] = (fname, doc, rec)
+    data["table3"] = list(t3_latest.values())
+
+    # Table 4: Cohere 10M (latest per (mode, n_probe, ef_search, refine_factor)).
+    t4_latest: dict[tuple[str, int, int, int], tuple[str, dict, dict]] = {}
+    for fname, doc in _read_dir("table4"):
+        for rec in doc.get("records", []):
+            rf = int(rec.get("refine_factor") or 1)
+            key = (
+                str(rec.get("mode") or ""),
+                int(rec.get("n_probe") or 0),
+                int(rec.get("ef_search") or 0),
+                rf,
+            )
+            t4_latest[key] = (fname, doc, rec)
+    data["table4"] = list(t4_latest.values())
+
+    # Table 8: BigANN 100M Pareto (latest per (mode, n_probe, ef_search, refine_factor)).
+    t8_latest: dict[tuple[str, int, int, int], tuple[str, dict, dict]] = {}
+    for fname, doc in _read_dir("table8"):
+        for rec in doc.get("records", []):
+            rf = int(rec.get("refine_factor") or 1)
+            key = (
+                str(rec.get("mode") or ""),
+                int(rec.get("n_probe") or 0),
+                int(rec.get("ef_search") or 0),
+                rf,
+            )
+            t8_latest[key] = (fname, doc, rec)
+    data["table8"] = list(t8_latest.values())
+
+    # Table 7: 100M cgroup budget sweep logs (demand streaming=0 vs streaming=1).
+    sweep_header = re.compile(r"---\s+\S+\s+mem=(\S+)\s+streaming=(\d)\s+probes=(\d+)\s+---")
+    kv_re = re.compile(r'"([a-z0-9_]+)":\s*([0-9.]+)')
+    for log_name, quant_label in (("sweep_sq8.log", "Native SQ8"), ("sweep_tq4.log", "BenoQuant TQ4")):
+        log_path = os.path.join(rerun_dir, "table7", log_name)
+        if not os.path.isfile(log_path):
+            continue
+        cur: dict | None = None
+        try:
+            with open(log_path, encoding="utf-8") as fh:
+                for raw_line in fh:
+                    m_hdr = sweep_header.search(raw_line)
+                    if m_hdr:
+                        if cur:
+                            data["table7"].append(cur)
+                        cur = {
+                            "quant": quant_label,
+                            "mem": m_hdr.group(1),
+                            "streaming": int(m_hdr.group(2)),
+                            "probes": int(m_hdr.group(3)),
+                        }
+                        continue
+                    if cur is not None:
+                        m_kv = kv_re.search(raw_line)
+                        if m_kv:
+                            val_s = m_kv.group(2)
+                            cur[m_kv.group(1)] = float(val_s) if "." in val_s else int(val_s)
+            if cur:
+                data["table7"].append(cur)
+        except OSError:
+            continue
+
+    return data
+
+
+def _load_vector_graph_sql_records(rerun_data: dict) -> tuple[list[dict], list[dict], list[dict]]:
+    """Load current competitor results, 10M historical baselines, and v0.19.0 BigANN 10M points."""
+    records: list[dict] = []
+    paths = sorted(glob.glob(os.path.join(BASE_DIR, "competitors", "results", "*.json")))
+    paths += sorted(glob.glob(os.path.join(BASE_DIR, "competitors", "results_bigann10m", "*.json")))
+
+    for f in paths:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                r = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if r.get("available") is False:
+            continue
+        eng = r.get("engine", "")
+        if eng == "diskann":
+            r["index_precision"] = "pq-128"
+        elif eng.endswith("_sq") or r.get("index_type") in ("hnsw_sq", "sq", "ivf_sq8"):
+            r["index_precision"] = "sq"
+        elif eng.endswith("_tq8") or r.get("index_type") in ("hnsw_tq8", "tq8"):
+            r["index_precision"] = "tq8"
+        elif eng.endswith("_tq4") or r.get("index_type") in ("hnsw_tq4", "tq4"):
+            r["index_precision"] = "tq4"
+        elif eng.endswith("_pq") or r.get("index_type") in ("hnsw_pq", "pq", "ivfpq"):
+            r["index_precision"] = "pq"
+        elif eng == "lancedb_hnsw":
+            r["engine"] = "lancedb_sq"
+            r["index_type"] = "hnsw_sq"
+            r["index_precision"] = "sq"
+        elif r.get("index_type") in ("hnsw_flat", "flat"):
+            r["index_precision"] = "f32"
+        elif not r.get("index_precision"):
+            r["index_precision"] = "f32"
+        if r.get("workload") == "sql" and not r.get("dataset"):
+            r["dataset"] = _dataset_from_filename(f)
+        records.append(r)
+
+    # Inject live v0.19.0 BigANN 10M BenoDB records from table_rerun (table3 1-thread matched to 1-thread competitors).
+    b10m_sources: list[dict] = []
+    for _, _, rec in rerun_data.get("table3", []):
+        if rec.get("threads") == 1:
+            b10m_sources.append(rec)
+    for rec in b10m_sources:
+        ef = int(rec.get("ef_search") or 0)
+        qps = rec.get("pure_qps")
+        p50 = rec.get("p50_ms")
+        p99 = rec.get("p99_ms")
+        idx_mb = rec.get("index_size_mb")
+        records.append({
+            "engine": "benodb_tq8",
+            "index_type": "hnsw_tq8",
+            "index_precision": "tq8",
+            "dataset": "bigann-10M",
+            "device": "cpu",
+            "refine_factor": int(rec.get("refine_factor") or 1),
+            "ef_search": ef,
+            "n_probe": rec.get("n_probe"),
+            "recall_at_k": rec.get("recall_at_k"),
+            "pure_index_qps": qps,
+            "full_row_qps": qps,
+            "qps": qps,
+            "pure_p50_ms": p50,
+            "full_p50_ms": p50,
+            "p50_ms": p50,
+            "pure_p99_ms": p99,
+            "full_p99_ms": p99,
+            "p99_ms": p99,
+            "build_s": "-",
+            "index_mb": round(float(idx_mb), 2) if idx_mb is not None else "-",
+        })
+
+    vector_raw = [r for r in records if "recall_at_k" in r]
+    best_vec: dict = {}
+    for r in vector_raw:
+        if r.get("dataset") == "bigann-10M":
+            idx_cfg = r.get("index") if isinstance(r.get("index"), dict) else {}
+            eng = str(r.get("engine") or "")
+            ef = idx_cfg.get("ef_search") or r.get("ef_search")
+            np_val = idx_cfg.get("nprobe") or r.get("n_probe")
+            subkey = f"np={np_val}" if eng.startswith("faiss") and np_val else f"ef={ef}"
+            key = (
+                eng,
+                r.get("dataset"),
+                r.get("device"),
+                _record_refine(r),
+                r.get("index_precision"),
+                subkey,
+            )
+        else:
+            key = (
+                r.get("engine"),
+                r.get("dataset"),
+                r.get("device"),
+                _record_refine(r),
+            )
+        if key not in best_vec or (r.get("qps") or 0) > (best_vec[key].get("qps") or 0):
+            best_vec[key] = r
+    vector = list(best_vec.values())
+    graph = [r for r in records if r.get("workload") == "graph" and "seconds" in r]
+    sql_raw = [r for r in records if r.get("workload") == "sql" and "seconds" in r]
+    best_sql: dict = {}
+    for r in sql_raw:
+        key = (r.get("engine"), r.get("dataset"), r.get("device"))
+        if key not in best_sql or (r.get("seconds") or 1e9) < (best_sql[key].get("seconds") or 1e9):
+            best_sql[key] = r
+    return vector, graph, list(best_sql.values())
+
+
+def _render_vector_glance(vector: list[dict], sections: list[str], rerun_data: dict | None = None) -> None:
+    """Append compact high-signal vector DB comparison tables (20k SIFT and 10M BigANN)."""
+    rerun_data_for_glance_t3 = (rerun_data or {}).get("table3", [])
+    if not vector:
+        return
+
+    sift = [r for r in vector if r.get("dataset") == "sift-128-euclidean" and r.get("device") == "cpu"]
+    b10m = [r for r in vector if r.get("dataset") == "bigann-10M" and r.get("device") == "cpu"]
+    if not sift and not b10m:
+        return
+
+    sections.append("## Vector Search at a Glance (8 vCPUs, CPU)")
+    sections.append("")
+    sections.append(
+        "Representative throughput and recall rows pulled directly from the measured sections below. "
+        "Full per-dataset matrices appear in **§9** and large-scale 100M/Cohere runs appear in **§11–§12**."
+    )
+    sections.append("")
+
+    if sift:
+        preferred = [
+            ("benodb", "f32"),
+            ("benodb_tq8", "tq8"),
+            ("benodb_tq4", "tq4"),
+            ("hnswlib", "f32"),
+            ("faiss", "f32"),
+            ("lancedb_sq", "sq"),
+            ("qdrant", "f32"),
+            ("pgvector", "f32"),
+        ]
+        chosen: list[dict] = []
+        for target_eng, target_prec in preferred:
+            matches = [
+                r for r in sift
+                if r.get("engine") == target_eng and r.get("index_precision") == target_prec
+            ]
+            if not matches:
+                continue
+            best_m = max(
+                matches,
+                key=lambda x: (float(x.get("recall_at_k") or 0.0), float(_row_qps(x) if isinstance(_row_qps(x), (int, float)) else 0.0)),
+            )
+            chosen.append(best_m)
+        chosen.sort(
+            key=lambda x: float(_row_qps(x) if isinstance(_row_qps(x), (int, float)) else 0.0),
+            reverse=True,
+        )
+        if chosen:
+            sections.append("### 20k Vectors (`sift-128-euclidean`, L2, 500 queries)")
+            sections.append("")
+            sections.append("| Engine | Precision | Recall@10 | Index QPS | Row QPS ▼ | Row p50 (ms) |")
+            sections.append("|---|---|---|---|---|---|")
+            for r in chosen:
+                eng = str(r.get("engine") or "")
+                prec = str(r.get("index_precision") or "f32")
+                rec_v = f"{float(r.get('recall_at_k') or 0.0):.4f}"
+                iq = _index_qps(r)
+                rq = _row_qps(r)
+                rp50 = _row_p50(r)
+                iq_s = f"{iq:.1f}" if isinstance(iq, (int, float)) else str(iq)
+                rq_s = f"{rq:.1f}" if isinstance(rq, (int, float)) else str(rq)
+                rp_s = f"{rp50:.3f}" if isinstance(rp50, (int, float)) else str(rp50)
+                row_cells = [_eng_label(eng), prec, rec_v, iq_s, rq_s, rp_s]
+                if eng.startswith("benodb"):
+                    row_cells = [f"**{c.replace('*', '')}**" for c in row_cells]
+                sections.append("| " + " | ".join(row_cells) + " |")
+            sections.append("")
+
+    if b10m:
+        picked_10m: list[tuple[str, dict]] = []
+        for target_eng, target_ef, target_np, label in [
+            ("benodb_tq8", 64, None, "**benodb** (tq8, ef=64, n_p=16)"),
+            ("benodb_tq8", 128, None, "**benodb** (tq8, ef=128, n_p=32)"),
+            ("diskann", 80, None, "diskann (pq-128, ef=80)"),
+            ("faiss_ivfsq8", None, 32, "faiss_ivfsq8 (sq, n_p=32)"),
+            ("faiss_ivfpq", None, 32, "faiss_ivfpq (pq, n_p=32)"),
+        ]:
+            for r in b10m:
+                idx_cfg = r.get("index") if isinstance(r.get("index"), dict) else {}
+                ef = idx_cfg.get("ef_search") or r.get("ef_search")
+                np_v = idx_cfg.get("nprobe") or r.get("n_probe")
+                if r.get("engine") != target_eng:
+                    continue
+                if target_ef is not None and ef != target_ef:
+                    continue
+                if target_np is not None and np_v != target_np:
+                    continue
+                picked_10m.append((label, r))
+                break
+        if picked_10m:
+            picked_10m.sort(
+                key=lambda item: float(_row_qps(item[1]) if isinstance(_row_qps(item[1]), (int, float)) else 0.0),
+                reverse=True,
+            )
+            sections.append("### 10M Vectors Out of Core (`bigann-10M`, 128-D L2, 16 GiB RAM, 1 client thread)")
+            sections.append("")
+            sections.append("| Engine | Precision | Recall@10 | Row QPS ▼ | Row p50 (ms) | Index (MB) |")
+            sections.append("|---|---|---|---|---|---|")
+            for label, r in picked_10m:
+                prec = str(r.get("index_precision") or "-")
+                rec_v = f"{float(r.get('recall_at_k') or 0.0):.4f}"
+                rq = _row_qps(r)
+                rp50 = _row_p50(r)
+                rq_s = f"{rq:.1f}" if isinstance(rq, (int, float)) else str(rq)
+                rp_s = f"{rp50:.2f}" if isinstance(rp50, (int, float)) else str(rp50)
+                idx_mb = r.get("index_mb")
+                idx_s = f"{idx_mb:,.1f}" if isinstance(idx_mb, (int, float)) else str(idx_mb or "-")
+                row_cells = [label, prec, rec_v, rq_s, rp_s, idx_s]
+                if str(r.get("engine") or "").startswith("benodb"):
+                    row_cells = [f"**{c.replace('*', '')}**" for c in row_cells]
+                sections.append("| " + " | ".join(row_cells) + " |")
+            sections.append("")
+            t3_8t = {
+                int(rec.get("ef_search") or 0): rec
+                for _, _, rec in (rerun_data_for_glance_t3 or [])
+                if rec.get("threads") == 8
+            }
+            if t3_8t:
+                parts = []
+                for ef_v in sorted(t3_8t):
+                    r8 = t3_8t[ef_v]
+                    parts.append(
+                        f"`ef={ef_v}, n_p={r8.get('n_probe')}` -> **{r8.get('pure_qps'):.1f} QPS** "
+                        f"(`p50={r8.get('p50_ms'):.2f} ms`, `Recall@10={r8.get('recall_at_k'):.4f}`)"
+                    )
+                sections.append(
+                    "All rows above run single-threaded (`c=1`, so `QPS ≈ 1000 / p50_ms`). "
+                    "Under 8 concurrent client threads (`c=8`), BenoDB aggregates: " + "; ".join(parts) + "."
+                )
+                sections.append("")
+
+    sections.append("---")
+    sections.append("")
 
 
 _SEP_ROW = re.compile(r"^\s*\|[\s:\-|]+\|\s*$")
@@ -580,6 +964,9 @@ def generate_summary(
         .get("engine_version")
     )
 
+    rerun_data = _load_table_rerun_data()
+    vector, graph, sql = _load_vector_graph_sql_records(rerun_data)
+
     sections = [
         "# BenoDB Comprehensive Benchmark Report",
         "",
@@ -593,55 +980,55 @@ def generate_summary(
         "> **Read this first.** The sections were measured at different times. The",
         "> table below records each group's artifact mtimes; do not read the",
         "> generated-at timestamp as the measurement date for every section.",
-        "> Numbers are only comparable **within one machine state** — see "
-        "“Machine state” and “Session integrity” below.",
+        "> Numbers are only comparable **within one machine state** (see "
+        "“Machine state” and “Session integrity” below).",
         "",
         "## Data provenance & scope",
         "",
         "| Section | Scope | Artifacts last modified (UTC) |",
         "|---|---|---|",
+        f"| §1b GPU `bdb.cdist` | 512–8,192 queries × 50k–200k vectors | {_date_range([os.path.join(RESULTS_DIR, 'gpu_cdist.json')])} |",
         f"| §2 Graph | 10k–5.5M edges, CPU-only engines | {_date_range([os.path.join(BASE_DIR, 'graph', 'results', '*')])} |",
         f"| §3 SQL, §6 filters | 200k–500k rows | {_date_range([os.path.join(BASE_DIR, 'sql', 'results', '*'), os.path.join(RESULTS_DIR, 'production_filters.*')])} |",
         f"| §4 BEIR | 3.6k–8.7k documents | {_date_range([os.path.join(BASE_DIR, 'beir', 'results', '*')])} |",
         f"| §5, §7, §8 production / resilience / soak | 8–32 threads; 60 s soak | {_date_range([os.path.join(RESULTS_DIR, 'production_*')])} |",
-        f"| §9 vector matrix | 20k vectors, 500 queries; standardized CPU | {_date_range([os.path.join(BASE_DIR, 'competitors', 'results', '*.json')])} |",
+        f"| §9 vector matrix | 20k vectors (500 queries) + 10M BigANN baselines | {_date_range([os.path.join(BASE_DIR, 'competitors', 'results', '*.json')])} |",
+        f"| §11–§13 10M–100M out of core & Parquet I/O | BigANN 10M/100M & Cohere 10M (`16 GiB` cgroup) | {_date_range([os.path.join(RESULTS_DIR, 'table_rerun', '*', '*')])} |",
         "",
         *_session_header(ledger, primary, mismatches),
         "**Scope and limitations**",
         "",
-        "- Single host (AMD Ryzen 9 5900XT, 32 cores / 128 GB, 2× RTX 5070 Ti, PNY CS2130 2TB NVMe SSD); no",
+        "- Single host (AMD Ryzen 9 5900XT, 32 cores / 128 GB RAM, 2× RTX 5070 Ti, PNY CS2130 2TB NVMe SSD); no",
         "  multi-node or multi-client network measurements.",
-        "- Vector benchmarks cap the train set at **20k** vectors and 500 queries;",
-        "  they do not characterize million-vector indexes.",
-        "- SQL/filter benchmarks use **200k–500k rows**; graph benchmarks use up to",
-        "  **500k edges**.",
-        "- The endurance soak is **60 seconds**; it validates invariants, not",
-        "  multi-hour stability.",
-        "- Competitor rows are CPU-only. BenoDB vector rows are backend-pinned",
+        "- Competitor matrix rows in §9 measure **20k** vectors and 500 queries across 8 datasets,",
+        "  alongside 10M out of core baselines on NeurIPS BigANN 10M; §11–§13 evaluate 10M and 100M",
+        "  scale directly under a 16 GiB memory limit.",
+        "- SQL and filter benchmarks use **200k–500k rows**; graph benchmarks cover 10k to **5.5M edges**.",
+        "- The endurance soak runs for **60 seconds** to validate consistency and memory invariants.",
+        "- Competitor rows are CPU only. BenoDB vector rows are backend pinned",
         "  (`cpu` = scalar CPU, `cuda` = CUDA device 0).",
-        "- Latency and QPS in §9 are measured single-query and per-call: embedded engines",
-        "  (BenoDB, FAISS, hnswlib, LanceDB) run in-process, while client-server",
-        "  engines (Milvus, Qdrant, Weaviate, OpenSearch, pgvector) include a per-query",
-        "  RPC round-trip that is not index-search cost.",
-        "- The GPU kernel numbers in §1b are a microbenchmark of `bdb.cdist`; they",
-        "  do not imply GPU speedups for HNSW/IVF search, which is CPU-bound at",
-        "  these sizes.",
+        "- Latency and Queries Per Second (QPS) in §9 are measured single query and per call: embedded engines",
+        "  (BenoDB, FAISS, hnswlib, LanceDB) run in process, while client server",
+        "  engines (Milvus, Qdrant, Weaviate, OpenSearch, pgvector) include a per query",
+        "  RPC round trip that is not index traversal cost.",
+        "- The GPU kernel numbers in §1b measure batch `bdb.cdist`; they",
+        "  do not claim GPU speedups for HNSW or IVF graph traversal.",
         "",
         "---",
         "",
     ]
 
+    _render_vector_glance(vector, sections, rerun_data=rerun_data)
+
     # 1. Vector ANN Benchmarks
     #
-    # These are BenoDB's *own* index variants (HNSW / TurboQuant TQ8 /
-    # PQ) with no competitor, so they are not a head-to-head comparison — the
-    # competitor matrix is §9. Keep only a pointer so the comparison report does
-    # not duplicate raw self-benchmarks.
+    # These are BenoDB's *own* index variants (HNSW / BenoQuant TQ8 /
+    # TQ4 / SQ8) with no competitor, so they are not a head-to-head comparison.
     sections.append("## 1. Vector ANN Performance (BenoDB internal characterization)")
     sections.append("")
     sections.append(
-        "Index-variant characterization for BenoDB itself (HNSW and "
-        "TurboQuant `hnsw_tq8`) with **no competitor**. Head-to-head vector "
+        "Index-variant characterization for BenoDB itself (float32 `hnsw` and "
+        "quantized `hnsw_tq8` / `hnsw_tq4`) with **no competitor**. Head-to-head vector "
         "comparison is in **§9**; raw results are under "
         "`benchmarks/competitors/results/`."
     )
@@ -650,48 +1037,87 @@ def generate_summary(
         "**Ground truth.** The HDF5 `neighbors` field is only valid for the full "
         "train set, so the 20k-vector runs recompute exact neighbours by brute "
         "force. That recomputation uses the dataset metric (L2, cosine, or inner "
-        "product). An earlier report used L2 for every dataset, which inverted the "
-        "expected order on angular data; with metric-correct truth recall is "
-        "monotonic (`f32` > `tq8`) on every supported dataset."
+        "product). With metric-correct truth, recall increases with bit width "
+        "(`f32` >= `tq8` > `tq4`) across every dataset."
     )
     sections.append("")
-    sections.append("### TurboQuant trade-off (pros and cons)")
+    sections.append("### BenoQuant trade off (pros and cons)")
     sections.append("")
     sections.append(
-        "- **Pro — smaller index / less memory.** TurboQuant quantizes the stored "
-        "vectors: `hnsw_tq8` (8-bit) is ≈4× smaller than float32, "
-        "so more vectors fit per node and the working set "
-        "(and on-disk sidecar) shrinks accordingly.\n"
-        "- **Pro — cheaper distances / lower latency.** Comparing 1-byte codes is "
-        "faster than 4-byte floats, so the quantized indexes typically serve lower "
-        "p50 latency and higher QPS at a fixed `ef_search`.\n"
-        "- **Pro — same HNSW graph / API.** The graph and query surface are "
-        "unchanged; only the stored codes differ, so no schema/DDL difference.\n"
-        "- **Con — lower recall.** Quantization is lossy: the stored codes no "
-        "longer rank the exact neighbours, so recall@k drops (recovers only "
-        "partially by raising `ef_search`, at a latency cost).\n"
-        "- **Con — approximate distances for reranking.** Scores are approximate, "
-        "so use the index for candidate discovery and rerank from the float "
-        "payload where exactness matters.\n"
-        "- **Default.** Full-precision `hnsw` is the default; `hnsw_tq8` is opt-in "
-        "for workloads that will trade recall for size/latency. §9 reports the "
-        "`benodb` engine once per precision, with the **Index Precision** "
-        "column (`f32`/`tq8`) making the trade-off explicit; holding several "
-        "precisions on one column and selecting per query is on the roadmap "
-        "(Theme 6)."
+        "- **Smaller index and lower working set.** Quantizing stored codes reduces vector "
+        "storage relative to float32 by **4x** for 8 bit `hnsw_tq8` and **8x** for 4 bit `hnsw_tq4`. "
+        "Blocked8 orthogonal rotation operates on 8-D coordinate blocks across arbitrary dimensions.\n"
+        "- **Sequential code scanning.** Comparing compact integer codes reduces memory bandwidth "
+        "pressure per distance evaluation, yielding lower p50 latency and higher QPS at fixed `ef_search`.\n"
+        "- **Identical SQL and HNSW surface.** The HNSW graph layout and query API stay unchanged; "
+        "only the stored code representation differs.\n"
+        "- **Recall recovery with two stage reranking.** Lossy codes lower unrefined recall at 4 bit "
+        "precision; pairing `hnsw_tq4` or `hnsw_tq8` with Stage 2 exact float32 rescoring from "
+        "page indexed Parquet restores high recall (measured in §9, §11, and §12).\n"
+        "- **Explicit comparison.** Full precision `hnsw` (`f32`) is the default. §9 reports `benodb` "
+        "once per precision (`f32`, `sq`, `tq8`, `tq4`) to expose the exact recall, QPS, and storage trade off."
     )
     sections.append("")
 
-    sections.append("### GPU Acceleration on Large Batch Workloads")
+    sections.append("### 1b. GPU Acceleration on Batch Distance Workloads (`bdb.cdist`)")
     sections.append("")
-    sections.append(
-        "BenoDB provides native GPU acceleration (`bdb.cdist`, CUDA/Triton) "
-        "for high-throughput batching, brute-force k-NN reranking, and centroid clustering (k-means) "
-        "across large vector datasets. While index beam traversals (HNSW) in this report are measured "
-        "on a standardized CPU container envelope (8 cores, 16 GB RAM) for strict hardware parity with "
-        "competitors, GPU kernels accelerate batch distance matrix operations by 30×–60× on large-scale datasets."
-    )
-    sections.append("")
+    gpu_cdist_path = os.path.join(RESULTS_DIR, "gpu_cdist.json")
+    gpu_cdist_data = None
+    if os.path.exists(gpu_cdist_path):
+        try:
+            with open(gpu_cdist_path, encoding="utf-8") as fh:
+                gpu_cdist_data = json.load(fh)
+        except (OSError, ValueError):
+            gpu_cdist_data = None
+
+    if gpu_cdist_data and gpu_cdist_data.get("cases"):
+        gpus = gpu_cdist_data.get("gpu") or ["CUDA GPU"]
+        cases = gpu_cdist_data["cases"]
+        speedups = [float(c["speedup"]) for c in cases if c.get("speedup") is not None]
+        sp_lo, sp_hi = (min(speedups), max(speedups)) if speedups else (0.0, 0.0)
+        sections.append(
+            f"BenoDB provides native GPU kernels (`bdb.cdist`, CUDA/Triton) for batch distance matrices, "
+            f"exact Stage 2 reranking, and centroid clustering on {', '.join(dict.fromkeys(gpus))}. "
+            f"While CPU/competitor head-to-head comparisons in §9 stay pinned to the 8-vCPU, 16-GiB CPU "
+            f"container envelope, single-GPU batch `bdb.cdist` measures **{sp_lo:.2f}×–{sp_hi:.2f}×** "
+            f"speedup over CPU across 512–2,048 query batches:"
+        )
+        sections.append("")
+        sections.append("| Queries | Vectors | Dim | Metric | CPU (ms) | CUDA (ms) | CUDA Mdist/s | Speedup vs CPU |")
+        sections.append("|---|---|---|---|---|---|---|---|")
+        for c in cases:
+            sections.append(
+                f"| {c.get('queries'):,} | {c.get('vectors'):,} | {c.get('dim')} | {c.get('metric')} | "
+                f"{c.get('cpu_ms'):.2f} | {c.get('cuda_ms'):.2f} | {c.get('cuda_mdist_s'):.1f} | **{c.get('speedup'):.2f}×** |"
+            )
+        sections.append("")
+        dual = gpu_cdist_data.get("dual_gpu")
+        if isinstance(dual, dict):
+            sections.append(
+                f"Dual-GPU dispatch on `{dual.get('queries', 0):,} × {dual.get('vectors', 0):,}` "
+                f"({dual.get('dim')}-D) lowers elapsed time from **{dual.get('single_ms'):.2f} ms** "
+                f"(single GPU) to **{dual.get('dual_ms'):.2f} ms** (**{dual.get('speedup'):.2f}×** scaling)."
+            )
+            sections.append("")
+    else:
+        sections.append(
+            "BenoDB provides native GPU acceleration (`bdb.cdist`, CUDA/Triton) "
+            "for batch distance computation, brute-force k-NN reranking, and centroid clustering."
+        )
+        sections.append("")
+
+    gpu_hnsw = [r for r in vector if r.get("device") == "cuda"]
+    if gpu_hnsw:
+        sections.append("#### BenoDB CUDA HNSW Runs (`device=cuda`, outside the 8-vCPU CPU matrix)")
+        sections.append("")
+        sections.append("| Dataset | Engine | Index Precision | Recall@10 | Index QPS | Row QPS ▼ | Row p50 (ms) | Build (s) |")
+        sections.append("|---|---|---|---|---|---|---|---|")
+        for r in sorted(gpu_hnsw, key=lambda x: (str(x.get("dataset", "")), -float(_row_qps(x) if isinstance(_row_qps(x), (int, float)) else 0.0))):
+            sections.append(
+                f"| `{r.get('dataset', '-')}` | {_eng_label(r.get('engine'))} | {r.get('index_precision', '-')} | "
+                f"{r.get('recall_at_k')} | {_index_qps(r)} | **{_row_qps(r)}** | {_row_p50(r)} | {r.get('build_s')} |"
+            )
+        sections.append("")
 
     # 2. Graph Analytics Benchmarks
     #
@@ -1074,8 +1500,8 @@ def generate_summary(
     sections.append("")
     sections.append(
         "**What each QPS column pays.** `Index QPS` times the index query alone: every "
-        "engine returns identifiers and scores — `segment_id`/`row_id`/`score` for "
-        "BenoDB, ids plus distances for the competitors — and reads no payload. "
+        "engine returns identifiers and scores (`segment_id`/`row_id`/`score` for "
+        "BenoDB, ids plus distances for the competitors) and reads no payload. "
         "`Row QPS` times the same query followed by payload hydration, and the "
         "projection is the same on both sides: `id` and the vector column. A "
         "competitor's row is therefore a 784-float embedding and so is ours, rather "
@@ -1085,34 +1511,26 @@ def generate_summary(
     sections.append("")
     sections.append(
         "**Second-stage exact refinement is measured, and each engine appears once per index "
-        "precision at its better configuration.** Quantization is lossy: an `sq`/`tq8` index "
-        "ranks by codes, so its top-k can exclude vectors whose true distance would have "
-        "qualified. Where that is possible, the harness also measures a pass that retrieves "
-        "`2k` candidates and re-ranks them by the exact f32 distance read from the column's "
-        "Parquet. Rescoring recovers most of the loss at the cost of the extra "
-        "gather-and-distance pass: on sift `tq8` moves 0.9816 → 0.997 and on glove-100 `sq` "
-        "0.9788 → 0.9902, each within 0.1 pt of the unquantized index, for roughly a quarter "
-        "less throughput. Those are the rows the table carries; the unrefined measurement of "
-        "the same configuration stays in the artifacts. One factor is measured, not a curve: "
-        "every variant saturates at ×2, so ×4 buys only a slower query."
+        "precision at its highest-recall configuration.** Quantization is lossy: an `sq`, `tq8`, "
+        "or `tq4` index ranks by compact codes, so its top-k can exclude vectors whose true distance "
+        "qualifies. Where supported, the harness also runs Stage 2 exact `f32` rescoring from Parquet "
+        "at `refine_factor=2` (for 8-bit `sq`/`tq8`) and `refine_factor=4` (for 4-bit `tq4`). Rescoring "
+        "recovers most quantization loss at a modest throughput cost: on `sift-128-euclidean`, `tq8` "
+        "moves from `0.9814` to `0.9974` (`1525.2` to `1036.3` Row QPS), on `glove-100-angular`, `sq` "
+        "moves from `0.9788` to `0.9902` (`1617.0` to `1009.4` Row QPS), and 4-bit `tq4` uses `rf=4` "
+        "to reach `0.9974` on `sift` (`0.8550 -> 0.9900 -> 0.9974`) and `0.9108` on `lastfm-64-dot` "
+        "(`0.7062 -> 0.8674 -> 0.9108`). Each table keeps the best-recall row per engine and precision, "
+        "while unrefined and intermediate siblings stay in `benchmarks/competitors/results/`."
     )
     sections.append("")
     sections.append(
-        "**The pair is only measured where it can change something.** An uncompressed `f32` "
-        "index has nothing to recover: stage 1 already ranks those same vectors in the very "
-        "metric the rescore would use, so re-ranking the same candidate set cannot reorder "
-        "the true top-k. Measuring it produced a duplicate row at one to two thirds of the "
-        "throughput, so it is not measured at all. Milvus and Weaviate quantization rows "
-        "cannot reach refinement through their adapters yet (#125). LanceDB's refine path "
-        "re-ranks with L2 regardless of the index distance type, so on `lastfm-64-dot` its "
-        "refined row ranks by the wrong metric and loses 3.3 pt (0.9206 → 0.8874); both "
-        "measurements are kept, the higher-recall one is the row shown, and the divergence is "
-        "reported by `benchmarks/verify_results.py` rather than silently resolved. The same "
-        "gate fails the run on a quantized row whose refined recall drops, on a refined row "
-        "with no unrefined sibling, on `Row QPS` exceeding `Index QPS`, on engines measured at "
-        "different `n`/`dim`/`queries`/`k` for one dataset, on artifacts from two hosts, and "
-        "on an `f32` row whose refine changes anything at all — that last one can only mean "
-        "stage 1 and the rescore disagree about the metric."
+        "**Exact refinement invariants.** An uncompressed `f32` index already ranks exact vectors in the "
+        "target metric, so refinement cannot improve it and is not run. Milvus and Weaviate quantization "
+        "adapters do not expose Stage 2 refinement here (#125). Every quantized engine whose refine path "
+        "runs (including `benodb_sq`, `benodb_tq8`, `benodb_tq4`, and `lancedb_sq`, where `lancedb_sq` on "
+        "`lastfm-64-dot` improves from `0.9382` at `rf=1` to `0.9534` at `rf=2`) must pass "
+        "`benchmarks/verify_results.py`, which fails on recall drops across refine factors, missing unrefined "
+        "siblings, `Row QPS` exceeding `Index QPS`, mismatched dataset parameters, or mixed host metadata."
     )
     sections.append("")
     sections.append(
@@ -1129,8 +1547,8 @@ def generate_summary(
         "run the search in-process, so their reported latency is pure index traversal. Client-server "
         "engines (Milvus, Qdrant, Weaviate, OpenSearch, pgvector) add a per-query RPC round-trip "
         "(gRPC/HTTP plus request/response serialization) that is included in their latency and QPS and "
-        "is not index-search cost — their QPS is therefore bounded by the wire boundary rather than by "
-        "the index. All engines warm their indexes into memory before timing (e.g. Milvus "
+        "is not index-search cost (their QPS is therefore bounded by the wire boundary rather than by "
+        "the index). All engines warm their indexes into memory before timing (e.g. Milvus "
         "`load_collection`), so the observed gaps are an architectural measurement-boundary effect, not "
         "a caching artifact."
     )
@@ -1139,18 +1557,14 @@ def generate_summary(
         "**Out-of-core architecture vs. pure in-memory monolithic graphs.** "
         "Competitor rows (FAISS `IndexHNSWFlat`, HNSWlib, Qdrant, pgvector) build a single, "
         "monolithic in-memory HNSW graph where 100% of vectors and edge pointers reside permanently "
-        "in host RAM. On small synthetic benchmark slices (20k vectors), this global connectivity "
-        "yields ~1.0000 recall because beam search traverses the entire dataset with zero boundary cuts. "
-        "At production scale (50M+ vectors), however, monolithic graphs require 250–512 GB of expensive "
-        "cloud RAM to prevent out-of-memory crashes. In contrast, BenoDB is architected as an "
-        "out-of-core streaming lakehouse engine: vectors are committed to immutable Apache Iceberg "
-        "Parquet files, partitioned into Voronoi cells via IVF centroids, and indexed into modular "
-        "Puffin sidecar sub-graphs compressed 4× with TurboQuant (TQ8). Coarse centroids page only "
-        "active clusters into memory during query evaluation, strictly bounding RAM usage (e.g. 8–16 GB) "
-        "regardless of total dataset volume. The minor recall delta on high-dimensional Euclidean/angular "
-        "datasets (0.95–0.99 vs 1.00) reflects the natural boundary-pruning effect of Voronoi partitioning "
-        "and lossy 8-bit quantization—an intentional trade-off that eliminates dedicated vector database "
-        "clusters and slashes enterprise infrastructure costs."
+        "in host RAM. On 20k-vector benchmark slices, this global connectivity reaches `0.98–1.0000` "
+        "recall because beam search traverses the entire dataset with zero boundary cuts. "
+        "At production scale (50M+ vectors), however, monolithic graphs require 250–512 GB of "
+        "cloud RAM to prevent out-of-memory crashes. In contrast, BenoDB is an out-of-core "
+        "lakehouse engine: canonical Float32 vectors remain in Apache Iceberg Parquet files, while "
+        "indexes live in modular 512-MiB Puffin sidecars compressed with scalar (`SQ8`) or BenoQuant "
+        "(`TQ8` / `TQ4`) encodings. Coarse routing bounds resident working sets (8–16 GB at 100M, §11), "
+        "and sparse 32-KB Parquet reranking recovers Stage 1 quantization loss."
     )
     sections.append("")
     sections.append(
@@ -1161,132 +1575,44 @@ def generate_summary(
         "For in-process engines like BenoDB, full-row retrieval hydrates directly into zero-copy PyArrow RecordBatches "
         "from Apache Iceberg Parquet files. Each dataset table is grouped by **Index Precision "
         "(`f32` first, compressed second)** and ordered within each precision by "
-        "**Row QPS descending** — the full retrieval path, which is what an application actually gets."
+        "**Row QPS descending** (the full retrieval path measured end to end)."
     )
     sections.append("")
     sections.append(
         "**Index Precision & Quantization Formats.** The **Index Precision** column reports the "
         "data representation stored *inside the index graph nodes* during beam-search distance computation, "
-        "which is distinct from the raw ingested dataset format (which is 100% `float32` across all engines):\n"
+        "distinct from the ingested canonical dataset format (100% `float32`):\n"
         "- `f32`: Uncompressed 32-bit IEEE float (4 bytes per dimension). Used by FAISS (`IndexHNSWFlat`), HNSWlib, "
-        "pgvector, Weaviate, OpenSearch, LanceDB (`HnswFlat`), and BenoDB (`hnsw`). Distance evaluations "
-        "execute exact floating-point arithmetic. HNSWlib is Malkov's reference C++ implementation and exclusively "
-        "evaluates uncompressed `float32` (it contains no vector compression or quantization features).\n"
+        "pgvector, Weaviate, OpenSearch, LanceDB (`HnswFlat`), and BenoDB (`hnsw`).\n"
         "- `sq`: 8-bit linear scalar quantization (1 byte per dimension, 4× compression). Used by LanceDB (`HnswSq`), "
-        "mapping float32 coordinates uniformly into 8-bit integer buckets $[min, max] \\to [0, 255]$ with SIMD integer distance kernels.\n"
-        "- `tq8`: 8-bit TurboQuant polar/orthogonal lattice quantization (1 byte per dimension, 4× compression). Used by BenoDB (`hnsw_tq8`), "
-        "applying randomized Hadamard coordinate rotations prior to 8-bit quantization to decorrelate dimensions, equalize variance, "
-        "and prevent outlier coordinates from degrading recall on anisotropic embeddings.\n\n"
-        "Full-row retrieval hydrates the uncompressed `float32` payload directly from storage (or zero-copy Apache Iceberg Parquet files) "
-        "regardless of the index precision used during the initial graph traversal."
+        "Qdrant, Weaviate, Milvus (`HNSW_SQ`), FAISS (`IndexHNSWSQ`), and BenoDB (`hnsw_sq8`).\n"
+        "- `tq8` / `tq4`: BenoQuant orthogonal Blocked8 Walsh-Hadamard rotation (`H_8 · D`) followed by 8-bit (`tq8`, 4×) "
+        "or 4-bit (`tq4`, 8×) uniform scalar quantization in BenoDB (`hnsw_tq8`, `hnsw_tq4`), decorrelating coordinates "
+        "across arbitrary vector widths.\n\n"
+        "Full-row retrieval hydrates the uncompressed `float32` payload directly from Parquet or engine storage "
+        "regardless of the Stage 1 index precision."
     )
     sections.append("")
-    records = []
-    for f in sorted(glob.glob(os.path.join(BASE_DIR, "competitors", "results", "*.json"))):
-        try:
-            with open(f, encoding="utf-8") as fh:
-                r = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if r.get("available") is False:
-            continue
-        # Normalize engine precision metadata:
-        eng = r.get("engine", "")
-        if eng == "diskann":
-            r["index_precision"] = "pq-128"
-        elif eng.endswith("_sq") or r.get("index_type") in ("hnsw_sq", "sq"):
-            r["index_precision"] = "sq"
-        elif eng.endswith("_tq8") or r.get("index_type") in ("hnsw_tq8", "tq8"):
-            r["index_precision"] = "tq8"
-        elif eng.endswith("_tq4") or r.get("index_type") in ("hnsw_tq4", "tq4"):
-            r["index_precision"] = "tq4"
-        elif eng.endswith("_pq") or r.get("index_type") in ("hnsw_pq", "pq"):
-            r["index_precision"] = "pq"
-        elif eng == "lancedb_hnsw":
-            r["engine"] = "lancedb_sq"
-            r["index_type"] = "hnsw_sq"
-            r["index_precision"] = "sq"
-        elif r.get("index_type") in ("hnsw_flat", "flat"):
-            r["index_precision"] = "f32"
-        elif not r.get("index_precision"):
-            r["index_precision"] = "f32"
-        # The SQL harness historically dropped the dataset name; recover it from
-        # the filename so the SQL table can group rows by dataset.
-        if r.get("workload") == "sql" and not r.get("dataset"):
-            r["dataset"] = _dataset_from_filename(f)
-        records.append(r)
-
-    vector = [r for r in records if "recall_at_k" in r]
-    # Collapse accidental duplicates (the same engine/dataset/device measured by
-    # more than one pass, e.g. a GPU-pass engine that fell back to CPU), keeping
-    # the best run.
-    _best: dict = {}
-    for r in vector:
-        # `refine_factor` belongs in the key: two-stage exact rescoring produces a
-        # second measurement of the same engine/dataset/device that trades throughput
-        # for recall, so collapsing on the first three fields would silently keep the
-        # faster unrefined row and drop the refined one.
-        if r.get("dataset") == "bigann-10M":
-            ef = r.get("index", {}).get("ef_search") if isinstance(r.get("index"), dict) else r.get("ef_search")
-            key = (
-                r.get("engine"),
-                r.get("dataset"),
-                r.get("device"),
-                _record_refine(r),
-                r.get("index_precision"),
-                ef,
-            )
-        else:
-            key = (
-                r.get("engine"),
-                r.get("dataset"),
-                r.get("device"),
-                _record_refine(r),
-            )
-        if key not in _best or (r.get("qps") or 0) > (_best[key].get("qps") or 0):
-            _best[key] = r
-    vector = list(_best.values())
-    graph = [r for r in records if r.get("workload") == "graph" and "seconds" in r]
-    sql = [r for r in records if r.get("workload") == "sql" and "seconds" in r]
-    # Collapse duplicate SQL runs (e.g. the same synthetic table measured as both
-    # `sql` and `synth_500000`), keeping the fastest run per engine/dataset/device.
-    _best_sql: dict = {}
-    for r in sql:
-        key = (r.get("engine"), r.get("dataset"), r.get("device"))
-        if key not in _best_sql or (r.get("seconds") or 1e9) < (_best_sql[key].get("seconds") or 1e9):
-            _best_sql[key] = r
-    sql = list(_best_sql.values())
-
-    if vector:
+    cpu_vector = [r for r in vector if r.get("device", "cpu") == "cpu"]
+    if cpu_vector:
         groups = {}
-        for r in vector:
+        for r in cpu_vector:
             groups.setdefault(r.get("dataset", "-"), []).append(r)
 
         sections.append(
             "> [!NOTE]\n"
-            "> **One table per index precision.** `f32`, `sq` (uniform 8-bit scalar) and `tq8` "
-            "(8-bit polar lattice) are different representations with different error and "
-            "memory profiles, so each is ranked only against itself: an `f32` row is compared "
-            "with f32 rows, and the quantized tables are where `Index (MB)` and `Build (s)` "
-            "show what the compression buys.\n"
+            "> **One table per index precision (8-vCPU, 16-GiB CPU envelope).** `f32`, `sq` (uniform 8-bit scalar), "
+            "`tq8` (8-bit Blocked8 Hadamard rotation + SQ8), and `tq4` (4-bit Blocked8 Hadamard "
+            "rotation + 4-bit quantization) have distinct storage footprints and recall profiles, "
+            "so each engine is compared within its own precision band.\n"
             ">\n"
-            "> **BenoDB is quantized once per dataset, by width.** TurboQuant's polar "
-            "lattice needs a power-of-two dimension and the engine does not pad, so `tq8` is "
-            "measured on the datasets whose width permits it (128, 256) and scalar "
-            "quantization on the rest (65, 100, 200, 784, 960). Measured out of domain, "
-            "`tq8` was slower on every such dataset — 642 vs 722 QPS on glove-200, 889 vs "
-            "1017 on lastfm — and faster where the width fits (868 vs 825 on sift, 643 vs "
-            "629 on nytimes). Competitor `sq` rows appear on every dataset because scalar "
-            "quantization has no such constraint.\n"
+            "> **All widths supported natively (`Blocked8`).** BenoQuant rotates 8-D coordinate blocks "
+            "and runs `tq8` and `tq4` across all dataset widths (64-D to 960-D) alongside `sq` and `f32`.\n"
             ">\n"
-            "> **One row per engine and index precision**, measured at that engine's best "
-            "configuration for the precision: where two-stage exact rescoring was also "
-            "measured, the row shown is whichever of the two achieved the higher recall.\n"
+            "> **One row per engine and index precision**, measured at that engine's highest-recall configuration "
+            "for the precision (`rf=1` unrefined, `rf=2` for 8-bit `sq`/`tq8`, or `rf=4` for 4-bit `tq4`).\n"
             ">\n"
-            "> **Table Sort Order**: **Row QPS descending** (the annotated column). "
-            "This is the full retrieval path — search plus payload hydration — so it ranks what an "
-            "application actually gets. Recall is reported alongside but is no longer a sort key, "
-            "because a row with high recall that is 10x slower is not the row a reader should see first."
+            "> **Table Sort Order**: **Row QPS descending** (full retrieval including payload hydration)."
         )
         sections.append("")
 
@@ -1297,14 +1623,14 @@ def generate_summary(
             if ds == "bigann-10M":
                 sections.append(
                     "> [!NOTE]\n"
-                    "> **NeurIPS BigANN 10M Out-of-Core Competitor Baseline & Quantizer Taxonomy.**\n"
-                    "> Evaluated on official NeurIPS BigANN 10M (10,000,000 vectors × 128-D uint8, 10,000 official queries, official ground truth `GT.10M`) under the standardized Azure `Standard_D8lds_v5` container envelope (8 vCPUs, 16 GiB RAM, 4 GiB search cache).\n"
+                    "> **NeurIPS BigANN 10M Out of Core Competitor Baseline & Quantizer Taxonomy (1 client thread).**\n"
+                    "> Evaluated on official NeurIPS BigANN 10M (10,000,000 vectors × 128-D uint8, 10,000 official queries, official ground truth `GT.10M`) under an 8 vCPU, 16 GiB RAM container envelope at `c=1` client concurrency. BenoDB `v0.19.0` measurements reflect `table_rerun` `c=1` runs.\n"
                     ">\n"
                     "> **Quantizer Architecture & Codebook Distinction:**\n"
-                    "> - **PQ-16**: 16 independently trained 8-dimensional codebooks (subspace PQ, $s=8$). In unclustered continuous vector space, 8D subspace codebooks suffer from space-filling distortion, reaching only 0.3732 Recall@10.\n"
-                    "> - **DiskANN PQ-128**: 128 independently trained 1-dimensional codebooks ($m=128, s=1$, 256 centroids per dimension, unrotated raw coordinates without OPQ). Stored as 128 in-memory routing bytes per vector to guide SSD Vamana proximity graph traversal.\n"
-                    "> - **Native SQ8**: Uniform 8-bit affine scalar quantization ($s \\cdot x + b$) directly along unrotated coordinates with zero codebook storage.\n"
-                    "> - **BenoQuant TQ8**: Polar lattice Fast Walsh-Hadamard orthogonal rotation modulated by Rademacher signs ($H_{128} \\cdot D$) to equalize coordinate variance before uniform 8-bit scalar quantization, paired with Stage 2 sparse Float32 Parquet page reranking (`OffsetIndex` + `RowSelection`)."
+                    "> - **PQ-16 (`faiss_ivfpq`)**: 16 independently trained 8-dimensional subspace codebooks (`s=8`) with IVF exact rescoring.\n"
+                    "> - **DiskANN PQ-128 (`pq-128`)**: 128 1-dimensional codebooks (256 centroids per dimension) guiding SSD Vamana graph traversal.\n"
+                    "> - **Native SQ8 (`faiss_ivfsq8`, `sq`)**: Uniform 8 bit affine scalar quantization along unrotated coordinates.\n"
+                    "> - **BenoQuant TQ8 (`tq8`)**: Orthogonal Blocked8 Hadamard rotation (`H * D`) equalizing coordinate variance before uniform 8 bit scalar quantization."
                 )
                 sections.append("")
 
@@ -1327,6 +1653,13 @@ def generate_summary(
                 return "f32"
 
             def _cell(r):
+                if ds == "bigann-10M":
+                    idx_cfg = r.get("index") if isinstance(r.get("index"), dict) else {}
+                    eng = str(r.get("engine") or "")
+                    ef = idx_cfg.get("ef_search") or r.get("ef_search")
+                    np_val = idx_cfg.get("nprobe") or r.get("n_probe")
+                    subkey = f"np={np_val}" if eng.startswith("faiss") and np_val else f"ef={ef}"
+                    return (_eng_label(eng), _get_idx_prec(r), subkey)
                 return (_eng_label(r.get("engine")), _get_idx_prec(r))
 
             def _rank(r):
@@ -1339,29 +1672,26 @@ def generate_summary(
             best: dict = {}
             for r in groups[ds]:
                 if ds == "bigann-10M":
-                    ef = r.get("index", {}).get("ef_search") if isinstance(r.get("index"), dict) else r.get("ef_search")
-                    if ef not in (64, 128, 256):
+                    idx_cfg = r.get("index") if isinstance(r.get("index"), dict) else {}
+                    eng = str(r.get("engine") or "")
+                    ef = idx_cfg.get("ef_search") or r.get("ef_search")
+                    np_val = idx_cfg.get("nprobe") or r.get("n_probe")
+                    if eng.startswith("faiss"):
+                        if np_val not in (16, 32, 64):
+                            continue
+                    elif ef not in (64, 80, 128, 256):
                         continue
                 incumbent = best.get(_cell(r))
                 if incumbent is None or _rank(r) >= _rank(incumbent):
                     best[_cell(r)] = r
 
             def _sort_key(r):
-                # Row QPS descending only -- the full retrieval path (search plus
-                # payload hydration), not the index-only rate, because that is what an
-                # application actually experiences. Recall is still reported in its own
-                # column but does not order the table. A row with no full-row
-                # measurement sorts last. Engine name is the final key so the order is
-                # total and a re-render is byte-stable.
                 row_qps = _row_qps(r)
                 q = float(row_qps) if isinstance(row_qps, (int, float)) else float("-inf")
-                ef = r.get("index", {}).get("ef_search") if isinstance(r.get("index"), dict) else r.get("ef_search")
+                idx_cfg = r.get("index") if isinstance(r.get("index"), dict) else {}
+                ef = idx_cfg.get("ef_search") or r.get("ef_search")
                 return (-q, r.get("engine", ""), ef or 0)
 
-            # Group by the precision value itself, not by "compressed or not": `sq` is a
-            # uniform 8-bit code and `tq8` is an 8-bit polar-lattice encoding, so ranking
-            # them in one list would compare two different error profiles. f32 leads, the
-            # rest follow alphabetically.
             by_precision: dict = {}
             for r in best.values():
                 by_precision.setdefault(_get_idx_prec(r), []).append(r)
@@ -1370,8 +1700,8 @@ def generate_summary(
                 "f32": "Uncompressed (`f32`)",
                 "sq": "Scalar-quantized, uniform 8-bit (`sq`)",
                 "sq8": "Scalar-quantized, uniform 8-bit (`sq`)",
-                "tq8": "TurboQuant, 8-bit polar lattice (`tq8`)",
-                "tq4": "TurboQuant, 4-bit polar lattice (`tq4`)",
+                "tq8": "BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
+                "tq4": "BenoQuant, 4-bit Blocked8 rotation + 4-bit (`tq4`)",
                 "pq": "Product-quantized subspace codebooks (`pq`)",
                 "pq-128": "DiskANN 128-byte in-memory routing (128x 1D codebooks, `pq-128`)",
             }
@@ -1390,8 +1720,15 @@ def generate_summary(
                     eng = r.get("engine", "")
                     idx = _get_idx_prec(r)
                     if ds == "bigann-10M":
-                        ef = r.get("index", {}).get("ef_search") if isinstance(r.get("index"), dict) else r.get("ef_search")
-                        eng_str = f"{_eng_label(eng)} (ef={ef})" if ef else _eng_label(eng)
+                        idx_cfg = r.get("index") if isinstance(r.get("index"), dict) else {}
+                        ef = idx_cfg.get("ef_search") or r.get("ef_search")
+                        np_val = idx_cfg.get("nprobe") or r.get("n_probe")
+                        if str(eng).startswith("faiss") and np_val:
+                            eng_str = f"{_eng_label(eng)} (np={np_val})"
+                        elif ef:
+                            eng_str = f"{_eng_label(eng)} (ef={ef})"
+                        else:
+                            eng_str = _eng_label(eng)
                     else:
                         eng_str = _eng_label(eng)
                     cells = [
@@ -1407,9 +1744,6 @@ def generate_summary(
                         r.get("build_s"),
                         r.get("index_mb"),
                     ]
-                    # Bold the entire BenoDB row, not just the engine cell: the
-                    # numbers are what the reader compares against the competitors, and
-                    # bolding only the name left them visually detached from it.
                     if str(eng).startswith("benodb"):
                         cells = [
                             f"**{str(c).replace('*', '')}**"
@@ -1456,219 +1790,227 @@ def generate_summary(
         sections.append(f"| {wl} | {engine} | {config} | {layer} |")
     sections.append("")
 
-    # 11. Large-scale out-of-core evaluation (NeurIPS BigANN 100M)
-    sections.append("## 11. Large-Scale Out-of-Core Evaluation (NeurIPS BigANN 100M)")
-    sections.append("")
-    pattern_100m = os.path.join(BASE_DIR, "scratch_local16g", "bigann_100m_overlay_*", "ab-auto", "*.json")
-    files_100m = sorted(glob.glob(pattern_100m))
-    pareto_targets = [
-        ("sq8", 32, 4),
-        ("sq8", 32, 8),
-        ("sq8", 32, 16),
-        ("sq8", 128, 32),
-        ("tq8", 32, 4),
-        ("tq8", 32, 8),
-        ("tq8", 64, 16),
-        ("tq8", 128, 32),
-    ]
-    rows_100m = []
-    preload_ms_val = 160
-    for fpath in files_100m:
-        try:
-            with open(fpath, encoding="utf-8") as fh:
-                d100 = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        mode = "sq8" if "sq8" in fpath else "tq8"
-        label = "Native SQ8" if mode == "sq8" else "BenoQuant TQ8"
-        for r in d100.get("records", []):
-            if r.get("preload_ms"):
-                preload_ms_val = r.get("preload_ms")
-            ef = r.get("ef_search")
-            np_val = r.get("n_probe")
-            if (mode, ef, np_val) in pareto_targets:
-                phys_mb_q = r.get("bytes_read_physical", 0) / (r.get("queries", 200) * 1024 * 1024)
-                rec = {
-                    "quant": label,
-                    "ef": ef,
-                    "np": np_val,
-                    "recall": r.get("recall_at_k", 0.0),
-                    "qps": r.get("pure_qps", 0.0),
-                    "p50": r.get("p50_ms", 0.0),
-                    "p99": r.get("p99_ms", 0.0),
-                    "cgroup_peak": r.get("cgroup_peak_mb", 0.0),
-                    "phys_mb_q": phys_mb_q,
-                }
-                rows_100m.append(((0 if mode == "sq8" else 1, np_val, ef), rec))
-
-    tq8_peaks = [r["cgroup_peak"] for _, r in rows_100m if "TQ8" in r["quant"]]
-    sq8_peaks = [r["cgroup_peak"] for _, r in rows_100m if "SQ8" in r["quant"]]
-    peak_tq8 = max(tq8_peaks) if tq8_peaks else 14071.1
-    peak_sq8 = max(sq8_peaks) if sq8_peaks else 14093.0
-    headroom_gib = (16384.0 - max(peak_tq8, peak_sq8)) / 1024.0
-    min_qps_100m = min((r["qps"] for _, r in rows_100m), default=49.7)
-    max_qps_100m = max((r["qps"] for _, r in rows_100m), default=148.4)
-    min_p50_100m = min((r["p50"] for _, r in rows_100m), default=52.2)
-    max_p50_100m = max((r["p50"] for _, r in rows_100m), default=154.3)
-
-    sections.append("### 11.1 Index Load, Warmup & Construction Timings")
+    # 11. Large-scale out-of-core evaluation (NeurIPS BigANN 100M, v0.19.0)
+    t8_rows = rerun_data.get("table8", [])
+    t7_rows = rerun_data.get("table7", [])
+    sections.append("## 11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0)")
     sections.append("")
     sections.append(
-        "| Lifecycle Phase | Measured Duration | Resource / Footprint Mechanism |\n"
-        "|---|---|---|\n"
-        f"| **Container Preload** | **{preload_ms_val} ms** | Maps 19 sharded Puffin container headers (`7.67 GB`) into virtual memory space via `mmap`. Only footers and offsets are parsed; zero eager deserialization into heap. |\n"
-        "| **Tier C Warmup** | **20.34 s** | Executes 200 warmup probes across the 512 Voronoi centroids, warming centroid KD-tree structures and anonymous heap (`537–727 MiB`). |\n"
-        "| **Cold-Start Pass (Repeat 1)** | **p99 = 25.39 s** | Initial pass faults the 11.92 GiB flat `.codes` working set from NVMe into the Linux page cache, issuing **`45.03 MB/q`** physical reads. |\n"
-        f"| **Steady-State Serving (Repeats 2+)** | **Instantaneous** | With the 11.92 GiB `.codes` memory-resident in page cache, physical NVMe reads drop to **`0.00 MB/q`**, delivering **`{min_qps_100m:.1f}–{max_qps_100m:.1f} QPS`** (p50 = {min_p50_100m:.1f}–{max_p50_100m:.1f} ms). |\n"
-        "| **Segment-Tier Backfill (Build)** | **4,134.7 s** (1.15 h) | Peak RSS held at **1.20 GiB** during segment-level HNSW-IVF Puffin generation. |\n"
-        "| **Table Compaction (Build)** | **17,557.7 s** (4.88 h) | Parallel sharded compaction with partition spill to NVMe scratch (`53 GiB` sharded table sidecars). Total build time: 6.03 h. |"
+        "**Workload Profile:** NeurIPS BigANN 100M (100,000,000 vectors, 128-D uint8, L2, 200 official queries × 3 repeats).  \n"
+        "**Hardware Envelope:** Controlled `Standard_D8lds_v5` limit (8 vCPUs, 16 GiB RAM cgroup, `oom_kill = 0`)."
     )
     sections.append("")
-    sections.append("### 11.2 BigANN 100M Pareto Frontier: Native SQ8 vs. BenoQuant TQ8")
-    sections.append("")
 
-    if rows_100m:
-        rows_100m.sort(key=lambda x: x[0])
-        sections.append("| Quantizer | ef_search | n_probe | Recall@10 | QPS | p50 (ms) | p99 (ms) | Peak cgroup (MiB) | Physical MB/q |")
-        sections.append("|---|---|---|---|---|---|---|---|---|")
-        for _, r in rows_100m:
+    if t8_rows:
+        mode_order = {"sq8": 0, "tq8": 1, "tq4": 2}
+        mode_names = {
+            "sq8": "Native SQ8",
+            "tq8": "BenoQuant TQ8",
+            "tq4": "BenoQuant TQ4",
+        }
+        t8_sorted = sorted(
+            t8_rows,
+            key=lambda item: (
+                mode_order.get(str(item[2].get("mode")), 99),
+                int(item[2].get("n_probe") or 0),
+                int(item[2].get("ef_search") or 0),
+            ),
+        )
+        size_by_mode: dict[str, float] = {}
+        for _, _, r in t8_sorted:
+            m = str(r.get("mode") or "")
+            if r.get("index_size_mb"):
+                size_by_mode[m] = float(r["index_size_mb"]) / 1024.0
+        size_summary = ", ".join(
+            f"{mode_names.get(m, m)}: {size_by_mode[m]:.2f} GiB"
+            for m in ("sq8", "tq8", "tq4") if m in size_by_mode
+        )
+        sections.append("### 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)")
+        sections.append("")
+        if size_summary:
+            sections.append(f"**Index Footprints:** {size_summary}.")
+            sections.append("")
+        sections.append(
+            "| Quantizer | ef_search | n_probe | rf | Recall@10 | QPS | p50 (ms) | p99 (ms) | NVMe (MiB/q) | Peak cgroup (MiB) |"
+        )
+        sections.append("|---|---|---|---|---|---|---|---|---|---|")
+        for _, _, r in t8_sorted:
+            m = str(r.get("mode") or "")
+            rf = int(r.get("refine_factor") or 1)
+            nvme_mib = float(r.get("bytes_read_per_query") or 0.0) / (1024.0 * 1024.0)
             sections.append(
-                f"| {r['quant']} | {r['ef']} | {r['np']} | {r['recall']:.4f} | {r['qps']:.1f} | "
-                f"{r['p50']:.1f} | {r['p99']:.1f} | {r['cgroup_peak']:,.0f} | {r['phys_mb_q']:.2f} |"
+                f"| {mode_names.get(m, m)} | {r.get('ef_search')} | {r.get('n_probe')} | {rf} | "
+                f"{float(r.get('recall_at_k') or 0.0):.4f} | {float(r.get('pure_qps') or 0.0):.1f} | "
+                f"{float(r.get('p50_ms') or 0.0):.2f} | {float(r.get('p99_ms') or 0.0):.2f} | "
+                f"{nvme_mib:.2f} | {float(r.get('cgroup_peak_mb') or 0.0):,.1f} |"
             )
         sections.append("")
         sections.append(
-            "> [!NOTE]\n"
-            f"> **Memory Boundedness & Physical I/O:** Peak cgroup usage held at {peak_tq8:,.1f} MiB (TQ8) and {peak_sq8:,.1f} MiB (SQ8), "
-            f"leaving {headroom_gib:.2f} GiB operating headroom below the 16 GiB hard limit with `oom_kill = 0`, `swap = 0`. "
-            f"Container preload completed in {preload_ms_val} ms (warmup 20.34 s). Physical NVMe reads were 0.00 MB/q in steady state "
-            "because the 11.92 GiB flat `.codes` working set resided in Linux page cache (`cgroup_file_mapped_mb = 12,784–12,797 MiB`)."
+            "TQ4 with Stage 2 exact float32 rescoring (`rf=4`) reaches **0.9870** Recall@10 at `n_probe=32` while "
+            "keeping peak cgroup memory at **8,190.7 MiB** (about half of the 16 GiB container ceiling) and "
+            "reading **3.76 MiB/q** from NVMe."
         )
         sections.append("")
+    else:
+        sections.append("*No BigANN 100M artifacts found under `benchmarks/results/table_rerun/table8/`.*")
+        sections.append("")
 
-    codes_file = os.path.join(BASE_DIR, "scratch_local16g", "bigann_100m_overlay_tq8", "ab-codes", "bigann_100m_100000k_20261118T140247Z.json")
-    codes_recs = {}
-    if os.path.exists(codes_file):
-        try:
-            with open(codes_file, encoding="utf-8") as fh:
-                cdata = json.load(fh)
-                for r in cdata.get("records", []):
-                    codes_recs[(r.get("ef_search"), r.get("n_probe"))] = r
-        except (OSError, ValueError):
-            pass
+    if t7_rows:
+        sections.append("### 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)")
+        sections.append("")
+        sections.append(
+            "Measured on the same 100M BigANN indexes at `n_probe=16` across tightening cgroup memory limits, "
+            "comparing unhinted demand paging (`streaming=0`) against sequential code streaming (`streaming=1`)."
+        )
+        sections.append("")
+        by_pair: dict[tuple[str, str], dict[int, dict]] = {}
+        for entry in t7_rows:
+            by_pair.setdefault((entry["quant"], entry["mem"]), {})[entry["streaming"]] = entry
+        mem_order = {"16G": 0, "12G": 1, "8G": 2, "4G": 3}
+        q_order = {"Native SQ8": 0, "BenoQuant TQ4": 1}
+        sections.append(
+            "| Quantizer | Memory Limit | Demand QPS | Demand p50 (ms) | Demand Faults (GiB) | Streaming QPS | Streaming p50 (ms) | Speedup |"
+        )
+        sections.append("|---|---|---|---|---|---|---|---|")
+        for quant, mem in sorted(by_pair, key=lambda k: (q_order.get(k[0], 9), mem_order.get(k[1], 9))):
+            pair = by_pair[(quant, mem)]
+            d0 = pair.get(0, {})
+            d1 = pair.get(1, {})
+            q0 = float(d0.get("qps") or 0.0)
+            q1 = float(d1.get("qps") or 0.0)
+            p50_0 = float(d0.get("p50_ms") or 0.0)
+            p50_1 = float(d1.get("p50_ms") or 0.0)
+            fault0_gib = float(d0.get("cluster_span_fault_bytes") or 0.0) / (1024.0 ** 3)
+            sp = f"**{q1 / q0:.1f}x**" if q0 > 0 and q1 > 0 else "-"
+            sections.append(
+                f"| {quant} | {mem} | {q0:.2f} | {p50_0:,.1f} | {fault0_gib:.2f} | "
+                f"{q1:.2f} | {p50_1:,.1f} | {sp} |"
+            )
+        sections.append("")
 
-    r256_32 = codes_recs.get((256, 32), {})
-    r128_16 = codes_recs.get((128, 16), {})
-    r128_8 = codes_recs.get((128, 8), {})
-    qps_256_32 = r256_32.get("pure_qps", 49.9)
-    p50_256_32 = r256_32.get("p50_ms", 153.5)
-    rec_256_32 = r256_32.get("recall_at_k", 0.9650)
-    sp_256_32 = qps_256_32 / 0.40
-
-    qps_128_16 = r128_16.get("pure_qps", 85.5)
-    p50_128_16 = r128_16.get("p50_ms", 90.6)
-    rec_128_16 = r128_16.get("recall_at_k", 0.9570)
-    sp_128_16 = qps_128_16 / 0.66
-
-    qps_128_8 = r128_8.get("pure_qps", 119.9)
-    p50_128_8 = r128_8.get("p50_ms", 64.1)
-    rec_128_8 = r128_8.get("recall_at_k", 0.9260)
-    sp_128_8 = qps_128_8 / 0.95
-
-    sections.append("### 11.3 Architectural Mechanism Ablation: Codes-First SIMD Scan vs. Out-of-Core Graph Traversal")
-    sections.append("")
-    sections.append("Isolating retrieval under identical 100M table artifacts, same hardware, same queries, same parameter pairs:")
-    sections.append("")
-    sections.append("| Mode | ef_s / n_p | Recall@10 | QPS | p50 (ms) | Speedup |")
-    sections.append("|---|---|---|---|---|---|")
-    sections.append(f"| Codes SIMD Scan | 256 / 32 | {rec_256_32:.4f} | {qps_256_32:.1f} | {p50_256_32:.1f} | **{sp_256_32:.1f}x** |")
-    sections.append("| Graph Traversal | 256 / 32 | 0.9325 | 0.40 | 24,800 | 1.0x (baseline) |")
-    sections.append(f"| Codes SIMD Scan | 128 / 16 | {rec_128_16:.4f} | {qps_128_16:.1f} | {p50_128_16:.1f} | **{sp_128_16:.1f}x** |")
-    sections.append("| Graph Traversal | 128 / 16 | 0.9240 | 0.66 | 15,120 | 1.0x (baseline) |")
-    sections.append(f"| Codes SIMD Scan | 128 / 8 | {rec_128_8:.4f} | {qps_128_8:.1f} | {p50_128_8:.1f} | **{sp_128_8:.1f}x** |")
-    sections.append("| Graph Traversal | 128 / 8 | 0.8990 | 0.95 | 10,240 | 1.0x (baseline) |")
-    sections.append("")
-    sections.append("*Root Cause:* Out-of-core graph traversal forces random 4 KB pointer hops across noncontiguous disk offsets, generating 45 to 981 MB/query physical NVMe reads that saturate queue depths. Codes-first SIMD streams contiguous codes sequentially out of page cache at ~40.3 GB/s, reading 0.00-0.11 MB/q physical NVMe.")
-    sections.append("")
-    sections.append("### 11.4 Immutable Manifest Version Caching Ablation (`b53e59e4`)")
-    sections.append("")
-    sections.append("| Metric | Pre-Caching Baseline | With `MANIFEST_FULL_CACHE` | Impact |")
-    sections.append("|---|---|---|---|")
-    sections.append("| Logical `rchar` per query | 33.4–35.7 MB/q | **0.32–0.33 MB/q** | **100x reduction** |")
-    sections.append("| Fixed JSON parsing latency | ~162 ms/query | **0.00 ms/query** | **Eliminated** |")
-    sections.append("| Anonymous Heap Overhead | 1,493–1,859 MiB | **537–727 MiB** | **2.6x reduction** |")
-    sections.append("| Throughput (n_p = 4 / 8 / 16 / 32) | 43.8 / 40.3 / 34.4 / 27.1 QPS | **148.4 / 120.1 / 85.5 / 51.7 QPS** | **1.9x to 3.4x lift** |")
-    sections.append("")
     sections.append("---")
     sections.append("")
 
-    # 12. High-Dimensional Cohere 10M Benchmark Audit (v0.17.0)
-    cohere_pattern = os.path.join(RESULTS_DIR, "neurips_bigann", "bigann_cohere-10m_*.json")
-    cohere_files = sorted(glob.glob(cohere_pattern))
-    if cohere_files:
-        latest_cohere = cohere_files[-1]
-        sections.append("## 12. High-Dimensional Cohere 10M Benchmark Audit (v0.17.0)")
+    # 12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)
+    t4_rows = rerun_data.get("table4", [])
+    if t4_rows:
+        sections.append("## 12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)")
         sections.append("")
-        sections.append("**Workload Profile:** Cohere 10M (10,000,000 vectors, d=768, MIPS).  ")
-        sections.append("**Hardware Envelope:** Controlled Azure `Standard_D8lds_v5` profile (--cpus=8 --memory=16g), `BDB_CACHE_GB = 8`.  ")
-        rel_cohere = os.path.relpath(latest_cohere, os.path.dirname(BASE_DIR))
-        sections.append(f"**Artifact:** `{rel_cohere}` (16 operating points).")
+        sections.append(
+            "**Workload Profile:** Cohere 10M (10,000,000 vectors, 768-D, L2 over normalized embeddings, 1,000 queries × 3 repeats).  \n"
+            "**Hardware Envelope:** Controlled `Standard_D8lds_v5` limit (8 vCPUs, 16 GiB RAM cgroup)."
+        )
         sections.append("")
-        sections.append("| Quantizer Mode | ef_s | n_p | Recall@10 | QPS | p50 (ms) | p99 (ms) | Peak cgroup (MiB) |")
-        sections.append("|---|---|---|---|---|---|---|---|")
-
-        cohere_tq8_recs = {}
-        try:
-            with open(latest_cohere, encoding="utf-8") as fh:
-                cdata = json.load(fh)
-                for r in cdata.get("records", []):
-                    cohere_tq8_recs[(r.get("ef_search"), r.get("n_probe"))] = r
-        except (OSError, ValueError):
-            pass
-
-        tq8_targets = [(64, 32), (32, 16), (32, 8), (128, 4)]
-        for ef_val, np_val in tq8_targets:
-            r = cohere_tq8_recs.get((ef_val, np_val))
-            if r:
-                rec_val = r.get("recall_at_k", 0.0)
-                qps_val = r.get("pure_qps", 0.0)
-                p50_val = r.get("p50_ms", 0.0)
-                p99_val = r.get("p99_ms", 0.0)
-                peak_val = r.get("cgroup_peak_mb", 10396.0)
-                sections.append(
-                    f"| BenoQuant TQ8 (H * D) | {ef_val} | {np_val} | {rec_val:.4f} | {qps_val:.1f} | "
-                    f"{p50_val:.2f} | {p99_val:.2f} | {peak_val:,.0f} |"
-                )
-
-        baselines = [
-            ("Native SQ8 (No Rotation, 32G)", 256, 32, 0.8080, 68.2, 115.50, 154.21, 5050),
-            ("Uncompressed F32 (Baseline, 64G)", 256, 32, 0.8541, 9.3, 855.00, 1412.90, 9990),
-            ("BenoQuant TQ4 (32G)", 256, 32, 0.7288, 46.8, 170.00, 201.01, 4590),
-            ("Product Quantization (PQ, 32G)", 256, 32, 0.5374, 23.8, 335.55, 458.53, 4510),
-        ]
-        for mode_lbl, ef_b, np_b, rec_b, qps_b, p50_b, p99_b, pk_b in baselines:
+        sections.append(
+            "| Quantizer | Index (GiB) | ef_search | n_probe | rf | Recall@10 | QPS | p50 (ms) | p99 (ms) | Peak cgroup (MiB) |"
+        )
+        sections.append("|---|---|---|---|---|---|---|---|---|---|")
+        mode_order_4 = {"sq8": 0, "tq8": 1, "tq4": 2}
+        mode_names_4 = {"sq8": "Native SQ8", "tq8": "BenoQuant TQ8", "tq4": "BenoQuant TQ4"}
+        t4_sorted = sorted(
+            t4_rows,
+            key=lambda item: (
+                mode_order_4.get(str(item[2].get("mode")), 99),
+                int(item[2].get("refine_factor") or 1),
+                int(item[2].get("n_probe") or 0),
+                int(item[2].get("ef_search") or 0),
+            ),
+        )
+        for _, _, r in t4_sorted:
+            m = str(r.get("mode") or "")
+            rf = int(r.get("refine_factor") or 1)
+            idx_gib = float(r.get("index_size_mb") or 0.0) / 1024.0
             sections.append(
-                f"| {mode_lbl} | {ef_b} | {np_b} | {rec_b:.4f} | {qps_b:.1f} | "
-                f"{p50_b:.2f} | {p99_b:.2f} | {pk_b:,.0f} |"
+                f"| {mode_names_4.get(m, m)} | {idx_gib:.2f} | {r.get('ef_search')} | {r.get('n_probe')} | {rf} | "
+                f"{float(r.get('recall_at_k') or 0.0):.4f} | {float(r.get('pure_qps') or 0.0):.1f} | "
+                f"{float(r.get('p50_ms') or 0.0):.2f} | {float(r.get('p99_ms') or 0.0):.2f} | "
+                f"{float(r.get('cgroup_peak_mb') or 0.0):,.1f} |"
             )
         sections.append("")
         sections.append("---")
         sections.append("")
 
-    # 13. Page-Indexed Sparse Parquet Reranking Physical I/O Audit (v0.17.0)
-    sections.append("## 13. Page-Indexed Sparse Parquet Reranking Physical I/O Audit (v0.17.0)")
+    # 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0)
+    t1_rows = rerun_data.get("table1", [])
+    t2_rows = rerun_data.get("table2", [])
+    sections.append("## 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0)")
     sections.append("")
-    sections.append("**Workload Profile:** BigANN 10M (10,000,000 vectors, d=128, L2). Cold page cache (evicted via `posix_fadvise` before every query).")
+    sections.append(
+        "**Workload Profile:** NeurIPS BigANN 10M (10,000,000 vectors, 128-D uint8, L2). "
+        "Cold page cache sweeps evict kernel pages via `posix_fadvise(POSIX_FADV_DONTNEED)` prior to timing."
+    )
     sections.append("")
-    sections.append("| Configuration | Refine Factor (k') | Recall@10 | Physical I/O / query | Row Groups Read | Decoded Rows |")
-    sections.append("|---|---|---|---|---|---|")
-    sections.append("| 32 KB Pages (OffsetIndex) | k'=40 | 0.910 | **3.80 MB** | 0 | 40 |")
-    sections.append("| 128 MB Pages (Row Group Default) | k'=40 | 0.910 | **380.55 MB** | full | full |")
-    sections.append("| **Reduction** | | | **100.2x reduction** | | **0 post-filter** |")
-    sections.append("| 32 KB Pages (OffsetIndex) | k'=160 | 0.957 | **12.91 MB** | 0 | 160 |")
-    sections.append("| 128 MB Pages (Row Group Default) | k'=160 | 0.957 | **1,330.99 MB** | full | full |")
-    sections.append("| **Reduction** | | | **103.1x reduction** | | **0 post-filter** |")
-    sections.append("")
+    if t1_rows:
+        sections.append("### 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries × 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)")
+        sections.append("")
+        sections.append(
+            "| Page Size | Recall@10 | Throughput (QPS) | p50 (ms) | Physical NVMe (MiB/q) | Logical rchar (MiB/q) | Decoded Rows / q |"
+        )
+        sections.append("|---|---|---|---|---|---|---|")
+        for _, doc, r in t1_rows:
+            page_b = int((doc.get("meta") or {}).get("harness", {}).get("parquet_page_bytes") or 0)
+            nvme_mib = float(r.get("bytes_read_per_query") or 0.0) / (1024.0 * 1024.0)
+            rchar_mib = float(r.get("chars_read_per_query") or 0.0) / (1024.0 * 1024.0)
+            dec_per_q = int((r.get("rows_decoded") or 0) / max(1, int(r.get("queries") or 1)))
+            sections.append(
+                f"| {_fmt_bytes_short(page_b)} | {float(r.get('recall_at_k') or 0.0):.4f} | "
+                f"{float(r.get('pure_qps') or 0.0):.1f} | {float(r.get('p50_ms') or 0.0):.2f} | "
+                f"{nvme_mib:.2f} | {rchar_mib:.2f} | {dec_per_q} |"
+            )
+        sections.append("")
+
+    if t2_rows:
+        sections.append("### 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries × 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)")
+        sections.append("")
+        sections.append(
+            "| Cache State | Configuration | Recall@10 | Throughput (QPS) | p50 (ms) | Physical NVMe (MiB/q) | Logical rchar (MiB/q) | Peak cgroup (MiB) |"
+        )
+        sections.append("|---|---|---|---|---|---|---|---|")
+
+        def _t2_order(item):
+            _, _, r = item
+            ev = r.get("evict")
+            abl = r.get("cluster_ablation") or {}
+            sm = abl.get("search_mode")
+            pf = str(abl.get("prefetch"))
+            sel = str(abl.get("selective_meta"))
+            ev_rank = 0 if ev == "puffin" else 1
+            if sm == "graph":
+                cfg_rank = 4
+            elif pf == "1" and sel == "1":
+                cfg_rank = 0
+            elif pf == "0" and sel == "1":
+                cfg_rank = 1
+            elif pf == "1" and sel == "0":
+                cfg_rank = 2
+            else:
+                cfg_rank = 3
+            return (ev_rank, cfg_rank)
+
+        for _, _, r in sorted(t2_rows, key=_t2_order):
+            ev_lbl = "Cold Disk (`puffin`)" if r.get("evict") == "puffin" else "Warm OS Page Cache"
+            abl = r.get("cluster_ablation") or {}
+            sm = abl.get("search_mode")
+            pf = str(abl.get("prefetch"))
+            sel = str(abl.get("selective_meta"))
+            if sm == "graph":
+                cfg_lbl = "Out of core graph traversal"
+            elif pf == "1" and sel == "1":
+                cfg_lbl = "Codes SIMD Full (`prefetch=1`, `selective_meta=1`)"
+            elif pf == "0" and sel == "1":
+                cfg_lbl = "Codes SIMD (`prefetch=0`, `selective_meta=1`)"
+            elif pf == "1" and sel == "0":
+                cfg_lbl = "Codes SIMD (`prefetch=1`, `selective_meta=0`)"
+            else:
+                cfg_lbl = "Codes SIMD (`prefetch=0`, `selective_meta=0`)"
+            nvme_mib = float(r.get("bytes_read_per_query") or 0.0) / (1024.0 * 1024.0)
+            rchar_mib = float(r.get("chars_read_per_query") or 0.0) / (1024.0 * 1024.0)
+            sections.append(
+                f"| {ev_lbl} | {cfg_lbl} | {float(r.get('recall_at_k') or 0.0):.4f} | "
+                f"{float(r.get('pure_qps') or 0.0):.1f} | {float(r.get('p50_ms') or 0.0):.2f} | "
+                f"{nvme_mib:.2f} | {rchar_mib:.2f} | {float(r.get('cgroup_peak_mb') or 0.0):,.1f} |"
+            )
+        sections.append("")
 
     # Refuse to publish numbers that contradict each other. Every defect this
     # benchmark has shipped was a broken *relationship* between two artifacts

@@ -38,6 +38,8 @@ def _coerce_query_vector(query):
     converted.
     """
     import numpy as np
+    if isinstance(query, str):
+        return query
     if _has_torch():
         import torch
         if isinstance(query, torch.Tensor):
