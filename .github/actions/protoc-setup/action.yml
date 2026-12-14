@@ -19,6 +19,17 @@ runs:
           *) ARCH="linux-x86_64"; BIN="protoc" ;;
         esac
         DEST="$RUNNER_TEMP/protoc"
+        # unzip does not exist on Windows runners (Git Bash ships none), so the
+        # extraction branches by OS: Info-ZIP everywhere else, PowerShell's
+        # Expand-Archive on Windows.
+        extract_zip() {
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            powershell.exe -NoProfile -Command \
+              "Expand-Archive -LiteralPath '$1' -DestinationPath '$2' -Force"
+          else
+            unzip -qo "$1" -d "$2"
+          fi
+        }
         curl -sSfL -o "$RUNNER_TEMP/protoc.zip" \
           "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${ARCH}.zip"
         # Extract the whole archive rather than naming members. Info-ZIP's
@@ -26,7 +37,7 @@ runs:
         # `include/*` match nested paths, while the MSYS2 build Git for Windows
         # ships stops `*` at `/`, and these archives carry no directory
         # entries, so `include/*` there matched nothing and exited 11.
-        unzip -qo "$RUNNER_TEMP/protoc.zip" -d "$DEST"
+        extract_zip "$RUNNER_TEMP/protoc.zip" "$DEST"
         if [[ "$RUNNER_OS" == "Windows" ]]; then
           # The win64 archive ships `protoc.exe` alone, with no header tree, but
           # the protos import google/protobuf/{any,empty,timestamp}.proto. The
@@ -34,7 +45,7 @@ runs:
           # archive.
           curl -sSfL -o "$RUNNER_TEMP/protoc-headers.zip" \
             "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
-          unzip -qo "$RUNNER_TEMP/protoc-headers.zip" -d "$DEST"
+          extract_zip "$RUNNER_TEMP/protoc-headers.zip" "$DEST"
           # GITHUB_PATH wants a native path, so only PROTOC is exported here.
           PROTOC_PATH="$(cygpath -w "$DEST/bin/${BIN}")"
         else
