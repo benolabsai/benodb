@@ -338,6 +338,7 @@ fn configured_selective_meta_enabled() -> bool {
 /// size the streaming path: a reader that issues large reads only needs to fetch
 /// the bytes that are not already resident, and the ratio of resident to fault
 /// bytes is what decides whether streaming can pay at a given memory limit.
+#[cfg(unix)]
 fn configured_residency_probe_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -357,6 +358,7 @@ fn configured_residency_probe_enabled() -> bool {
 /// the same device does 1,739 MB/s at QD1 on large sequential reads. Warming only
 /// the non-resident spans into the OS page cache keeps the `mmap` view zero-copy
 /// with zero duplicate anonymous heap retention.
+#[cfg(unix)]
 fn configured_streaming_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -1095,6 +1097,8 @@ pub struct ClusterIndex {
     /// object store's own range reads.
     local_root: Option<std::path::PathBuf>,
     /// Lazily opened read-only file handles for local shards, indexed by `shard_idx`.
+    /// Unix only: the fadvise/`mincore` residency paths are the only readers.
+    #[cfg(unix)]
     local_files: Vec<std::sync::OnceLock<Option<std::fs::File>>>,
     /// Unified byte-weighed cache for cluster graphs, flat codes blobs, and
     /// per-cluster node metadata tables.
@@ -1930,6 +1934,7 @@ impl ClusterIndex {
             .filter(|(_, s)| !s.cluster_slices.is_empty())
             .map(|(i, s)| (i, Arc::new(s.cluster_slices.clone())))
             .collect();
+        #[cfg(unix)]
         let local_files = (0..shards.len())
             .map(|_| std::sync::OnceLock::new())
             .collect();
@@ -1945,6 +1950,7 @@ impl ClusterIndex {
             shards,
             cluster_to_shard,
             local_root: None,
+            #[cfg(unix)]
             local_files,
             // Byte weighed, because an entry count says nothing about memory: one
             // 100M cluster is megabytes of graph and metadata, so `64` was either
@@ -3718,6 +3724,8 @@ impl ClusterIndex {
     }
 
     /// Lazily open and cache the local read-only file handle for `shard_idx`.
+    /// Unix only: every caller sits inside a `#[cfg(unix)]` residency block.
+    #[cfg(unix)]
     fn local_shard_file(&self, shard_idx: usize) -> Option<&std::fs::File> {
         let root = self.local_root.as_ref()?;
         let slot = self.local_files.get(shard_idx)?;

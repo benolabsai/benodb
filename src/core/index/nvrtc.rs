@@ -317,6 +317,9 @@ fn version_rank(name: &str) -> u32 {
 /// Convert `cuDriverGetVersion`'s encoding to the same rank `version_rank`
 /// produces. The driver reports `major * 1000 + minor * 10`, so CUDA 13.2 is
 /// `13020`; the rank form is `major * 10_000 + minor * 100`.
+/// Unix only caller (`driver_cuda_rank`); the unit tests below still exercise
+/// the encoding on every target, so keep it compiled and lint-silenced there.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn cuda_version_to_rank(version: i32) -> Option<u32> {
     if version <= 0 {
         return None;
