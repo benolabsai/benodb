@@ -3,25 +3,17 @@ name: SIMD AVX-512
 # Dedicated lane for the AVX-512BW kernels, kept out of ci.yml so the rest of the
 # matrix never pays for it and so this job can be required on its own.
 #
-# The job is allowed to go red. A hardware probe that always passes is worthless:
-# if the runner fleet stops reporting avx512bw, this workflow fails and the
-# failure is the signal. Phase 1 of issue #147 only needs BW; VNNI joins the
-# ladder with the integer query kernels in phase 2.
+# Manual dispatch only. The GitHub hosted ubuntu-24.04 fleet does not report
+# avx512bw, so an automatic lane would be permanently red and the red would
+# stop meaning anything. The probe below still fails loudly when dispatched on
+# a runner without the feature: a hardware probe that always passes is
+# worthless, and the failure is the signal. Point this lane at a self hosted
+# runner that reports avx512bw (or a fleet that gains the flag) and restore the
+# push and pull request triggers. Phase 1 of issue #147 only needs BW; VNNI
+# joins the ladder with the integer query kernels in phase 2.
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - "src/core/index/distance.rs"
-      - "src/core/index/benoquant.rs"
-      - ".github/workflows/simd-avx512.yml"
-  push:
-    branches: [main]
-    paths:
-      - "src/core/index/distance.rs"
-      - "src/core/index/benoquant.rs"
-      - ".github/workflows/simd-avx512.yml"
 
 permissions:
   contents: read
