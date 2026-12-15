@@ -1,5 +1,9 @@
 name: Publish to MCP Registry
 
+# Tag releases register with the MCP Registry from the Release workflow, right
+# after the benodb-mcp wheel is uploaded to PyPI (publish-pypi-addons). This
+# workflow remains for manually re-registering an already-published version.
+
 on:
   workflow_dispatch:
     inputs:
@@ -7,9 +11,6 @@ on:
         description: "benodb-mcp PyPI version to register (must already be published)"
         required: true
         type: string
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read
@@ -19,9 +20,7 @@ jobs:
   publish-mcp-registry:
     name: Publish benodb-mcp to the MCP Registry
     runs-on: ubuntu-latest
-    # A tag-triggered run waits for the Release workflow to publish the PyPI
-    # package, because the registry validates ownership against the PyPI README.
-    timeout-minutes: 210
+    timeout-minutes: 30
     env:
       MCP_PUBLISHER_VERSION: v1.8.31
     steps:
@@ -61,22 +60,6 @@ jobs:
             '.version = $v | .packages[0].version = $v' \
             contrib/benodb-mcp/server.json > server.json.tmp
           mv server.json.tmp contrib/benodb-mcp/server.json
-
-      - name: Wait for the PyPI release
-        shell: bash
-        run: |
-          set -euo pipefail
-          v="${{ steps.version.outputs.version }}"
-          for i in $(seq 1 380); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/benodb-mcp/${v}/json" || true)
-            if [ "$code" = "200" ]; then
-              echo "benodb-mcp ${v} is live on PyPI"
-              exit 0
-            fi
-            sleep 30
-          done
-          echo "timed out waiting for benodb-mcp ${v} on PyPI" >&2
-          exit 1
 
       - name: Validate server.json
         run: ./mcp-publisher validate contrib/benodb-mcp/server.json

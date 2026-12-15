@@ -746,6 +746,36 @@ jobs:
           packages-dir: contrib/benodb-mcp/dist
           skip-existing: true
           verbose: true
+      # Register with the MCP Registry immediately after the PyPI upload, so the
+      # package the registry validates ownership against is guaranteed to exist.
+      # Previously this ran in the tag-triggered publish-mcp workflow, which spun
+      # a runner polling PyPI for up to 210 minutes (and could queue behind the
+      # release, delaying the rest of the pipeline).
+      - name: Install mcp-publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base="https://github.com/modelcontextprotocol/registry/releases/download/v1.8.31"
+          curl --fail --location --silent --show-error --output "$archive" "$base/$archive"
+          tar xzf "$archive" mcp-publisher
+          chmod +x mcp-publisher
+          ./mcp-publisher --help > /dev/null
+      - name: Stamp version into server.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${GITHUB_REF_NAME#v}"
+          jq --arg v "$v" \
+            '.version = $v | .packages[0].version = $v' \
+            contrib/benodb-mcp/server.json > server.json.tmp
+          mv server.json.tmp contrib/benodb-mcp/server.json
+      - name: Validate server.json
+        run: ./mcp-publisher validate contrib/benodb-mcp/server.json
+      - name: Authenticate to the MCP Registry (GitHub OIDC)
+        run: ./mcp-publisher login github-oidc
+      - name: Publish to the MCP Registry
+        run: ./mcp-publisher publish contrib/benodb-mcp/server.json
 
   release:
     name: Verify & Cut GitHub Release
