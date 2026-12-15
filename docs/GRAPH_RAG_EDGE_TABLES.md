@@ -253,7 +253,7 @@ result = doc_table.graph_rag_search(
 print(result.format_context())
 ```
 
-### Bounded Traversal (CRS Fast Path)
+### Bounded Traversal (CSR Fast Path)
 
 When the edge table has a CSR graph index, `subgraph` / `graph_neighbors` run over the
 memory-mapped CSR instead of re-materializing the edge set. Two independent caps bound
