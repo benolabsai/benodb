@@ -1,7 +1,7 @@
 # BenoDB Comprehensive Benchmark Report
 
-- **Generated At**: 2026-12-15 14:43:49 UTC
-- **Engine version**: 0.19.0
+- **Generated At**: 2026-12-15 15:50:54 UTC
+- **Engine version**: 0.19.1
 - **Updated At**: 2026-12-15
 - **Platform**: Linux-7.0.0-44-generic-x86_64-with-glibc2.43
 - **Python**: 3.14.4
@@ -87,7 +87,7 @@ Representative throughput and recall rows pulled directly from the measured sect
 | **benodb** | **tq8** | **0.9974** | **2233.4** | **1036.3** | **0.936** |
 | qdrant | f32 | 1.0000 | 1058.9 | 959.1 | 1.019 |
 | **benodb** | **tq4** | **0.9974** | **1876.6** | **776.6** | **1.268** |
-| duckdb_vss | f32 | 0.9986 | 779.3 | 690.1 | 1.433 |
+| duckdb | f32 | 0.9986 | 779.3 | 690.1 | 1.433 |
 | lancedb | sq | 1.0000 | 559.6 | 549.6 | 1.788 |
 
 ### 10M Vectors Out of Core (`bigann-10M`, 128-D L2, 16 GiB RAM, 1 client thread)
@@ -534,7 +534,7 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 | lancedb | f32 | 1.0 | 769.7 | 1.272 | 1.707 | 652.9 | 1.5 | 2.109 | 1.353 | 128.71 |
 | qdrant | f32 | 1.0 | 787.0 | 1.251 | 1.731 | 560.4 | 1.769 | 2.23 | 3.413 | 62.72 |
 | milvus | f32 | 1.0 | 633.8 | 1.558 | 2.031 | 488.4 | 2.014 | 2.815 | 9.998 | 62.72 |
-| duckdb_vss | f32 | 0.997 | 433.8 | 2.288 | 3.07 | 338.7 | 2.966 | 3.797 | 2.906 | 65.22 |
+| duckdb | f32 | 0.997 | 433.8 | 2.288 | 3.07 | 338.7 | 2.966 | 3.797 | 2.906 | 65.22 |
 | opensearch | f32 | 1.0 | 403.4 | 2.426 | 3.338 | 303.4 | 3.235 | 4.246 | 7.823 | 153.71 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
@@ -574,7 +574,7 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 | milvus | f32 | 0.9944 | 558.8 | 1.786 | 2.244 | 436.3 | 2.28 | 2.772 | 11.367 | 76.8 |
 | qdrant | f32 | 0.9988 | 595.8 | 1.686 | 2.051 | 393.7 | 2.55 | 2.929 | 4.357 | 76.8 |
 | pgvector | f32 | 0.9988 | 387.3 | 2.594 | 3.529 | 343.3 | 2.936 | 3.772 | 22.762 | 247.28 |
-| duckdb_vss | f32 | 0.9902 | 344.8 | 2.863 | 3.856 | 263.1 | 3.741 | 5.552 | 3.595 | 79.69 |
+| duckdb | f32 | 0.9902 | 344.8 | 2.863 | 3.856 | 263.1 | 3.741 | 5.552 | 3.595 | 79.69 |
 | opensearch | f32 | 0.9936 | 222.0 | 4.494 | 6.243 | 133.8 | 7.452 | 9.272 | 18.521 | 352.86 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
@@ -613,7 +613,7 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 | weaviate | f32 | 0.9758 | 956.5 | 1.046 | 1.258 | 890.6 | 1.111 | 1.437 | 4.119 | 8.0 |
 | lancedb | f32 | 0.977 | 879.8 | 1.116 | 1.45 | 824.1 | 1.202 | 1.498 | 0.663 | 19.27 |
 | pgvector | f32 | 0.9854 | 757.4 | 1.329 | 1.799 | 740.2 | 1.369 | 1.697 | 5.972 | 24.85 |
-| duckdb_vss | f32 | 0.9776 | 608.5 | 1.59 | 2.38 | 559.1 | 1.727 | 2.673 | 1.98 | 8.91 |
+| duckdb | f32 | 0.9776 | 608.5 | 1.59 | 2.38 | 559.1 | 1.727 | 2.673 | 1.98 | 8.91 |
 | milvus | f32 | 0.984 | 658.0 | 1.495 | 1.875 | 526.3 | 1.87 | 2.365 | 9.412 | 8.0 |
 | opensearch | f32 | 0.997 | 372.8 | 2.61 | 3.994 | 323.9 | 3.052 | 4.008 | 6.217 | 47.13 |
 
@@ -654,7 +654,7 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 | qdrant | f32 | 1.0 | 872.9 | 1.114 | 1.547 | 694.6 | 1.412 | 1.96 | 1.456 | 16.0 |
 | pgvector | f32 | 0.964 | 670.4 | 1.519 | 1.855 | 643.5 | 1.574 | 1.882 | 7.93 | 42.27 |
 | milvus | f32 | 0.9546 | 624.7 | 1.579 | 2.011 | 503.3 | 1.944 | 2.652 | 9.986 | 16.0 |
-| duckdb_vss | f32 | 0.9434 | 497.3 | 1.965 | 3.019 | 439.4 | 2.225 | 3.368 | 2.515 | 17.3 |
+| duckdb | f32 | 0.9434 | 497.3 | 1.965 | 3.019 | 439.4 | 2.225 | 3.368 | 2.515 | 17.3 |
 | opensearch | f32 | 0.9846 | 140.1 | 6.968 | 11.969 | 125.5 | 7.768 | 14.258 | 12.454 | 182.25 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
@@ -693,7 +693,7 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 | weaviate | f32 | 0.9916 | 1216.4 | 0.806 | 1.034 | 1136.7 | 0.863 | 1.078 | 3.83 | 5.2 |
 | qdrant | f32 | 1.0 | 1097.5 | 0.895 | 1.123 | 1011.8 | 0.978 | 1.192 | 0.654 | 5.2 |
 | lancedb | f32 | 0.9992 | 971.2 | 1.02 | 1.321 | 910.9 | 1.089 | 1.495 | 0.434 | 13.6 |
-| duckdb_vss | f32 | 0.9912 | 880.3 | 1.111 | 1.52 | 798.0 | 1.233 | 1.625 | 1.294 | 5.98 |
+| duckdb | f32 | 0.9912 | 880.3 | 1.111 | 1.52 | 798.0 | 1.233 | 1.625 | 1.294 | 5.98 |
 | opensearch | f32 | 0.974 | 765.5 | 1.304 | 1.571 | 649.8 | 1.535 | 1.845 | 3.507 | 32.26 |
 | milvus | f32 | 0.9958 | 730.1 | 1.347 | 1.704 | 585.5 | 1.685 | 2.053 | 8.157 | 5.2 |
 
@@ -734,7 +734,7 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 | lancedb | f32 | 0.9998 | 701.5 | 1.414 | 1.897 | 603.5 | 1.634 | 2.137 | 1.482 | 128.83 |
 | qdrant | f32 | 0.9998 | 711.0 | 1.391 | 1.847 | 535.6 | 1.864 | 2.283 | 2.904 | 62.72 |
 | milvus | f32 | 0.9996 | 608.9 | 1.627 | 2.075 | 474.7 | 2.089 | 2.564 | 10.551 | 62.72 |
-| duckdb_vss | f32 | 0.998 | 435.6 | 2.269 | 3.489 | 317.2 | 2.96 | 4.532 | 2.655 | 65.22 |
+| duckdb | f32 | 0.998 | 435.6 | 2.269 | 3.489 | 317.2 | 2.96 | 4.532 | 2.655 | 65.22 |
 | opensearch | f32 | 1.0 | 318.7 | 3.102 | 5.037 | 250.8 | 3.927 | 6.108 | 8.448 | 137.32 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
@@ -773,7 +773,7 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 | weaviate | f32 | 0.9266 | 767.2 | 1.284 | 1.81 | 688.5 | 1.439 | 1.852 | 4.777 | 20.48 |
 | lancedb | f32 | 0.9258 | 730.2 | 1.342 | 1.872 | 668.1 | 1.469 | 2.019 | 0.959 | 44.26 |
 | pgvector | f32 | 0.9464 | 560.1 | 1.784 | 2.221 | 530.4 | 1.874 | 2.355 | 9.269 | 50.91 |
-| duckdb_vss | f32 | 0.9196 | 541.7 | 1.832 | 2.373 | 474.5 | 2.102 | 2.569 | 2.82 | 21.71 |
+| duckdb | f32 | 0.9196 | 541.7 | 1.832 | 2.373 | 474.5 | 2.102 | 2.569 | 2.82 | 21.71 |
 | milvus | f32 | 0.9472 | 583.3 | 1.7 | 2.098 | 469.1 | 2.105 | 2.524 | 10.635 | 20.48 |
 | opensearch | f32 | 0.9804 | 111.5 | 8.873 | 11.576 | 100.2 | 9.883 | 12.82 | 14.582 | 221.26 |
 
@@ -813,7 +813,7 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 | qdrant | f32 | 1.0 | 1058.9 | 0.923 | 1.226 | 959.1 | 1.019 | 1.291 | 0.84 | 10.24 |
 | weaviate | f32 | 1.0 | 1021.9 | 0.966 | 1.295 | 938.7 | 1.048 | 1.456 | 3.998 | 10.24 |
 | lancedb | f32 | 1.0 | 980.3 | 1.007 | 1.226 | 902.8 | 1.097 | 1.36 | 0.753 | 23.86 |
-| duckdb_vss | f32 | 0.9986 | 779.3 | 1.274 | 1.693 | 690.1 | 1.433 | 1.926 | 2.0 | 11.53 |
+| duckdb | f32 | 0.9986 | 779.3 | 1.274 | 1.693 | 690.1 | 1.433 | 1.926 | 2.0 | 11.53 |
 | milvus | f32 | 1.0 | 676.8 | 1.45 | 1.839 | 539.9 | 1.834 | 2.299 | 8.115 | 10.24 |
 | opensearch | f32 | 0.9998 | 497.0 | 1.949 | 3.173 | 450.8 | 2.1 | 4.59 | 3.612 | 28.38 |
 
@@ -849,7 +849,7 @@ Every engine runs inside the same Docker envelope (`BENCH_CPUS`/`BENCH_MEM`, rec
 | vector | benodb | Native HNSW (`f32`); uniform scalar quantization (`sq`); BenoQuant orthogonal rotation with uniform scalar quantization (`tq8` at 8 bit, `tq4` at 4 bit, Blocked8 8-D rotation blocks across all widths) | embedded (in process Rust) |
 | vector | faiss | IndexHNSWFlat (uncompressed f32) & IndexHNSWSQ (8-bit scalar quantization QT_8bit) | embedded (in-process C++) |
 | vector | hnswlib | HNSW, M/ef_construction/ef; space = l2 / ip / cosine (uncompressed f32 only; no quantization or compression supported) | embedded (in-process C++) |
-| vector | duckdb_vss | DuckDB `vss` extension HNSW (uncompressed f32, in-memory only — index persistence is experimental and off by default), m/ef_construction, hnsw_ef_search; SQL ORDER BY array_distance / array_cosine_distance / array_negative_inner_product LIMIT k; `Index (MB)` is the in-memory database footprint (table + HNSW graph) | embedded (in-process C++, SQL parse/bind included per call) |
+| vector | duckdb | DuckDB `vss` extension HNSW (uncompressed f32, in-memory only — index persistence is experimental and off by default), m/ef_construction, hnsw_ef_search; SQL ORDER BY array_distance / array_cosine_distance / array_negative_inner_product LIMIT k; `Index (MB)` is the in-memory database footprint (table + HNSW graph) | embedded (in-process C++, SQL parse/bind included per call) |
 | vector | lancedb | HnswFlat (uncompressed f32) & HnswSq (8-bit scalar quantization), M/ef_construction, ef = ef_search | embedded (in-process Rust) |
 | vector | pgvector | HNSW m/ef_construction; shared_buffers=4GB + maintenance_work_mem=2GB; hnsw.ef_search; op matches opclass (<-> L2 / <=> cosine / <#> IP) (uncompressed f32 only) | client → server (Postgres) |
 | vector | opensearch | knn_vector, Lucene HNSW, m/ef_construction, knn.algo_param.ef_search (uncompressed f32 only) | client → server (OpenSearch) |

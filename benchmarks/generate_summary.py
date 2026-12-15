@@ -177,7 +177,7 @@ COMPETITOR_CONFIG = [
     ("vector", "hnswlib",
      "HNSW, M/ef_construction/ef; space = l2 / ip / cosine (uncompressed f32 only; no quantization or compression supported)",
      "embedded (in-process C++)"),
-    ("vector", "duckdb_vss",
+    ("vector", "duckdb",
      "DuckDB `vss` extension HNSW (uncompressed f32, in-memory only — index persistence is "
      "experimental and off by default), m/ef_construction, hnsw_ef_search; SQL ORDER BY "
      "array_distance / array_cosine_distance / array_negative_inner_product LIMIT k; "
@@ -271,7 +271,9 @@ def _eng_label(engine) -> str:
 
     The vector quantization suffix (`_tq8`/`_pq`/`_sq`) is dropped from the
     engine name because the Index Precision column already carries it, so the
-    quantized variants read as plain `benodb` and `lancedb`.
+    quantized variants read as plain `benodb` and `lancedb`. The DuckDB vector
+    lane (`duckdb_vss`) drops `_vss` and reads as `duckdb`; its configuration
+    record names the `vss` extension in §10.
 
     The refinement factor is deliberately *not* part of the label. It is already
     the next column over; repeating it in the engine name said the same thing
@@ -279,7 +281,7 @@ def _eng_label(engine) -> str:
     the two operating points because `refine_factor` is part of its key.
     """
     name = str(engine)
-    for suffix in ("_tq8", "_tq4", "_pq", "_sq", "_flat"):
+    for suffix in ("_tq8", "_tq4", "_pq", "_sq", "_flat", "_vss"):
         if name.endswith(suffix):
             name = name[: -len(suffix)]
             break
