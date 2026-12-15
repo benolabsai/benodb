@@ -1,11 +1,70 @@
-:root,
-:root[data-theme="dark"],
-:root[data-theme="light"] {
-    /* Accents */
-    --color-brand-primary: #2563eb !important;
-    --color-brand-content: #2563eb !important;
+/*
+ * Beno Labs brand overrides for the Furo documentation theme.
+ *
+ * The docs always render the site's light look, regardless of Furo's
+ * light/dark/auto theme setting or the OS color-scheme preference. Furo
+ * declares its variables on `body`, `body[data-theme=dark]`, and a
+ * prefers-color-scheme media rule for the auto theme. This sheet loads after
+ * furo.css and restates every variable Furo changes in its dark rules back to
+ * the light/site values, with the same selectors, so the theme toggle and OS
+ * dark preference cannot change the rendered appearance.
+ *
+ * Palette: Advent purple #5B2C6F (signature), logo indigo #505D9D, ink
+ * #0F172A, lavender surfaces #FAF7FF / #F3E8FF.
+ */
+
+body,
+body[data-theme="light"],
+body[data-theme="dark"],
+body[data-theme="auto"] {
+    /* Brand */
+    --color-brand-primary: #5B2C6F;
+    --color-brand-content: #5B2C6F;
+    --color-brand-visited: #7C3AED;
+    --color-sidebar-link-text--top-level: var(--color-brand-primary);
+
+    /* Surfaces and text */
+    --color-background-primary: #FFFFFF;
+    --color-background-secondary: #FAF7FF;
+    --color-background-hover: #F3E8FF;
+    --color-background-hover--transparent: #F3E8FF00;
+    --color-background-item: #F3E8FF;
+    --color-background-border: #E9D5FF;
+    --color-foreground-primary: #0F172A;
+    --color-foreground-secondary: #475569;
+    --color-foreground-muted: #64748B;
+    --color-foreground-border: #94A3B8;
+
+    /* Every variable Furo overrides in its dark rules, pinned to light values. */
+    --color-admonition-background: transparent;
+    --color-announcement-background: #000000dd;
+    --color-announcement-text: #eeebee;
+    --color-api-added: #21632c;
+    --color-api-added-border: #38a84d;
+    --color-api-changed: #046172;
+    --color-api-changed-border: #06a1bc;
+    --color-api-deprecated: #605706;
+    --color-api-deprecated-border: #f0d90f;
+    --color-api-keyword: var(--color-foreground-primary);
+    --color-api-removed: #b30000;
+    --color-api-removed-border: #ff5c5c;
+    --color-card-background: transparent;
+    --color-card-border: var(--color-background-secondary);
+    --color-card-marginals-background: var(--color-background-secondary);
+    --color-guilabel-background: #ddeeff80;
+    --color-guilabel-border: #bedaf580;
+    --color-highlight-on-target: #ffc;
+    --color-highlighted-background: #def;
+    --color-problematic: #b30000;
+
+    /* Per-page Sphinx/Pygments inline style sets dark code colors after this
+       sheet, so pin the light code colors with !important on the same vars. */
+    --color-code-background: #F2F2F2 !important;
+    --color-code-foreground: #1E1E1E !important;
 
     /* Fonts */
-    --font-stack: 'Inter', system-ui, -apple-system, sans-serif !important;
-    --font-stack--headings: 'Inter', system-ui, -apple-system, sans-serif !important;
+    --font-stack: 'Inter', system-ui, -apple-system, sans-serif;
+    --font-stack--headings: 'Inter', system-ui, -apple-system, sans-serif;
 }
+
+

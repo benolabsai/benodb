@@ -80,6 +80,13 @@ myst_heading_anchors = 4
 html_theme = 'furo'
 html_static_path = ['_static']
 
+# The documentation always renders the site's light theme (see _static/custom.css).
+# Pin both syntax-highlighting styles to the light style so Furo's dark Pygments
+# stylesheet (which defaults to "native") cannot emit dark code blocks when the
+# OS color-scheme or the theme toggle selects dark.
+pygments_style = 'a11y-light'
+pygments_dark_style = 'a11y-light'
+
 html_theme_options = {
     "footer_icons": [
         {
