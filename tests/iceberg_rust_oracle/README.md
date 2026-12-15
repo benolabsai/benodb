@@ -55,6 +55,7 @@ unconfigured run never looks like a green conformance result.
 | `metadata.format_version()` matches the suite | The reader infers V2/V3 from the metadata, not from our code path |
 | V3: `metadata.next_row_id() > 0` | Row lineage must be published at the table level |
 | V3: `current_snapshot().first_row_id().is_some()` | Each snapshot must record its row range, or no reader can assign stable `_row_id`s |
+| `current_schema()` exposes the `vector` column as `list<float>` | BenoDB stores `FixedSizeList` as a canonical Iceberg list with a dimension attribute; the upstream schema parser must accept it |
 | Scanned `id` values equal `BDB_ORACLE_EXPECT_IDS` | Proves manifests, bounds, and deletes (including V3 deletion vectors) are applied by a foreign engine |
 
 `_row_id` and `_last_updated_sequence_number` are *metadata* columns and are

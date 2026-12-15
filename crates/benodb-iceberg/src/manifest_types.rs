@@ -731,6 +731,39 @@ fn iceberg_primitive_name(raw: &str) -> String {
     }
 }
 
+/// Whether a normalized primitive type name is valid in Iceberg's schema JSON
+/// grammar. Rejects free-form fallbacks such as `fixedsizelist(...)` or
+/// unsupported Arrow spellings before they reach `metadata/vN.metadata.json`.
+fn is_valid_iceberg_primitive(name: &str) -> bool {
+    let s = name.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "boolean" | "int" | "long" | "float" | "double" | "string" | "binary" | "date" | "time"
+        | "timestamp" | "timestamptz" | "timestamp_ns" | "timestamptz_ns" | "uuid" | "unknown" => {
+            true
+        }
+        s if s.starts_with("fixed[") && s.ends_with(']') => {
+            let inner = &s[6..s.len() - 1];
+            !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit())
+        }
+        s if s.starts_with("decimal(") && s.ends_with(')') => {
+            let inner = &s[8..s.len() - 1];
+            let mut parts = inner.split(',');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(precision), Some(scale), None) => {
+                    let precision = precision.trim();
+                    let scale = scale.trim();
+                    !precision.is_empty()
+                        && !scale.is_empty()
+                        && precision.chars().all(|c| c.is_ascii_digit())
+                        && scale.chars().all(|c| c.is_ascii_digit())
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// BenoDB extension attribute emitted on Iceberg `list` types that back an
 /// Arrow `FixedSizeList` (vector) column. Iceberg defines no fixed-length list
 /// type, so the dimension rides as an extra attribute on the canonical `list`
@@ -815,7 +848,16 @@ fn schema_field_type_to_json(field: &SchemaField) -> Result<Value, String> {
             "element".to_string(),
             match element {
                 Some(e) => schema_field_type_to_json(e)?,
-                None => Value::from(iceberg_primitive_name(&element_type)),
+                None => {
+                    let element_name = iceberg_primitive_name(&element_type);
+                    if !is_valid_iceberg_primitive(&element_name) {
+                        return Err(format!(
+                            "unsupported Iceberg type `{element_name}` for field `{}`",
+                            field.name
+                        ));
+                    }
+                    Value::from(element_name)
+                }
             },
         );
         obj.insert(
@@ -895,7 +937,16 @@ fn schema_field_type_to_json(field: &SchemaField) -> Result<Value, String> {
             );
             Ok(Value::Object(obj))
         }
-        other => Ok(Value::from(iceberg_primitive_name(other))),
+        other => {
+            let normalized = iceberg_primitive_name(other);
+            if !is_valid_iceberg_primitive(&normalized) {
+                return Err(format!(
+                    "unsupported Iceberg type `{normalized}` for field `{}`",
+                    field.name
+                ));
+            }
+            Ok(Value::from(normalized))
+        }
     }
 }
 
@@ -1208,6 +1259,26 @@ impl SchemaField {
                 "map".to_string()
             }
             DataType::FixedSizeBinary(len) => format!("fixed[{}]", len),
+            DataType::Decimal128(precision, scale) => {
+                format!("decimal({}, {})", precision, scale)
+            }
+            DataType::Dictionary(_, value) => match value.as_ref() {
+                // Arrow dictionary encoding is a storage optimisation; Iceberg
+                // stores the underlying value type.
+                DataType::Utf8 | DataType::LargeUtf8 => "string".to_string(),
+                DataType::Binary | DataType::LargeBinary => "binary".to_string(),
+                DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::UInt8
+                | DataType::UInt16 => "int".to_string(),
+                DataType::Int64 | DataType::UInt32 | DataType::UInt64 => "long".to_string(),
+                DataType::Float32 => "float".to_string(),
+                DataType::Float64 => "double".to_string(),
+                DataType::Boolean => "boolean".to_string(),
+                DataType::Date32 => "date".to_string(),
+                other => other.to_string().to_lowercase(),
+            },
             DataType::Int32 => "int".to_string(),
             DataType::Int64 => "long".to_string(),
             DataType::Float32 => "float".to_string(),
@@ -1799,5 +1870,58 @@ mod tests {
             }
             other => panic!("expected FixedSizeList, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn writer_rejects_non_iceberg_primitive_type() {
+        let schema = super::Schema::new(
+            0,
+            vec![super::SchemaField {
+                id: 1,
+                name: "bad".to_string(),
+                type_str: "float16".to_string(),
+                required: false,
+                fields: Vec::new(),
+                initial_default: None,
+                write_default: None,
+                indexes: Vec::new(),
+            }],
+            Vec::new(),
+        );
+        let err = serde_json::to_value(&schema).expect_err("invalid type must not serialize");
+        assert!(
+            err.to_string()
+                .contains("unsupported Iceberg type `float16`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn decimal_arrow_column_serializes_to_iceberg_decimal() {
+        let arrow_schema = arrow::datatypes::Schema::new(vec![Field::new(
+            "amount",
+            DataType::Decimal128(10, 2),
+            false,
+        )]);
+        let schema = super::Schema::from_arrow(&arrow_schema, 0);
+        let json = serde_json::to_value(&schema).expect("decimal schema");
+        assert_eq!(json["fields"][0]["type"], "decimal(10, 2)");
+        let restored: super::Schema = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(
+            restored.fields[0].to_arrow().data_type(),
+            &DataType::Decimal128(10, 2)
+        );
+    }
+
+    #[test]
+    fn dictionary_encoded_string_serializes_as_string() {
+        let arrow_schema = arrow::datatypes::Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            false,
+        )]);
+        let schema = super::Schema::from_arrow(&arrow_schema, 0);
+        let json = serde_json::to_value(&schema).expect("dictionary schema");
+        assert_eq!(json["fields"][0]["type"], "string");
     }
 }

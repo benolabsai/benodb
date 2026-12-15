@@ -104,6 +104,26 @@ async fn upstream_reader_agrees_with_the_writer() -> Result<()> {
         "external reader inferred the wrong format version"
     );
 
+    // 1b. The upstream schema parser must accept BenoDB's vector column as a
+    // standard Iceberg `list<float>` (BenoDB stores FixedSizeList as a list
+    // with a dimension attribute, which external readers ignore).
+    let schema = metadata.current_schema();
+    let vector_field = schema
+        .field_by_name("vector")
+        .context("upstream reader did not expose the `vector` column")?;
+    match vector_field.field_type.as_ref() {
+        iceberg::spec::Type::List(list) => {
+            assert!(
+                matches!(
+                    list.element_field.field_type.as_ref(),
+                    iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::Float)
+                ),
+                "vector element must parse as Iceberg float"
+            );
+        }
+        other => panic!("vector column parsed as {other:?}, expected list<float>"),
+    }
+
     // 2. V3 row lineage must be visible to the external reader. `_row_id` /
     // `_last_updated_sequence_number` are *metadata* columns and are deliberately
     // absent from `current_schema()`; the lineage is carried by the table-level

@@ -15,7 +15,7 @@
 //     cargo test --manifest-path tests/iceberg_rust_oracle/Cargo.toml -- --nocapture
 
 use anyhow::{Context, Result};
-use arrow::array::{Float32Array, Int32Array, StringArray};
+use arrow::array::{FixedSizeListArray, Float32Array, Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use std::sync::Arc;
@@ -25,18 +25,37 @@ fn schema() -> Arc<Schema> {
         Field::new("id", DataType::Int32, false),
         Field::new("title", DataType::Utf8, false),
         Field::new("embedding", DataType::Float32, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4),
+            true,
+        ),
     ]))
 }
 
 fn batch(ids: &[i32]) -> Result<RecordBatch> {
     let titles: Vec<String> = ids.iter().map(|i| format!("doc-{i}")).collect();
     let embeddings: Vec<f32> = ids.iter().map(|i| *i as f32 / 10.0).collect();
+    let vector_values: Vec<f32> = ids
+        .iter()
+        .flat_map(|i| {
+            let base = *i as f32;
+            [base, base + 0.5, base + 1.0, base + 1.5]
+        })
+        .collect();
+    let vectors = FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        4,
+        Arc::new(Float32Array::from(vector_values)),
+        None,
+    )?;
     Ok(RecordBatch::try_new(
         schema(),
         vec![
             Arc::new(Int32Array::from(ids.to_vec())),
             Arc::new(StringArray::from(titles)),
             Arc::new(Float32Array::from(embeddings)),
+            Arc::new(vectors),
         ],
     )?)
 }

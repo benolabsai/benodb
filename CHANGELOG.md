@@ -23,11 +23,15 @@ internal round-trip test saw the defect.
 - **Conformance tests.** The `benodb-iceberg` crate has unit tests for the
   canonical list JSON, the dimension attribute, the `Float64` element type,
   legacy string parsing, and plain `list` columns not being misread as
-  vectors. Integration tests verify that DuckDB `iceberg_scan` and PyIceberg
+  vectors. It also rejects primitive type names outside Iceberg's schema
+  grammar (`float16`, unresolved Arrow spellings) before metadata JSON is
+  emitted. Integration tests verify that DuckDB `iceberg_scan` and PyIceberg
   read a BenoDB table with a vector column, and that `read_parquet` stays
   independent of the Iceberg metadata. `duckdb` and `pyiceberg` are now in the
   `dev` extras so CI's integration shard runs both suites, and the local
-  pre-release gate runs the DuckDB interop test.
+  pre-release gate runs the DuckDB interop test. The `iceberg-rust` oracle
+  fixture now includes a vector column and asserts the upstream schema parser
+  exposes it as `list<float>`.
 - **Docs.** `docs/ICEBERG_COMPATIBILITY.md` documents the
   `benodb-fixed-size` attribute.
 
