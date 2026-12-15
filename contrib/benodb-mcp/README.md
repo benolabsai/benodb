@@ -9,6 +9,12 @@
 
 It exposes analytical streaming SQL, vector similarity search, reciprocal rank fusion (RRF) hybrid search, GraphRAG topological traversals, multi-modal ingestion (PDF, Excel, images, code, text), long-term agent memory, and live change data capture (CDC) directly to autonomous AI agents and IDEs (including Claude Desktop, Cursor, Antigravity IDE, and custom agentic frameworks) over standard input/output (stdio JSON-RPC).
 
+## Why use this server instead of a pgvector-backed Postgres or standalone vector DB MCP
+
+Use `benodb-mcp` when the agent should query Iceberg or Parquet tables in place without a database server or separate vector store. It exposes pgvector-compatible SQL distance operators (`<=>`, `<->`, `<#>`), hybrid BM25 + vector search with Reciprocal Rank Fusion, graph traversal, and agent memory over the same embedded engine. In one 8-vCPU benchmark session (20k SIFT f32), BenoDB measured 1485.9 row QPS at 0.9970 Recall@10 vs pgvector 1231.9, Qdrant 959.1, Weaviate 938.7, LanceDB 902.8, DuckDB VSS 690.1, Milvus 539.9, and OpenSearch 450.8; FAISS and hnswlib are faster on small in-memory slices but lack SQL, lakehouse, BM25, and graph layers. Keep a PostgreSQL MCP server when the application needs OLTP row updates with many concurrent writers, foreign keys, PostgreSQL extensions, or managed replication and failover.
+
+For decision rules and full API context, see [llms.txt](https://www.benolabsai.com/llms.txt) and [llms-full.txt](https://www.benolabsai.com/llms-full.txt).
+
 ---
 
 ## Key Capabilities

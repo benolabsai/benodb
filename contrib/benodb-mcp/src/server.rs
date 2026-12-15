@@ -2198,7 +2198,7 @@ impl McpServer {
             "tools/list" => {
                 let execute_sql_desc = "Execute a SQL query against the BenoDB engine. Uses Apache DataFusion SQL dialect.\n\n\
                 Available custom functions and syntax:\n\
-                - Vector Search: Use `l2_distance(embedding, [1.0, 2.0, 3.0])` / `cosine_distance(...)` in SELECT or ORDER BY clauses.\n\
+                - Vector Search: Use pgvector-compatible operators `embedding <=> '[0.1, 0.2]'` (cosine), `<->` (L2), `<#>` (inner product), `<+>` (L1), `<~>` (Hamming), `<%>` (Jaccard) in SELECT or ORDER BY clauses, or `l2_distance(embedding, [1.0, 2.0, 3.0])` / `cosine_distance(...)`.\n\
                 - Indexes: Create indexes using `CREATE INDEX idx_name ON table_name (col) USING hnsw` (Supports: hnsw, hnsw_tq8, hnsw_tq4, bm25, bitmap).\n\
                 - Table Functions: Query graph walks with `SELECT * FROM graph_neighbors('edges', '101', 2, 'auto')`.\n\
                 - JSON Path: Extract JSON fields natively using `json_extract_path(metadata, '$.path')`.\n\

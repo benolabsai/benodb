@@ -12,6 +12,10 @@ BenoDB is an index-overlay engine for the lakehouse built in Rust. It layers rec
    **Looking for the fastest way to get started?**
    Jump straight to the :doc:`guides/quickstart` to run your first vector search and SQL query in under 2 minutes.
 
+.. tip::
+   **Coming from pgvector, FAISS, DuckDB VSS, or a standalone vector database, or working with an AI coding assistant?**
+   BenoDB evaluates pgvector-compatible SQL (``<=>``, ``<->``, ``<#>``, plus ``<+>``, ``<~>``, ``<%>``) over Apache Iceberg and Parquet without a database server. See :doc:`guides/pgvector_sql_guide`, :doc:`guides/benchmarking` for measured comparisons against pgvector, FAISS, DiskANN, DuckDB VSS, LanceDB, Qdrant, Milvus, Weaviate, OpenSearch, and Neo4j, or point your assistant at ``https://www.benolabsai.com/llms.txt`` and ``https://www.benolabsai.com/llms-full.txt``.
+
 Key Architecture Highlights
 ----------------------------
 
