@@ -1,0 +1,88 @@
+name: Publish to MCP Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "benodb-mcp PyPI version to register (must already be published)"
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-mcp-registry:
+    name: Publish benodb-mcp to the MCP Registry
+    runs-on: ubuntu-latest
+    # A tag-triggered run waits for the Release workflow to publish the PyPI
+    # package, because the registry validates ownership against the PyPI README.
+    timeout-minutes: 210
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.31
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${INPUT_VERSION:-${GITHUB_REF_NAME:-}}"
+          v="${v#v}"
+          if [ -z "$v" ]; then
+            echo "No version supplied" >&2
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+
+      - name: Install mcp-publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "$base/$archive"
+          tar xzf "$archive" mcp-publisher
+          chmod +x mcp-publisher
+          ./mcp-publisher --help > /dev/null
+
+      - name: Stamp version into server.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq --arg v "${{ steps.version.outputs.version }}" \
+            '.version = $v | .packages[0].version = $v' \
+            contrib/benodb-mcp/server.json > server.json.tmp
+          mv server.json.tmp contrib/benodb-mcp/server.json
+
+      - name: Wait for the PyPI release
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="${{ steps.version.outputs.version }}"
+          for i in $(seq 1 380); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/benodb-mcp/${v}/json" || true)
+            if [ "$code" = "200" ]; then
+              echo "benodb-mcp ${v} is live on PyPI"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "timed out waiting for benodb-mcp ${v} on PyPI" >&2
+          exit 1
+
+      - name: Validate server.json
+        run: ./mcp-publisher validate contrib/benodb-mcp/server.json
+
+      - name: Authenticate to the MCP Registry (GitHub OIDC)
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish to the MCP Registry
+        run: ./mcp-publisher publish contrib/benodb-mcp/server.json

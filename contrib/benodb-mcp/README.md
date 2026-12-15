@@ -1,5 +1,7 @@
 # BenoDB Model Context Protocol (MCP) Server
 
+<!-- mcp-name: io.github.benolabsai/benodb-mcp -->
+
 [![crates.io](https://img.shields.io/crates/v/benodb-mcp.svg)](https://crates.io/crates/benodb-mcp)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
