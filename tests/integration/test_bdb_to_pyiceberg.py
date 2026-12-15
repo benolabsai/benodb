@@ -87,7 +87,34 @@ def test_bdb_multi_commit_manifest_list_is_readable():
     assert ids == [1, 2, 3, 4, 5, 6], f"ids mismatch: {ids}"
 
 
+def test_bdb_vector_column_is_readable_by_pyiceberg():
+    """Vector columns must be canonical Iceberg list<float> to parse/scan."""
+    tmp = tempfile.mkdtemp(prefix="bdb_pyiceberg_vec_")
+    table_path = os.path.join(tmp, "t")
+    uri = f"file://{table_path}"
+    data = pa.table(
+        {
+            "id": [1, 2],
+            "vector": pa.FixedSizeListArray.from_arrays(
+                pa.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], type=pa.float32()),
+                4,
+            ),
+        }
+    )
+    bdb.Table.from_arrow(uri, data)
+
+    ice = StaticTable.from_metadata(_latest_metadata(table_path))
+    assert str(ice.schema().find_field("vector").field_type) == "list<float>"
+    arrow = ice.scan().to_arrow()
+    assert arrow.num_rows == 2
+    assert arrow.column("vector").to_pylist() == [
+        [0.0, 1.0, 2.0, 3.0],
+        [4.0, 5.0, 6.0, 7.0],
+    ]
+
+
 if __name__ == "__main__":
     test_bdb_table_is_readable_by_pyiceberg()
     test_bdb_multi_commit_manifest_list_is_readable()
+    test_bdb_vector_column_is_readable_by_pyiceberg()
     print("=== BenoDB -> PyIceberg interop OK ===")

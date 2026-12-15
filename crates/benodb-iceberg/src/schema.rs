@@ -151,6 +151,18 @@ fn convert_iceberg_type_to_arrow(type_json: &serde_json::Value) -> Result<DataTy
                     .and_then(|r| r.as_bool())
                     .unwrap_or(false);
                 let dt = convert_iceberg_type_to_arrow(element_type)?;
+                if let Some(dim) = obj
+                    .get(crate::manifest_types::FIXED_SIZE_LIST_ATTR)
+                    .and_then(|v| v.as_i64())
+                    .filter(|d| *d > 0)
+                {
+                    // BenoDB vector column: canonical Iceberg `list<T>` plus the
+                    // fixed dimension attribute, restored as Arrow FixedSizeList.
+                    return Ok(DataType::FixedSizeList(
+                        std::sync::Arc::new(arrow::datatypes::Field::new("item", dt, !required)),
+                        dim as i32,
+                    ));
+                }
                 Ok(DataType::List(std::sync::Arc::new(
                     arrow::datatypes::Field::new("item", dt, !required),
                 )))
@@ -241,4 +253,47 @@ pub fn iceberg_partition_spec_to_benodb(
     }
 
     Ok(PartitionSpec { spec_id, fields })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_size_list_attribute_restores_vector_type() {
+        let schema_json = serde_json::json!({
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {"id": 1, "name": "vector", "required": false, "type": {
+                    "type": "list", "element-id": 101, "element": "float",
+                    "element-required": false, "benodb-fixed-size": 4
+                }}
+            ]
+        });
+        let schema = iceberg_json_to_arrow_schema(&schema_json).expect("schema");
+        match schema.field(0).data_type() {
+            DataType::FixedSizeList(item, dim) => {
+                assert_eq!(*dim, 4);
+                assert_eq!(item.data_type(), &DataType::Float32);
+            }
+            other => panic!("expected FixedSizeList, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plain_list_is_not_treated_as_vector() {
+        let schema_json = serde_json::json!({
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {"id": 1, "name": "tags", "required": false, "type": {
+                    "type": "list", "element-id": 101, "element": "string",
+                    "element-required": false
+                }}
+            ]
+        });
+        let schema = iceberg_json_to_arrow_schema(&schema_json).expect("schema");
+        assert!(matches!(schema.field(0).data_type(), DataType::List(_)));
+    }
 }

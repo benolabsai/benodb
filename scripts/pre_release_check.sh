@@ -285,6 +285,10 @@ if [[ -f "${REPO_ROOT}/tests/python/test_vector_string_conformance.py" ]]; then
     echo "Running test_vector_string_conformance.py with ${PY_BIN}..."
     ${PY_BIN} "${REPO_ROOT}/tests/python/test_vector_string_conformance.py"
 fi
+if [[ -f "${REPO_ROOT}/tests/integration/test_bdb_to_duckdb.py" ]]; then
+    echo "Running test_bdb_to_duckdb.py (Iceberg vector schema interop) with ${PY_BIN}..."
+    ${PY_BIN} -m pytest -q "${REPO_ROOT}/tests/integration/test_bdb_to_duckdb.py"
+fi
 echo "PASS: Python regression tests passed."
 
 # 12. Published-README guard

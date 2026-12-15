@@ -56,7 +56,10 @@ Legend: ✅ conformant and machine-checked · ⚠️ documented deviation/extens
 2. **`_staging/` and `_wal/` directories** live beside the table. They are
    ignored by standard readers and excluded from orphan cleanup.
 3. **pgvector-style vector types** (`FixedSizeList<Float32>` etc.) are stored as
-   standard Iceberg `list<float>` columns; vector distance operators are
+   standard Iceberg `list<float>` columns. The fixed length rides on a
+   `benodb-fixed-size` attribute of the `list` type object: standard readers
+   ignore the attribute and read the column as `list<float>`, while BenoDB
+   restores `FixedSizeList<float, N>`. Vector distance operators are
    BenoDB SQL extensions (see the README's pgvector notes).
 
 ## Bugs found and fixed by this validation

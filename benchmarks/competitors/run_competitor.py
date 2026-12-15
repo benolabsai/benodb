@@ -482,6 +482,146 @@ class HnswlibAdapter(VectorAdapter):
                 pass
 
 
+class DuckDbVssAdapter(VectorAdapter):
+    """DuckDB embedded vector search through the experimental `vss` extension.
+
+    DuckDB itself is an embedded OLAP engine; ANN search comes from the `vss`
+    extension (`CREATE INDEX ... USING HNSW`). The extension supports only
+    uncompressed f32 vectors (Index Precision: f32), keeps the index in memory
+    (persistence is experimental and off by default), and answers queries
+    through standard SQL (`ORDER BY array_distance(...) LIMIT k`). The engine
+    reads the same Parquet/Iceberg lakehouse files as BenoDB without export.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(name="duckdb_vss", module="duckdb", index_family="hnsw")
+        self.index_type = "hnsw"
+        self.index_precision = "f32"
+
+    @staticmethod
+    def _index_metric(metric: str) -> str:
+        return {
+            "cosine": "cosine",
+            "inner_product": "ip",
+            "ip": "ip",
+            "dot": "ip",
+        }.get(str(metric or "l2").lower(), "l2sq")
+
+    @staticmethod
+    def _distance_fn(index_metric: str) -> str:
+        return {
+            "cosine": "array_cosine_distance",
+            "ip": "array_negative_inner_product",
+        }.get(index_metric, "array_distance")
+
+    def build(self, train, params, ctx):
+        import duckdb
+        import pyarrow as pa
+
+        dim = int(train.shape[1])
+        con = duckdb.connect()
+        cores = int(ctx.get("cores") or 0)
+        ram_gb = float(ctx.get("ram_gb") or 0.0)
+        if cores > 0:
+            con.execute(f"SET threads = {cores}")
+        if ram_gb > 0:
+            con.execute(f"SET memory_limit = '{ram_gb}GB'")
+        try:
+            con.execute("LOAD vss")
+        except duckdb.Error:
+            con.execute("INSTALL vss")
+            con.execute("LOAD vss")
+
+        flat = np.ascontiguousarray(train, dtype=np.float32).reshape(-1)
+        vector_col = pa.FixedSizeListArray.from_arrays(pa.array(flat), dim)
+        tbl = pa.table(
+            {
+                "id": pa.array(np.arange(len(train), dtype=np.int32)),
+                "v": vector_col,
+            }
+        )
+        con.register("src", tbl)
+        con.execute("CREATE TABLE t AS SELECT id, v FROM src")
+        con.unregister("src")
+        del tbl, vector_col, flat
+
+        index_metric = self._index_metric(params.get("metric") or "l2")
+        con.execute(
+            "CREATE INDEX hnsw_idx ON t USING HNSW (v) WITH "
+            f"(metric = '{index_metric}', m = {int(params.get('m') or 16)}, "
+            f"ef_construction = {int(params.get('ef_construction') or 200)})"
+        )
+        return {"con": con, "dim": dim, "metric": index_metric, "ef": None}
+
+    @staticmethod
+    def _set_ef(handle, ef_search) -> None:
+        ef = max(1, int(ef_search))
+        if handle.get("ef") != ef:
+            handle["con"].execute(f"SET hnsw_ef_search = {ef}")
+            handle["ef"] = ef
+
+    def _sql(self, handle, columns: str, k: int) -> str:
+        dist = self._distance_fn(handle["metric"])
+        return (
+            f"SELECT {columns} FROM t "
+            f"ORDER BY {dist}(v, ?::FLOAT[{handle['dim']}]) LIMIT {int(k)}"
+        )
+
+    def search(self, handle, queries, k, ef_search, metric):
+        self._set_ef(handle, ef_search)
+        sql = self._sql(handle, "id", k)
+        con = handle["con"]
+        out = np.empty((len(queries), k), dtype=np.int64)
+        for i, query in enumerate(queries):
+            rows = con.execute(
+                sql, [np.asarray(query, dtype=np.float32).tolist()]
+            ).fetchall()
+            for j, row in enumerate(rows):
+                out[i, j] = row[0]
+        return out
+
+    def search_full_row(self, handle, queries, k, ef_search, metric):
+        self._set_ef(handle, ef_search)
+        sql = self._sql(handle, "id, v", k)
+        con = handle["con"]
+        return [
+            con.execute(sql, [np.asarray(query, dtype=np.float32).tolist()]).fetchall()
+            for query in queries
+        ]
+
+    def index_bytes(self, handle):
+        """Report the in-memory database footprint (table + HNSW index).
+
+        DuckDB exposes the in-memory database's memory usage as a formatted
+        string from `pragma_database_size()`, and the `vss` extension does not
+        report index-only bytes. That value is recorded as-is because DuckDB
+        keeps the base table and graph in the same in-memory buffer.
+        """
+        try:
+            raw = handle["con"].execute(
+                "SELECT memory_usage FROM pragma_database_size()"
+            ).fetchone()[0]
+        except Exception:
+            return 0
+        parts = str(raw).split()
+        if not parts:
+            return 0
+        try:
+            value = float(parts[0])
+        except ValueError:
+            return 0
+        unit = parts[1].lower() if len(parts) > 1 else "bytes"
+        scale = {
+            "bytes": 1,
+            "byte": 1,
+            "kib": 1024,
+            "mib": 1024**2,
+            "gib": 1024**3,
+            "tib": 1024**4,
+        }.get(unit, 1)
+        return int(value * scale)
+
+
 class PgvectorAdapter(VectorAdapter):
     def __init__(self) -> None:
         super().__init__(name="pgvector", module="psycopg", server_side=True)
@@ -1428,6 +1568,7 @@ def vector_adapters() -> dict[str, VectorAdapter]:
         "faiss_ivfsq8": FaissAdapter("ivf_sq8"),
         "faiss_ivfpq": FaissAdapter("ivfpq"),
         "hnswlib": HnswlibAdapter(),
+        "duckdb_vss": DuckDbVssAdapter(),
         "pgvector": PgvectorAdapter(),
         # LanceDB HNSW: uncompressed float32 (HnswFlat) and scalar-quantized (HnswSq)
         "lancedb": LanceDbAdapter("hnsw_flat"),
@@ -1578,6 +1719,8 @@ def run_vector(adapter: VectorAdapter, args) -> dict:
         "host": args.host,
         "path": args.path,
         "device": args.device,
+        "cores": getattr(args, "cores", 0),
+        "ram_gb": getattr(args, "ram_gb", 0.0),
     }
 
     t0 = time.time()

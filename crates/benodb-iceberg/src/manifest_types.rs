@@ -731,6 +731,54 @@ fn iceberg_primitive_name(raw: &str) -> String {
     }
 }
 
+/// BenoDB extension attribute emitted on Iceberg `list` types that back an
+/// Arrow `FixedSizeList` (vector) column. Iceberg defines no fixed-length list
+/// type, so the dimension rides as an extra attribute on the canonical `list`
+/// object: external readers ignore it and see a standard `list<T>` column,
+/// while BenoDB restores `FixedSizeList<T, N>` when it reads the JSON back.
+pub const FIXED_SIZE_LIST_ATTR: &str = "benodb-fixed-size";
+
+/// Parse BenoDB's internal `FixedSizeList` type spelling into `(dimension,
+/// element type)`: Arrow's `Display` form lower-cased
+/// (`fixedsizelist(4 x float32)`) or the legacy Iceberg-flavoured
+/// `fixed_list<float, 4>`.
+fn parse_fixed_size_list(type_str: &str) -> Option<(i32, String)> {
+    let s = type_str.trim().to_ascii_lowercase();
+    let (dim_text, elem_text) = if let Some(inner) = s
+        .strip_prefix("fixedsizelist(")
+        .and_then(|v| v.strip_suffix(')'))
+    {
+        let (left, right) = inner.split_once('x')?;
+        (left.trim(), right.trim())
+    } else {
+        let inner = s
+            .strip_prefix("fixed_list<")
+            .and_then(|v| v.strip_suffix('>'))?;
+        let (left, right) = inner.split_once(',')?;
+        (right.trim(), left.trim())
+    };
+    let dim = dim_text.parse::<i32>().ok()?;
+    if dim <= 0 {
+        return None;
+    }
+    let elem = if elem_text.contains("float64") || elem_text.contains("double") {
+        "float64"
+    } else if elem_text.contains("float16") {
+        "float16"
+    } else if elem_text.contains("uint8") {
+        "uint8"
+    } else if elem_text.contains("int8") {
+        "int8"
+    } else if elem_text.contains("int32") || elem_text == "int" {
+        "int32"
+    } else if elem_text.contains("int64") || elem_text.contains("long") {
+        "int64"
+    } else {
+        "float32"
+    };
+    Some((dim, elem.to_string()))
+}
+
 /// Serialize one schema field using Iceberg's nested-type encoding.
 fn schema_field_to_json(field: &SchemaField) -> Result<Value, String> {
     let mut obj = serde_json::Map::new();
@@ -752,6 +800,31 @@ fn schema_field_to_json(field: &SchemaField) -> Result<Value, String> {
 }
 
 fn schema_field_type_to_json(field: &SchemaField) -> Result<Value, String> {
+    if let Some((dim, element_type)) = parse_fixed_size_list(&field.type_str) {
+        // Iceberg has no fixed-length list type: emit the canonical `list<T>`
+        // and carry the dimension in a BenoDB extension attribute. External
+        // readers see a standard list column and ignore the attribute.
+        let element = field.fields.first();
+        let mut obj = serde_json::Map::new();
+        obj.insert("type".to_string(), Value::from("list"));
+        obj.insert(
+            "element-id".to_string(),
+            Value::from(element.map(|e| e.id).unwrap_or(field.id * 100 + 1)),
+        );
+        obj.insert(
+            "element".to_string(),
+            match element {
+                Some(e) => schema_field_type_to_json(e)?,
+                None => Value::from(iceberg_primitive_name(&element_type)),
+            },
+        );
+        obj.insert(
+            "element-required".to_string(),
+            Value::from(element.map(|e| e.required).unwrap_or(false)),
+        );
+        obj.insert(FIXED_SIZE_LIST_ATTR.to_string(), Value::from(dim));
+        return Ok(Value::Object(obj));
+    }
     match field.type_str.trim().to_ascii_lowercase().as_str() {
         "struct" => {
             let fields = field
@@ -935,7 +1008,17 @@ fn schema_field_from_json(value: &Value) -> Result<SchemaField, String> {
                         nested.get("element"),
                         element_required,
                     )?;
-                    ("list".to_string(), vec![element])
+                    match nested.get(FIXED_SIZE_LIST_ATTR).and_then(Value::as_i64) {
+                        // A canonical `list` carrying the BenoDB extension is
+                        // an Arrow FixedSizeList (vector) column. Restore the
+                        // internal type spelling so every reader path keeps
+                        // seeing FixedSizeList.
+                        Some(dim) if dim > 0 => (
+                            format!("fixedsizelist({} x {})", dim, element.type_str),
+                            vec![element],
+                        ),
+                        _ => ("list".to_string(), vec![element]),
+                    }
                 }
                 "map" => {
                     let key_id = nested
@@ -1106,6 +1189,13 @@ impl SchemaField {
                 nested_fields.push(SchemaField::from_arrow_field(field, id * 100 + 1));
                 "list".to_string()
             }
+            DataType::FixedSizeList(item, _) => {
+                // Internal spelling stays `fixedsizelist(N x T)`; the JSON
+                // writer emits a canonical Iceberg `list<T>` carrying the
+                // dimension in FIXED_SIZE_LIST_ATTR.
+                nested_fields.push(SchemaField::from_arrow_field(item, id * 100 + 1));
+                f.data_type().to_string().to_lowercase()
+            }
             DataType::Map(field, _) => {
                 // Arrow Map has a Struct field "entries" with "key" and "value"
                 if let DataType::Struct(fields) = field.data_type() {
@@ -1273,16 +1363,24 @@ impl SchemaField {
                 }
             }
             s if s.contains("fixedsizelist") || s.contains("fixed_list") => {
-                let dim = s
-                    .split(|c: char| !c.is_numeric())
-                    .filter_map(|p| p.parse::<i32>().ok())
-                    .next()
+                let dim = parse_fixed_size_list(s)
+                    .map(|(d, _)| d)
+                    .or_else(|| {
+                        s.split(|c: char| !c.is_numeric())
+                            .filter_map(|p| p.parse::<i32>().ok())
+                            .next()
+                    })
                     .unwrap_or(0);
+                let (item_type, item_nullable) = self
+                    .fields
+                    .first()
+                    .map(|f| (f.to_arrow().data_type().clone(), !f.required))
+                    .unwrap_or((arrow::datatypes::DataType::Float32, true));
                 arrow::datatypes::DataType::FixedSizeList(
                     Arc::new(arrow::datatypes::Field::new(
                         "item",
-                        arrow::datatypes::DataType::Float32,
-                        true,
+                        item_type,
+                        item_nullable,
                     )),
                     dim,
                 )
@@ -1629,5 +1727,77 @@ mod tests {
         let parts = spec("truncate(10)", "n").partition_batch(&batch).unwrap();
         assert_eq!(parts.len(), 1, "123 and 127 share a partition");
         assert_eq!(parts[0].0["n"], serde_json::json!(120));
+    }
+
+    #[test]
+    fn fixed_size_list_serializes_as_canonical_iceberg_list() {
+        let arrow_schema = arrow::datatypes::Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4),
+                true,
+            ),
+        ]);
+        let schema = super::Schema::from_arrow(&arrow_schema, 0);
+        let json = serde_json::to_value(&schema).expect("serialize schema");
+        let field = &json["fields"][1];
+        assert_eq!(field["type"]["type"], "list");
+        assert_eq!(field["type"]["element"], "float");
+        assert_eq!(field["type"]["element-required"], false);
+        assert_eq!(field["type"][super::FIXED_SIZE_LIST_ATTR], 4);
+        assert!(
+            !json.to_string().contains("fixedsizelist"),
+            "non-Iceberg type string leaked into metadata: {json}"
+        );
+
+        // BenoDB round-trips the canonical JSON back to FixedSizeList.
+        let restored: super::Schema = serde_json::from_value(json).expect("deserialize schema");
+        match restored.fields[1].to_arrow().data_type() {
+            DataType::FixedSizeList(item, dim) => {
+                assert_eq!(*dim, 4);
+                assert_eq!(item.data_type(), &DataType::Float32);
+            }
+            other => panic!("expected FixedSizeList, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn float64_fixed_size_list_keeps_element_type() {
+        let arrow_schema = arrow::datatypes::Schema::new(vec![Field::new(
+            "vector",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float64, true)), 8),
+            true,
+        )]);
+        let schema = super::Schema::from_arrow(&arrow_schema, 0);
+        let json = serde_json::to_value(&schema).expect("serialize schema");
+        assert_eq!(json["fields"][0]["type"]["element"], "double");
+        let restored: super::Schema = serde_json::from_value(json).expect("deserialize");
+        match restored.fields[0].to_arrow().data_type() {
+            DataType::FixedSizeList(item, dim) => {
+                assert_eq!(*dim, 8);
+                assert_eq!(item.data_type(), &DataType::Float64);
+            }
+            other => panic!("expected FixedSizeList, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_fixed_size_list_type_string_still_loads() {
+        let json = serde_json::json!({
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {"id": 1, "name": "vector", "required": false, "type": "fixedsizelist(4 x float32)"}
+            ]
+        });
+        let schema: super::Schema = serde_json::from_value(json).expect("legacy schema");
+        match schema.fields[0].to_arrow().data_type() {
+            DataType::FixedSizeList(item, dim) => {
+                assert_eq!(*dim, 4);
+                assert_eq!(item.data_type(), &DataType::Float32);
+            }
+            other => panic!("expected FixedSizeList, got {other:?}"),
+        }
     }
 }

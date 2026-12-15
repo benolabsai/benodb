@@ -55,6 +55,12 @@ dev = [
     "pandas",
     "hypothesis",
     "jinja2",
+    # Used by tests/integration/test_bdb_to_duckdb.py to enforce Iceberg
+    # compatibility on tables with vector columns (DuckDB iceberg_scan).
+    "duckdb>=2.0",
+    # Used by tests/integration/test_bdb_to_pyiceberg.py to load the Iceberg
+    # metadata and scan vector columns with an independent implementation.
+    "pyiceberg>=0.9",
     # Used by tests/integration/test_catalog.py and
     # tests/integration/test_external_crash_recovery.py to talk to the HTTP
     # endpoints they spin up. Not pulled in transitively by any other dev dep.

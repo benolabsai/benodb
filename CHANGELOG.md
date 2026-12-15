@@ -1,3 +1,46 @@
+## [0.19.1] - 2026-12-15
+
+v0.19.1 fixes vector columns in the Iceberg table metadata. Tables written
+through v0.19.0 recorded a `FixedSizeList<Float32>` column as the type string
+`fixedsizelist(N x float32)` in `metadata/vN.metadata.json`, which is not part
+of the Iceberg type grammar. External readers that parse the metadata rejected
+the table: DuckDB `iceberg_scan` failed with `Invalid fixed type format`, and
+PyIceberg failed with `Could not match fixedsizelist`, while scalar tables and
+direct Parquet reads worked. BenoDB's own reader accepted the string, so no
+internal round-trip test saw the defect.
+
+### Iceberg Vector Column Compatibility
+
+- **Vector columns are written as canonical Iceberg `list<float>` (or
+  `list<double>`).** The fixed length travels in a `benodb-fixed-size`
+  attribute on the `list` type object. Standard readers ignore the attribute
+  and see a `list<T>` column; BenoDB restores `FixedSizeList<T, N>` on
+  open. The element type now round-trips, so a `Float64` vector column no
+  longer collapses to `Float32`.
+- **Existing tables still open.** A manifest carrying the legacy
+  `fixedsizelist(N x T)` type string parses as before. The change is on the
+  write side; no migration is needed for v0.19.0 tables.
+- **Conformance tests.** The `benodb-iceberg` crate has unit tests for the
+  canonical list JSON, the dimension attribute, the `Float64` element type,
+  legacy string parsing, and plain `list` columns not being misread as
+  vectors. Integration tests verify that DuckDB `iceberg_scan` and PyIceberg
+  read a BenoDB table with a vector column, and that `read_parquet` stays
+  independent of the Iceberg metadata. `duckdb` and `pyiceberg` are now in the
+  `dev` extras so CI's integration shard runs both suites, and the local
+  pre-release gate runs the DuckDB interop test.
+- **Docs.** `docs/ICEBERG_COMPATIBILITY.md` documents the
+  `benodb-fixed-size` attribute.
+
+### DuckDB Vector Baseline in the Benchmark Report
+
+- **DuckDB `vss` extension HNSW measured on all eight 20k datasets.** The
+  `vss` extension provides an in-memory, uncompressed `f32` HNSW graph queried
+  through SQL. Under the shared 8 vCPU / 16 GiB Docker envelope, SIFT-128
+  records `0.9986` Recall@10 at `690.1` Row QPS (p50 `1.433` ms) against
+  BenoDB `f32` at `0.9970` Recall@10 and `1485.9` Row QPS. The `Index (MB)`
+  column is the in-memory database footprint (table plus graph), and the SQL
+  parse/bind cost is included per call.
+
 ## [0.19.0] - 2026-12-14
 
 v0.19.0 changes the BenoQuant code format, adds native tensor adapters over the

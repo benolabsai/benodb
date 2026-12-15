@@ -177,6 +177,12 @@ COMPETITOR_CONFIG = [
     ("vector", "hnswlib",
      "HNSW, M/ef_construction/ef; space = l2 / ip / cosine (uncompressed f32 only; no quantization or compression supported)",
      "embedded (in-process C++)"),
+    ("vector", "duckdb_vss",
+     "DuckDB `vss` extension HNSW (uncompressed f32, in-memory only — index persistence is "
+     "experimental and off by default), m/ef_construction, hnsw_ef_search; SQL ORDER BY "
+     "array_distance / array_cosine_distance / array_negative_inner_product LIMIT k; "
+     "`Index (MB)` is the in-memory database footprint (table + HNSW graph)",
+     "embedded (in-process C++, SQL parse/bind included per call)"),
     ("vector", "lancedb",
      "HnswFlat (uncompressed f32) & HnswSq (8-bit scalar quantization), M/ef_construction, ef = ef_search",
      "embedded (in-process Rust)"),
@@ -578,6 +584,7 @@ def _render_vector_glance(vector: list[dict], sections: list[str], rerun_data: d
             ("benodb_tq4", "tq4"),
             ("hnswlib", "f32"),
             ("faiss", "f32"),
+            ("duckdb_vss", "f32"),
             ("lancedb_sq", "sq"),
             ("qdrant", "f32"),
             ("pgvector", "f32"),
@@ -1008,9 +1015,10 @@ def generate_summary(
         "- Competitor rows are CPU only. BenoDB vector rows are backend pinned",
         "  (`cpu` = scalar CPU, `cuda` = CUDA device 0).",
         "- Latency and Queries Per Second (QPS) in §9 are measured single query and per call: embedded engines",
-        "  (BenoDB, FAISS, hnswlib, LanceDB) run in process, while client server",
+        "  (BenoDB, FAISS, hnswlib, LanceDB, DuckDB) run in process, while client server",
         "  engines (Milvus, Qdrant, Weaviate, OpenSearch, pgvector) include a per query",
-        "  RPC round trip that is not index traversal cost.",
+        "  RPC round trip that is not index traversal cost. DuckDB's embedded path is SQL through",
+        "  the experimental `vss` extension (in-memory f32 HNSW) and includes SQL parse/bind per call.",
         "- The GPU kernel numbers in §1b measure batch `bdb.cdist`; they",
         "  do not claim GPU speedups for HNSW or IVF graph traversal.",
         "",
@@ -1543,7 +1551,7 @@ def generate_summary(
     sections.append("")
     sections.append(
         "**Embedded vs. client-server measurement boundary.** The latency and QPS columns measure "
-        "single-query, per-call traversal. Embedded engines (BenoDB, FAISS, hnswlib, LanceDB) "
+        "single-query, per-call traversal. Embedded engines (BenoDB, FAISS, hnswlib, LanceDB, DuckDB) "
         "run the search in-process, so their reported latency is pure index traversal. Client-server "
         "engines (Milvus, Qdrant, Weaviate, OpenSearch, pgvector) add a per-query RPC round-trip "
         "(gRPC/HTTP plus request/response serialization) that is included in their latency and QPS and "
