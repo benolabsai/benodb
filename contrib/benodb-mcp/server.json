@@ -9,12 +9,12 @@
     "subfolder": "contrib/benodb-mcp"
   },
   "websiteUrl": "https://www.benolabsai.com/docs/guides/benodb-mcp_setup.html",
-  "version": "0.19.1",
+  "version": "0.19.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "benodb-mcp",
-      "version": "0.19.1",
+      "version": "0.19.2",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

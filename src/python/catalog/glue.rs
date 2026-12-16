@@ -130,13 +130,18 @@ impl PyGlueCatalog {
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
-    /// Load a table (returns catalog-backed PyTable)
-    fn load_table(&self, database: String, table_name: String) -> PyResult<PyTable> {
+    /// Load a table and return the Python `Table` wrapper.
+    fn load_table(
+        &self,
+        py: Python<'_>,
+        database: String,
+        table_name: String,
+    ) -> PyResult<Py<PyAny>> {
         let metadata = TOKIO_RUNTIME
             .block_on(async { self.client.load_table(&database, &table_name).await })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))?;
 
-        PyTable::load_from_catalog(
+        let table = PyTable::load_from_catalog(
             &metadata.location,
             self.client.clone(),
             &database,
@@ -144,7 +149,8 @@ impl PyGlueCatalog {
             None,
             None,
         )
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))?;
+        super::wrap_python_table(py, table)
     }
 
     fn table_exists(&self, database: String, table_name: String) -> PyResult<bool> {

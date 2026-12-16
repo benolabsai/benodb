@@ -761,6 +761,17 @@ class Table:
         self.graph_api = GraphAPI(self._inner)
 
     @classmethod
+    def _from_inner(cls, inner_table: _RustTable) -> 'Table':
+        """Wrap an existing Rust-backed table handle (e.g. catalog load_table)."""
+        obj = cls.__new__(cls)
+        obj._explain = False
+        obj._inner = inner_table
+        obj._inner.set_index_all(False)
+        obj._embedding_configs = {}
+        obj.graph_api = GraphAPI(obj._inner)
+        return obj
+
+    @classmethod
     def create(cls, uri: str, schema, device: Optional[Any] = None) -> 'Table':
         """Create a new table with an explicit schema."""
         uri = _resolve_uri(uri)

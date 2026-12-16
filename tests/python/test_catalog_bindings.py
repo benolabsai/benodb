@@ -57,6 +57,48 @@ def test_memory_catalog_python_roundtrip(tmp_path):
     assert cat.namespace_exists("analytics") is False
 
 
+def test_catalog_load_table_returns_python_wrapper(tmp_path):
+    pl = pytest.importorskip("polars")
+    warehouse = f"file://{tmp_path}/wh"
+    cat = bdb.create_catalog(
+        "memory", {"uri": f"memory://py_wrap_{tmp_path.name}", "warehouse": warehouse}
+    )
+    cat.create_namespace("analytics")
+    cat.create_table("analytics", "events", _schema())
+
+    tbl = cat.load_table("analytics", "events")
+    assert isinstance(tbl, bdb.Table)
+    for attr in ("to_polars", "upsert", "primary_key", "vector_search", "graph_rag_search"):
+        assert hasattr(tbl, attr)
+
+    tbl.write(pa.table({"id": [1, 2, 3], "label": ["a", "b", "c"]}))
+    tbl.commit()
+
+    frame = cat.load_table("analytics", "events").to_polars(
+        filter="id >= 2", columns=["id", "label"]
+    )
+    assert isinstance(frame, pl.DataFrame)
+    assert frame.to_dict(as_series=False) == {"id": [2, 3], "label": ["b", "c"]}
+
+
+def test_open_table_and_catalog_load_table_share_wrapper_surface(tmp_path):
+    direct_uri = f"file://{tmp_path}/direct"
+    bdb.Table.create(direct_uri, _schema())
+
+    cat = bdb.create_catalog(
+        "memory", {"uri": f"memory://py_surface_{tmp_path.name}", "warehouse": f"file://{tmp_path}/wh"}
+    )
+    cat.create_namespace("ns")
+    cat.create_table("ns", "events", _schema())
+
+    opened = bdb.open_table(direct_uri)
+    loaded = cat.load_table("ns", "events")
+    for handle in (opened, loaded):
+        assert isinstance(handle, bdb.Table)
+        for attr in ("to_polars", "upsert", "primary_key", "vector_search"):
+            assert hasattr(handle, attr)
+
+
 def test_jdbc_sqlite_catalog_python_roundtrip(tmp_path):
     warehouse = f"file://{tmp_path}/wh"
     cat = bdb.create_catalog(

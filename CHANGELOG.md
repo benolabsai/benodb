@@ -1,3 +1,22 @@
+## [0.19.2] - 2026-12-16
+
+v0.19.2 is a point release fixing Python catalog handles. `catalog.load_table()`
+and the other catalog adapters previously returned the raw Rust `Table`
+handle, so Python methods such as `to_polars`, `upsert`, `vector_search`, and
+`graph_rag_search` were missing depending on how a table was opened (#158).
+
+### Python Catalog Wrapper Parity (#158)
+
+- **Catalog loads return `benodb.Table`.** All catalog adapters (memory, JDBC,
+  REST, Glue, Hive, Nessie, S3 Tables, Unity) wrap the loaded table in the
+  package-level `Table` adapter through `Table._from_inner`.
+- **Same surface from every open path.** `open_table(uri)` and
+  `catalog.load_table(...)` now expose identical methods, including
+  `to_polars(filter=..., columns=...)`, `upsert`, `primary_key`, and
+  `vector_search`.
+- **Regression tests.** Added tests asserting wrapper type, method surface,
+  zero-copy Polars conversion, and parity between URI and catalog opens.
+
 ## [0.19.1] - 2026-12-15
 
 v0.19.1 fixes vector columns in the Iceberg table metadata. Tables written

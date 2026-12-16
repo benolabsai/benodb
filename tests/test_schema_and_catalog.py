@@ -111,15 +111,9 @@ def test_jdbc_catalog_operations():
         # Now, table_exists should return True!
         assert catalog.table_exists("my_namespace", "my_table") is True
 
-        # load_table returns the *raw* Rust table. `benodb.Table` is the
-        # Python wrapper from `__init__.py` (it stores the Rust table as
-        # `_inner`), so the two are different classes and
-        # `isinstance(table, bdb.Table)` can never be true. There is also no
-        # `bdb.PyTable` -- the Rust struct is `PyTable` but the pyclass is
-        # registered as `Table` in the extension module.
         table = catalog.load_table("my_namespace", "my_table")
-        assert isinstance(table, bdb.benodb.Table)
-        assert table.table_uri() == f"file://{test_loc}"
+        assert isinstance(table, bdb.Table)
+        assert table.uri == f"file://{test_loc}"
     finally:
         # Clean up
         if os.path.exists(test_loc):

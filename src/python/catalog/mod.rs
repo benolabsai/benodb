@@ -25,6 +25,19 @@ use std::str::FromStr;
 use super::table::PyTable;
 use crate::core::catalog::{resolve_aws_region_from_config, CatalogConfig, CatalogType};
 
+/// Wrap a catalog-loaded `PyTable` in the package-level Python `Table` adapter.
+///
+/// `benodb.Table` adds the ergonomic methods (`to_polars`, `upsert`,
+/// `vector_search`, `graph_rag_search`, ...) over the raw PyO3 handle. Catalog
+/// loaders must return the same wrapper type as `open_table`.
+pub(crate) fn wrap_python_table(py: Python<'_>, table: PyTable) -> PyResult<Py<PyAny>> {
+    let module = py.import("benodb")?;
+    let table_cls = module.getattr("Table")?;
+    let inner = Py::new(py, table)?.into_any();
+    let wrapped = table_cls.call_method1("_from_inner", (inner,))?;
+    Ok(wrapped.unbind())
+}
+
 fn parse_bool_opt(config: &HashMap<String, String>, key: &str) -> Option<bool> {
     config
         .get(key)
