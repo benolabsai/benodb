@@ -357,6 +357,7 @@ impl Table {
 
     /// Check if a single primary key value exists in the committed storage.
     /// Uses index-first searching (Bloom Filter -> Inverted Index -> Data Scan).
+    #[allow(dead_code)]
     pub(crate) async fn _check_pk_in_storage_async(
         &self,
         column: &str,
@@ -412,6 +413,7 @@ impl Table {
     }
 
     /// Check if a composite primary key tuple exists in committed storage.
+    #[allow(dead_code)]
     pub(crate) async fn _check_composite_pk_in_storage_async(
         &self,
         columns: &[String],
@@ -468,6 +470,58 @@ impl Table {
             Some(res) => res,
             None => Ok(false),
         }
+    }
+
+    /// Batched primary-key existence check against committed storage.
+    ///
+    /// Loads the manifest once and scans each candidate segment once for the
+    /// whole key set (PK columns only), instead of loading the manifest and
+    /// re-reading the key column per row (`_check_composite_pk_in_storage_async`).
+    /// Returns the first key already present in committed storage, if any.
+    pub(crate) async fn check_pk_keys_in_storage_async(
+        &self,
+        columns: &[String],
+        keys: &std::collections::HashSet<String>,
+    ) -> Result<Option<String>> {
+        if keys.is_empty() || columns.is_empty() {
+            return Ok(None);
+        }
+        let manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let (manifest, all_entries, _) = manager.load_latest_full().await?;
+        let iceberg_schema = manifest
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == manifest.current_schema_id)
+            .or_else(|| manifest.schemas.last())
+            .cloned()
+            .unwrap_or_default();
+
+        use futures::stream::{self, StreamExt};
+        let keys = std::sync::Arc::new(keys.clone());
+        let readers: Vec<HybridReader> = all_entries
+            .into_iter()
+            .rev()
+            .map(|entry| {
+                self.segment_reader(&entry)
+                    .map(|r| r.with_iceberg_schema(iceberg_schema.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let concurrency = 8;
+        let mut result_stream = stream::iter(readers)
+            .map(|reader| {
+                let columns = columns.to_vec();
+                let keys = std::sync::Arc::clone(&keys);
+                async move { reader.find_any_key_in_set(&columns, keys.as_ref()).await }
+            })
+            .buffer_unordered(concurrency);
+
+        while let Some(res) = result_stream.next().await {
+            if let Some(key) = res? {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
     }
 
     /// Check if any keys in the batch already exist in the table (Primary Key Enforcement)

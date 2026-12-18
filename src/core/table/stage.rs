@@ -402,6 +402,7 @@ impl Table {
             }
         }
 
+        let mut storage_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         for batch in batches {
             let key_columns: Vec<_> = pk_columns
                 .iter()
@@ -412,24 +413,22 @@ impl Table {
             }
             for row in 0..batch.num_rows() {
                 let mut val_strings = Vec::with_capacity(pk_columns.len());
-                let mut jsons = Vec::with_capacity(pk_columns.len());
                 for column in &key_columns {
                     let value = ManifestValue::from_array(column, row);
                     val_strings.push(value.to_string());
-                    jsons.push(serde_json::to_value(&value)?);
                 }
-                let key_str = crate::core::manifest::encode_composite_key(
+                storage_keys.insert(crate::core::manifest::encode_composite_key(
                     val_strings.iter().map(|s| s.as_str()),
-                );
-                if self
-                    ._check_composite_pk_in_storage_async(&pk_columns, &jsons)
-                    .await?
-                {
-                    return Err(anyhow::Error::from(
-                        crate::core::error::BenoDbError::PrimaryKeyViolation { key: key_str },
-                    ));
-                }
+                ));
             }
+        }
+        if let Some(key) = self
+            .check_pk_keys_in_storage_async(&pk_columns, &storage_keys)
+            .await?
+        {
+            return Err(anyhow::Error::from(
+                crate::core::error::BenoDbError::PrimaryKeyViolation { key },
+            ));
         }
         Ok(())
     }
@@ -493,6 +492,7 @@ impl Table {
         let proj_schema = Arc::new(arrow::datatypes::Schema::new(pk_fields));
 
         use futures::StreamExt;
+        let mut storage_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         for entry in entries {
             let reader = self.segment_reader(entry)?;
             let mut stream = reader.stream_all(Some(proj_schema.clone())).await?;
@@ -515,7 +515,6 @@ impl Table {
                 }
                 for row in 0..batch.num_rows() {
                     let mut val_strings = Vec::with_capacity(pk_columns.len());
-                    let mut jsons = Vec::with_capacity(pk_columns.len());
                     for (col_idx, column) in key_columns.iter().enumerate() {
                         let value = ManifestValue::from_array(column, row);
                         if matches!(value, ManifestValue::Null) {
@@ -526,7 +525,6 @@ impl Table {
                             ));
                         }
                         val_strings.push(value.to_string());
-                        jsons.push(serde_json::to_value(&value)?);
                     }
                     let key = crate::core::manifest::encode_composite_key(
                         val_strings.iter().map(|s| s.as_str()),
@@ -536,16 +534,18 @@ impl Table {
                             crate::core::error::BenoDbError::PrimaryKeyViolation { key },
                         ));
                     }
-                    if self
-                        ._check_composite_pk_in_storage_async(pk_columns, &jsons)
-                        .await?
-                    {
-                        return Err(anyhow::Error::from(
-                            crate::core::error::BenoDbError::PrimaryKeyViolation { key },
-                        ));
-                    }
+                    storage_keys.insert(key);
                 }
             }
+        }
+
+        if let Some(key) = self
+            .check_pk_keys_in_storage_async(pk_columns, &storage_keys)
+            .await?
+        {
+            return Err(anyhow::Error::from(
+                crate::core::error::BenoDbError::PrimaryKeyViolation { key },
+            ));
         }
         Ok(())
     }

@@ -376,6 +376,61 @@ impl HybridReader {
         Ok(false)
     }
 
+    /// Check whether any encoded composite key in `keys` exists in this segment.
+    ///
+    /// `keys` are encoded with
+    /// [`crate::core::manifest::encode_composite_key`] over
+    /// `ManifestValue::to_string()` for `columns`. Scans the PK columns once
+    /// (projected, with position/equality deletes applied) for the whole key
+    /// set — the batched counterpart of `check_composite_value_exists`, which
+    /// is per-key.
+    pub async fn find_any_key_in_set(
+        &self,
+        columns: &[String],
+        keys: &std::collections::HashSet<String>,
+    ) -> Result<Option<String>> {
+        if keys.is_empty() || columns.is_empty() {
+            return Ok(None);
+        }
+        let arrow_schema = match self.get_arrow_schema().await {
+            Ok(s) => s,
+            Err(_) => return Ok(None),
+        };
+        let mut proj_fields: Vec<Arc<arrow::datatypes::Field>> = Vec::with_capacity(columns.len());
+        for name in columns {
+            match arrow_schema.field_with_name(name) {
+                Ok(f) => proj_fields.push(Arc::new(f.clone())),
+                Err(_) => return Ok(None),
+            }
+        }
+        let proj_schema = Some(Arc::new(arrow::datatypes::Schema::new(proj_fields)));
+        let mut stream = self.stream_all(proj_schema).await?;
+        while let Some(batch_res) = stream.next().await {
+            let batch = batch_res?;
+            let col_arrays: Vec<_> = columns
+                .iter()
+                .filter_map(|col| batch.column_by_name(col))
+                .collect();
+            if col_arrays.len() != columns.len() {
+                continue;
+            }
+            for row in 0..batch.num_rows() {
+                let mut parts: Vec<String> = Vec::with_capacity(columns.len());
+                for arr in col_arrays.iter() {
+                    parts.push(
+                        crate::core::manifest::ManifestValue::from_array(arr, row).to_string(),
+                    );
+                }
+                let key =
+                    crate::core::manifest::encode_composite_key(parts.iter().map(|s| s.as_str()));
+                if keys.contains(&key) {
+                    return Ok(Some(key));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     #[tracing::instrument(skip(self, filter))]
     pub async fn get_scalar_filter_bitmap(
         &self,

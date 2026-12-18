@@ -489,6 +489,10 @@ impl Table {
             }
 
             // 2. Check incoming batches against nulls, buffer/batch duplicates, and committed storage
+            //    (one batched storage check for the whole write — the manifest is loaded once and
+            //    each segment's key column is scanned once, instead of once per row)
+            let mut storage_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for batch in &batches {
                 let key_cols: Vec<_> = pk_cols
                     .iter()
@@ -499,7 +503,6 @@ impl Table {
                 }
 
                 for i in 0..batch.num_rows() {
-                    let mut tuple_values = Vec::with_capacity(pk_cols.len());
                     let mut val_strings = Vec::with_capacity(pk_cols.len());
 
                     for (col_idx, col) in key_cols.iter().enumerate() {
@@ -512,9 +515,6 @@ impl Table {
                             ));
                         }
                         val_strings.push(m_val.to_string());
-                        let val_json =
-                            serde_json::to_value(&m_val).unwrap_or(serde_json::Value::Null);
-                        tuple_values.push(val_json);
                     }
 
                     let tuple_key = crate::core::manifest::encode_composite_key(
@@ -527,17 +527,18 @@ impl Table {
                         }));
                     }
 
-                    if self
-                        ._check_composite_pk_in_storage_async(&pk_cols, &tuple_values)
-                        .await?
-                    {
-                        return Err(anyhow::Error::from(BenoDbError::PrimaryKeyViolation {
-                            key: tuple_key,
-                        }));
-                    }
-
-                    seen_keys.insert(tuple_key);
+                    seen_keys.insert(tuple_key.clone());
+                    storage_keys.insert(tuple_key);
                 }
+            }
+
+            if let Some(key) = self
+                .check_pk_keys_in_storage_async(&pk_cols, &storage_keys)
+                .await?
+            {
+                return Err(anyhow::Error::from(BenoDbError::PrimaryKeyViolation {
+                    key,
+                }));
             }
         }
 
