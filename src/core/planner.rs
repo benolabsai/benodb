@@ -76,6 +76,9 @@ pub enum PruneReason {
     StatsAboveMax,
     /// No value in the filter's IN list falls inside the file's `[min, max]`.
     StatsNotInList,
+    /// Column statistics show the file contains no NULL values, so an
+    /// `IS NULL` predicate cannot match any row in it.
+    StatsNoNulls,
 }
 
 impl PruneReason {
@@ -89,6 +92,7 @@ impl PruneReason {
             Self::StatsBelowMin => "column max < filter min",
             Self::StatsAboveMax => "column min > filter max",
             Self::StatsNotInList => "IN-list outside column [min, max]",
+            Self::StatsNoNulls => "no NULL values",
         }
     }
 }
@@ -619,8 +623,10 @@ impl FilterExpr {
     }
 
     /// Returns `true` iff the entire expression tree is a flat conjunction (`AND`)
-    /// of non-negated simple column-literal predicates representable cleanly as `QueryFilter`s
-    /// (i.e. no `OR`, `NOT`, `!=`, `NOT IN`, `NOT BETWEEN`, `LIKE`, UDFs, `IS NULL`, etc.).
+    /// of simple column predicates representable cleanly as `QueryFilter`s
+    /// (i.e. no `OR`, `NOT`, `!=`, `NOT IN`, `NOT BETWEEN`, `LIKE`, or UDFs).
+    /// `IS NULL` / `IS NOT NULL` are included because they map to a null-test
+    /// `QueryFilter` handled by the index and pruning paths.
     pub fn is_fully_covered_by_and_filters(&self) -> bool {
         fn covered(expr: &Expr) -> bool {
             match expr {
@@ -644,6 +650,7 @@ impl FilterExpr {
                         && expr_literal_json(&bw.low).is_some()
                         && expr_literal_json(&bw.high).is_some()
                 }
+                Expr::IsNull(inner) | Expr::IsNotNull(inner) => expr_column_name(inner).is_some(),
                 _ => false,
             }
         }
@@ -684,9 +691,41 @@ fn find_column_names(expr: &Expr, cols: &mut std::collections::HashSet<String>) 
 }
 
 impl QueryFilter {
+    /// Internal encoding for `IS NULL` / `IS NOT NULL` predicates using the
+    /// existing range fields (`min` and `max` both `Value::Null`). Keeping the
+    /// representation inside `QueryFilter` avoids adding a public field, so
+    /// both the Rust and Python surfaces stay source-compatible.
+    pub(crate) fn null_predicate(column: impl Into<String>, is_null: bool) -> Self {
+        Self {
+            column: column.into(),
+            min: Some(Value::Null),
+            min_inclusive: true,
+            max: Some(Value::Null),
+            max_inclusive: true,
+            values: None,
+            negated: !is_null,
+        }
+    }
+
+    /// If this filter is an `IS NULL` (`Some(true)`) or `IS NOT NULL`
+    /// (`Some(false)`) predicate, return which one.
+    pub(crate) fn is_null_predicate(&self) -> Option<bool> {
+        if self.values.is_none()
+            && self.min_inclusive
+            && self.max_inclusive
+            && self.min.as_ref().is_some_and(Value::is_null)
+            && self.max.as_ref().is_some_and(Value::is_null)
+        {
+            Some(!self.negated)
+        } else {
+            None
+        }
+    }
+
     /// Parse a simple filter string into a QueryFilter.
     ///
-    /// Expected format: `"column op value"` where `op` is one of `=`, `==`, `>`, `>=`, `<`, `<=`.
+    /// Expected format: `"column op value"` where `op` is one of `=`, `==`, `>`, `>=`, `<`, `<=`,
+    /// or `"column IS [NOT] NULL"`.
     /// Returns `None` if the format is invalid.
     ///
     /// # Examples
@@ -697,6 +736,19 @@ impl QueryFilter {
         // Very simple/naive parser for legacy support where needed.
         // Format expected: "column op value"
         let parts: Vec<&str> = filter.split_whitespace().collect();
+        if parts.len() == 4
+            && parts[1].eq_ignore_ascii_case("IS")
+            && parts[2].eq_ignore_ascii_case("NOT")
+            && parts[3].eq_ignore_ascii_case("NULL")
+        {
+            return Some(Self::null_predicate(parts[0], false));
+        }
+        if parts.len() == 3
+            && parts[1].eq_ignore_ascii_case("IS")
+            && parts[2].eq_ignore_ascii_case("NULL")
+        {
+            return Some(Self::null_predicate(parts[0], true));
+        }
         if parts.len() == 3 {
             let col = parts[0].to_string();
             let op = parts[1];
@@ -776,6 +828,14 @@ impl QueryFilter {
 
         let col_expr = col(&self.column);
 
+        if let Some(is_null) = self.is_null_predicate() {
+            return if is_null {
+                Expr::IsNull(Box::new(col_expr))
+            } else {
+                Expr::IsNotNull(Box::new(col_expr))
+            };
+        }
+
         let expr = if let Some(values) = &self.values {
             if values.len() == 1 {
                 if self.negated {
@@ -827,6 +887,13 @@ impl QueryFilter {
     }
 
     pub fn op_to_string(&self) -> String {
+        if let Some(is_null) = self.is_null_predicate() {
+            return if is_null {
+                "IS NULL".to_string()
+            } else {
+                "IS NOT NULL".to_string()
+            };
+        }
         if self.values.is_some() {
             if self.negated {
                 "NOT IN".to_string()
@@ -890,6 +957,18 @@ fn extract_filters_from_expr(expr: &Expr, filters: &mut Vec<QueryFilter>) {
         Expr::InList(in_list) => {
             if let Some(f) = convert_in_list_to_query_filter(in_list) {
                 filters.push(f);
+            }
+        }
+        // `IS NULL` / `IS NOT NULL` map to the null-test QueryFilter so the
+        // scalar index path and manifest stats pruning see them.
+        Expr::IsNull(inner) => {
+            if let Some(col) = expr_column_name(inner) {
+                filters.push(QueryFilter::null_predicate(col, true));
+            }
+        }
+        Expr::IsNotNull(inner) => {
+            if let Some(col) = expr_column_name(inner) {
+                filters.push(QueryFilter::null_predicate(col, false));
             }
         }
         // `BETWEEN` is not lowered to `>= AND <=` by DataFusion, so without this
@@ -1830,6 +1909,20 @@ impl QueryPlanner {
                     true
                 }
             }
+            Expr::IsNull(inner) => {
+                if let Some(col) = expr_column_name(inner) {
+                    self.might_match_condition(entry, &QueryFilter::null_predicate(col, true))
+                } else {
+                    true
+                }
+            }
+            Expr::IsNotNull(inner) => {
+                if let Some(col) = expr_column_name(inner) {
+                    self.might_match_condition(entry, &QueryFilter::null_predicate(col, false))
+                } else {
+                    true
+                }
+            }
             // `BETWEEN` is not lowered to `>= AND <=` by DataFusion, so without
             // this arm it fell through to `_ => true` and never pruned — even
             // though `extract_and_conditions` (used by `explain`) did produce a
@@ -1883,6 +1976,20 @@ impl QueryPlanner {
                 metrics::counter!(name).increment(1);
             }
         };
+        if let Some(is_null) = filter.is_null_predicate() {
+            if let Some(stats) = entry.column_stats.get(&filter.column) {
+                if is_null && stats.null_count == 0 {
+                    bump("bdb.pruned.stats_no_nulls");
+                    return Some(PruneReason::StatsNoNulls);
+                }
+                if !is_null && stats.null_count >= entry.record_count {
+                    bump("bdb.pruned.stats_all_null");
+                    return Some(PruneReason::StatsAllNull);
+                }
+            }
+            bump("bdb.kept.null_predicate");
+            return None;
+        }
         if filter.negated {
             // Pruning negated conditions is coarse for now.
             bump("bdb.kept.negated_condition");

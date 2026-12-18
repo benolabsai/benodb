@@ -13,10 +13,13 @@
 //!
 //! # Backend Concurrency Guarantees
 //! - **Cloud Object Stores (S3, GCS, Azure):** Provide strict compare-and-swap (CAS) via
-//!   `PutMode::Create` and `PutMode::Update(UpdateVersion)`. Lock acquisitions, releases,
-//!   and steals transition atomically via tombstone payloads (`owner: ""`, `expires_at: 0`),
-//!   eliminating the read-then-delete race and guaranteeing monotonic lease generation progression.
-//! - **Local Filesystem & Non-CAS Stores:** Fall back to optimistic tombstone overwriting
+//!   `PutMode::Create` and `PutMode::Update(UpdateVersion)`. Acquisition and theft are
+//!   conditional puts. Release transitions the active lease to a short-lived releasing marker
+//!   with `UpdateVersion`, then deletes the object; while the marker is unexpired no acquirer
+//!   can steal the path, so the delete cannot race a new holder. Released lock files are
+//!   removed instead of accumulating as tombstones (legacy `expires_at: 0` tombstones are
+//!   claimed on the next acquisition and removed on release).
+//! - **Local Filesystem & Non-CAS Stores:** Fall back to optimistic marker overwriting
 //!   with re-read verification. The heartbeat renewal fallback performs an unconditional put when
 //!   conditional updates are unsupported by the underlying storage driver. Consequently, non-CAS
 //!   backends carry a documented race window and do not provide atomic CAS guarantees; they are
@@ -25,12 +28,22 @@
 use anyhow::Result;
 use object_store::ObjectStoreExt as _;
 use object_store::{path::Path, ObjectStore, PutMode, PutOptions, UpdateVersion};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use uuid::Uuid;
+
+/// Owner written while a released lock file is being deleted. Acquirers treat
+/// it as a live lease until it expires, so none of them can steal the path in
+/// the window between the conditional transition and the delete. If the
+/// releasing process crashes before deleting, the marker expires after the
+/// lease TTL and normal steal/recovery resumes.
+const RELEASING_OWNER: &str = "__benodb_releasing__";
+/// Minimum lifetime of the releasing marker even when the lease TTL is tiny.
+const RELEASING_MIN_GRACE_SECS: u64 = 2;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LockPayload {
@@ -53,9 +66,93 @@ pub struct LockGuard {
     path: Path,
     owner: String,
     generation: u64,
+    ttl_seconds: u64,
     abort_tx: Option<oneshot::Sender<()>>,
-    released: bool,
+    released: Arc<AtomicBool>,
     lost_lease: Arc<AtomicBool>,
+    lost_detail: Arc<Mutex<Option<String>>>,
+}
+
+fn describe_payload(payload: &LockPayload) -> String {
+    format!(
+        "owner '{}' expires_at {} ms generation {}",
+        payload.owner,
+        payload.expires_at.saturating_mul(1000),
+        payload.generation
+    )
+}
+
+fn lost_lease_error(
+    path: &Path,
+    owner: &str,
+    generation: u64,
+    detail: Option<String>,
+) -> anyhow::Error {
+    match detail {
+        Some(detail) => anyhow::anyhow!(
+            "Lease lost: heartbeat renewal failed or ownership changed for lock '{}' \
+             (our owner '{}', generation {}; {})",
+            path,
+            owner,
+            generation,
+            detail
+        ),
+        None => anyhow::anyhow!(
+            "Lease lost: heartbeat renewal failed or ownership changed for lock '{}' \
+             (our owner '{}', generation {}; no renewal observation recorded)",
+            path,
+            owner,
+            generation
+        ),
+    }
+}
+
+fn validate_payload(
+    path: &Path,
+    owner: &str,
+    generation: u64,
+    payload: &LockPayload,
+    now_ms: u64,
+) -> Result<()> {
+    let expires_ms = payload.expires_at.saturating_mul(1000);
+    if payload.owner != owner {
+        anyhow::bail!(
+            "Lease fencing violation: lock '{}' is now owned by '{}' (expires_at {} ms, \
+             generation {}), expected owner '{}' at generation {}",
+            path,
+            payload.owner,
+            expires_ms,
+            payload.generation,
+            owner,
+            generation
+        );
+    }
+    if payload.generation != generation {
+        anyhow::bail!(
+            "Lease fencing violation: lock '{}' generation mismatch (current {} with owner \
+             '{}' expiring at {} ms, expected generation {} for owner '{}')",
+            path,
+            payload.generation,
+            payload.owner,
+            expires_ms,
+            generation,
+            owner
+        );
+    }
+    if now_ms > expires_ms {
+        anyhow::bail!(
+            "Lease expired: lock '{}' held by '{}' (generation {}) expired at {} ms, \
+             current time is {} ms; our owner '{}' generation {}",
+            path,
+            payload.owner,
+            payload.generation,
+            expires_ms,
+            now_ms,
+            owner,
+            generation
+        );
+    }
+    Ok(())
 }
 
 impl LockGuard {
@@ -68,49 +165,30 @@ impl LockGuard {
     }
 
     pub fn is_valid(&self) -> bool {
-        !self.released && !self.lost_lease.load(Ordering::SeqCst)
+        !self.released.load(Ordering::SeqCst) && !self.lost_lease.load(Ordering::SeqCst)
+    }
+
+    fn loss_detail(&self) -> Option<String> {
+        self.lost_detail.lock().clone()
     }
 
     pub async fn verify_valid(&self) -> Result<()> {
         if self.lost_lease.load(Ordering::SeqCst) {
-            anyhow::bail!(
-                "Lease lost: heartbeat renewal failed or ownership changed for lock '{}'",
-                self.path
-            );
+            return Err(lost_lease_error(
+                &self.path,
+                &self.owner,
+                self.generation,
+                self.loss_detail(),
+            ));
         }
-        if self.released {
+        if self.released.load(Ordering::SeqCst) {
             anyhow::bail!("Lock '{}' has already been released", self.path);
         }
         let res = self.store.get(&self.path).await?;
         let bytes = res.bytes().await?;
         let payload: LockPayload = serde_json::from_slice(&bytes)?;
-        if payload.owner != self.owner {
-            anyhow::bail!(
-                "Lease fencing violation: lock '{}' is now owned by '{}', expected '{}'",
-                self.path,
-                payload.owner,
-                self.owner
-            );
-        }
-        if payload.generation != self.generation {
-            anyhow::bail!(
-                "Lease fencing violation: lock '{}' generation mismatch (current {}, expected {})",
-                self.path,
-                payload.generation,
-                self.generation
-            );
-        }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        let expires_ms = payload.expires_at * 1000;
-        if now_ms > expires_ms {
-            anyhow::bail!(
-                "Lease expired: lock '{}' expired at {} ms, current time is {} ms",
-                self.path,
-                expires_ms,
-                now_ms
-            );
-        }
-        Ok(())
+        validate_payload(&self.path, &self.owner, self.generation, &payload, now_ms)
     }
 
     /// Produce an atomic publication fencing validator bound to this lock guard.
@@ -124,69 +202,49 @@ impl LockGuard {
         let path = self.path.clone();
         let owner = self.owner.clone();
         let generation = self.generation;
+        let released = self.released.clone();
         let lost_lease = self.lost_lease.clone();
+        let lost_detail = self.lost_detail.clone();
         Arc::new(move || {
             let store = store.clone();
             let path = path.clone();
             let owner = owner.clone();
+            let released = released.clone();
             let lost_lease = lost_lease.clone();
+            let lost_detail = lost_detail.clone();
             Box::pin(async move {
                 if lost_lease.load(Ordering::SeqCst) {
-                    anyhow::bail!(
-                        "Lease lost: heartbeat renewal failed or ownership changed for lock '{}'",
-                        path
-                    );
+                    let detail = lost_detail.lock().clone();
+                    return Err(lost_lease_error(&path, &owner, generation, detail));
+                }
+                if released.load(Ordering::SeqCst) {
+                    anyhow::bail!("Lock '{}' has already been released", path);
                 }
                 let res = store.get(&path).await?;
                 let bytes = res.bytes().await?;
                 let payload: LockPayload = serde_json::from_slice(&bytes)?;
-                if payload.owner != owner {
-                    anyhow::bail!(
-                        "Lease fencing violation: lock '{}' is now owned by '{}', expected '{}'",
-                        path,
-                        payload.owner,
-                        owner
-                    );
-                }
-                if payload.generation != generation {
-                    anyhow::bail!(
-                        "Lease fencing violation: lock '{}' generation mismatch (current {}, expected {})",
-                        path,
-                        payload.generation,
-                        generation
-                    );
-                }
                 let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-                let expires_ms = payload.expires_at * 1000;
-                if now_ms > expires_ms {
-                    anyhow::bail!(
-                        "Lease expired: lock '{}' expired at {} ms, current time is {} ms",
-                        path,
-                        expires_ms,
-                        now_ms
-                    );
-                }
-                Ok(())
+                validate_payload(&path, &owner, generation, &payload, now_ms)
             })
         })
     }
 
     /// Release the lock synchronously, waiting for the delete to complete.
     ///
-    /// `Drop` spawns the delete on the runtime, so a caller that immediately
+    /// `Drop` spawns the release on the runtime, so a caller that immediately
     /// re-acquires the same lock (for example, rebuilding two columns in a row)
-    /// can observe the still-present lock file and fail. Call this before
-    /// returning from a short critical section.
+    /// should call this before returning from a short critical section.
     pub async fn release(mut self) {
         if let Some(tx) = self.abort_tx.take() {
             let _ = tx.send(());
         }
-        self.released = true;
+        self.released.store(true, Ordering::SeqCst);
         Self::release_internal(
             self.store.clone(),
             self.path.clone(),
             self.owner.clone(),
             self.generation,
+            self.ttl_seconds,
         )
         .await;
     }
@@ -196,91 +254,103 @@ impl LockGuard {
         path: Path,
         owner: String,
         generation: u64,
+        ttl_seconds: u64,
     ) {
-        match store.get(&path).await {
-            Ok(res) => {
-                let meta = res.meta.clone();
-                if let Ok(bytes) = res.bytes().await {
-                    if let Ok(payload) = serde_json::from_slice::<LockPayload>(&bytes) {
-                        if payload.owner != owner
-                            || (payload.generation != 0 && payload.generation != generation)
+        let Ok(res) = store.get(&path).await else {
+            return; // Already deleted
+        };
+        let meta = res.meta.clone();
+        let Ok(raw) = res.bytes().await else {
+            return;
+        };
+        let Ok(payload) = serde_json::from_slice::<LockPayload>(&raw) else {
+            return;
+        };
+        if payload.owner != owner || (payload.generation != 0 && payload.generation != generation) {
+            tracing::warn!(
+                "Lock release skipped: lock is now owned by '{}' (expires_at {} ms, gen {}), not '{}' (gen {}).",
+                payload.owner,
+                payload.expires_at.saturating_mul(1000),
+                payload.generation,
+                owner,
+                generation
+            );
+            return;
+        }
+
+        // Transition the active lease to a short-lived releasing marker via a
+        // conditional update. Because the marker is unexpired, no concurrent
+        // acquirer can steal the path until we delete it; this closes the
+        // read-then-delete race that previously forced tombstones to be left
+        // behind forever. If this process crashes before the delete, the marker
+        // expires after the lease TTL and the normal steal path recovers it.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let grace_secs = ttl_seconds.max(RELEASING_MIN_GRACE_SECS);
+        let releasing_payload = LockPayload {
+            owner: RELEASING_OWNER.to_string(),
+            expires_at: now.saturating_add(grace_secs),
+            generation,
+        };
+        let Ok(marker_bytes) = serde_json::to_vec(&releasing_payload) else {
+            return;
+        };
+        let update_opts = PutOptions {
+            mode: PutMode::Update(UpdateVersion {
+                e_tag: meta.e_tag,
+                version: meta.version,
+            }),
+            ..Default::default()
+        };
+
+        match store
+            .put_opts(&path, marker_bytes.clone().into(), update_opts)
+            .await
+        {
+            Ok(_) => {
+                if let Err(e) = store.delete(&path).await {
+                    tracing::warn!(
+                        "Failed to delete released lock '{}': {} (marker expires in {}s)",
+                        path,
+                        e,
+                        grace_secs
+                    );
+                }
+            }
+            Err(object_store::Error::NotImplemented { .. })
+            | Err(object_store::Error::NotSupported { .. }) => {
+                // Fallback for stores lacking conditional update (e.g. local FS).
+                // Re-verify ownership, write the short-lived marker, then delete.
+                if let Ok(check_res) = store.get(&path).await {
+                    if let Ok(check_bytes) = check_res.bytes().await {
+                        if let Ok(check_payload) =
+                            serde_json::from_slice::<LockPayload>(&check_bytes)
                         {
-                            tracing::warn!(
-                                "Lock release skipped: lock is now owned by '{}' (gen {}), not '{}' (gen {}).",
-                                payload.owner,
-                                payload.generation,
-                                owner,
-                                generation
-                            );
-                            return;
-                        }
-
-                        // Ownership matches. Atomically mark as released/expired with
-                        // UpdateVersion to fence against any concurrent steal before releasing.
-                        // Leaving the released tombstone (owner="", expires_at=0) allows subsequent
-                        // try_acquire to observe it as expired and atomically claim it via conditional put_opts,
-                        // completely eliminating the race where another worker claims the lock before delete.
-                        let released_payload = LockPayload {
-                            owner: String::new(),
-                            expires_at: 0,
-                            generation,
-                        };
-                        let update_opts = PutOptions {
-                            mode: PutMode::Update(UpdateVersion {
-                                e_tag: meta.e_tag,
-                                version: meta.version,
-                            }),
-                            ..Default::default()
-                        };
-
-                        if let Ok(bytes) = serde_json::to_vec(&released_payload) {
-                            match store
-                                .put_opts(&path, bytes.clone().into(), update_opts)
-                                .await
+                            if check_payload.owner == owner
+                                && check_payload.generation == generation
+                                && store.put(&path, marker_bytes.into()).await.is_ok()
                             {
-                                Ok(_) => {
-                                    // Successfully updated to released tombstone without unconditional delete.
-                                }
-                                Err(object_store::Error::NotImplemented { .. })
-                                | Err(object_store::Error::NotSupported { .. }) => {
-                                    // Fallback for stores lacking conditional update (e.g. local FS).
-                                    // Instead of deleting the lock and resetting generation history to 1,
-                                    // re-verify ownership and write the released tombstone payload.
-                                    // This preserves monotonic generation numbers across acquisitions
-                                    // even on backends without native CAS primitives.
-                                    if let Ok(check_res) = store.get(&path).await {
-                                        if let Ok(check_bytes) = check_res.bytes().await {
-                                            if let Ok(check_payload) =
-                                                serde_json::from_slice::<LockPayload>(&check_bytes)
-                                            {
-                                                if check_payload.owner == owner
-                                                    && check_payload.generation == generation
-                                                {
-                                                    let _ = store.put(&path, bytes.into()).await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Conditional lock release aborted (lock stolen by another process): {}",
-                                        e
-                                    );
-                                }
+                                let _ = store.delete(&path).await;
                             }
                         }
                     }
                 }
             }
-            Err(_) => {} // Already deleted
+            Err(e) => {
+                tracing::warn!(
+                    "Conditional lock release aborted (lock stolen by another process): {}",
+                    e
+                );
+            }
         }
     }
 }
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        if self.released {
+        if self.released.load(Ordering::SeqCst) {
             return;
         }
         if let Some(tx) = self.abort_tx.take() {
@@ -290,9 +360,10 @@ impl Drop for LockGuard {
         let path = self.path.clone();
         let owner = self.owner.clone();
         let generation = self.generation;
+        let ttl_seconds = self.ttl_seconds;
 
         tokio::spawn(async move {
-            Self::release_internal(store, path, owner, generation).await;
+            Self::release_internal(store, path, owner, generation, ttl_seconds).await;
         });
     }
 }
@@ -416,8 +487,11 @@ impl FileBasedLock {
         let path = self.path.clone();
         let owner = self.owner.clone();
         let ttl_seconds = self.ttl_seconds;
+        let released = Arc::new(AtomicBool::new(false));
         let lost_lease = Arc::new(AtomicBool::new(false));
         let lost_lease_worker = lost_lease.clone();
+        let lost_detail = Arc::new(Mutex::new(None));
+        let lost_detail_worker = lost_detail.clone();
 
         // Heartbeat wakes up at TTL/2 to renew (minimum 50ms interval to prevent busy loops)
         let interval_ms = if ttl_seconds == 0 {
@@ -456,6 +530,10 @@ impl FileBasedLock {
                                                 path,
                                                 e
                                             );
+                                            *lost_detail_worker.lock() = Some(format!(
+                                                "heartbeat could not read the lock payload: {}",
+                                                e
+                                            ));
                                             lost_lease_worker.store(true, Ordering::SeqCst);
                                             break;
                                         }
@@ -469,6 +547,10 @@ impl FileBasedLock {
                                                     path,
                                                     e
                                                 );
+                                                *lost_detail_worker.lock() = Some(format!(
+                                                    "heartbeat encountered a malformed lock payload: {}",
+                                                    e
+                                                ));
                                                 lost_lease_worker.store(true, Ordering::SeqCst);
                                                 break;
                                             }
@@ -483,6 +565,10 @@ impl FileBasedLock {
                                             owner,
                                             generation
                                         );
+                                        *lost_detail_worker.lock() = Some(format!(
+                                            "heartbeat observed current holder {}",
+                                            describe_payload(&current_payload)
+                                        ));
                                         lost_lease_worker.store(true, Ordering::SeqCst);
                                         break;
                                     }
@@ -499,12 +585,20 @@ impl FileBasedLock {
                                         | Err(object_store::Error::NotSupported { .. }) => {
                                             if let Err(e) = store.put(&path, bytes.into()).await {
                                                 tracing::warn!("Failed to renew lock heartbeat: {}", e);
+                                                *lost_detail_worker.lock() = Some(format!(
+                                                    "heartbeat renewal failed: {}",
+                                                    e
+                                                ));
                                                 lost_lease_worker.store(true, Ordering::SeqCst);
                                                 break;
                                             }
                                         }
                                         Err(e) => {
                                             tracing::warn!("Failed to renew lock heartbeat: {}", e);
+                                            *lost_detail_worker.lock() = Some(format!(
+                                                "heartbeat conditional renewal failed: {}",
+                                                e
+                                            ));
                                             lost_lease_worker.store(true, Ordering::SeqCst);
                                             break;
                                         }
@@ -512,6 +606,10 @@ impl FileBasedLock {
                                 }
                                 Err(e) => {
                                     tracing::warn!("Failed to get lock during heartbeat renewal: {}", e);
+                                    *lost_detail_worker.lock() = Some(format!(
+                                        "heartbeat could not read the lock: {}",
+                                        e
+                                    ));
                                     lost_lease_worker.store(true, Ordering::SeqCst);
                                     break;
                                 }
@@ -527,9 +625,11 @@ impl FileBasedLock {
             path: self.path.clone(),
             owner: self.owner.clone(),
             generation,
+            ttl_seconds,
             abort_tx: Some(tx),
-            released: false,
+            released,
             lost_lease,
+            lost_detail,
         }
     }
 
@@ -643,7 +743,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_released_tombstone_reacquired_without_deletion_race() {
+    async fn test_release_removes_lock_file_and_is_reacquirable() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let path = Path::from("tombstone.lock");
 
@@ -652,30 +752,57 @@ mod tests {
         let guard_a = lock_a.try_acquire().await.unwrap().expect("A acquires");
         assert_eq!(guard_a.generation(), 1);
 
-        // 2. Process A releases the lock (payload becomes released tombstone with owner="", expires_at=0)
+        // 2. Process A releases the lock; the marker transition plus delete
+        // leaves no tombstone behind.
         guard_a.release().await;
+        assert!(
+            store.get(&path).await.is_err(),
+            "released lock file should be deleted"
+        );
 
-        // Verify tombstone payload in storage
-        let res = store.get(&path).await.unwrap();
-        let bytes = res.bytes().await.unwrap();
-        let payload: LockPayload = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload.owner, "");
-        assert_eq!(payload.expires_at, 0);
-
-        // 3. Process B acquires the released tombstone
+        // 3. Process B acquires a fresh lock
         let lock_b = FileBasedLock::new(store.clone(), path.clone(), 30).with_clock_skew(0);
         let guard_b = lock_b
             .try_acquire()
             .await
             .unwrap()
-            .expect("B should acquire released tombstone");
-        assert_eq!(guard_b.generation(), 2);
+            .expect("B should acquire after release");
         assert_eq!(guard_b.owner(), &lock_b.owner);
         assert!(guard_b.verify_valid().await.is_ok());
 
         // 4. Process C cannot acquire while B holds it
         let lock_c = FileBasedLock::new(store.clone(), path.clone(), 30).with_clock_skew(0);
         assert!(lock_c.try_acquire().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_stale_tombstone_is_claimed_and_cleaned_up() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("legacy_tombstone.lock");
+
+        // Legacy released tombstone left by an older release.
+        let legacy = LockPayload {
+            owner: String::new(),
+            expires_at: 0,
+            generation: 7,
+        };
+        store
+            .put(&path, serde_json::to_vec(&legacy).unwrap().into())
+            .await
+            .unwrap();
+
+        let lock = FileBasedLock::new(store.clone(), path.clone(), 30).with_clock_skew(0);
+        let guard = lock
+            .try_acquire()
+            .await
+            .unwrap()
+            .expect("should claim expired tombstone");
+        assert_eq!(guard.generation(), 8);
+        guard.release().await;
+        assert!(
+            store.get(&path).await.is_err(),
+            "released tombstone must be removed"
+        );
     }
 
     #[tokio::test]
@@ -708,38 +835,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_lock_fallback_preserves_monotonic_generation_across_releases() {
+    async fn test_release_and_reacquire_cycles_clean_up_lock_file() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = Path::from("fallback_monotonic.lock");
+        let path = Path::from("fallback_cycles.lock");
 
-        // 1. Worker A acquires
-        let lock_a = FileBasedLock::new(store.clone(), path.clone(), 30).with_clock_skew(0);
-        let guard_a = lock_a.try_acquire().await.unwrap().expect("A acquires");
-        assert_eq!(guard_a.generation(), 1);
+        for _ in 0..3 {
+            let lock = FileBasedLock::new(store.clone(), path.clone(), 30).with_clock_skew(0);
+            let guard = lock.try_acquire().await.unwrap().expect("acquires");
+            assert!(guard.verify_valid().await.is_ok());
+            guard.release().await;
+            assert!(
+                store.get(&path).await.is_err(),
+                "each release must leave no lock file behind"
+            );
+        }
+    }
 
-        // 2. Worker A releases -> tombstone written preserving generation 1
-        guard_a.release().await;
+    #[tokio::test]
+    async fn test_lease_lost_error_reports_current_holder_and_our_generation() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = Path::from("diagnostics.lock");
 
-        // Verify tombstone in storage has generation 1
-        let res = store.get(&path).await.unwrap();
-        let bytes = res.bytes().await.unwrap();
-        let payload: LockPayload = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload.owner, "");
-        assert_eq!(payload.generation, 1);
+        let lock = FileBasedLock::new(store.clone(), path.clone(), 30).with_clock_skew(0);
+        let guard = lock.try_acquire().await.unwrap().expect("acquires");
 
-        // 3. Worker B acquires -> generation increments to 2
-        let lock_b = FileBasedLock::new(store.clone(), path.clone(), 30).with_clock_skew(0);
-        let guard_b = lock_b.try_acquire().await.unwrap().expect("B acquires");
-        assert_eq!(guard_b.generation(), 2);
+        let thief = LockPayload {
+            owner: "other-worker".to_string(),
+            expires_at: 4_000_000_000,
+            generation: 9,
+        };
+        store
+            .put(&path, serde_json::to_vec(&thief).unwrap().into())
+            .await
+            .unwrap();
 
-        // 4. Worker B releases -> tombstone written preserving generation 2
-        guard_b.release().await;
-
-        // 5. Worker C acquires -> generation increments to 3
-        let lock_c = FileBasedLock::new(store.clone(), path.clone(), 30).with_clock_skew(0);
-        let guard_c = lock_c.try_acquire().await.unwrap().expect("C acquires");
-        assert_eq!(guard_c.generation(), 3);
-        assert!(guard_c.verify_valid().await.is_ok());
+        let err = guard.verify_valid().await.unwrap_err().to_string();
+        assert!(err.contains("Lease fencing violation"), "{err}");
+        assert!(err.contains("other-worker"), "{err}");
+        assert!(err.contains("4000000000000 ms"), "{err}");
+        assert!(err.contains("generation 9"), "{err}");
+        assert!(err.contains("generation 1"), "{err}");
     }
 
     #[tokio::test]
@@ -770,14 +905,20 @@ mod tests {
             "Guard must be invalid after heartbeat detects lease loss"
         );
         let verify_res = guard_a.verify_valid().await;
-        assert!(verify_res.is_err());
-        assert!(verify_res.unwrap_err().to_string().contains("Lease lost"));
+        let err = verify_res.unwrap_err().to_string();
+        assert!(err.contains("Lease lost"), "{err}");
+        assert!(err.contains("owner 'thief'"), "{err}");
+        assert!(err.contains("expires_at 9999999999000 ms"), "{err}");
+        assert!(err.contains("generation 99"), "{err}");
+        assert!(err.contains("generation 1"), "{err}");
 
         // 5. Manifest fencing verifier also immediately rejects
         let verifier = guard_a.fencing_verifier();
         let verifier_res = verifier().await;
         assert!(verifier_res.is_err());
-        assert!(verifier_res.unwrap_err().to_string().contains("Lease lost"));
+        let verr = verifier_res.unwrap_err().to_string();
+        assert!(verr.contains("Lease lost"), "{verr}");
+        assert!(verr.contains("owner 'thief'"), "{verr}");
     }
 
     #[tokio::test]

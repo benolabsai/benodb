@@ -130,16 +130,39 @@ BenoDB writes exact column statistics into data manifest files automatically dur
 ```python
 # Inspect table metrics and index coverage
 stats = table.statistics
-print(f"Row count: {stats.row_count}")
+print(f"Row count: {stats.row_count}")  # logical count: deletes applied
 print(f"File count: {stats.file_count}")
 print(f"Total size: {stats.total_size_bytes} bytes")
 print(f"Index coverage: {stats.index_coverage}")
 ```
 
+`row_count` is the **logical** row count of the current snapshot: rows hidden by merge-on-read
+position deletes, deletion vectors, or equality deletes are excluded, matching what scans and
+`SELECT count(*)` return. The physical Parquet row total (`list_data_files()` per-file counts) can
+be higher.
+
 Written automatically per field ID in data manifests:
 - `null_value_counts`: Null presence per column.
 - `lower_bounds` / `upper_bounds`: Min/max values for row-group pruning.
 - `distinct_value_counts`: Exact NDV for cost-based join and filter estimation.
+
+#### 2.4.1 Predicate pushdown and EXPLAIN
+
+Scalar predicates are pushed into the scan planner and answered from a column's bitmap/scalar or
+inverted Puffin index when one exists:
+
+- Equality (`=`), ranges (`<`, `<=`, `>`, `>=`, `BETWEEN`), and `IN (...)` use the bitmap/scalar
+  index. `IS NULL` and `IS NOT NULL` are answered from the same identity-analyzed index by taking
+  the complement/union of the non-null postings (a tokenized full-text index falls back to a scan
+  because tokenization can drop rows).
+- Conjunctions (`AND`) intersect sub-filter bitmaps; a disjunction of ranges on one indexed column
+  is pushed down as a union. Other `OR` shapes fall back to residual filtering.
+- Equality and `IN` are exact; range/negated predicates may return a superset that is re-filtered
+  above the scan. Deletes are subtracted before the candidate bitmap is returned.
+- `table.explain(filter)` reports the chosen access path per predicate (`Bitmap Index (Puffin)`,
+  `Inverted Index (Parquet)`, `BM25 Inverted Index`, or `Full Scan`), estimated selectivity, and
+  any scanned segments the index prunes to zero rows. DataFusion `EXPLAIN` surfaces the same
+  partition/statistics pruning breakdown.
 
 ---
 

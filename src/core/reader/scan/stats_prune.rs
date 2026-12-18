@@ -34,7 +34,8 @@ impl HybridReader {
             let mut might_match = true;
 
             for cond in &conditions {
-                if cond.negated {
+                let null_test = cond.is_null_predicate();
+                if cond.negated && null_test.is_none() {
                     continue;
                 }
                 let col_name = &cond.column;
@@ -48,11 +49,30 @@ impl HybridReader {
                     let stats = col_meta.statistics();
 
                     if let Some(s) = stats {
-                        // If all rows are null, skip this row group
                         let null_count = s.null_count_opt().unwrap_or(0);
-                        if null_count >= rg.num_rows() as u64 {
-                            might_match = false;
-                            break;
+                        match null_test {
+                            Some(true) => {
+                                // IS NULL: a row group with no nulls cannot match.
+                                if null_count == 0 {
+                                    might_match = false;
+                                    break;
+                                }
+                            }
+                            Some(false) => {
+                                // IS NOT NULL: a fully-null row group cannot match.
+                                if null_count >= rg.num_rows() as u64 {
+                                    might_match = false;
+                                    break;
+                                }
+                            }
+                            None => {
+                                // If all rows are null, skip this row group for a
+                                // regular comparison predicate (nulls never match).
+                                if null_count >= rg.num_rows() as u64 {
+                                    might_match = false;
+                                    break;
+                                }
+                            }
                         }
 
                         // Only prune if stats are available
@@ -149,6 +169,10 @@ impl HybridReader {
         stats: &ParquetStats,
         filter: &crate::core::planner::QueryFilter,
     ) -> bool {
+        // Null tests are decided from `null_count` in the caller.
+        if filter.is_null_predicate().is_some() {
+            return true;
+        }
         // Try numeric comparison first
         if let Some((rg_min, rg_max)) = Self::extract_min_max_as_f64(stats) {
             // Check min bound: if row group's max < filter's min, prune

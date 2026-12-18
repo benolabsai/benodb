@@ -254,6 +254,14 @@ async fn table_merge_respects_equality_deletes_and_preserves_v3_lineage() -> Res
         "equality-deleted id=2 must not reappear, and CoW+MoR updates/inserts must match"
     );
 
+    // The table statistics row_count must agree with the logical result set
+    // (position deletes, equality deletes and MoR versions all applied).
+    let stats = table.get_table_statistics_async().await?;
+    assert_eq!(
+        stats.row_count, 4,
+        "logical row_count must match the visible rows after equality/position deletes"
+    );
+
     // Inspect raw Parquet V3 row lineage columns across all active entries
     let (_head_m, head_entries, _head_ver) = manager.load_latest_direct_full_arc().await?;
     let mut all_physical_row_ids = Vec::new();

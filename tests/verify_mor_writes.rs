@@ -80,6 +80,17 @@ mod tests {
             "Manifest should reference Delete Files"
         );
 
+        // Logical row count must exclude the two position-deleted rows, even
+        // though the Parquet files still hold all five physical rows.
+        let stats = table.get_table_statistics_async().await?;
+        assert_eq!(
+            stats.row_count, 3,
+            "row_count must be logical (post-delete), got {}",
+            stats.row_count
+        );
+        let physical_rows: i64 = entries.iter().map(|e| e.record_count).sum();
+        assert_eq!(physical_rows, 5, "physical Parquet rows should remain 5");
+
         // Verify Manifest Avro file content (optional, deeper check)
         // We trust load_latest_full if it parsed it back?
         // Actually load_latest_full reads the JSON/Avro manifest.

@@ -3627,7 +3627,12 @@ impl PyTable {
         self.table.table_uri().to_string()
     }
 
-    /// Explain query plan showing index usage and execution strategy
+    /// Explain query plan showing index usage and execution strategy.
+    ///
+    /// Reports partition/statistics pruning reasons, the scalar access path
+    /// per predicate (bitmap/inverted index vs full scan), selectivity, and
+    /// segments pruned to zero rows by the scalar index. Supported indexable
+    /// predicates include equality, ranges, `IN (...)`, and `IS [NOT] NULL`.
     ///
     /// Args:
     ///     filter: Optional SQL-like filter string

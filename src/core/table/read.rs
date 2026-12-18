@@ -441,10 +441,42 @@ impl Table {
         // 2. Index Dry-run of Filters
         let mut scalar_hits = scanned_rows;
         let mut access_paths = Vec::new();
+        let mut index_pruned_segments = 0usize;
 
         if let Some(ref e) = expr {
             let sub_filters = e.extract_and_conditions();
             let mut total_hits = 0;
+
+            // Logical index configuration records whether a lexical Puffin blob
+            // is a scalar bitmap rather than a full-text inverted index.
+            let explain_schema = manifest
+                .schemas
+                .iter()
+                .find(|s| s.schema_id == manifest.current_schema_id)
+                .or_else(|| manifest.schemas.last());
+            let column_is_bitmap = |col: &str| {
+                explain_schema
+                    .and_then(|s| s.fields.iter().find(|f| f.name == col))
+                    .map(|f| {
+                        f.indexes.iter().any(|a| {
+                            matches!(
+                                a,
+                                IndexAlgorithm::Bitmap | IndexAlgorithm::CompositeBitmap { .. }
+                            )
+                        })
+                    })
+                    .unwrap_or(false)
+            };
+            let column_is_bm25 = |col: &str| {
+                explain_schema
+                    .and_then(|s| s.fields.iter().find(|f| f.name == col))
+                    .map(|f| {
+                        f.indexes
+                            .iter()
+                            .any(|a| matches!(a, IndexAlgorithm::Bm25 { .. }))
+                    })
+                    .unwrap_or(false)
+            };
 
             // Map to track which index type was used for each sub-filter
             let mut filter_index_types: HashMap<String, HashSet<&'static str>> = HashMap::new();
@@ -454,12 +486,7 @@ impl Table {
                     total_hits += entry.record_count as usize;
                     continue;
                 };
-                if let Some(schema) = manifest
-                    .schemas
-                    .iter()
-                    .find(|s| s.schema_id == manifest.current_schema_id)
-                    .or_else(|| manifest.schemas.last())
-                {
+                if let Some(schema) = explain_schema {
                     reader = reader.with_iceberg_schema(schema.clone());
                 }
 
@@ -479,11 +506,21 @@ impl Table {
                                 || f.index_category == "scalar")
                                 && f.column_name == sub_f.column.as_str()
                         })
-                        .map(|f| match f.index_category.as_str() {
-                            "lexical" | "inverted" => "Inverted Index (Parquet)",
-                            "bm25" => "BM25 Inverted Index",
-                            "bitmap" | "scalar" => "Bitmap Index (.idx)",
-                            _ => "Full Scan",
+                        .map(|f| {
+                            if column_is_bm25(&sub_f.column) {
+                                "BM25 Inverted Index"
+                            } else if column_is_bitmap(&sub_f.column)
+                                || f.index_category == "bitmap"
+                                || f.index_category == "scalar"
+                            {
+                                "Bitmap Index (Puffin)"
+                            } else {
+                                match f.index_category.as_str() {
+                                    "bm25" => "BM25 Inverted Index",
+                                    "lexical" | "inverted" => "Inverted Index (Parquet)",
+                                    _ => "Full Scan",
+                                }
+                            }
                         })
                         .unwrap_or("Full Scan");
                     filter_index_types
@@ -503,6 +540,9 @@ impl Table {
                 }
 
                 if let Some(bm) = seg_bm {
+                    if bm.is_empty() {
+                        index_pruned_segments += 1;
+                    }
                     total_hits += bm.len() as usize;
                 } else {
                     total_hits += entry.record_count as usize;
@@ -539,6 +579,12 @@ impl Table {
                 "     [Selectivity: {} / {} rows ({:.2}%)]",
                 scalar_hits, scanned_rows, pct
             ));
+            if index_pruned_segments > 0 {
+                plan.push(format!(
+                    "     [Index Prune: {} of {} segment(s) have zero matching rows and are skipped]",
+                    index_pruned_segments, scanned_segments
+                ));
+            }
             plan.push("".to_string());
         }
 
@@ -1499,6 +1545,9 @@ impl Table {
         if !index_used {
             // Point Selection Optimization: Check Bloom Filters before scanning
             for filter in &and_filters {
+                if filter.is_null_predicate().is_some() {
+                    continue;
+                }
                 if let Some(vals) = &filter.values {
                     if vals.len() == 1
                         && !reader

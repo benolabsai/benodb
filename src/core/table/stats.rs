@@ -64,6 +64,9 @@ pub struct Split {
 /// Table-level statistics (for query planning)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableStatistics {
+    /// Logical row count: rows in the current snapshot after position and
+    /// equality deletes are applied. A merge-on-read table's physical Parquet
+    /// row total can be higher.
     pub row_count: u64,
     pub file_count: usize,
     pub total_size_bytes: u64,
@@ -834,8 +837,8 @@ impl Table {
     fn build_table_statistics(
         manifest: &Manifest,
         all_entries: &[ManifestEntry],
+        row_count: u64,
     ) -> TableStatistics {
-        let row_count = all_entries.iter().map(|e| e.record_count).sum::<i64>() as u64;
         let total_size = all_entries.iter().map(|e| e.file_size_bytes).sum::<i64>() as u64;
 
         let mut scalar_idx = std::collections::HashSet::new();
@@ -878,20 +881,93 @@ impl Table {
     // Table statistics
     // -----------------------------------------------------------------------
 
+    /// Compute the logical row count of the current snapshot.
+    ///
+    /// The manifest's `record_count` is the physical row count of each Parquet
+    /// data file, which is what merge-on-read leaves behind after updates and
+    /// deletes. Position deletes / deletion vectors remove row IDs directly;
+    /// Iceberg equality deletes remove rows whose key columns appear in the
+    /// delete file, so those entries are counted by streaming the equality
+    /// delete key columns (the same deletes `HybridReader` applies on read).
+    async fn logical_row_count(
+        &self,
+        manifest: &Manifest,
+        all_entries: &[ManifestEntry],
+    ) -> Result<u64> {
+        use futures::StreamExt;
+
+        let physical_total: u64 = all_entries
+            .iter()
+            .map(|e| e.record_count.max(0) as u64)
+            .sum();
+        let has_deletes = !manifest.delete_files.is_empty()
+            || all_entries.iter().any(|e| !e.delete_files.is_empty());
+        if !has_deletes {
+            return Ok(physical_total);
+        }
+
+        let iceberg_schema = manifest
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == manifest.current_schema_id)
+            .or_else(|| manifest.schemas.last())
+            .cloned();
+
+        let mut logical_total = 0u64;
+        for entry in all_entries {
+            let physical = entry.record_count.max(0) as u64;
+            if entry.delete_files.is_empty() {
+                logical_total += physical;
+                continue;
+            }
+
+            let mut reader = self.segment_reader(entry)?;
+            if let Some(schema) = &iceberg_schema {
+                reader = reader.with_iceberg_schema(schema.clone());
+            }
+
+            let equality_deletes = reader.load_equality_deletes().await?;
+            if equality_deletes.is_empty() {
+                let deleted = reader.load_merged_deletes().await?;
+                let deleted_in_file = deleted
+                    .iter()
+                    .filter(|&pos| (pos as i64) < entry.record_count.max(0))
+                    .count() as u64;
+                logical_total += physical.saturating_sub(deleted_in_file);
+            } else {
+                // Equality deletes are keyed by column values, so row counts can
+                // only be exact by applying them to the segment's key columns.
+                // `stream_row_groups` applies both position and equality deletes;
+                // an empty target schema projects only the equality key columns.
+                let mut stream = reader
+                    .stream_row_groups(
+                        None,
+                        Some(Arc::new(Schema::new(Vec::<arrow::datatypes::Field>::new()))),
+                    )
+                    .await?;
+                while let Some(batch) = stream.next().await {
+                    logical_total += batch?.num_rows() as u64;
+                }
+            }
+        }
+        Ok(logical_total)
+    }
+
     /// Get table-level statistics (with index info)
     pub fn get_table_statistics(&self) -> Result<TableStatistics> {
-        self.runtime().block_on(async {
-            let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
-            let (manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
-            Ok(Self::build_table_statistics(&manifest, &all_entries))
-        })
+        self.runtime().block_on(self.get_table_statistics_async())
     }
 
     /// Get table-level statistics (Asynchronous)
     pub async fn get_table_statistics_async(&self) -> Result<TableStatistics> {
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
         let (manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
-        Ok(Self::build_table_statistics(&manifest, &all_entries))
+        let row_count = self.logical_row_count(&manifest, &all_entries).await?;
+        Ok(Self::build_table_statistics(
+            &manifest,
+            &all_entries,
+            row_count,
+        ))
     }
 
     // -----------------------------------------------------------------------

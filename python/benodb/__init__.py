@@ -3721,6 +3721,15 @@ class Table:
     def explain(self, filter: Optional[str] = None, vector_filter: Optional[Dict[str, Any]] = None) -> str:
         """Return the engine's query plan, including *why* segments were pruned.
 
+        The plan shows partition/statistics pruning reasons, the scalar access
+        path per predicate (``Bitmap Index (Puffin)``, ``Inverted Index``,
+        ``BM25 Inverted Index``, or ``Full Scan``), estimated selectivity, and
+        how many scanned segments the scalar index prunes to zero rows.
+        Equality, range, ``IN (...)``, ``IS NULL`` and ``IS NOT NULL``
+        predicates use a scalar/bitmap index when one exists; ``AND`` combines
+        predicates, and a disjunction of ranges on one indexed column is
+        pushed down as a union.
+
         Args:
             filter: optional scalar WHERE clause
             vector_filter: optional vector-search params dict (same shape as
@@ -3902,12 +3911,17 @@ class Table:
 
     @property
     def row_count(self) -> int:
-        """Get total row count in the table."""
+        """Logical row count of the table's current snapshot.
+
+        Deleted rows hidden by merge-on-read position deletes / deletion vectors
+        or equality deletes are excluded, matching what reads and
+        ``SELECT count(*)`` return. The physical Parquet row total may be higher.
+        """
         return self._inner.get_table_statistics().row_count
 
     @property
     def statistics(self):
-        """Get full table statistics."""
+        """Get full table statistics (``row_count`` is the logical count)."""
         return self._inner.get_table_statistics()
 
     def add_index_columns(self, columns: List[str], tokenizer: Optional[str] = None):

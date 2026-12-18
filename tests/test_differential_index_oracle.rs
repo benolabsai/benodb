@@ -363,3 +363,101 @@ async fn differential_bitmap_range_and_in_match_full_scan() -> anyhow::Result<()
     }
     Ok(())
 }
+
+fn nullable_scalar_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("category", DataType::Utf8, true),
+    ]))
+}
+
+fn nullable_scalar_batch(n: i32) -> anyhow::Result<RecordBatch> {
+    let ids: Vec<i32> = (0..n).collect();
+    let cats: Vec<Option<String>> = (0..n)
+        .map(|i| {
+            if i % 5 == 0 {
+                None
+            } else {
+                Some(format!("cat_{}", i % 4))
+            }
+        })
+        .collect();
+    Ok(RecordBatch::try_new(
+        nullable_scalar_schema(),
+        vec![
+            Arc::new(Int32Array::from(ids)),
+            Arc::new(StringArray::from(cats)),
+        ],
+    )?)
+}
+
+/// `IS NULL` / `IS NOT NULL` must use a bitmap index and return the same rows
+/// as a full scan.
+#[tokio::test]
+async fn differential_bitmap_is_null_matches_full_scan() -> anyhow::Result<()> {
+    async fn build(uri: String, algo: Option<IndexAlgorithm>) -> anyhow::Result<Table> {
+        let table = Table::new_async(uri).await?;
+        table.set_autocommit(false);
+        if let Some(a) = algo {
+            table.add_index("category".to_string(), a).await?;
+        }
+        table.write_async(vec![nullable_scalar_batch(40)?]).await?;
+        table.commit_async().await?;
+        table.wait_for_background_tasks_async().await?;
+        Ok(table)
+    }
+
+    let d1 = tempdir()?;
+    let d2 = tempdir()?;
+    let plain = build(format!("file://{}", d1.path().to_str().unwrap()), None).await?;
+    let indexed = build(
+        format!("file://{}", d2.path().to_str().unwrap()),
+        Some(IndexAlgorithm::Bitmap),
+    )
+    .await?;
+
+    for filter in [
+        "category IS NULL",
+        "category IS NOT NULL",
+        "category IN ('cat_0', 'cat_2')",
+        "id >= 10 AND category IS NULL",
+    ] {
+        let a = ids_of(&plain.filter(filter).to_batches().await?);
+        let b = ids_of(&indexed.filter(filter).to_batches().await?);
+        assert_eq!(
+            a, b,
+            "bitmap IS NULL/IN: indexed result diverged from full scan for `{filter}`"
+        );
+        assert!(
+            !a.is_empty(),
+            "bitmap IS NULL/IN: filter `{filter}` returned no rows"
+        );
+    }
+
+    let plan = indexed.explain(Some("category IS NULL"), None).await;
+    assert!(
+        plan.contains("Bitmap Index"),
+        "explain must show bitmap access:\n{plan}"
+    );
+    assert!(
+        plan.contains("IS NULL"),
+        "explain must report the predicate op:\n{plan}"
+    );
+    assert!(
+        plan.contains("Selectivity: 8 / 40 rows"),
+        "explain must report the bitmap selectivity for IS NULL:\n{plan}"
+    );
+
+    // The SQL path pushes the same predicate through the same planner.
+    let sql_ids = ids_of(
+        &indexed
+            .sql("SELECT id FROM t WHERE category IS NULL")
+            .await?,
+    );
+    let scan_ids = ids_of(&indexed.filter("category IS NULL").to_batches().await?);
+    assert_eq!(
+        sql_ids, scan_ids,
+        "SQL IS NULL must match the direct filter path"
+    );
+    Ok(())
+}

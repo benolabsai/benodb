@@ -555,45 +555,39 @@ impl HybridReader {
                         "identity".to_string()
                     }
                 });
-            let is_exact_filter =
-                filter.values.is_some() || filter.min.is_some() || filter.max.is_some();
-            if is_exact_filter && analyzer != "identity" {
-                return Ok(None);
-            }
-
             let source_type = crate::core::cache::ANALYZER_META_CACHE
                 .get(&source_type_key)
                 .await
                 .unwrap_or_default();
             let is_timestamp_day = source_type == "timestamp";
-            let mut key_check_exact = analyzer == "identity" && !is_timestamp_day;
 
-            let mut bitmap = RoaringBitmap::new();
-
-            // The inverted index schema is [key, row_ids (List<UInt32>)]
-            for batch in batches {
-                let key_array = batch.column(0);
-                let row_ids_list = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<arrow::array::ListArray>()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Expected ListArray in inverted index column 1")
-                    })?;
-
-                for i in 0..batch.num_rows() {
-                    if key_array.is_null(i) {
-                        continue;
-                    }
-                    let key_ok = evaluate_inverted_key(
-                        key_array,
-                        i,
-                        filter,
-                        is_timestamp_day,
-                        &mut key_check_exact,
-                    )?;
-
-                    if key_ok {
+            if let Some(is_null) = filter.is_null_predicate() {
+                // A null test needs a complete posting list of every non-null
+                // row. Only an identity-analyzed scalar/bitmap index carries
+                // one: tokenized indexes may drop stop words or empty tokens.
+                if analyzer != "identity" {
+                    return Ok(None);
+                }
+                let Some(total) = self.config.record_count else {
+                    return Ok(None);
+                };
+                let Ok(total_u32) = u32::try_from(total) else {
+                    return Ok(None);
+                };
+                let mut non_null = RoaringBitmap::new();
+                for batch in &batches {
+                    let key_array = batch.column(0);
+                    let row_ids_list = batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<arrow::array::ListArray>()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Expected ListArray in inverted index column 1")
+                        })?;
+                    for i in 0..batch.num_rows() {
+                        if key_array.is_null(i) {
+                            continue;
+                        }
                         let row_ids = row_ids_list.value(i);
                         let row_ids_array = row_ids
                             .as_any()
@@ -601,18 +595,81 @@ impl HybridReader {
                             .ok_or_else(|| {
                                 anyhow::anyhow!("Expected UInt32Array in inverted index row_ids")
                             })?;
-
-                        let mut current_id = 0;
+                        let mut current_id = 0u32;
                         for ri in 0..row_ids_array.len() {
-                            current_id += row_ids_array.value(ri);
-                            bitmap.insert(current_id);
+                            current_id = current_id.saturating_add(row_ids_array.value(ri));
+                            non_null.insert(current_id);
                         }
                     }
                 }
+                let bitmap = if is_null {
+                    let mut all = RoaringBitmap::new();
+                    all.insert_range(0..total_u32);
+                    all - non_null
+                } else {
+                    non_null
+                };
+                (bitmap, true)
+            } else {
+                let is_exact_filter =
+                    filter.values.is_some() || filter.min.is_some() || filter.max.is_some();
+                if is_exact_filter && analyzer != "identity" {
+                    return Ok(None);
+                }
+                let mut key_check_exact = analyzer == "identity" && !is_timestamp_day;
+
+                let mut bitmap = RoaringBitmap::new();
+
+                // The inverted index schema is [key, row_ids (List<UInt32>)]
+                for batch in &batches {
+                    let key_array = batch.column(0);
+                    let row_ids_list = batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<arrow::array::ListArray>()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Expected ListArray in inverted index column 1")
+                        })?;
+
+                    for i in 0..batch.num_rows() {
+                        if key_array.is_null(i) {
+                            continue;
+                        }
+                        let key_ok = evaluate_inverted_key(
+                            key_array,
+                            i,
+                            filter,
+                            is_timestamp_day,
+                            &mut key_check_exact,
+                        )?;
+
+                        if key_ok {
+                            let row_ids = row_ids_list.value(i);
+                            let row_ids_array = row_ids
+                                .as_any()
+                                .downcast_ref::<arrow::array::UInt32Array>()
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Expected UInt32Array in inverted index row_ids"
+                                    )
+                                })?;
+
+                            let mut current_id = 0;
+                            for ri in 0..row_ids_array.len() {
+                                current_id += row_ids_array.value(ri);
+                                bitmap.insert(current_id);
+                            }
+                        }
+                    }
+                }
+                (bitmap, key_check_exact)
             }
-            (bitmap, key_check_exact)
         } else {
-            // Legacy/fallback scalar bitmap (`.idx`) has no per-key predicate filtering.
+            // Legacy/fallback scalar bitmap (`.idx`) has no per-key predicate
+            // filtering, so it cannot answer a null test.
+            if filter.is_null_predicate().is_some() {
+                return Ok(None);
+            }
 
             let idx_path = match bitmap_idx_info {
                 Some(info) => {
@@ -676,7 +733,7 @@ impl HybridReader {
 
         // Step 1b: Handle Negation
         let mut final_bitmap = matching_bitmap;
-        if filter.negated {
+        if filter.negated && filter.is_null_predicate().is_none() {
             if !key_check_exact {
                 // Complementing an approximate/superset bitmap would omit matching rows.
                 return Ok(None);
@@ -1191,7 +1248,12 @@ impl HybridReader {
             for part in &parts {
                 let mut found = false;
                 for (i, f) in filters.iter().enumerate() {
-                    if f.column == *part && f.min == f.max && f.min_inclusive && f.max_inclusive {
+                    if f.column == *part
+                        && f.is_null_predicate().is_none()
+                        && f.min == f.max
+                        && f.min_inclusive
+                        && f.max_inclusive
+                    {
                         if let Some(ref min_val) = f.min {
                             matched_indices.push(i);
                             values.push(min_val.clone());

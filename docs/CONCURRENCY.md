@@ -30,6 +30,22 @@ BenoDB includes a built-in cloud-agnostic distributed lock mechanism (`FileBased
 - **Maintenance Locking**: Compaction and snapshot expiration acquire dedicated maintenance locks to prevent concurrent mutations while active queries proceed cleanly.
 - **Transaction & Coordination Scope**: BenoDB provides **single-table OCC + at-least-once work leases** with publication fencing and manifest-recorded work-unit idempotency (`benodb.committed_work_units`) so stolen leases converge without duplicate rows. It does **not** provide cross-table (multi-table) atomic transactions or multi-node consensus (Raft/Paxos).
 
+### Primary-key publication lock
+
+Tables with a primary key serialize publication across processes on a per-table file lease at
+`_metadata/pk_commit_<sha256(canonical table URI)>.lock`. The path is exposed by
+`Table::pk_lock_path` (Rust) / `Table.pk_lock_path()` (Python), so operators can identify the exact
+object to inspect when diagnosing contention. Concurrent writers on the same table wait on this
+lease; exhausting the retry window returns `LockAcquireFailed` rather than publishing without
+mutual exclusion.
+
+The lease payload is JSON with the holder's `owner` UUID, `expires_at` (Unix seconds), and monotonic
+`generation`. A lost lease reports the current holder's owner, expiry and generation alongside our
+own owner/generation; the message is surfaced by `verify_valid` and the manifest publication fence.
+On release, BenoDB atomically transitions the active lease to a short-lived releasing marker and
+deletes the lock file, so released leases do not accumulate as stale `pk_commit_*.lock` tombstones
+(legacy `expires_at: 0` tombstones are claimed and removed on the next acquisition/release).
+
 ## Write-Ahead Log (WAL) Durability Modes
 
 > **Remote tables require a persistent local WAL.** For `s3://`, `gs://`, and

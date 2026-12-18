@@ -52,6 +52,9 @@ pub(super) fn clamp_bitmap_to_rows(bitmap: &mut RoaringBitmap, total_rows: usize
 /// one-sided one; negation is the least selective because its bitmap is the
 /// complement of everything else.
 pub(crate) fn selectivity_rank(f: &crate::core::planner::QueryFilter) -> u8 {
+    if let Some(is_null) = f.is_null_predicate() {
+        return if is_null { 1 } else { 4 };
+    }
     if f.negated {
         return 4;
     }

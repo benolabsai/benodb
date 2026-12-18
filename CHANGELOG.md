@@ -1,3 +1,52 @@
+## [0.19.3] - 2026-12-18
+
+v0.19.3 is a patch release fixing three correctness and diagnostics defects.
+There are no public API or on-disk format changes.
+
+### Logical `row_count` (#162)
+
+- **`TableStatistics.row_count` is now logical (post-delete).** The statistics
+  path previously summed the manifest's physical `record_count` across data
+  files, so rows hidden by merge-on-read position deletes, deletion vectors, or
+  equality deletes were still counted. `table.row_count` / `statistics.row_count`
+  now subtracts position deletes and applies equality deletes (streaming only
+  the equality-delete key columns), matching `SELECT count(*)` and `to_polars()`.
+  `list_data_files()` still reports each file's physical row count.
+- **Documented semantics** in the Python/Rust docstrings and Iceberg storage
+  guide.
+
+### Primary-key lease diagnostics and lock-file cleanup (#163)
+
+- **Released `pk_commit_*.lock` files are removed instead of accumulating.**
+  Release now transitions the active lease to a short-lived releasing marker
+  with a conditional update and then deletes the object; while the marker is
+  unexpired no concurrent acquirer can steal the path, so the delete cannot
+  race a new holder. Legacy `expires_at: 0` tombstones are claimed and removed
+  on the next acquisition/release.
+- **Lease-lost errors now identify the holder.** Fencing/expiry/heartbeat
+  failures include the current owner, expiry, and generation alongside our own
+  owner and generation (for example `owner 'other' expires_at ... generation 9`,
+  expected `generation 1`).
+- **Concurrent-writer documentation** in `CONCURRENCY.md` describes the
+  per-table `_metadata/pk_commit_<hash>.lock` publication lock and how to find
+  it via `Table::pk_lock_path`.
+
+### Bitmap index pushdown for `IS NULL` / `IS NOT NULL` and explain reporting (#166)
+
+- **`IS NULL` / `IS NOT NULL` now use scalar/bitmap indexes.** Previously these
+  predicates produced no `QueryFilter`, so `to_polars(filter=...)` and SQL scans
+  fell back to a full table scan even when the column carried a bitmap index.
+  They now map to a null-test predicate answered from an identity-analyzed
+  inverted/bitmap index (`all rows - non-null postings`), with fallback to a scan
+  for tokenized indexes or legacy `.idx` blobs. `IN (...)` continues to use the
+  same index path and is covered by regression tests.
+- **`EXPLAIN` visibility.** `table.explain()` reports the predicate op
+  (`IS NULL`, `IN`, ...), the actual access path (`Bitmap Index (Puffin)` vs
+  `Inverted Index` / `Full Scan`), estimated selectivity, and how many scanned
+  segments the index prunes to zero rows. Manifest/row-group pruning now
+  understands null predicates (including `null_count` based `StatsNoNulls`).
+- **Documented supported predicate shapes** in the Iceberg storage guide.
+
 ## [0.19.2] - 2026-12-16
 
 v0.19.2 is a point release fixing Python catalog handles. `catalog.load_table()`

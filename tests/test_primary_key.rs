@@ -4,6 +4,7 @@ use arrow::array::{Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use benodb::core::table::Table;
+use object_store::ObjectStoreExt as _;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -1036,5 +1037,45 @@ async fn test_pk_publication_fenced_when_lease_lost() -> anyhow::Result<()> {
         "No new manifest version must be published when publication fencing fails"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_pk_commit_lock_file_is_removed_after_commit() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let uri = format!("file://{}", dir.path().to_str().unwrap());
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("val", DataType::Utf8, true),
+    ]));
+    let table = Table::create_async(uri, schema.clone()).await?;
+    table.set_primary_key_async(vec!["id".to_string()]).await?;
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["a", "b"])),
+        ],
+    )?;
+    table.write_async(vec![batch]).await?;
+    table.commit_async().await?;
+    table.wait_for_background_tasks_async().await?;
+
+    let lock_path = table.pk_lock_path();
+    let mut removed = false;
+    for _ in 0..50 {
+        if table.store.head(&lock_path).await.is_err() {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        removed,
+        "pk_commit lock file '{}' must be cleaned up after a successful commit",
+        lock_path
+    );
     Ok(())
 }
