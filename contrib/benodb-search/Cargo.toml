@@ -36,7 +36,7 @@ uuid = { version = "1.10", features = ["v4", "fast-rng"] }
 chrono = "0.4"
 object_store = { version = "0.13.2", features = ["aws", "azure", "gcp", "http"] }
 rayon = "1.12.0"
-dhat = "0.3"
+dhat = { version = "0.3", optional = true }
 base64 = "0.22.1"
 # Auth (API key + JWT) is provided by `benodb::core::auth`.
 
@@ -45,7 +45,7 @@ default = []
 # Opt-in heap profiling for the server binary. Off by default: `dhat::Alloc`
 # as the global allocator conflicts with the jemalloc global allocator the
 # `benodb` library installs on Linux, which made the bin unbuildable.
-dhat-heap = []
+dhat-heap = ["dep:dhat"]
 # Production-path no-panic restriction lints (see NO_PANIC_POLICY.md).
 no-panic = []
 cuda = ["benodb/cuda"]
