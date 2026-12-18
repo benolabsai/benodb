@@ -45,6 +45,46 @@ STAGES=${STAGES:-"table1 table2 table3 table4 table5 table7 table8"}
 
 mkdir -p "$RESULTS_ROOT"
 
+# Tables moved to the archive disk sit behind symlinks. Before each stage, bring
+# the tables it reads back to local disk; the EXIT trap restores the archive
+# symlinks when the suite finishes (or is interrupted).
+source "$B/data_stage.sh"
+bdb_install_stage_trap
+
+stage_tables_for_stage() {
+  local stage=$1 d
+  case "$stage" in
+    table2|table3)
+      bdb_stage_data_dir "$B/scratch_table23/db"
+      ;;
+    table4)
+      for d in "$B/scratch_cohere10m/db" "$B/scratch_cohere10m/db_tq8" "$B/scratch_cohere10m/db_tq4"; do
+        bdb_stage_data_dir "$d"
+      done
+      ;;
+    table5)
+      for d in "$B/scratch_musique_rerun/musique_corpus" \
+               "$B/scratch_musique_rerun/musique_edges" \
+               "$B/scratch_musique_rerun/entity_rag_passages" \
+               "$B/scratch_musique_rerun/entity_rag_entities" \
+               "$B/scratch_musique_rerun/entity_rag_relations" \
+               "$B/scratch_musique_rerun/entity_rag_mentions"; do
+        bdb_stage_data_dir "$d"
+      done
+      ;;
+    build100m|table8)
+      for d in "$B/scratch_100m/db" "$B/scratch_100m/db_tq8" "$B/scratch_100m/db_tq4"; do
+        bdb_stage_data_dir "$d"
+      done
+      ;;
+    table7)
+      for d in "$B/scratch_100m/db" "$B/scratch_100m/db_tq4"; do
+        bdb_stage_data_dir "$d"
+      done
+      ;;
+  esac
+}
+
 say() { echo "[$(date -Is)] $*"; }
 
 # run_scoped NAME LOG -- command... : run one measurement inside the envelope.
@@ -323,6 +363,23 @@ table5() {
   else
     say "table5 jev comparison skipped (OPENROUTER_API_KEY not set)"
   fi
+
+  # Optional local Qwen3-Reranker comparison rows (0.6B + 4B via llama-server).
+  if [ "${RUN_QWEN3:-1}" = "1" ]; then
+    say "table5 qwen3 comparison"
+    run_scoped "t5-qwen3" "$out/parity_qwen3.log" \
+      "$PY" "$B/run_musique_parity.py" \
+        --data-dir "$DATA_MUSIQUE" --scratch-dir "$scratch" \
+        --corpus-json "$B/musique_corpus.json" \
+        --triplets-json "$B/hippo_openie.json" \
+        --sample-manifest "$B/zilliz_manifest.json" \
+        --max-questions 1000 --top-k 5 --reranker qwen3-both \
+        --mode f32 --hardware d8lds --threads 8 --cache-gb 8 \
+        --out-dir "$out/qwen3" > "$out/parity_qwen3.log" 2>&1
+    say "qwen3 exit=$?"
+  else
+    say "table5 qwen3 comparison skipped (RUN_QWEN3=0)"
+  fi
   say "table5 complete"
 }
 
@@ -393,6 +450,7 @@ table8() {
 }
 
 for stage in $STAGES; do
+  stage_tables_for_stage "$stage"
   case "$stage" in
     table1) table1 ;;
     table2) table2 ;;

@@ -438,6 +438,8 @@ def evaluate(passages_table, entities_table, relations_table, mentions_table,
         if reranker_model is not None:
             reranker_model.predict([("warmup question", "warmup passage")],
                                    show_progress_bar=False)
+    elif reranker in m.QWEN3_RERANKER_MODELS:
+        m.reranker_scores(reranker, "warmup question", ["warmup passage"])
 
     modes = ["vector", "entity_seed", "entity_bfs", "entity_rag"]
     results = {}
@@ -482,11 +484,12 @@ def evaluate(passages_table, entities_table, relations_table, mentions_table,
                 pool = collect_passages(mentions_table, visited, candidates)
                 candidate_texts = [id_to_text.get(pid) or id_to_key.get(pid, "") or str(pid)
                                    for pid in pool]
-                scores = (
-                    m.reranker_scores("jev", q_text, candidate_texts)
-                    if reranker == "jev"
-                    else m.cross_encoder_scores(reranker_model, q_text, candidate_texts)
-                )
+                if reranker == "jev":
+                    scores = m.reranker_scores("jev", q_text, candidate_texts)
+                elif reranker in m.QWEN3_RERANKER_MODELS:
+                    scores = m.reranker_scores(reranker, q_text, candidate_texts)
+                else:
+                    scores = m.cross_encoder_scores(reranker_model, q_text, candidate_texts)
                 order = np.argsort(-scores, kind="stable") if scores.size else np.arange(len(pool))
                 retrieved = [pool[int(j)] for j in order[:top_k]]
 
@@ -576,10 +579,13 @@ def main():
                         help="Maximum entities visited by the BFS (default: 64).")
     parser.add_argument("--candidates", type=int, default=24,
                         help="Passage pool size passed to the reranker (default: 24).")
-    parser.add_argument("--reranker", choices=["none", "minilm", "bge", "jev"],
+    parser.add_argument("--reranker",
+                        choices=["none", "minilm", "bge", "jev",
+                                 "qwen3-0.6b", "qwen3-4b"],
                         default="bge",
                         help="Stage-2 reranker for the entity_rag strategy (default: bge; "
-                             "jev = OpenRouter Decisions API).")
+                             "jev = OpenRouter Decisions API; qwen3-0.6b / qwen3-4b = "
+                             "local Qwen3-Reranker via llama-server).")
     parser.add_argument("--jev-model", type=str, default=m.DEFAULT_JEV_MODEL,
                         help=f"OpenRouter Decisions model when --reranker jev (default: {m.DEFAULT_JEV_MODEL}).")
     parser.add_argument("--jev-workers", type=int, default=8,
@@ -605,6 +611,13 @@ def main():
     parser.add_argument("--cache-gb", type=int, default=16)
     args = parser.parse_args()
 
+    # Tables moved to the archive disk sit behind symlinks; stage them back to
+    # local disk for the run (restored to the archive on exit).
+    from data_stage import stage_data_dir
+    for _table in ("entity_rag_passages", "entity_rag_entities",
+                   "entity_rag_relations", "entity_rag_mentions"):
+        stage_data_dir(os.path.join(args.scratch_dir, _table))
+
     hw = SimpleNamespace(
         hardware=args.hardware,
         strict_hardware=args.strict_hardware,
@@ -624,6 +637,8 @@ def main():
         )
         print(f"[entity_rag] Jev reranker configured via OpenRouter: {jev_id} (workers={args.jev_workers})",
               flush=True)
+    if args.reranker in m.QWEN3_RERANKER_CHOICES:
+        m.configure_qwen3_rerankers(args.reranker)
     backend = m.configure_embedding(args.embed_model, device=args.embed_device,
                                     dtype="auto", max_seq_length=0)
     print(f"[entity_rag] Retrieval embedder: {backend.describe()}", flush=True)

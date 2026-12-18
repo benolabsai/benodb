@@ -43,12 +43,16 @@ import json
 import os
 import platform
 import shutil
+import sys
 import time
 import urllib.request
 
 import h5py
 import numpy as np
 import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from data_stage import stage_data_dir  # noqa: E402
 
 ANN_BASE = "http://ann-benchmarks.com"
 CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
@@ -237,6 +241,9 @@ def main() -> None:
     )
 
     db_path = os.path.join(CACHE_DIR, f"db_{args.dataset}")
+    # Tables moved to the archive disk sit behind a symlink; stage the table
+    # back to local disk for the run (restored to the archive on exit).
+    stage_data_dir(db_path)
     if os.path.exists(db_path):
         shutil.rmtree(db_path)
 

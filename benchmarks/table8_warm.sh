@@ -33,6 +33,12 @@ db_for() {
   esac
 }
 
+# Tables moved to the archive disk sit behind symlinks. Stage the arm tables
+# back to local disk and restore the archive symlinks when the run exits.
+source "$B/data_stage.sh"
+for arm in $ARMS; do bdb_stage_data_dir "$(db_for "$arm")"; done
+bdb_install_stage_trap
+
 for arm in $ARMS; do
   db=$(db_for "$arm")
   if [ ! -d "$db/indexes" ]; then

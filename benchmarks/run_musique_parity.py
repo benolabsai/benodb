@@ -54,10 +54,14 @@ def main():
     parser.add_argument("--manifest-dataset", default="musique")
     parser.add_argument("--mode", choices=["f32", "tq8"], default="f32",
                         help="f32 for quality, tq8 for latency/throughput.")
-    parser.add_argument("--reranker", choices=["minilm", "bge", "both", "ensemble", "jev"],
+    parser.add_argument("--reranker",
+                        choices=["minilm", "bge", "both", "ensemble", "jev",
+                                 "qwen3-0.6b", "qwen3-4b", "qwen3-both"],
                         default="minilm",
                         help="Stage-2 reranker: minilm (fast), bge (stronger), "
-                             "both/ensemble (all three variants), jev (OpenRouter Decisions API).")
+                             "both/ensemble (all three variants), jev (OpenRouter Decisions API), "
+                             "qwen3-0.6b / qwen3-4b (local Qwen3-Reranker via llama-server; "
+                             "qwen3-both runs both).")
     parser.add_argument("--jev-model", type=str, default=m.DEFAULT_JEV_MODEL,
                         help=f"OpenRouter Decisions model when --reranker jev (default: {m.DEFAULT_JEV_MODEL}).")
     parser.add_argument("--jev-workers", type=int, default=8,
@@ -83,6 +87,12 @@ def main():
     parser.add_argument("--cache-gb", type=int, default=16)
     args = parser.parse_args()
 
+    # Tables moved to the archive disk sit behind symlinks; stage them back to
+    # local disk for the run (restored to the archive on exit).
+    from data_stage import stage_data_dir
+    for _table in ("musique_corpus", "musique_edges"):
+        stage_data_dir(os.path.join(args.scratch_dir, _table))
+
     # apply_hardware only needs the envelope fields; the parity path fixes the
     # embedder and reranker so the rest of the full harness's knobs are absent.
     hw = SimpleNamespace(
@@ -104,6 +114,8 @@ def main():
         )
         print(f"[parity] Jev reranker configured via OpenRouter: {jev_id} (workers={args.jev_workers})",
               flush=True)
+    if args.reranker in m.QWEN3_RERANKER_CHOICES:
+        m.configure_qwen3_rerankers(args.reranker)
     backend = m.configure_embedding("bge-large", device="auto", dtype="auto", max_seq_length=0)
     print(f"[parity] Retrieval embedder: {backend.describe()}", flush=True)
 

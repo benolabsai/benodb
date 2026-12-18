@@ -111,6 +111,13 @@ fi
 
 mkdir -p "$DATA_DIR" "$SCRATCH_DIR" "$SCRATCH_DIR/tmp"
 
+# Tables moved to the archive disk sit behind symlinks. Stage them back to
+# local disk for the run (restored to the archive on exit) so the container
+# sees real directories through the SCRATCH_DIR bind mount.
+source "$BENCH_DIR/data_stage.sh"
+bdb_install_stage_trap
+bdb_stage_symlinks_under "$SCRATCH_DIR"
+
 # Optional external corpus/triplets for like-for-like comparisons with the
 # published Zilliz/HippoRAG numbers. Mount them only when present so the
 # default run stays self-contained.
@@ -156,7 +163,8 @@ if [ "$GPU" = "1" ]; then
 fi
 
 echo "[musique-docker] Launching MuSiQue GraphRAG under ${HARDWARE} cgroups (${CPUS} vCPU / ${MEMORY} RAM), GPUs: ${GPU} (${GPU_IDS})..."
-exec docker run --rm "${DOCKER_TTY_ARGS[@]}" \
+set +e
+docker run --rm "${DOCKER_TTY_ARGS[@]}" \
   --name benodb-musique-graphrag \
   "${DOCKER_GPU_ARGS[@]+"${DOCKER_GPU_ARGS[@]}"}" \
   --cpus="$CPUS" \
@@ -183,3 +191,6 @@ exec docker run --rm "${DOCKER_TTY_ARGS[@]}" \
     --mode "$MODE" \
     "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}" \
     "$@"
+rc=$?
+set -e
+exit "$rc"

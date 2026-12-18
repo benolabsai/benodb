@@ -174,6 +174,20 @@ def test_ppr_mode_variants():
     check("ppr minilm uses one encoder", m.active_reranker_backends("ppr_rerank_minilm") == ["minilm"])
 
 
+def test_qwen3_reranker_variants():
+    check("two_stage qwen3-0.6b maps to its reranker",
+          m.reranker_variant("two_stage_qwen3-0.6b") == "qwen3-0.6b")
+    check("ppr qwen3-4b maps to its reranker",
+          m.reranker_variant("ppr_rerank_qwen3-4b") == "qwen3-4b")
+    check("qwen3-0.6b uses one backend",
+          m.active_reranker_backends("two_stage_qwen3-0.6b") == ["qwen3-0.6b"])
+    check("qwen3-4b uses one backend",
+          m.active_reranker_backends("ppr_rerank_qwen3-4b") == ["qwen3-4b"])
+    label = m.reranker_backend_label("two_stage_qwen3-0.6b")
+    check("qwen3 label names the model and runtime",
+          "Qwen/Qwen3-Reranker-0.6B@llama.cpp" in label, label)
+
+
 def test_graph_metadata(tmp_dir="/tmp/musique_graph_meta"):
     os.makedirs(tmp_dir, exist_ok=True)
     path = m.graph_metadata_path(tmp_dir)
@@ -405,6 +419,7 @@ if __name__ == "__main__":
     test_ensemble_is_scale_invariant()
     test_dedupe_by_title()
     test_ppr_mode_variants()
+    test_qwen3_reranker_variants()
     test_graph_metadata()
     test_text_index()
     test_backend_labelling()

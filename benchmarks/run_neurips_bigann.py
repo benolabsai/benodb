@@ -1726,6 +1726,15 @@ def main():
     args.tmp_dir = tmpdir
     args.db_dir = args.db_dir or os.path.join(args.scratch_dir, "bigann_db")
 
+    # A table moved to the archive disk sits behind a symlink; stage it back to
+    # local disk for the run. data_stage restores the archive symlink on exit.
+    try:
+        from data_stage import stage_data_dir
+    except ImportError:  # container images mount only the harness script
+        stage_data_dir = None
+    if stage_data_dir is not None:
+        stage_data_dir(args.db_dir)
+
     # Storage generation is part of the envelope. A Gen3 link bounds sequential
     # read throughput, so the artifact records the device and its measured link
     # rather than leaving a reader to infer it from the machine name.

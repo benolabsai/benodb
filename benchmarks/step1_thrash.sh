@@ -27,6 +27,12 @@ K=${K:-2048}
 DIM=${DIM:-128}
 MODE=${MODE:-}
 
+# Tables moved to the archive disk sit behind symlinks. Stage this run's table
+# back to local disk and restore the archive symlink when the run exits.
+source "$BENCH/data_stage.sh"
+bdb_stage_data_dir "$DB"
+bdb_install_stage_trap
+
 say() { echo "[$(date -Is)] $*"; }
 
 say "=== step 1: rebuild cluster artifact k=$K mode=${MODE:-manifest} (m=4, ef=10) ==="

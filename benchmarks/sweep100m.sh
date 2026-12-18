@@ -24,6 +24,12 @@ THREADS=${THREADS:-8}
 export DB_DIR OUT_DIR
 OUT_DIR=$(dirname "$DB_DIR")
 
+# Tables moved to the archive disk sit behind symlinks. Stage this run's table
+# back to local disk and restore the archive symlink when the run exits.
+source "$B/data_stage.sh"
+bdb_stage_data_dir "$DB_DIR"
+bdb_install_stage_trap
+
 say() { echo "[$(date -Is)] $*"; }
 
 say "=== sweep $LABEL ($DB_DIR) ==="

@@ -64,13 +64,19 @@ Docker runner mounts the host cache read-only, so pre-fetch once on the host:
 """
 
 import argparse
+import atexit
+import glob
 import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import signal
+import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -387,6 +393,39 @@ _JEV_CONFIG = {
     "workers": 8,
     "timeout": 30.0,
 }
+
+# Local Qwen3-Reranker models served by llama-server's /v1/rerank endpoint.
+# The GGUF weights live in the LM Studio models directory; a llama.cpp runtime
+# that supports --reranking (bundled with Bionic, or set BDB_LLAMA_SERVER) is
+# started for the run and torn down on exit. Override the model binary with
+# BDB_QWEN3_RERANKER_06B_GGUF / BDB_QWEN3_RERANKER_4B_GGUF, or point at an
+# already-running server with BDB_QWEN3_RERANKER_06B_URL / ..._4B_URL.
+QWEN3_RERANKER_CHOICES = ("qwen3-0.6b", "qwen3-4b", "qwen3-both")
+QWEN3_RERANKER_MODELS = {
+    "qwen3-0.6b": {
+        "label": "Qwen/Qwen3-Reranker-0.6B",
+        "env_gguf": "BDB_QWEN3_RERANKER_06B_GGUF",
+        "env_url": "BDB_QWEN3_RERANKER_06B_URL",
+        "globs": (
+            "ggml-org/Qwen3-Reranker-0.6B*/qwen3-reranker-0.6b*.gguf",
+            "**/*Qwen3-Reranker-0.6B*.gguf",
+            "**/*qwen3-reranker-0.6b*.gguf",
+        ),
+    },
+    "qwen3-4b": {
+        "label": "Qwen/Qwen3-Reranker-4B",
+        "env_gguf": "BDB_QWEN3_RERANKER_4B_GGUF",
+        "env_url": "BDB_QWEN3_RERANKER_4B_URL",
+        "globs": (
+            "**/*Qwen3-Reranker-4B*.gguf",
+            "**/*qwen3-reranker-4b*.gguf",
+        ),
+    },
+}
+QWEN3_RERANK_URL_CACHE: dict = {}
+QWEN3_SERVERS: dict = {}
+_QWEN3_WARMED = set()
+_QWEN3_TEARDOWN_INSTALLED = False
 
 
 def _model_device():
@@ -976,7 +1015,322 @@ def jev_scores(query: str, candidate_texts: list) -> np.ndarray:
     return np.asarray(scores, dtype=np.float64)
 
 
+def _set_pdeathsig():
+    """Ask the kernel to SIGTERM the llama-server child if this process dies."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def _free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _qwen3_model_gguf(key: str) -> str:
+    cfg = QWEN3_RERANKER_MODELS[key]
+    override = os.environ.get(cfg["env_gguf"], "").strip()
+    if override:
+        if not os.path.isfile(override):
+            raise SystemExit(f"[ERROR] {cfg['env_gguf']}={override} does not exist")
+        return override
+    roots = [
+        os.path.expanduser("~/.lmstudio/models"),
+        os.path.expanduser("~/.cache/huggingface/hub"),
+        os.getcwd(),
+    ]
+    for root in roots:
+        for pat in cfg["globs"]:
+            for path in sorted(glob.glob(os.path.join(root, pat), recursive=True)):
+                if os.path.isfile(path):
+                    return path
+    raise SystemExit(
+        f"[ERROR] {cfg['label']} GGUF not found. Download it in LM Studio or set "
+        f"{cfg['env_gguf']} to the .gguf path."
+    )
+
+
+def _find_llama_server():
+    """Locate a llama-server with --reranking; return (path, env)."""
+    candidates = []
+    override = os.environ.get("BDB_LLAMA_SERVER", "").strip()
+    if override:
+        candidates.append((override, {}, False))
+    backend_globs = (
+        "/opt/Bionic/resources/app/.webpack-bionic/bin/extensions/backends/"
+        "llama.cpp-linux-x86_64-*/llama-server",
+        os.path.expanduser(
+            "~/.lmstudio/extensions/backends/llama.cpp-linux-x86_64-*/llama-server"),
+    )
+    for pat in backend_globs:
+        found = glob.glob(pat)
+
+        def _rank(p: str) -> int:
+            if "nvidia-cuda" in p:
+                return 0
+            if "vulkan" in p:
+                return 1
+            return 2
+
+        for path in sorted(found, key=_rank):
+            if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+                continue
+            vendor_base = os.path.join(
+                os.path.dirname(os.path.dirname(path)), "vendor")
+            cu_vendor = ""
+            if "nvidia-cuda" in path:
+                for name in ("linux-llama-cuda-vendor-v1",
+                             "linux-llama-cuda12-vendor-v1"):
+                    cand = os.path.join(vendor_base, name)
+                    if os.path.isdir(cand):
+                        cu_vendor = cand
+                        break
+            candidates.append((path, {}, bool(cu_vendor)) if cu_vendor else (path, {}, False))
+            if cu_vendor:
+                candidates[-1] = (path, {"LD_LIBRARY_PATH": cu_vendor}, True)
+    which = shutil.which("llama-server")
+    if which:
+        candidates.append((which, {}, False))
+    for path, env_add, _is_cuda in candidates:
+        env = dict(os.environ)
+        if env_add.get("LD_LIBRARY_PATH"):
+            prev = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = env_add["LD_LIBRARY_PATH"] + (f":{prev}" if prev else "")
+        try:
+            probe = subprocess.run(
+                [path, "--list-devices"], capture_output=True, text=True,
+                timeout=30, env=env,
+            )
+        except Exception:
+            continue
+        if probe.returncode == 0:
+            return path, env
+    raise SystemExit(
+        "[ERROR] no working llama-server with --reranking found. Install Bionic "
+        "(which bundles llama.cpp) or set BDB_LLAMA_SERVER to the binary."
+    )
+
+
+def _stop_qwen3_servers() -> None:
+    for key, info in list(QWEN3_SERVERS.items()):
+        proc = info["proc"]
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                proc.kill()
+        try:
+            info["log_fh"].close()
+        except Exception:
+            pass
+        print(f"[musique] Stopped llama-server for {key}", flush=True)
+    QWEN3_SERVERS.clear()
+    # External URLs stay configured; only locally started servers are dropped.
+    for key in [k for k in QWEN3_RERANK_URL_CACHE
+                if os.environ.get(QWEN3_RERANKER_MODELS[k]["env_url"], "").strip() == ""]:
+        QWEN3_RERANK_URL_CACHE.pop(key, None)
+
+
+def _qwen3_on_signal(signum, _frame):
+    _stop_qwen3_servers()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _install_qwen3_teardown() -> None:
+    global _QWEN3_TEARDOWN_INSTALLED
+    if _QWEN3_TEARDOWN_INSTALLED:
+        return
+    atexit.register(_stop_qwen3_servers)
+    try:
+        if signal.getsignal(signal.SIGTERM) in (signal.SIG_DFL, None):
+            signal.signal(signal.SIGTERM, _qwen3_on_signal)
+    except (ValueError, OSError):
+        pass
+    _QWEN3_TEARDOWN_INSTALLED = True
+
+
+def _pick_rerank_device(binary: str, env: dict) -> str:
+    """Pick the accelerator with the most free memory (unless overridden).
+
+    Starting two reranker servers (0.6B + 4B) on the same card can exceed VRAM
+    and trigger slow host-memory fallback, so each server picks the card with
+    the most free memory at launch time. Override with
+    BDB_QWEN3_RERANKER_DEVICE=CUDA0 (or Vulkan0, etc.).
+    """
+    try:
+        out = subprocess.run(
+            [binary, "--list-devices"], capture_output=True, text=True,
+            timeout=30, env=env,
+        ).stdout
+    except Exception:
+        return ""
+    best_name, best_free = "", -1
+    for line in out.splitlines():
+        match = re.match(
+            r"\s*([A-Za-z]+\d+):.*?\((\d+)\s*MiB,\s*(\d+)\s*MiB free\)", line)
+        if not match:
+            continue
+        free = int(match.group(3))
+        if free > best_free:
+            best_name, best_free = match.group(1), free
+    return best_name
+
+
+def _start_qwen3_llama_server(key: str) -> str:
+    cfg = QWEN3_RERANKER_MODELS[key]
+    binary, env = _find_llama_server()
+    gguf = _qwen3_model_gguf(key)
+    port = _free_local_port()
+    log_path = os.path.join(
+        tempfile.gettempdir(), f"benodb-{key}-{os.getpid()}.log")
+    log_fh = open(log_path, "w")
+    cmd = [
+        binary, "-m", gguf, "--reranking",
+        "--host", "127.0.0.1", "--port", str(port),
+        "-c", os.environ.get("BDB_QWEN3_RERANKER_CTX", "8192"),
+    ]
+    ngl = os.environ.get("BDB_QWEN3_RERANKER_NGL", "99")
+    if ngl and ngl != "0":
+        cmd += ["-ngl", ngl]
+    device = os.environ.get("BDB_QWEN3_RERANKER_DEVICE", "").strip()
+    if not device:
+        device = _pick_rerank_device(binary, env)
+    if device:
+        cmd += ["--device", device]
+    print(f"[musique] Starting llama-server for {key} ({os.path.basename(gguf)}) "
+          f"on 127.0.0.1:{port} ...", flush=True)
+    proc = subprocess.Popen(
+        cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env,
+        preexec_fn=_set_pdeathsig,
+    )
+    url = f"http://127.0.0.1:{port}"
+    timeout = float(os.environ.get("BDB_QWEN3_RERANKER_START_TIMEOUT", "240"))
+    deadline = time.monotonic() + timeout
+    last_err = ""
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            log_fh.close()
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                    tail = "".join(fh.readlines()[-15:])
+            except OSError:
+                tail = ""
+            raise SystemExit(
+                f"[ERROR] llama-server for {key} exited rc={proc.returncode} "
+                f"while loading:\n{tail}")
+        try:
+            with urllib.request.urlopen(url + "/health", timeout=2) as resp:
+                if resp.status == 200 and "ok" in resp.read().decode("utf-8", "replace"):
+                    break
+        except Exception as exc:  # 503 "Loading model" while warming
+            last_err = str(exc)
+        time.sleep(0.5)
+    else:
+        proc.terminate()
+        log_fh.close()
+        raise SystemExit(
+            f"[ERROR] llama-server for {key} did not become ready within {timeout:.0f}s "
+            f"({last_err}); see {log_path}")
+    QWEN3_SERVERS[key] = {"proc": proc, "log": log_path, "log_fh": log_fh, "url": url}
+    QWEN3_RERANK_URL_CACHE[key] = url
+    print(f"[musique] llama-server ready for {key} at {url} (log: {log_path})", flush=True)
+    return url
+
+
+def _ensure_qwen3_server(key: str) -> str:
+    if key in QWEN3_RERANK_URL_CACHE:
+        return QWEN3_RERANK_URL_CACHE[key]
+    cfg = QWEN3_RERANKER_MODELS[key]
+    external = os.environ.get(cfg["env_url"], "").strip()
+    if external:
+        QWEN3_RERANK_URL_CACHE[key] = external
+        print(f"[musique] Using external Qwen3 reranker URL for {key}: {external}",
+              flush=True)
+        return external
+    _install_qwen3_teardown()
+    return _start_qwen3_llama_server(key)
+
+
+def configure_qwen3_rerankers(reranker: str = "") -> list:
+    """Start (or point at) the Qwen3-Reranker servers needed for ``reranker``."""
+    if reranker == "qwen3-0.6b":
+        keys = ["qwen3-0.6b"]
+    elif reranker == "qwen3-4b":
+        keys = ["qwen3-4b"]
+    elif reranker in ("qwen3-both", "all"):
+        keys = ["qwen3-0.6b", "qwen3-4b"]
+    else:
+        keys = []
+    for key in keys:
+        _ensure_qwen3_server(key)
+    return keys
+
+
+def _qwen3_endpoint(url: str) -> str:
+    base = url.rstrip("/")
+    if base.endswith("/rerank"):
+        return base
+    if base.endswith("/v1"):
+        return base + "/rerank"
+    return base + "/v1/rerank"
+
+
+def qwen3_reranker_scores(key: str, query: str, candidate_texts: list) -> np.ndarray:
+    """Score (query, passage) pairs through llama-server's /v1/rerank API."""
+    if not candidate_texts:
+        return np.zeros(0, dtype=np.float64)
+    endpoint = _qwen3_endpoint(_ensure_qwen3_server(key))
+    payload = {
+        "model": QWEN3_RERANKER_MODELS[key]["label"],
+        "query": query,
+        "documents": list(candidate_texts),
+        "top_n": len(candidate_texts),
+    }
+    body = json.dumps(payload).encode("utf-8")
+    timeout = float(os.environ.get("BDB_QWEN3_RERANKER_TIMEOUT", "120"))
+    last_err = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                endpoint, data=body, method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            results = data.get("results") or []
+            scores = np.full(len(candidate_texts), np.nan, dtype=np.float64)
+            for item in results:
+                idx = item.get("index")
+                if idx is None:
+                    continue
+                idx = int(idx)
+                if 0 <= idx < len(candidate_texts):
+                    scores[idx] = float(
+                        item.get("relevance_score", item.get("score", 0.0)))
+            if np.all(np.isfinite(scores)):
+                return scores
+            if results and len(results) == len(candidate_texts):
+                return np.asarray(
+                    [float(r.get("relevance_score", r.get("score", 0.0)))
+                     for r in results], dtype=np.float64)
+            raise RuntimeError(f"unexpected rerank response: {str(data)[:300]}")
+        except Exception as exc:
+            last_err = exc
+            if attempt < 2:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+    raise RuntimeError(
+        f"Qwen3 reranker ({key}) request to {endpoint} failed: {last_err}")
+
+
 def reranker_scores(backend: str, query: str, candidate_texts: list) -> np.ndarray:
+    if backend in QWEN3_RERANKER_MODELS:
+        return qwen3_reranker_scores(backend, query, candidate_texts)
     if backend == "jev":
         return jev_scores(query, candidate_texts)
     encoder = get_minilm_reranker() if backend == "minilm" else get_bge_reranker()
@@ -1023,6 +1377,8 @@ def two_stage_rerank(mode: str, query: str, candidate_texts: list) -> np.ndarray
         return ensemble_rerank_scores(query, candidate_texts)
     if variant == "jev":
         return reranker_scores("jev", query, candidate_texts)
+    if variant in QWEN3_RERANKER_MODELS:
+        return reranker_scores(variant, query, candidate_texts)
     return reranker_scores("minilm" if variant == "minilm" else "bge", query, candidate_texts)
 
 
@@ -1030,7 +1386,7 @@ def active_reranker_backends(mode: str) -> list:
     variant = reranker_variant(mode)
     if variant == "ensemble":
         return ["minilm", "bge"]
-    if variant in ("minilm", "bge", "jev"):
+    if variant in ("minilm", "bge", "jev") or variant in QWEN3_RERANKER_MODELS:
         return [variant]
     return []
 
@@ -1042,6 +1398,11 @@ def reranker_backend_label(mode: str) -> str:
     for rerank_backend in active_reranker_backends(mode):
         if rerank_backend == "jev":
             resolved.append(f"jev:{_JEV_CONFIG['model']}@openrouter")
+            continue
+        if rerank_backend in QWEN3_RERANKER_MODELS:
+            resolved.append(
+                f"{rerank_backend}:{QWEN3_RERANKER_MODELS[rerank_backend]['label']}"
+                "@llama.cpp")
             continue
         encoder = get_minilm_reranker() if rerank_backend == "minilm" else get_bge_reranker()
         resolved.append(
@@ -1681,6 +2042,12 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
         variants.append("jev")
     if reranker in ("both", "ensemble", "all"):
         variants = ["minilm", "bge", "ensemble"]
+    # Qwen3-Reranker variants (local llama-server /v1/rerank): each model is its
+    # own two_stage_ / ppr_rerank_ variant so it lines up beside jev minilm bge.
+    if reranker in ("qwen3-0.6b", "qwen3-both", "all"):
+        variants.append("qwen3-0.6b")
+    if reranker in ("qwen3-4b", "qwen3-both", "all"):
+        variants.append("qwen3-4b")
 
     modes = ["vector_only", "sql_recursive_join", "topological_ppr"]
     modes.extend(f"two_stage_{variant}" for variant in variants)
@@ -1705,6 +2072,11 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
         stage2_backends = active_reranker_backends(mode)
         for rerank_backend in stage2_backends:
             if rerank_backend == "jev":
+                continue
+            if rerank_backend in QWEN3_RERANKER_MODELS:
+                if rerank_backend not in _QWEN3_WARMED:
+                    reranker_scores(rerank_backend, "warmup question", ["warmup passage"])
+                    _QWEN3_WARMED.add(rerank_backend)
                 continue
             encoder = get_minilm_reranker() if rerank_backend == "minilm" else get_bge_reranker()
             if encoder is not None:
@@ -2021,10 +2393,14 @@ def save_report(results: dict, top_k: int, out_dir: str, corpus_meta: dict | Non
         "two_stage_bge": "Two-Stage Merge + BGE-base Cross-Encoder (in-process)",
         "two_stage_ensemble": "**Two-Stage Merge + MiniLM/BGE Ensemble (in-process)**",
         "two_stage_jev": f"Two-Stage Merge + Jev ({_JEV_CONFIG['model']} via OpenRouter)",
+        "two_stage_qwen3-0.6b": "Two-Stage Merge + Qwen3-Reranker-0.6B (llama.cpp)",
+        "two_stage_qwen3-4b": "Two-Stage Merge + Qwen3-Reranker-4B (llama.cpp)",
         "ppr_rerank_minilm": "PPR Candidate Set + MiniLM-L6 Rerank (in-process)",
         "ppr_rerank_bge": "PPR Candidate Set + BGE-base Rerank (in-process)",
         "ppr_rerank_ensemble": "**PPR Candidate Set + MiniLM/BGE Ensemble Rerank**",
         "ppr_rerank_jev": f"PPR Candidate Set + Jev ({_JEV_CONFIG['model']} via OpenRouter)",
+        "ppr_rerank_qwen3-0.6b": "PPR Candidate Set + Qwen3-Reranker-0.6B Rerank (llama.cpp)",
+        "ppr_rerank_qwen3-4b": "PPR Candidate Set + Qwen3-Reranker-4B Rerank (llama.cpp)",
     }
 
     md = [
@@ -2224,12 +2600,16 @@ def main():
     # MiniLM 0.5230 Recall@5 at 97 ms p50, BGE-base 0.5370 at 668 ms p50, ensemble
     # 0.5200 at 724 ms. BGE buys +0.014 recall for ~7x the latency and the ensemble
     # buys nothing, so neither belongs in the default path.
-    parser.add_argument("--reranker", choices=["none", "minilm", "bge", "both", "ensemble", "jev"],
+    parser.add_argument("--reranker",
+                        choices=["none", "minilm", "bge", "both", "ensemble", "jev",
+                                 "qwen3-0.6b", "qwen3-4b", "qwen3-both"],
                         default="minilm",
                         help="Stage-2 reranker set: none = baselines only, minilm = MiniLM-L6 only "
                              "(default), bge = BGE-base only, both/ensemble = both plus a fused "
-                             "ensemble, jev = OpenRouter Decisions API (typesafe/jev-1.13). "
-                             "BGE measured ~7x MiniLM latency for +0.014 Recall@5")
+                             "ensemble, jev = OpenRouter Decisions API (typesafe/jev-1.13), "
+                             "qwen3-0.6b / qwen3-4b = local Qwen3-Reranker via llama-server "
+                             "(qwen3-both runs both). BGE measured ~7x MiniLM latency for "
+                             "+0.014 Recall@5")
     parser.add_argument("--jev-model", type=str, default=DEFAULT_JEV_MODEL,
                         help=f"OpenRouter Decisions model when --reranker jev (default: {DEFAULT_JEV_MODEL})")
     parser.add_argument("--jev-workers", type=int, default=8,
@@ -2289,6 +2669,12 @@ def main():
     if args.preset:
         print(f"[musique] --preset {args.preset}: {selected_preset or 'benchmark defaults'}", flush=True)
 
+    # Tables moved to the archive disk sit behind symlinks; stage them back to
+    # local disk for the run (restored to the archive on exit).
+    from data_stage import stage_data_dir
+    for _table in ("musique_corpus", "musique_edges"):
+        stage_data_dir(os.path.join(args.scratch_dir, _table))
+
     # Enforce hardware constraints and export caching env vars BEFORE importing benodb
     apply_hardware(args)
 
@@ -2302,6 +2688,8 @@ def main():
         )
         print(f"[musique] Jev reranker configured via OpenRouter: {jev_id} (workers={args.jev_workers})",
               flush=True)
+    if args.reranker in QWEN3_RERANKER_CHOICES:
+        configure_qwen3_rerankers(args.reranker)
 
     backend = configure_embedding(
         args.embed_model,

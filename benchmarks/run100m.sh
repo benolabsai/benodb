@@ -11,7 +11,7 @@
 set -uo pipefail
 
 PY=/home/ralbright/projects/benodb/.venv/bin/python
-B=/home/ralbright/.roo/worktrees/benodb-40t48/benchmarks
+B=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BIG=${BIG:-$B/scratch_100m}
 DB_DIR=${DB_DIR:-$BIG/db}
 UPSTREAM=${UPSTREAM:-}
@@ -20,6 +20,12 @@ K=${K:-512}
 PROBES=${PROBES:-16}
 DATA=/home/ralbright/data/datasets/bigann
 mkdir -p "$BIG"
+
+# Tables moved to the archive disk sit behind symlinks. Stage this run's table
+# back to local disk and restore the archive symlink when the run exits.
+source "$B/data_stage.sh"
+bdb_stage_data_dir "$DB_DIR"
+bdb_install_stage_trap
 
 # The cluster build spills buckets and shards through a temp directory. /tmp here
 # is tmpfs (RAM backed, 61 GB), and a 100M build needs about 112 GB of spill, so
