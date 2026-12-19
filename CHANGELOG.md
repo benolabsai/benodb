@@ -10,6 +10,67 @@ expires snapshots/logs/metadata during `vacuum`, protects the live metadata
 from orphan removal, and fixes manifest-entry lineage. There are no on-disk
 format breaks: tables written by v0.19.x read unchanged.
 
+### BM25 query structures cached; default analyzer (#151)
+
+- **`BM25_AUX_CACHE`** holds the derived per-index structures: a
+  `term -> [(batch, row)]` posting dictionary plus `doc_lengths` dense by row
+  id with `n_docs` / `avg_doc_len`, built once per cached inverted index
+  (`HybridReader::build_bm25_aux`) and invalidated with the inverted cache
+  (file / column / scoped / all). `keyword_search_index` looks each query
+  token up instead of scanning every distinct key of every decoded batch
+  (`O(tokens * vocab)`), and no longer re-fetches and re-parses the doclen
+  Parquet blob on every query.
+- **An omitted BM25 tokenizer now defaults to `analyzer:english`** (stop-word
+  removal): `index_config` no longer rewrites an empty tokenizer to the plain
+  standard tokenizer (and clears a stale value); the Python parser and
+  `IndexAlgorithm::from_name("bm25")` default to the empty tokenizer. Existing
+  indexes keep answering with the analyzer recorded in their footer.
+
+### In-memory vector index: no second payload copy (#152)
+
+- **`InMemoryVectorIndex` stores chunks (`Arc<Vec<f32>>` + start row).**
+  `from_prepared` / `append_prepared` move the prepared buffer into a chunk
+  instead of copying it again into one growing flat `Vec`; `extend_from`
+  shares chunks by `Arc` clone; `search` reads chunks in parallel and reports
+  global row ids.
+
+### Policy tooling, effective permissions, denial metric (#114)
+
+- **`bdb policy show|set|lint`**: show prints `.benodb-policy.json` (or the
+  untrusted-connector floor), set updates readwrite / readonly / no-access /
+  immutable / default-write-schema / description / lock-all-read-only, lint
+  lists the schema prefixes present in storage and flags uncovered schemas
+  plus contradictions (read-write vs veto overlaps, wildcard write, missing
+  policy; exit 1 on findings). Core: `lint_policy` + `PolicyLintReport`.
+- **`GET /_benodb/permissions`** on the search gateway returns the effective
+  `SchemaPermissions` JSON (`SchemaPermissions::effective_permissions_json`).
+- **`bdb_policy_denials_total{schema,action}`** (`POLICY_DENIALS_TOTAL`,
+  `record_policy_denial`) is incremented by the search-gateway read/write
+  guards and the MCP schema-policy denials.
+
+### MCP per-session scratch namespace and TTL (#113)
+
+- **Subject-derived scratch namespace.** An authenticated MCP session (JWT
+  `sub` / API-key id) gets its own writable scratch schema
+  `scratch_<subject>` (sanitised, bounded) as its default write schema and
+  loses the shared `scratch` write grant; writes to another session's
+  namespace are denied. The SSE auth middleware attaches the verified
+  `AuthClaims`, and `POST /message` derives the subject from them.
+- **Scratch TTL.** `BDB_MCP_SCRATCH_TTL_SECS` (default 86400, 0 = off); a sweep
+  on each `tools/call` drops tables in the session scratch namespace whose
+  first-seen time exceeds the TTL (`BenoDbSession::list_tables_in_schema`);
+  policy-granted shared schemas are never collected.
+
+### `repair_async` future is `Send` (fixes the `benodb-mcp` build)
+
+- `Table::repair_async` built its per-entry check futures with a closure
+  returning an async block whose `Arc<dyn ObjectStore>` parameter carried a
+  higher-ranked `FnOnce` bound, making the future non-`Send`. Because the new
+  `ALTER TABLE ... EXECUTE repair` action awaits it, `BenoDbSession::sql`
+  stopped being `Send` and the MCP crate failed to compile. The futures are
+  now built in a plain loop; `tests/test_sql_future_send.rs` guards the
+  property.
+
 ### SQL snapshot time travel: `AS OF` / `AT SNAPSHOT` (#153)
 
 - **`SELECT ... FROM t AS OF <version>` and `FROM t AT SNAPSHOT <version>`** read
