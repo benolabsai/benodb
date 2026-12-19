@@ -93,6 +93,21 @@ pub trait Catalog: Send + Sync {
         Ok(())
     }
 
+    /// Drop a table **and** delete its storage objects (data files, delete /
+    /// index files, manifests and table metadata) under the table's location
+    /// (#160).
+    ///
+    /// The default implementation resolves the location via
+    /// [`Catalog::load_table`], drops the catalog entry, then deletes every
+    /// object under that location. Catalogs whose storage is not addressable
+    /// from the client can override this.
+    async fn purge_table(&self, namespace: &str, table_name: &str) -> Result<()> {
+        let metadata = self.load_table(namespace, table_name).await?;
+        self.drop_table(namespace, table_name).await?;
+        purge_location(&metadata.location).await?;
+        Ok(())
+    }
+
     /// List all table names in a namespace.
     ///
     /// Catalogs that do not implement listing return an empty list by default.
@@ -586,5 +601,61 @@ mod tests {
             .is_ok());
 
         Ok(())
+    }
+}
+
+/// Delete every object under a table's storage location (used by
+/// [`Catalog::purge_table`], #160). Returns the number of objects deleted.
+pub(crate) async fn purge_location(location: &str) -> Result<usize> {
+    use futures::StreamExt;
+    let location = location.trim();
+    if location.is_empty() {
+        return Ok(0);
+    }
+    let store = crate::core::storage::create_object_store(location)?;
+    let mut listing = store.list(None);
+    let mut paths: Vec<object_store::path::Path> = Vec::new();
+    while let Some(meta) = listing.next().await {
+        paths.push(meta?.location);
+    }
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let mut deleted = 0usize;
+    let mut deletion = store.delete_stream(
+        futures::stream::iter(paths)
+            .map(Ok::<_, object_store::Error>)
+            .boxed(),
+    );
+    while let Some(res) = deletion.next().await {
+        res?;
+        deleted += 1;
+    }
+    Ok(deleted)
+}
+
+#[cfg(test)]
+mod purge_location_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn purge_location_deletes_only_objects_under_the_table_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("tbl");
+        std::fs::create_dir_all(prefix.join("sub")).unwrap();
+        std::fs::write(prefix.join("a.parquet"), b"x").unwrap();
+        std::fs::write(prefix.join("sub/b.parquet"), b"y").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), b"keep").unwrap();
+
+        let uri = format!("file://{}", prefix.display());
+        let n = purge_location(&uri).await.unwrap();
+        assert_eq!(n, 2, "both objects under the table prefix are deleted");
+        assert!(!prefix.join("a.parquet").exists());
+        assert!(!prefix.join("sub/b.parquet").exists());
+        assert!(
+            dir.path().join("outside.txt").exists(),
+            "files outside the table location must survive"
+        );
+        assert_eq!(purge_location(&uri).await.unwrap(), 0);
     }
 }

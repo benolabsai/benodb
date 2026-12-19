@@ -89,6 +89,13 @@ impl PyUnityCatalog {
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
+    /// Drop the table **and** delete its storage objects (#160).
+    fn purge_table(&self, catalog: String, table_name: String) -> PyResult<()> {
+        TOKIO_RUNTIME
+            .block_on(async { self.client.purge_table(&catalog, &table_name).await })
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
+    }
+
     fn list_tables(&self, catalog: String) -> PyResult<Vec<String>> {
         TOKIO_RUNTIME
             .block_on(async { self.client.list_tables(&catalog).await })
