@@ -13,6 +13,7 @@ Flight SQL, dbt, MCP, search gateway). The contract is enforced by tests:
 | Index algorithms, DDL statements, table actions, Spark procedures, subscribe, GPU context | `tests/python/test_surface_parity.py` |
 | JNI native declarations ↔ Rust exports, Trino ↔ Spark JNI operation sets | `tests/python/test_jni_parity.py` |
 | MCP tools (declared ↔ handled ↔ documented, policy guard), search-gateway routes ↔ compatibility docs | `tests/python/test_gateway_parity.py` |
+| Flight SQL RPC surface, custom actions, `benodb.Subscribe` ticket, write guards, docs | `tests/python/test_flight_parity.py` |
 | Iceberg artifact conformance | `tests/test_iceberg_conformance.rs`, `tests/test_manifest_entry_lineage.rs` |
 
 ---
@@ -153,4 +154,28 @@ and the full Qdrant dense/sparse/fusion surface.
 (Fixed 2026-12-19: the MCP guide listed only 3 of the 12 tools; the OpenSearch
 compatibility matrix omitted `_graph_search`, `_rebuild_cluster`, `_warmup` and
 the `DELETE /_search/scroll/{scroll_id}` route.)
+
+
+
+## 7. Flight SQL gateway (`server/flight_sql`)
+
+Flight SQL is the network SQL surface, so it inherits the engine SQL contract
+(UDFs, DDL, `ALTER TABLE … EXECUTE <action>`, `AS OF` time travel, graph table
+functions) by delegating every statement to `BenoDbSession.sql_to_df` — no
+private reimplementation. `tests/python/test_flight_parity.py` checks:
+
+- the standard Flight SQL RPC surface is implemented: statement query / do_get,
+  prepared statements (create/close/get), metadata (catalogs, schemas, tables,
+  table types, sql_info, primary keys, exported/imported keys, cross-reference,
+  XDBC type info), transactions (begin/end), and writes (statement update,
+  prepared-statement update, statement ingest);
+- every mutation goes through `require_write_access` (`BDB_FLIGHT_READ_ONLY` +
+  RBAC `Action::Write`);
+- the BenoDB extensions are wired: `benodb.Subscribe` change-feed ticket
+  (`SubscribeRequest` → `subscribe_events(...)`) and the
+  `rebuild_cluster_index` / `warmup` custom actions, plus the ADBC
+  `SetAutocommit` action;
+- `docs/integrations/FLIGHT_SQL.md` documents the surface (added 2026-12-19:
+  the guide had no coverage of the subscription ticket, prepared statements,
+  transactions, metadata RPCs, ingest, or the write guards).
 

@@ -141,3 +141,22 @@ ALTER TABLE documents EXECUTE warmup(
 ```
 
 Clients calling `client.do_action("rebuild_cluster_index", body)` or `client.do_action("warmup", body)` can pass JSON payloads to achieve the same maintenance operations over Flight RPC.
+
+---
+
+## Flight SQL Surface
+
+The server implements the Arrow Flight SQL protocol on top of the engine
+session, so every statement executed over Flight gets the full BenoDB SQL
+surface — UDFs, DDL, `ALTER TABLE … EXECUTE <action>`, `AS OF` snapshot time
+travel and the graph table functions — with no per-RPC reimplementation.
+
+| Area | RPCs / actions |
+|------|----------------|
+| Queries | `GetFlightInfo(CommandStatementQuery)` / `DoGetStatement`; prepared statements (`ActionCreatePreparedStatement`, `GetFlightInfoPreparedStatement`, `DoPutPreparedStatementQuery`, `DoPutPreparedStatementUpdate`, `ActionClosePreparedStatement`) |
+| Metadata | catalogs, schemas, tables, table types, `SqlInfo`, XDBC type info, primary keys (`GetFlightInfoPrimaryKeys` / `DoGetPrimaryKeys`), exported keys, imported keys, cross-reference |
+| Transactions | `ActionBeginTransaction` / `ActionEndTransaction`; the ADBC `SetAutocommit` action stages statements per session and commits them when autocommit is re-enabled |
+| Writes & ingest | `DoPut(CommandStatementUpdate)`, prepared-statement update, and statement ingest (`DoPut(CommandStatementIngest)`, Arrow stream → `INSERT INTO <table>`). Every mutation is guarded by `require_write_access` — `BDB_FLIGHT_READ_ONLY` plus the RBAC `Write` action |
+| Maintenance actions | `do_action("rebuild_cluster_index", json)` and `do_action("warmup", json)` (equivalent to the `ALTER TABLE … EXECUTE` forms above) |
+| Change feed | Ticket `type.googleapis.com/benodb.Subscribe` with a JSON body `{"table": "...", "filter": "...", "max_events": 100, "timeout_ms": 1000}` streams `subscribe_events(...)` rows (same feed as the SQL table function and the MCP `subscribe_events` tool) |
+
