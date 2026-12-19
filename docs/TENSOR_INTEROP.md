@@ -53,7 +53,7 @@ tensor machinery:
 
 ```toml
 [dependencies]
-benodb = { version = "0.19", features = ["candle"] }
+benodb = { version = "0.20", features = ["candle"] }
 ```
 
 It adds three methods to `Table`:

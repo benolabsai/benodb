@@ -1,3 +1,251 @@
+## [0.20.0] - 2026-12-19
+
+v0.20.0 is a minor release. It adds SQL snapshot time travel (`AS OF` /
+`AT SNAPSHOT`), zero-copy registration of externally-written Parquet files,
+cross-table atomic commit groups, keyset deletes, bulk-load mode, table
+observability (`stats()` / `snapshots()` and their SQL table functions), and a
+machine-checked API parity contract across the Python, JNI and SQL connectors.
+On the Iceberg path it adds manifest-list pruning by partition summaries,
+expires snapshots/logs/metadata during `vacuum`, protects the live metadata
+from orphan removal, and fixes manifest-entry lineage. There are no on-disk
+format breaks: tables written by v0.19.x read unchanged.
+
+### SQL snapshot time travel: `AS OF` / `AT SNAPSHOT` (#153)
+
+- **`SELECT ... FROM t AS OF <version>` and `FROM t AT SNAPSHOT <version>`** read
+  a pinned manifest version without moving the table head (batch and streaming
+  both go through `sql_to_df`). `core::sql::time_travel::rewrite_sql` rewrites the
+  table reference to a synthetic `__benodb_asof_<table>_<v>` name and registers a
+  provider backed by a pinned `Table` handle; `Table::at_version_owned(version)`
+  returns a clone with its own pin slot so other queries keep reading the head.
+- Snapshot ids can be discovered from SQL with `benodb_snapshots('t')` (below).
+
+### High-cardinality point lookups: binary search on the scalar posting map (#154)
+
+- **Equality / `IN` lookups on identity scalar indexes binary-search the posting
+  map** instead of scanning every distinct key. The posting map is written from
+  a `BTreeMap`, so keys are sorted across the decoded batches;
+  `lookup_equal_keys_binary` searches each wanted string/integer key in
+  `O(log n)` comparisons and appends the delta-encoded row ids for hits. Other
+  key types (float/date/boolean/binary), mixed values and timestamp-day maps fall
+  back to the scan.
+
+### Zero-copy ingest: `register_parquet_files` (#155)
+
+- **`Table::register_parquet_files[_async](files)`** registers already-written,
+  Iceberg-field-id-correct Parquet files in one manifest commit without copying
+  or rewriting them. Paths may be table-relative (`seg_x.parquet` or hive
+  `year=2024/seg_x.parquet`) or absolute under the table root (outside the root
+  is rejected). Only each file's Parquet footer is read: `record_count` and
+  column statistics (min/max merged across row groups, null counts summed) come
+  from the footer, `file_size_bytes` from object metadata, partition values from
+  the hive `name=value` path segments. The file schema must match the table
+  schema and carry the table's Iceberg field ids in the `PARQUET:field_id`
+  metadata (clear error naming the column and expected id). Format-version 2
+  tables; idempotent (already-registered paths are skipped); PK tables validate
+  the primary-key invariant. Python: `table.register_parquet_files(files)`.
+
+### Cross-table atomic commit groups (#156)
+
+- **New `core::table::commit_group` module.** Each member commits its staged
+  manifest entries on its own table (unchanged single-table OCC, PK validation,
+  publish); after every member committed, `{group_root}/_commit_groups/<id>.json`
+  pins each member's manifest version and `LATEST.json` is replaced with one
+  atomic PUT. A reader that needs an all-or-nothing view resolves the latest
+  group record and pins each member to its recorded version (`at_version` or
+  SQL `AS OF`), so a partial write-set is never observed through that path;
+  per-table head readers keep normal snapshot isolation. On failure the group is
+  not sealed (`LATEST` untouched) and retry is idempotent. APIs:
+  `commit_group(root, &[(Arc<Table>, Vec<ManifestEntry>)])`,
+  `load_latest_commit_group(root)`, `load_commit_group(root, id)`; Python
+  `benodb.load_latest_commit_group` / `benodb.load_commit_group` (dicts).
+
+### Iceberg metadata: manifest-list pruning, expiry, lineage, scaling (#157)
+
+- **Manifest-list pruning by partition summaries.** `write_manifest_chunks`
+  aggregates min/max per partition field per chunk; `write_manifest_list` emits
+  the `partitions` summaries in partition-spec field order with Iceberg
+  single-value binary bounds; the reader parses them
+  (`load_manifest_list_decoded`) and planning skips manifest files that cannot
+  match the predicate (`load_all_entries_pruned` / `load_all_entries_with_expr`),
+  never pruning on an unknown/empty summary. 200k-entry soak (`year = 2012`,
+  20 partitions): full decode 682 ms -> 28 ms pruned locally, 643 ms -> 28 ms on
+  RustFS. Manifest lists written before this change carry no summaries and fall
+  back to the full decode.
+- **`vacuum` expires snapshots and metadata logs** in the table metadata
+  (`snapshots`, `snapshot-log`, `metadata-log`) and reclaims old
+  `metadata/v{N}.metadata.json` files; **`remove_orphan_files` never deletes**
+  `metadata/`, `_commit_groups/`, `.benodb-policy.json` or lock files.
+- **Manifest entry lineage.** The writer records each entry's own `status` and
+  `snapshot_id` / `sequence_number` / `file_sequence_number`; entries carried
+  over a manifest rewrite stay `EXISTING` with the numbers that added them, and
+  only new files are `ADDED` stamped with the new snapshot. `read_manifest`
+  unwraps Avro unions and parses the lineage fields.
+- **Scale soak harness.** `tests/manifest_scale_validation.rs` and
+  `docs/MANIFEST_SCALE_VALIDATION.md` (4k -> 200k entries, local and RustFS).
+
+### Keyset delete: `delete_by_keys(column, keys)` (#165)
+
+- **`Table::delete_by_keys[_async](column, keys)`** — key values are passed as
+  data (string form, so numeric columns match) and held in a hash set, never
+  parsed as an `IN (...)` literal (the >13 min 20k-element `price_id IN (...)`
+  path). Coarse statistics pruning from the typed key range skips
+  non-overlapping segments; each surviving segment's key column is scanned once
+  (projected unless equality deletes need more columns); prior and equality
+  deletes are honoured; returns the number of rows marked deleted. Python:
+  `table.delete_by_keys`.
+
+### Bulk-load mode: defer index maintenance (#167)
+
+- **Table-level `defer_indexes` flag.** While set, the write / staged-write /
+  ingest / merge paths append segments without index artifacts and without
+  queueing background index builds; `build_deferred_indexes[_async]()` runs the
+  idempotent `backfill_indexes` pass at the end. Rust: `set_defer_indexes`,
+  `get_defer_indexes`, `build_deferred_indexes[_async]`,
+  `MergePlanner::with_defer_indexes`; Python: `table.defer_indexes`,
+  `table.build_deferred_indexes()`, `with table.bulk_load(): ...`. Measured
+  (200 x 1k-row commits with a PK, local): 63.2 s -> 55.9 s; BM25/HNSW roughly
+  neutral (finalize re-reads each segment from Parquet).
+
+### Schema coercion on write (#168)
+
+- **`write_arrow` / `write_pandas` coerce the incoming table to the target
+  schema by column name**: missing columns are filled with nulls, compatible
+  types are cast, and unknown/missing columns raise clear errors.
+
+### Observability: `stats()` and `snapshots()` (#169)
+
+- **`Table::stats[_async]()`** returns a `TableStats` summary: logical row count
+  (after deletes) and physical row count, data/delete/manifest file counts,
+  total size bytes, index coverage, partition count and top-20 partitions, the
+  current snapshot, snapshot count and the `needs_compaction` hint.
+- **`Table::snapshots[_async](limit=None)`** returns the manifest-version
+  history newest-first (`{version, timestamp_ms, parent_version}`). Python:
+  `table.stats()` (dict) and `table.snapshots(limit)` (list of dicts).
+
+### Streaming reads: `batch_size`, `iter_batches()`, lazy polars `scan()` (#170, #171)
+
+- **`coalesce_record_batch_stream(stream, batch_size)`** in core and
+  `to_arrow_stream(..., batch_size=None)` coalesce the scanner's small batches
+  into ~`batch_size`-row batches (tail flushed at the end). Python
+  `Table.iter_batches(batch_size=65536)` yields `pyarrow.RecordBatch` without
+  materializing the result; `Table.scan(...)` returns a `polars.LazyFrame`
+  backed by the Arrow C stream (`pl.scan_arrow_c_stream`) with filter/column
+  pushdown.
+
+### `vacuum` uses bulk deletes (#172)
+
+- **Unreferenced manifests and data files are deleted through
+  `ObjectStore::delete_stream`** instead of one `store.delete()` round-trip per
+  object (on S3 this issues batched `DeleteObjects`; local stores delete with
+  bounded concurrency); a `Vacuum complete` summary logs totals. Fresh local
+  RustFS measurement: 61 files in 4.3 s.
+
+### `set_primary_key` propagates errors (#173)
+
+- **Sync `Table::set_primary_key` returns `Result`** and no longer swallows the
+  "No schema found" error on a schema-less path (`bdb.Table(uri,
+  primary_key=...)` now raises instead of silently leaving the PK unset).
+  `Table.create(uri, schema, ..., primary_key=...)` orders schema creation
+  before the PK.
+
+### `BDB_WAL_DIR` is namespaced per table (#159)
+
+- **`resolve_wal_dir` appends the table's `safe_uri` suffix under
+  `BDB_WAL_DIR`** (the same scheme the default staging dir uses), so WAL segments
+  from one table can no longer replay into another. An explicit
+  `with_wal_dir` stays verbatim; local tables keep `<table>/_wal`.
+
+### `table.repair()` and `Catalog::purge_table()` (#160, #161)
+
+- **`Table::repair[_async]()`** heads every manifest entry's data file (16
+  concurrent) and commits a new manifest dropping entries whose file is
+  `NotFound` (transient errors keep the entry); returns
+  `RepairReport { entries_checked, entries_removed, missing_files }`. The
+  "Failed to get segment metadata" error now names the segment and hints at
+  `table.repair()`. Python: `table.repair()` -> dict.
+- **`Catalog::purge_table(ns, table)`** loads the table metadata, drops the
+  catalog entry, then deletes every object under `metadata.location` with
+  `delete_stream` (same batched path as vacuum); exposed on all Python catalog
+  adapters. `drop_table` stays metadata-only; use `purge_table` when the storage
+  should go too.
+
+### Merge / upsert performance (#164)
+
+- **Batch primary-key uniqueness on the write path.** The write and both
+  staging paths collect the batch key set and run one existence check (manifest
+  loaded once, each segment's PK column projected and scanned once, 8-way
+  parallel, hash-set lookup) instead of one manifest reload + reader per row.
+  47.5k rows into a populated PK table: ~103 s -> 0.25-0.33 s; a duplicate is
+  rejected in 0.04 s.
+- **Merge path: concurrent segment scans and parallel pruning.**
+  `prune_segments` tests 16 segments concurrently (reader config carries
+  `file_size`, no per-segment `head()`); `execute_merge` scans each candidate
+  segment in its own task (16 in flight), projecting only the key columns; and
+  `bloom_may_contain_any` + `load_column_bloom_filters` fetch one
+  metadata/bloom pair per segment with in-memory checks for the whole key set.
+  Measured (200 segments x 1k rows, local): 1k-row update merge 1.03 s -> 0.28 s
+  (prune 970 ms -> 31 ms); all-new merge 1.28 s -> 0.20 s.
+
+### SQL metadata table functions: `benodb_snapshots()` / `benodb_table_stats()`
+
+- **Two read-only DataFusion table functions** registered on the engine session
+  and every ad-hoc SQL context (`Table::sql`, `sql_multi`, Python
+  `execute_sql`), so Python `Session`, Flight SQL, Spark/Trino `openQuery`, dbt
+  and MCP inherit them with no per-connector code:
+  - `benodb_snapshots('t'[, limit])` -> `snapshot_id`, `parent_snapshot_id`,
+    `committed_at` (the snapshot ids `AS OF` consumes);
+  - `benodb_table_stats('t')` -> `row_count`, `physical_row_count`,
+    `data_file_count`, `delete_file_count`, `manifest_file_count`,
+    `total_size_bytes`, `partition_count`, `snapshot_count`, `needs_compaction`,
+    `index_coverage` (JSON).
+- `registered_table_functions()` now lists graph + `subscribe_events` + the two
+  metadata functions.
+
+### API parity contract across Python, JNI and the SQL connectors
+
+- **`docs/API_PARITY.md`** records the contract: SQL is the universal surface;
+  PyO3 delegation; JNI symbol rules with the documented Trino-only / Spark-only
+  exceptions; gateway and Flight surfaces; and the connector boundaries that are
+  by design.
+- **`tests/python/test_jni_parity.py`** — every native declared in the Trino Java
+  / Spark Scala bridges has a matching `Java_com_benodb_*` export in
+  `src/core/ffi.rs` and vice versa (no dead exports); the two connectors expose
+  the same JNI operation set modulo the documented exceptions.
+- **JNI fixes:** Trino gains `deleteRowsBatch`; Spark declares
+  `setGpuDevicePool` (the Rust export existed but had no Scala native) and wires
+  the device pool in `GpuContextResolver` like Trino; four dead JNI exports
+  removed (`trino.BenoDBPageSource.openSession` / `readBatch`,
+  `trino.BenoDBSplitManager.getSplits`, `spark.BenoDBScanBuilder.getSplits`).
+- **SQL:** new `ALTER TABLE ... EXECUTE repair` table action
+  (`Table::repair_async`), reachable from every SQL surface.
+- **`tests/python/test_gateway_parity.py`** — MCP `tools/list` == `tools/call`
+  == the guide's tool table (12 tools, all documented now; the guide listed 3);
+  search-gateway ES/Qdrant routes match their compatibility matrices
+  (`_graph_search`, `_rebuild_cluster`, `_warmup`, `DELETE /_search/scroll/{scroll_id}`
+  were undocumented); core search capabilities and policy enforcement asserted.
+- **`tests/python/test_flight_parity.py`** — Flight SQL RPC surface (statements,
+  prepared statements, metadata, transactions, statement update/ingest), the
+  `benodb.Subscribe` change-feed ticket, `rebuild_cluster_index` / `warmup`
+  actions, `require_write_access` guards, and the new "Flight SQL Surface"
+  section in `docs/integrations/FLIGHT_SQL.md`.
+
+### Build / Tests / Docs
+
+- `Cargo.lock` / `fuzz/Cargo.lock` refreshed; `cargo fmt` clean; new tests:
+  `test_sql_time_travel`, `test_secondary_equality_index`,
+  `test_manifest_entry_lineage`, `test_iceberg_metadata_hygiene`,
+  `test_register_parquet_inplace`, `test_commit_group`, `test_delete_by_keys`,
+  `test_bulk_load_mode`, `test_repair`, `test_table_stats`,
+  `test_record_batch_stream_coalesce`, `test_pk_batch_validation`,
+  `test_merge_parallel_scan`, `test_set_primary_key_error`,
+  `test_metadata_table_functions`, `manifest_scale_validation`, plus the Python
+  parity suites above.
+- Docs: `API_PARITY.md` (new), `MANIFEST_SCALE_VALIDATION.md` (new),
+  `ICEBERG_COMPATIBILITY.md`, `CONCURRENCY.md`, `PYTHON_VECTOR_API.md`,
+  `docs/integrations/{MCP,FLIGHT_SQL}.md`, the OpenSearch compatibility matrix,
+  and `docs/INDEX.md`.
+
 ## [0.19.3] - 2026-12-18
 
 v0.19.3 is a patch release fixing three correctness and diagnostics defects.
