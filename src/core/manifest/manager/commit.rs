@@ -2193,17 +2193,38 @@ impl ManifestManager {
         }
 
         // 4. Delete candidates that are still unreferenced.
-        let mut deleted_count = 0;
+        //
+        // Deletion goes through `ObjectStore::delete_stream`: the object_store
+        // S3 client batches `DeleteObjects` requests (1000 keys each, 20 in
+        // flight) and the local store deletes with bounded concurrency, instead
+        // of one round-trip per object (#172).
+        let mut deleted_count = 0usize;
+        let mut manifest_deleted = 0usize;
+        let mut data_deleted = 0usize;
         let mut deleted_manifests = false;
-        for location in manifest_candidates {
-            if !manifest_files_to_keep.contains(&location.to_string()) {
+
+        let manifest_delete: Vec<object_store::path::Path> = manifest_candidates
+            .into_iter()
+            .filter(|location| !manifest_files_to_keep.contains(&location.to_string()))
+            .collect();
+        if !manifest_delete.is_empty() {
+            for location in &manifest_delete {
                 tracing::info!("Vacuum: Deleting old manifest {}", location);
-                self.store.delete(&location).await?;
+            }
+            let mut deletion = self.store.delete_stream(
+                futures::stream::iter(manifest_delete)
+                    .map(Ok::<_, object_store::Error>)
+                    .boxed(),
+            );
+            while let Some(res) = deletion.next().await {
+                let location =
+                    res.map_err(|e| anyhow::anyhow!("Vacuum: failed to delete manifest: {}", e))?;
                 let cache_key = self.get_cache_key(&location);
                 crate::core::cache::MANIFEST_CACHE
                     .invalidate(&cache_key)
                     .await;
                 deleted_manifests = true;
+                manifest_deleted += 1;
                 deleted_count += 1;
             }
         }
@@ -2211,26 +2232,47 @@ impl ManifestManager {
             crate::core::cache::MANIFEST_FULL_CACHE.invalidate_all();
             self.invalidate_latest_version_cache().await;
         }
-        for (location, path_str, modified) in data_candidates {
-            if active_files.contains(&path_str) {
-                continue;
+
+        // Grace period: never reap a file younger than the safety margin, so
+        // an artifact uploaded by a concurrent writer (or a just-committed
+        // file) is never deleted out from under a live snapshot. Compared as
+        // durations rather than `num_seconds()`, which truncates and would
+        // treat an age of 1.9s as 1s.
+        let grace = chrono::Duration::seconds(vacuum_min_file_age_secs());
+        let now = Utc::now();
+        let data_delete: Vec<object_store::path::Path> = data_candidates
+            .into_iter()
+            .filter(|(_, path_str, modified)| {
+                !active_files.contains(path_str) && now - *modified >= grace
+            })
+            .map(|(location, path_str, _)| {
+                tracing::info!("Vacuum: Deleting unreferenced file {}", path_str);
+                location
+            })
+            .collect();
+        if !data_delete.is_empty() {
+            let mut deletion = self.store.delete_stream(
+                futures::stream::iter(data_delete)
+                    .map(Ok::<_, object_store::Error>)
+                    .boxed(),
+            );
+            while let Some(res) = deletion.next().await {
+                let location =
+                    res.map_err(|e| anyhow::anyhow!("Vacuum: failed to delete file: {}", e))?;
+                let path_str = location.to_string();
+                crate::core::cache::invalidate_file_caches(&self.root_uri, &path_str).await;
+                data_deleted += 1;
+                deleted_count += 1;
             }
-            // Grace period: never reap a file younger than the safety margin, so
-            // an artifact uploaded by a concurrent writer (or a just-committed
-            // file) is never deleted out from under a live snapshot. Compared as
-            // durations rather than `num_seconds()`, which truncates and would
-            // treat an age of 1.9s as 1s.
-            let grace = chrono::Duration::seconds(vacuum_min_file_age_secs());
-            if Utc::now() - modified < grace {
-                continue;
-            }
-            tracing::info!("Vacuum: Deleting unreferenced file {}", path_str);
-            self.store.delete(&location).await?;
-            crate::core::cache::invalidate_file_caches(&self.root_uri, &path_str).await;
-            deleted_count += 1;
         }
 
         if deleted_count > 0 {
+            tracing::info!(
+                deleted = deleted_count,
+                manifests = manifest_deleted,
+                data_files = data_deleted,
+                "Vacuum complete"
+            );
             crate::core::memory::trim_heap();
         }
 
