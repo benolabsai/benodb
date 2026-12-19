@@ -379,19 +379,7 @@ impl TableBuilder {
         // before it acknowledges, and startup restores any segment the bucket has
         // that staging does not.
         let local_table = uri.starts_with("file://");
-        let wal_dir = if let Some(dir) = self.wal_dir {
-            dir
-        } else if let Ok(env_dir) = std::env::var("BDB_WAL_DIR") {
-            std::path::PathBuf::from(env_dir)
-        } else if local_table {
-            let path = uri.strip_prefix("file://").unwrap_or(&uri);
-            std::path::PathBuf::from(path).join("_wal")
-        } else {
-            let safe_uri = uri.replace("://", "_").replace("/", "_");
-            std::env::temp_dir()
-                .join("benodb_wal_staging")
-                .join(safe_uri)
-        };
+        let wal_dir = resolve_wal_dir(&uri, self.wal_dir, std::env::var("BDB_WAL_DIR").ok());
 
         if !wal_dir.exists() {
             std::fs::create_dir_all(&wal_dir).unwrap_or_default();
@@ -784,5 +772,67 @@ impl TableBuilder {
             }
         };
         rt.block_on(self.build_async())
+    }
+}
+
+/// Resolve the local WAL directory for a table.
+///
+/// A shared `BDB_WAL_DIR` is namespaced per table (same `safe_uri` scheme as
+/// the default staging dir): the WAL segment filenames carry no table identity,
+/// so a shared directory let segments written by one table replay into another
+/// (#159). An explicit `with_wal_dir` stays verbatim (caller's choice).
+fn resolve_wal_dir(
+    uri: &str,
+    explicit: Option<std::path::PathBuf>,
+    env_dir: Option<String>,
+) -> std::path::PathBuf {
+    let local_table = uri.starts_with("file://");
+    let safe_uri = uri.replace("://", "_").replace('/', "_");
+    if let Some(dir) = explicit {
+        dir
+    } else if let Some(env_dir) = env_dir {
+        std::path::PathBuf::from(env_dir).join(&safe_uri)
+    } else if local_table {
+        let path = uri.strip_prefix("file://").unwrap_or(uri);
+        std::path::PathBuf::from(path).join("_wal")
+    } else {
+        std::env::temp_dir()
+            .join("benodb_wal_staging")
+            .join(safe_uri)
+    }
+}
+
+#[cfg(test)]
+mod wal_dir_tests {
+    use super::resolve_wal_dir;
+    use std::path::PathBuf;
+
+    #[test]
+    fn env_wal_dir_is_namespaced_per_table() {
+        let a = resolve_wal_dir("s3://bkt/lake/a", None, Some("/var/wal".to_string()));
+        let b = resolve_wal_dir("s3://bkt/lake/b", None, Some("/var/wal".to_string()));
+        assert_ne!(a, b, "two tables must not share a WAL directory");
+        assert!(
+            a.starts_with("/var/wal"),
+            "still under BDB_WAL_DIR: {}",
+            a.display()
+        );
+        assert!(a.to_string_lossy().contains("s3_bkt_lake_a"));
+    }
+
+    #[test]
+    fn explicit_wal_dir_stays_verbatim() {
+        let d = resolve_wal_dir(
+            "s3://bkt/lake/a",
+            Some(PathBuf::from("/explicit")),
+            Some("/var/wal".to_string()),
+        );
+        assert_eq!(d, PathBuf::from("/explicit"));
+    }
+
+    #[test]
+    fn local_table_defaults_to_wal_under_the_table() {
+        let d = resolve_wal_dir("file:///tmp/tbl", None, None);
+        assert_eq!(d, PathBuf::from("/tmp/tbl/_wal"));
     }
 }
