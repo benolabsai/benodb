@@ -3670,6 +3670,30 @@ impl PyTable {
         })
     }
 
+    /// Observability summary of the table as a dict (#169): logical and
+    /// physical row counts, file/byte counts, partition distribution (top 20),
+    /// index coverage, the current snapshot and a compaction hint.
+    fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let stats = py
+            .detach(|| TOKIO_RUNTIME.block_on(self.table.stats_async()))
+            .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        pythonize::pythonize(py, &stats)
+            .map(|b| b.unbind())
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Snapshot (manifest version) history, newest first (#169): a list of
+    /// ``{version, timestamp_ms, parent_version}`` dicts.
+    #[pyo3(signature = (limit=None))]
+    fn snapshots(&self, py: Python<'_>, limit: Option<usize>) -> PyResult<Py<PyAny>> {
+        let snaps = py
+            .detach(|| TOKIO_RUNTIME.block_on(self.table.snapshots_async(limit)))
+            .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        pythonize::pythonize(py, &snaps)
+            .map(|b| b.unbind())
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+
     fn table_uri(&self) -> String {
         self.table.table_uri().to_string()
     }

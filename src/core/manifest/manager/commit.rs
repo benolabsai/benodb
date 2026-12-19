@@ -2032,7 +2032,7 @@ impl ManifestManager {
         }
     }
 
-    async fn load_version_skipping_missing(&self, v: u64) -> Result<Option<Manifest>> {
+    pub(crate) async fn load_version_skipping_missing(&self, v: u64) -> Result<Option<Manifest>> {
         match self.load_version(v).await {
             Ok(m) => Ok(Some(m)),
             Err(e) => {

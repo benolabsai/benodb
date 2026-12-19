@@ -84,6 +84,48 @@ pub struct IndexCoverage {
     pub total_index_size_bytes: u64,
 }
 
+/// Per-partition summary (top N by rows) — issue #169.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartitionStats {
+    /// Hive-style partition key (e.g. `year=2024`); empty when unpartitioned.
+    pub partition: String,
+    pub row_count: u64,
+    pub file_count: usize,
+    pub total_size_bytes: u64,
+}
+
+/// One snapshot (manifest version) in the table history — issue #169.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    pub version: u64,
+    pub timestamp_ms: i64,
+    pub parent_version: Option<u64>,
+}
+
+/// Observability summary from [`Table::stats_async`] — issue #169.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableStats {
+    /// Logical rows (after position/equality deletes).
+    pub row_count: u64,
+    /// Physical Parquet rows in the data files (includes deleted rows).
+    pub physical_row_count: u64,
+    pub data_file_count: usize,
+    pub delete_file_count: usize,
+    pub manifest_file_count: usize,
+    /// Data + index + delete file bytes.
+    pub total_size_bytes: u64,
+    pub index_coverage: IndexCoverage,
+    pub partition_count: usize,
+    /// Top partitions by row count (up to 20).
+    pub partitions: Vec<PartitionStats>,
+    pub current_snapshot: SnapshotInfo,
+    /// Snapshots found walking the parent chain from the current one.
+    pub snapshot_count: usize,
+    /// Hint: more than one data file and the average file is below the
+    /// compaction minimum size (`CompactionOptions::min_file_size_bytes`).
+    pub needs_compaction: bool,
+}
+
 // ---------------------------------------------------------------------------
 // impl Table — statistics / connector methods
 // ---------------------------------------------------------------------------
@@ -951,6 +993,176 @@ impl Table {
             }
         }
         Ok(logical_total)
+    }
+
+    /// Observability summary of the table (#169): logical + physical rows,
+    /// file and byte counts, the partition distribution (top 20), index
+    /// coverage, the current snapshot and a compaction hint.
+    pub fn stats(&self) -> Result<TableStats> {
+        self.runtime().block_on(self.stats_async())
+    }
+
+    /// Async [`Table::stats`].
+    pub async fn stats_async(&self) -> Result<TableStats> {
+        let manifest_manager = self.manifest_manager();
+        let (manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
+        let row_count = self.logical_row_count(&manifest, &all_entries).await?;
+        let base = Self::build_table_statistics(&manifest, &all_entries, row_count);
+
+        let physical_row_count: u64 = all_entries
+            .iter()
+            .map(|e| e.record_count.max(0) as u64)
+            .sum();
+
+        // Unique data files (one file may be reachable through >1 entry).
+        let data_file_count = all_entries
+            .iter()
+            .map(|e| e.file_path.as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+
+        // Delete files: the authoritative manifest list + any per-entry view.
+        let delete_files: std::collections::HashSet<&str> = manifest
+            .delete_files
+            .iter()
+            .map(|d| d.file_path.as_str())
+            .chain(
+                all_entries
+                    .iter()
+                    .flat_map(|e| e.delete_files.iter().map(|d| d.file_path.as_str())),
+            )
+            .collect();
+        let delete_file_count = delete_files.len();
+
+        // Manifests referenced by the latest manifest list (1 when direct).
+        let manifest_file_count = match &manifest.manifest_list_path {
+            Some(p) => manifest_manager
+                .load_manifest_list(p)
+                .await
+                .map(|l| l.manifest_files.len())
+                .unwrap_or(1),
+            None => 1,
+        };
+
+        // Partition distribution.
+        let mut part_map: std::collections::HashMap<String, (u64, usize, u64)> =
+            std::collections::HashMap::new();
+        for e in &all_entries {
+            let key = if e.partition_values.is_empty() {
+                String::new()
+            } else {
+                let mut kvs: Vec<String> = e
+                    .partition_values
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", k, v))
+                    .collect();
+                kvs.sort();
+                kvs.join("/")
+            };
+            let agg = part_map.entry(key).or_default();
+            agg.0 += e.record_count.max(0) as u64;
+            agg.1 += 1;
+            agg.2 += e.file_size_bytes.max(0) as u64;
+        }
+        let mut partitions: Vec<PartitionStats> = part_map
+            .into_iter()
+            .map(
+                |(partition, (row_count, file_count, total_size_bytes))| PartitionStats {
+                    partition,
+                    row_count,
+                    file_count,
+                    total_size_bytes,
+                },
+            )
+            .collect();
+        partitions.sort_by_key(|p| std::cmp::Reverse(p.row_count));
+        let partition_count = partitions.len();
+        partitions.truncate(20);
+
+        let data_bytes: u64 = all_entries
+            .iter()
+            .map(|e| e.file_size_bytes.max(0) as u64)
+            .sum();
+        let delete_bytes: u64 = manifest
+            .delete_files
+            .iter()
+            .map(|d| d.file_size_bytes.max(0) as u64)
+            .sum();
+        let index_bytes = base.index_coverage.total_index_size_bytes;
+        let total_size_bytes = data_bytes + index_bytes + delete_bytes;
+
+        let current_snapshot = SnapshotInfo {
+            version: manifest.version,
+            timestamp_ms: manifest.timestamp_ms,
+            parent_version: manifest.prev_version,
+        };
+        let snapshot_count = self
+            .snapshots_async(None)
+            .await
+            .map(|v| v.len())
+            .unwrap_or(1);
+
+        let min_file = crate::core::compaction::CompactionOptions::default()
+            .min_file_size_bytes
+            .max(1) as u64;
+        let avg_file = if data_file_count > 0 {
+            data_bytes / data_file_count as u64
+        } else {
+            0
+        };
+        let needs_compaction = data_file_count > 1 && avg_file < min_file;
+
+        Ok(TableStats {
+            row_count,
+            physical_row_count,
+            data_file_count,
+            delete_file_count,
+            manifest_file_count,
+            total_size_bytes,
+            index_coverage: base.index_coverage,
+            partition_count,
+            partitions,
+            current_snapshot,
+            snapshot_count,
+            needs_compaction,
+        })
+    }
+
+    /// Snapshot (manifest version) history, newest first (#169).
+    ///
+    /// Walks the manifest parent chain from the version this handle reads (the
+    /// head, or the pinned version) and returns up to `limit` snapshots.
+    pub fn snapshots(&self, limit: Option<usize>) -> Result<Vec<SnapshotInfo>> {
+        self.runtime().block_on(self.snapshots_async(limit))
+    }
+
+    /// Async [`Table::snapshots`].
+    pub async fn snapshots_async(&self, limit: Option<usize>) -> Result<Vec<SnapshotInfo>> {
+        let manager = self.manifest_manager();
+        let (mut manifest, _v) = manager.load_latest().await?;
+        let cap = limit.unwrap_or(usize::MAX);
+        let mut out = Vec::new();
+        loop {
+            out.push(SnapshotInfo {
+                version: manifest.version,
+                timestamp_ms: manifest.timestamp_ms,
+                parent_version: manifest.prev_version,
+            });
+            if out.len() >= cap {
+                break;
+            }
+            let Some(parent) = manifest.prev_version else {
+                break;
+            };
+            if parent == 0 || parent >= manifest.version {
+                break;
+            }
+            match manager.load_version_skipping_missing(parent).await? {
+                Some(m) => manifest = m,
+                None => break,
+            }
+        }
+        Ok(out)
     }
 
     /// Get table-level statistics (with index info)

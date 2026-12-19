@@ -4154,6 +4154,25 @@ class Table:
         """Get full table statistics (``row_count`` is the logical count)."""
         return self._inner.get_table_statistics()
 
+    def stats(self) -> Dict[str, Any]:
+        """Observability summary of the table (#169).
+
+        Returns a dict with ``row_count`` (logical), ``physical_row_count``,
+        ``data_file_count``, ``delete_file_count``, ``manifest_file_count``,
+        ``total_size_bytes``, ``index_coverage``, ``partition_count``,
+        ``partitions`` (top 20 by rows), ``current_snapshot``,
+        ``snapshot_count`` and ``needs_compaction``.
+        """
+        return self._inner.stats()
+
+    def snapshots(self, limit: Optional[int] = None):
+        """Snapshot history, newest first (#169).
+
+        Each entry is ``{version, timestamp_ms, parent_version}``; pass
+        ``limit`` to cap the walk of the manifest parent chain.
+        """
+        return self._inner.snapshots(limit)
+
     def add_index_columns(self, columns: List[str], tokenizer: Optional[str] = None):
         """
         Add columns to the indexing configuration.
