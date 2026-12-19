@@ -38,6 +38,7 @@ pub use graph_metadata::{GraphMetadata, TableType};
 pub mod index_config;
 pub mod ingest;
 pub use ingest::{IngestOptions, IngestReport};
+pub mod commit_group;
 pub mod maintenance;
 pub use maintenance::{IndexCompactionStats, RepairReport};
 pub mod merge;

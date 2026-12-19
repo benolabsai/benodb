@@ -170,6 +170,8 @@ fn benodb(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(python_binding::load_default_catalog, m)?)?;
     m.add_function(wrap_pyfunction!(python_binding::open_table, m)?)?;
+    m.add_function(wrap_pyfunction!(python_binding::load_latest_commit_group, m)?)?;
+    m.add_function(wrap_pyfunction!(python_binding::load_commit_group, m)?)?;
     m.add_class::<python_binding::PyTable>()?;
     m.add_class::<python_binding::PyMergeMode>()?;
     m.add_class::<python_binding::PyMemoryCatalog>()?;

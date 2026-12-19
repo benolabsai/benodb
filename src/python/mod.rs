@@ -47,6 +47,8 @@ pub fn migrate_benodb(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Core classes
     m.add_class::<table::PyTable>()?;
+    m.add_function(wrap_pyfunction!(table::load_latest_commit_group, m)?)?;
+    m.add_function(wrap_pyfunction!(table::load_commit_group, m)?)?;
     m.add_class::<stats::PyMergeMode>()?;
     m.add_class::<session::PySession>()?;
     m.add_class::<graph::PyGraphAPI>()?;

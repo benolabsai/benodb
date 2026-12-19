@@ -4107,3 +4107,35 @@ impl PyTable {
         })
     }
 }
+
+/// Load the latest finalized multi-table commit group (#156) from `group_root`.
+/// Returns `{group_id, created_ms, members: [{table_uri, version, row_count, entry_count}]}`.
+#[pyfunction]
+pub fn load_latest_commit_group(py: Python<'_>, group_root: String) -> PyResult<Py<PyAny>> {
+    let rec = TOKIO_RUNTIME
+        .block_on(crate::core::table::commit_group::load_latest_commit_group(
+            &group_root,
+        ))
+        .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    pythonize::pythonize(py, &rec)
+        .map(|b| b.unbind())
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}
+
+/// Load one commit group record by id (#156).
+#[pyfunction]
+pub fn load_commit_group(
+    py: Python<'_>,
+    group_root: String,
+    group_id: String,
+) -> PyResult<Py<PyAny>> {
+    let rec = TOKIO_RUNTIME
+        .block_on(crate::core::table::commit_group::load_commit_group(
+            &group_root,
+            &group_id,
+        ))
+        .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    pythonize::pythonize(py, &rec)
+        .map(|b| b.unbind())
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+}

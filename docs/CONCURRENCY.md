@@ -65,6 +65,52 @@ Two `WalDurability` policies are supported via `BDB_WAL_DURABILITY` or `TableBui
 
 Readers in BenoDB always see a **consistent snapshot** of the table. Once a reader loads a particular version (e.g., `v100`), it will continue to see that state even if newer versions are committed by other clients. This provides **Snapshot Isolation**, which is ideal for long-running analytical queries.
 
+## Cross-table Commit Groups (#156)
+
+OCC and snapshot isolation are **per table**: each manifest commit advances that
+table's head. A pipeline that writes a coordinated write-set across several
+tables (dimension + facts + edges, say) therefore needs a coordination point so
+readers do not observe a partially committed set. That point is a **commit
+group**:
+
+```rust
+// Stage entries per table (data files written; nothing published), then seal:
+let record = benodb::core::table::commit_group::commit_group(
+    "s3://bucket/_commit_groups",            // group_root (any object-store URI)
+    &[(t_companies.clone(), entries_a), (t_filings.clone(), entries_b)],
+).await?;
+```
+
+What happens, in order:
+1. every member's staged manifest entries are committed on that member's table
+   (the usual single-table OCC, PK validation, dedupe and publish);
+2. after all members committed, `{group_root}/_commit_groups/<group_id>.json`
+   records the group `{group_id, created_ms, members: [{table_uri, version,
+   row_count, entry_count}]}`, and `{group_root}/_commit_groups/LATEST.json` is
+   replaced with a single atomic PUT — that pointer is the **single coordination
+   point**.
+
+**Read contract (the documented guarantee).** A reader that needs an
+all-or-nothing multi-table view:
+- calls `load_latest_commit_group(group_root)` (Python:
+  `benodb.load_latest_commit_group(group_root)`) — or
+  `load_commit_group(group_root, group_id)` for a specific group;
+- pins each member to its recorded `version`: `Table::at_version(version)` /
+  `at_version_owned(version)`, or SQL `FROM t AS OF <version>` /
+  `FROM t AT SNAPSHOT <version>` (see `docs/PYTHON_VECTOR_API.md`).
+
+Because `LATEST.json` is updated only after every member committed, such a
+reader never observes a partial write-set: it resolves the previous group's
+versions until the new group is sealed. Plain per-table readers keep the usual
+per-table snapshot isolation (they may see members at different versions — that
+is outside the group contract).
+
+**Failure / retry.** If a member's commit fails, the group is not sealed
+(`LATEST.json` untouched), so group readers stay on the previous group. Members
+that already committed remain at their new versions; re-running the call with
+the same entries is idempotent (the staged commit path skips already-registered
+file paths).
+
 ## Query Execution Concurrency (I/O vs CPU)
 
 BenoDB decouples I/O stream concurrency from CPU compute parallelism:
