@@ -17,7 +17,10 @@ use benodb::core::search::KeywordSearchParams;
 use benodb::Table;
 use tempfile::tempdir;
 
-async fn bm25_table(tokenizer: &str, docs: Vec<&str>) -> anyhow::Result<(tempfile::TempDir, Arc<Table>)> {
+async fn bm25_table(
+    tokenizer: &str,
+    docs: Vec<&str>,
+) -> anyhow::Result<(tempfile::TempDir, Arc<Table>)> {
     let dir = tempdir()?;
     let uri = format!("file://{}", dir.path().display());
     let schema = Arc::new(Schema::new(vec![Field::new(
@@ -45,7 +48,11 @@ async fn bm25_table(tokenizer: &str, docs: Vec<&str>) -> anyhow::Result<(tempfil
 
 #[tokio::test]
 async fn bm25_aux_cache_is_populated_and_reused() -> anyhow::Result<()> {
-    let (_dir, table) = bm25_table("", vec!["quick brown fox", "brown lazy dog", "database engine"]).await?;
+    let (_dir, table) = bm25_table(
+        "",
+        vec!["quick brown fox", "brown lazy dog", "database engine"],
+    )
+    .await?;
 
     BM25_AUX_CACHE.invalidate_all();
     BM25_AUX_CACHE.run_pending_tasks().await;
@@ -55,7 +62,9 @@ async fn bm25_aux_cache_is_populated_and_reused() -> anyhow::Result<()> {
         query: "brown".to_string(),
         ..Default::default()
     };
-    let first = table.execute_keyword_search_as_scored(params.clone()).await?;
+    let first = table
+        .execute_keyword_search_as_scored(params.clone())
+        .await?;
     assert_eq!(first.len(), 2, "brown appears in two documents");
 
     BM25_AUX_CACHE.run_pending_tasks().await;
@@ -73,7 +82,10 @@ async fn bm25_aux_cache_is_populated_and_reused() -> anyhow::Result<()> {
     b.sort_unstable();
     assert_eq!(a, b);
     for (x, y) in first.iter().zip(second.iter()) {
-        assert!((x.score - y.score).abs() < 1e-6, "score changed across cached queries");
+        assert!(
+            (x.score - y.score).abs() < 1e-6,
+            "score changed across cached queries"
+        );
     }
 
     Ok(())
@@ -83,7 +95,10 @@ async fn bm25_aux_cache_is_populated_and_reused() -> anyhow::Result<()> {
 async fn omitted_bm25_tokenizer_defaults_to_the_english_analyzer() -> anyhow::Result<()> {
     let (_dir, table) = bm25_table(
         "",
-        vec!["the quick brown fox jumps over the lazy dog", "database storage engine"],
+        vec![
+            "the quick brown fox jumps over the lazy dog",
+            "database storage engine",
+        ],
     )
     .await?;
 

@@ -401,7 +401,11 @@ fn append_batch_to_flat(
         {
             let start_offset = fsl.offset() * dim;
             let len = fsl.len() * dim;
-            out.extend(f64_values.values()[start_offset..start_offset + len].iter().map(|&x| x as f32));
+            out.extend(
+                f64_values.values()[start_offset..start_offset + len]
+                    .iter()
+                    .map(|&x| x as f32),
+            );
         } else {
             return Err(anyhow::anyhow!(
                 "Expected Float32Array or Float64Array values in FixedSizeListArray"

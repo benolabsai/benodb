@@ -780,9 +780,11 @@ pub static BM25_AUX_CACHE: Lazy<Cache<String, Arc<crate::core::index::bm25::Bm25
         let max_kb = limit_bytes / 1024;
         Cache::builder()
             .support_invalidation_closures()
-            .weigher(|_key, value: &Arc<crate::core::index::bm25::Bm25AuxIndex>| -> u32 {
-                (value.size_in_bytes() / 1024).min(u32::MAX as usize) as u32
-            })
+            .weigher(
+                |_key, value: &Arc<crate::core::index::bm25::Bm25AuxIndex>| -> u32 {
+                    (value.size_in_bytes() / 1024).min(u32::MAX as usize) as u32
+                },
+            )
             .max_capacity(max_kb)
             .time_to_idle(Duration::from_secs(60 * 15))
             .build()
