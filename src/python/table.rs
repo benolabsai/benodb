@@ -381,8 +381,10 @@ impl PyTable {
         self.table.get_index_all()
     }
 
-    fn set_primary_key(&mut self, columns: Vec<String>) {
-        self.table.set_primary_key(columns);
+    fn set_primary_key(&mut self, columns: Vec<String>) -> PyResult<()> {
+        self.table
+            .set_primary_key(columns)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
     fn get_primary_key(&self) -> Vec<String> {

@@ -11,8 +11,18 @@ if os.path.exists(db_path):
     shutil.rmtree(db_path)
 
 # 1. Create a table with Compound Primary Key
-# We'll use 'user_id' and 'timestamp' as the identity
-table = bdb.Table(f"file://{db_path}", primary_key=["user_id", "timestamp"])
+# We'll use 'user_id' and 'timestamp' as the identity. The table needs an
+# explicit schema before a primary key can be set (set_primary_key on a
+# schema-less path is an error since #173), so pass it at creation.
+import pyarrow as pa
+
+_schema = pa.schema([
+    ("user_id", pa.int64()),
+    ("timestamp", pa.int64()),
+    ("value", pa.float64()),
+    ("vector", pa.list_(pa.float64())),
+])
+table = bdb.Table.create(f"file://{db_path}", _schema, primary_key=["user_id", "timestamp"])
 
 # 2. Ingest some data
 data = pd.DataFrame({

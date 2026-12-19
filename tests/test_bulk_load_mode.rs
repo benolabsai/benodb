@@ -37,7 +37,7 @@ async fn bulk_load_defers_index_builds_and_builds_once_at_the_end() -> Result<()
     let dir = tempdir()?;
     let uri = format!("file://{}", dir.path().to_str().unwrap());
     let table = Table::create_async(uri.clone(), kv_schema()).await?;
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
     let manager = ManifestManager::new(table.store.clone(), "", &uri);
 
     // Normal write: the PK index is built at commit.
@@ -116,7 +116,7 @@ async fn bulk_load_defers_merge_index_builds() -> Result<()> {
     let dir = tempdir()?;
     let uri = format!("file://{}", dir.path().to_str().unwrap());
     let table = Table::create_async(uri.clone(), kv_schema()).await?;
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
     let manager = ManifestManager::new(table.store.clone(), "", &uri);
 
     table

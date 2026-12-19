@@ -826,16 +826,26 @@ class Table:
         return obj
 
     @classmethod
-    def create(cls, uri: str, schema, device: Optional[Any] = None) -> 'Table':
-        """Create a new table with an explicit schema."""
+    def create(cls, uri: str, schema, device: Optional[Any] = None, primary_key=None) -> 'Table':
+        """Create a new table with an explicit schema.
+
+        ``primary_key`` (optional column name or list) is set right after
+        creation, when the schema exists (#173).
+        """
         uri = _resolve_uri(uri)
-        return cls(uri, inner_table=_RustTable.create(uri, schema, device=device))
+        t = cls(uri, inner_table=_RustTable.create(uri, schema, device=device))
+        if primary_key is not None:
+            t.primary_key = primary_key
+        return t
 
     @classmethod
-    def create_partitioned(cls, uri: str, schema, partition_spec: Dict[str, Any], device: Optional[Any] = None) -> 'Table':
+    def create_partitioned(cls, uri: str, schema, partition_spec: Dict[str, Any], device: Optional[Any] = None, primary_key=None) -> 'Table':
         """Create a new table with an explicit schema and partitioning."""
         uri = _resolve_uri(uri)
-        return cls(uri, inner_table=_RustTable.create_partitioned(uri, schema, partition_spec, device=device))
+        t = cls(uri, inner_table=_RustTable.create_partitioned(uri, schema, partition_spec, device=device))
+        if primary_key is not None:
+            t.primary_key = primary_key
+        return t
 
     @classmethod
     def register_external(cls, uri: str, iceberg_metadata_uri: str, device: Optional[Any] = None) -> 'Table':

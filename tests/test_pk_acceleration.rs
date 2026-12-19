@@ -24,7 +24,7 @@ async fn test_pk_acceleration_multi_segment() -> anyhow::Result<()> {
     ]));
 
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
     table.set_indexed_columns(vec!["id".to_string()]);
 
     // Insert 5 segments × 10k rows each = 50k unique rows

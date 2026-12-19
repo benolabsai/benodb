@@ -38,7 +38,7 @@ async fn pk_batch_write_rejects_duplicates_across_segments_and_in_batch() -> any
     ]));
 
     let table = Table::create_async(uri, schema.clone()).await?;
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
 
     // Two commits → two segments, 5k rows each.
     for seg in 0..2i32 {
@@ -92,7 +92,9 @@ async fn pk_batch_write_composite_key() -> anyhow::Result<()> {
     ]));
 
     let table = Table::create_async(uri, schema.clone()).await?;
-    table.set_primary_key(vec!["user_id".to_string(), "ts".to_string()]);
+    table
+        .set_primary_key(vec!["user_id".to_string(), "ts".to_string()])
+        .unwrap();
 
     let mk = |rows: Vec<(i32, i32)>| -> anyhow::Result<RecordBatch> {
         let users: Vec<i32> = rows.iter().map(|(u, _)| *u).collect();

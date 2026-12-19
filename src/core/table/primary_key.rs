@@ -123,12 +123,21 @@ impl Table {
         ))
     }
 
-    pub fn set_primary_key(&self, columns: Vec<String>) {
+    /// Set the primary key (sync wrapper around [`Table::set_primary_key_async`]).
+    ///
+    /// Errors are propagated instead of swallowed (#173): on a path with no
+    /// schema yet this returns `Err("No schema found")` — create the table with
+    /// an explicit schema first (`Table::create` with `primary_key`, or write a
+    /// batch).
+    pub fn set_primary_key(&self, columns: Vec<String>) -> Result<()> {
         if let Some(ref rt) = self.rt {
-            let _ = rt.block_on(self.set_primary_key_async(columns));
+            rt.block_on(self.set_primary_key_async(columns))
         } else {
+            // Async-constructed table (no dedicated runtime): in-memory update,
+            // as before. Schema-guided validation still happens at commit.
             let mut pk = self.schema_state.primary_key.write();
             *pk = columns;
+            Ok(())
         }
     }
 

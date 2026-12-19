@@ -65,7 +65,7 @@ async fn merge_scans_multiple_segments_and_upserts() -> Result<()> {
     let dir = tempdir()?;
     let uri = format!("file://{}", dir.path().to_str().unwrap());
     let table = Table::create_async(uri, kv_schema()).await?;
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
 
     // 4 segments × 2k rows → ids 0..8000
     for seg in 0..4i32 {

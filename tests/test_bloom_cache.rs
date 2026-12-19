@@ -22,7 +22,7 @@ async fn test_bloom_filter_caching() -> anyhow::Result<()> {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
 
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
 
     // 2. Write initial record (id=10)
     let batch1 = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![10]))])?;

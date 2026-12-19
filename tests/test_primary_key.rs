@@ -20,7 +20,7 @@ async fn test_primary_key_uniqueness_enforcement() -> anyhow::Result<()> {
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
 
     // Set the PK explicitly for this test
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
 
     // 2. Write first batch (valid)
     let batch1 = RecordBatch::try_new(
@@ -63,7 +63,9 @@ async fn test_compound_primary_key_uniqueness() -> anyhow::Result<()> {
     ]));
 
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
-    table.set_primary_key(vec!["pk1".to_string(), "pk2".to_string()]);
+    table
+        .set_primary_key(vec!["pk1".to_string(), "pk2".to_string()])
+        .unwrap();
 
     // Write (1, 100)
     let batch1 = RecordBatch::try_new(
@@ -182,7 +184,9 @@ async fn test_compound_primary_key_staged_write_uniqueness() -> anyhow::Result<(
     ]));
 
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
-    table.set_primary_key(vec!["pk1".to_string(), "pk2".to_string()]);
+    table
+        .set_primary_key(vec!["pk1".to_string(), "pk2".to_string()])
+        .unwrap();
 
     // 1. Write and commit (10, 100)
     let batch1 = RecordBatch::try_new(
@@ -262,7 +266,7 @@ async fn test_concurrent_primary_key_writes_serialized() -> anyhow::Result<()> {
     ]));
 
     let table = Arc::new(Table::create_async(uri.clone(), schema.clone()).await?);
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
 
     let batch_a = RecordBatch::try_new(
         schema.clone(),
@@ -318,7 +322,9 @@ async fn test_composite_pk_multi_row_single_batch() -> anyhow::Result<()> {
     ]));
 
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
-    table.set_primary_key(vec!["tenant_id".to_string(), "doc_id".to_string()]);
+    table
+        .set_primary_key(vec!["tenant_id".to_string(), "doc_id".to_string()])
+        .unwrap();
 
     // Batch with repeated tenant_id (10), but distinct tuples (10, 100) and (10, 101)
     let batch = RecordBatch::try_new(
@@ -367,7 +373,9 @@ async fn test_composite_pk_disambiguated_delimiter_values() -> anyhow::Result<()
     ]));
 
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
-    table.set_primary_key(vec!["part_a".to_string(), "part_b".to_string()]);
+    table
+        .set_primary_key(vec!["part_a".to_string(), "part_b".to_string()])
+        .unwrap();
 
     // Distinct tuples that would collide under naive U+001F joining:
     // ("x\u{1f}y", "z") vs ("x", "y\u{1f}z")
@@ -411,7 +419,7 @@ async fn test_staged_writes_enforce_pk_uniqueness_at_commit_boundary() -> anyhow
     ]));
 
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
 
     let batch_task1 = RecordBatch::try_new(
         schema.clone(),
@@ -545,7 +553,7 @@ async fn test_mixed_write_path_pk_race_buffered_and_staged() -> anyhow::Result<(
     ]));
 
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
-    table.set_primary_key(vec!["id".to_string()]);
+    table.set_primary_key(vec!["id".to_string()]).unwrap();
 
     let batch_buffered = RecordBatch::try_new(
         schema.clone(),
@@ -596,7 +604,9 @@ async fn test_staged_validation_rejects_missing_schema_or_batch_pk_fields() -> a
 
     let table = Table::create_async(uri.clone(), schema.clone()).await?;
     // Configure a PK column that doesn't exist in the schema
-    table.set_primary_key(vec!["non_existent_col".to_string()]);
+    table
+        .set_primary_key(vec!["non_existent_col".to_string()])
+        .unwrap();
 
     let batch = RecordBatch::try_new(
         schema.clone(),
