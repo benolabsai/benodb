@@ -2287,11 +2287,106 @@ impl ManifestManager {
             }
         }
 
+        // Iceberg metadata housekeeping (expire_snapshots / metadata cleanup):
+        //  * `snapshots` + `snapshot-log` keep only the retention window
+        //    (snapshot_id == manifest version; keep >= start_ver_now and the
+        //    current snapshot);
+        //  * `metadata-log` is trimmed to the newest `retention_versions`;
+        //  * old `metadata/v{N}.metadata.json` files are reclaimed.
+        let mut metadata_deleted = 0usize;
+        let keep_from = start_ver_now as i64;
+        let meta_storage = self.store.clone();
+        if let Ok(current_meta) =
+            crate::core::metadata::TableMetadata::load_latest(meta_storage.as_ref()).await
+        {
+            let trim = |mut m: crate::core::metadata::TableMetadata| -> (crate::core::metadata::TableMetadata, bool) {
+                let current = m.current_snapshot_id;
+                let keep_ids: HashSet<i64> = m
+                    .snapshots
+                    .iter()
+                    .map(|s| s.snapshot_id)
+                    .filter(|id| *id >= keep_from || Some(*id) == current)
+                    .collect();
+                let before_snaps = m.snapshots.len();
+                let before_log = m.snapshot_log.len();
+                m.snapshots.retain(|s| keep_ids.contains(&s.snapshot_id));
+                m.snapshot_log.retain(|e| keep_ids.contains(&e.snapshot_id));
+                let before_meta_log = m.metadata_log.len();
+                if m.metadata_log.len() > retention_versions {
+                    let drop_n = m.metadata_log.len() - retention_versions;
+                    m.metadata_log.drain(0..drop_n);
+                }
+                let changed = m.snapshots.len() != before_snaps
+                    || m.snapshot_log.len() != before_log
+                    || m.metadata_log.len() != before_meta_log;
+                (m, changed)
+            };
+            let (_trimmed, changed) = trim(current_meta);
+            if changed {
+                use crate::core::metadata::MetadataUpdateOutcome;
+                crate::core::metadata::TableMetadata::commit_update_atomic(
+                    meta_storage.as_ref(),
+                    1,
+                    |existing| {
+                        let Some(m) = existing else {
+                            return Ok(MetadataUpdateOutcome::AlreadyCurrent(
+                                crate::core::metadata::TableMetadata::default(),
+                            ));
+                        };
+                        let (trimmed, changed) = trim(m);
+                        if changed {
+                            Ok(MetadataUpdateOutcome::Updated(trimmed))
+                        } else {
+                            Ok(MetadataUpdateOutcome::AlreadyCurrent(trimmed))
+                        }
+                    },
+                )
+                .await?;
+            }
+        }
+        {
+            let prefix = object_store::path::Path::from("metadata");
+            let mut versions: Vec<(i32, object_store::path::Path)> = Vec::new();
+            let mut listing = self.store.list(Some(&prefix));
+            while let Some(meta) = listing.next().await {
+                let meta = meta?;
+                let name = meta.location.filename().unwrap_or_default().to_string();
+                if let Some(ver_str) = name
+                    .strip_prefix('v')
+                    .and_then(|s| s.strip_suffix(".metadata.json"))
+                {
+                    if let Ok(v) = ver_str.parse::<i32>() {
+                        versions.push((v, meta.location));
+                    }
+                }
+            }
+            versions.sort_by_key(|(v, _)| *v);
+            let keep_n = retention_versions.max(1);
+            if versions.len() > keep_n {
+                let drop_n = versions.len() - keep_n;
+                let stale: Vec<object_store::path::Path> =
+                    versions.into_iter().take(drop_n).map(|(_, p)| p).collect();
+                let mut deletion = self.store.delete_stream(
+                    futures::stream::iter(stale)
+                        .map(Ok::<_, object_store::Error>)
+                        .boxed(),
+                );
+                while let Some(res) = deletion.next().await {
+                    res.map_err(|e| {
+                        anyhow::anyhow!("Vacuum: failed to delete old metadata file: {}", e)
+                    })?;
+                    metadata_deleted += 1;
+                    deleted_count += 1;
+                }
+            }
+        }
+
         if deleted_count > 0 {
             tracing::info!(
                 deleted = deleted_count,
                 manifests = manifest_deleted,
                 data_files = data_deleted,
+                metadata_files = metadata_deleted,
                 "Vacuum complete"
             );
             crate::core::memory::trim_heap();

@@ -180,11 +180,19 @@ impl Maintenance {
             let meta = meta?;
             let path_str = meta.location.to_string();
 
-            // Skip manifest, staging, and WAL directories, as well as locks
-            if path_str.contains("_manifest/")
-                || path_str.contains("_staging/")
-                || path_str.contains("_wal/")
-                || path_str.contains("commit.lock")
+            // Skip manifest, staging, WAL, table-metadata and commit-group
+            // directories, the policy file, and locks. `metadata/` (the Iceberg
+            // `v{N}.metadata.json` files + version-hint) is not in the valid
+            // set built from entries, so it must be excluded explicitly or
+            // orphan removal would delete the live table metadata.
+            let rel = path_str.trim_start_matches('/');
+            if rel.contains("_manifest/")
+                || rel.contains("_staging/")
+                || rel.contains("_wal/")
+                || rel.contains("commit.lock")
+                || rel.starts_with("metadata/")
+                || rel.starts_with("_commit_groups/")
+                || rel == ".benodb-policy.json"
             {
                 continue;
             }
