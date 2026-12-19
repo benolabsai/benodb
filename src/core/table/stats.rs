@@ -1272,6 +1272,18 @@ impl Table {
     )> {
         use std::sync::atomic::Ordering;
 
+        // A pinned handle (time-travel, #153: SQL `AS OF` / `at_version`) reads
+        // that manifest version only — never the head and never the uncommitted
+        // write buffer.
+        if let Some(pinned) = self.pinned_version() {
+            let manager = self.manifest_manager();
+            let (_manifest, entries, version) = manager.load_latest_full().await?;
+            tracing::debug!(
+                "consistent_scan_view: pinned at version {pinned} (resolved {version})"
+            );
+            return Ok((entries, Vec::new(), version));
+        }
+
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
         // Always read the durable head here, never `load_latest`'s cached version.
         //

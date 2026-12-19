@@ -338,6 +338,19 @@ impl Table {
         Ok(())
     }
 
+    /// A read-only handle on the same table pinned to `version` without
+    /// moving this handle's own pin (#153).
+    ///
+    /// `Table::clone` shares the pin (`Arc`), so the SQL `AS OF` rewrite takes
+    /// a clone with a fresh pin slot and pins that: other queries keep reading
+    /// the head.
+    pub async fn at_version_owned(&self, version: u64) -> Result<Table> {
+        let mut handle = self.clone();
+        handle.pinned_version = Arc::new(parking_lot::RwLock::new(None));
+        handle.at_version(version).await?;
+        Ok(handle)
+    }
+
     /// The version this handle is pinned to, if any.
     pub fn pinned_version(&self) -> Option<u64> {
         *self.pinned_version.read()

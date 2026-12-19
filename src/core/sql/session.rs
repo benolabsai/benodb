@@ -370,6 +370,8 @@ impl BenoDbSession {
     pub async fn sql_to_df(&self, query: &str) -> Result<datafusion::dataframe::DataFrame> {
         // Strip line comments and trailing semicolons
         let sanitized = sanitize_sql_query(query)?;
+        // SQL snapshot time-travel: `AS OF <version>` / `AT SNAPSHOT <version>` (#153).
+        let sanitized = crate::core::sql::time_travel::rewrite_sql(self, &sanitized).await?;
         // Pre-process string to handle pgvector syntax not supported by DataFusion parser natively
         let query_processed = crate::core::sql::pgvector_rewriter::rewrite_sql_string(&sanitized);
         // Strip PARTITIONED BY to bypass DataFusion's lack of Hive distribution support on memory tables
@@ -427,6 +429,8 @@ impl BenoDbSession {
             return Ok(std::sync::Arc::new(arrow::datatypes::Schema::empty()));
         }
         let query_processed = crate::core::sql::pgvector_rewriter::rewrite_sql_string(query);
+        let query_processed =
+            crate::core::sql::time_travel::rewrite_sql(self, &query_processed).await?;
         let query_processed =
             crate::core::sql::partition_rewriter::strip_partitioned_by(&query_processed);
         let plan = self
