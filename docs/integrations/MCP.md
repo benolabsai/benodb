@@ -120,9 +120,22 @@ The agent can invoke the following tools:
 
 | Tool | Purpose | Parameters |
 |:---|:---|:---|
-| `list_graph_tables` | List all discovered tables, edge tables, and node tables | `{}` |
-| `execute_sql` | Execute a SQL query (SELECT, vector distance, graph traversal) | `{"query": "SELECT ..."}` |
-| `subscribe_events` | Drain change-feed events for a table | `{"table": "edges", "filter": "...", "max_events": 100}` |
+| `execute_sql` | Execute a SQL query (SELECT, vector distance operators, graph table functions, DDL) | `{"query": "SELECT ..."}` |
+| `create_scratch_table` | Create an ephemeral table in the local `scratch` schema (optional `table_type`: `node` / `edge`) | `{"table_name": "...", "schema_ddl": "...", "table_type": "edge"}` |
+| `export_table` | Export any table (scratch or catalog) to local disk as Parquet | `{"table_name": "...", "export_path": "/path/out.parquet"}` |
+| `list_graph_tables` | List discovered node/edge graph tables and their endpoint columns | `{}` |
+| `subscribe_events` | Drain change-feed events for a table | `{"table": "edges", "filter": "...", "max_events": 100, "timeout_ms": 1000}` |
+| `list_embedding_models` | Report the active embedding provider/model/dimension and list curated local models | `{}` |
+| `hybrid_search` | BM25 + dense vector search fused with Reciprocal Rank Fusion (embeds `query_text` when no vector is given) | `{"table": "...", "query_text": "...", "vector_col": "embedding", "text_col": "content", "top_k": 10, "rrf_k": 60}` |
+| `graph_rag_search` | Regional graph retrieval (Graph RAG / DRIFT) around seed nodes via `graph_neighbors` / `graph_shortest_path` / `graph_subgraph` | `{"table": "edges", "seeds": ["101"], "hops": 2, "mode": "neighbors", "top_k": 50}` |
+| `store_memory` | Store an agent memory in `scratch.agent_memories` (auto-embedded when a provider is configured) | `{"key": "...", "content": "...", "tags": ["..."], "embedding": [...]}` |
+| `recall_memory` | Recall agent memories by vector similarity or lexical search | `{"query": "...", "tag": "...", "top_k": 5, "embedding": [...]}` |
+| `ingest_records` | Ingest structured JSON records into a scratch table (auto-creates; optional `embed_col`) | `{"table_name": "...", "records": [{...}], "embed_col": "text"}` |
+| `ingest_file` | Ingest a local file (docx, pptx, xlsx/xls/ods, xml, zst/zstd, zip, pdf, images, code, markdown, text, json) into a scratch table | `{"file_path": "/abs/path", "table_name": "...", "chunk_size": 500, "embed_chunks": false}` |
+
+The MCP server also rejects every write to a schema the catalog policy does not
+allow (`guard_schema_writes`) — the same policy enforcement as the search
+gateway.
 
 ### Resources
 

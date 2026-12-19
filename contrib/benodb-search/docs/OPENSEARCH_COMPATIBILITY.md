@@ -96,13 +96,20 @@ to SQL and executed with DataFusion. Aggregations run over the top-level
 | `match_all` | Returns all docs (uniform score 1.0). |
 | `filter` / `bool` | `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`, `regexp`, `ids`, `fuzzy`, `nested`, and `bool { must, filter, should, must_not }`. |
 | `sort`, `search_after` | Multi-field sorting (`asc`/`desc`), `_score`, `_id`, and cursor-based deep pagination (`search_after`). |
-| `scroll` | Keyset-backed stateless pagination via `_search?scroll=1m`, `POST /_search/scroll`, `GET /_search/scroll`, and `DELETE /_search/scroll` for export tools and migration scripts. |
+| `scroll` | Keyset-backed stateless pagination via `_search?scroll=1m`, `POST /_search/scroll`, `GET /_search/scroll`, `DELETE /_search/scroll`, and `DELETE /_search/scroll/{scroll_id}` for export tools and migration scripts. |
 | `highlight` | Snippet term highlighting (`<em>...</em>`) for matching full-text clauses. |
 | `_source` filtering | `_source: { includes, excludes }` (dot-prefixed includes keep nested fields). |
 | `from` / `size` | Pagination (default `size` 10, `from` 0). |
 | `has_child` / `has_parent` | Relational and graph-neighborhood query DSL support (`type`/`parent_type`, `query`, `min_children`, `max_children`, and optional CSR `edge_index` traversal). |
 | `nested` | Nested query DSL for both single objects (`user.age`) and arrays of objects with independent per-element predicate matching. |
 | `_id` | Explicit document id (reserved `_id` primary-key column). Synthesized `{segment_id}:{row_id}` fallback for pre-existing tables without an id column. |
+
+### Graph-scoped search & index maintenance (BenoDB extensions)
+| Endpoint | Notes |
+|----------|-------|
+| `POST /{index}/_graph_search` | Graph-neighborhood-scoped search. Body: `edge_index` (string, required), `seed_ids` (array of u64, required), plus the regular `_search` body (`query`, `size`, …). Computes the k-hop neighborhood via core `Table::graph_neighborhood()` and restricts the standard `_search` pipeline to those ids. |
+| `POST /{index}/_rebuild_cluster` | Rebuilds the table-level cluster index into ≤ 512 MiB Puffin shards (`column`, `k`, `m`, `ef_construction`, `target_shard_mb`). |
+| `POST /{index}/_warmup` | Pre-warms the Voronoi centroid routes and active shards into RAM (`n_probes`, `max_memory_gb`). |
 
 ### Snapshot & restore
 | Endpoint | Notes |

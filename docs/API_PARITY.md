@@ -12,6 +12,7 @@ Flight SQL, dbt, MCP, search gateway). The contract is enforced by tests:
 | UDF / UDAF / graph table functions | `tests/python/test_function_parity.py` |
 | Index algorithms, DDL statements, table actions, Spark procedures, subscribe, GPU context | `tests/python/test_surface_parity.py` |
 | JNI native declarations ↔ Rust exports, Trino ↔ Spark JNI operation sets | `tests/python/test_jni_parity.py` |
+| MCP tools (declared ↔ handled ↔ documented, policy guard), search-gateway routes ↔ compatibility docs | `tests/python/test_gateway_parity.py` |
 | Iceberg artifact conformance | `tests/test_iceberg_conformance.rs`, `tests/test_manifest_entry_lineage.rs` |
 
 ---
@@ -115,4 +116,41 @@ connector; four dead exports were removed — `trino.BenoDBPageSource.openSessio
   predicate per key set.
 - **`register_external` / zero-copy Parquet registration is Python-only.**
 - **`commit_group` (cross-table atomic commit group) is core/Python only.**
+
+
+
+## 6. Gateway surfaces (MCP + REST search)
+
+Both server-mode gateways are **untrusted connectors**: they read the catalog
+policy at startup and enforce it on every write, and they reach engine
+capabilities through SQL or the core search APIs, never through a private
+code path.
+
+### MCP (`contrib/benodb-mcp`)
+
+`tools/list`, `tools/call` and the `## Exposed MCP Tools` table in
+`docs/integrations/MCP.md` must list the same 12 tools
+(`tests/python/test_gateway_parity.py`): `execute_sql`, `create_scratch_table`,
+`export_table`, `list_graph_tables`, `subscribe_events`,
+`list_embedding_models`, `hybrid_search`, `graph_rag_search`, `store_memory`,
+`recall_memory`, `ingest_records`, `ingest_file`. Writes pass through
+`guard_schema_writes` with the session's `SchemaPermissions`.
+
+### REST search gateway (`contrib/benodb-search`)
+
+Exposes the OpenSearch/ES 7.10 API (port 9200) and the Qdrant v1 API
+(port 6333) simultaneously. Every implemented route must be documented in
+`docs/OPENSEARCH_COMPATIBILITY.md` / `docs/QDRANT_COMPATIBILITY.md` — the test
+extracts the routes from `main.rs` (ES router) and `handlers/qdrant.rs`
+(Qdrant router) and matches them against the documented path templates
+(including the `/_nodes*` / `/_ingest/pipeline*` wildcards). Core capabilities
+wired in: BM25 lexical (`match` / `match_phrase` / `multi_match`, query string),
+kNN vector search, hybrid RRF (`match` + `knn`), graph-scoped search
+(`/{index}/_graph_search` → `Table::graph_neighborhood()`), snapshots,
+cluster-index rebuild (`/{index}/_rebuild_cluster`), warmup (`/{index}/_warmup`),
+and the full Qdrant dense/sparse/fusion surface.
+
+(Fixed 2026-12-19: the MCP guide listed only 3 of the 12 tools; the OpenSearch
+compatibility matrix omitted `_graph_search`, `_rebuild_cluster`, `_warmup` and
+the `DELETE /_search/scroll/{scroll_id}` route.)
 
