@@ -211,6 +211,225 @@ impl Default for MergePlanner {
     }
 }
 
+/// Result of scanning one candidate segment for the merge source keys.
+struct MergeSegmentScan {
+    seg_id: String,
+    deleted: Option<roaring::RoaringBitmap>,
+    matches: Vec<(usize, usize)>,
+}
+
+/// Scan one candidate segment's key columns for the merge's source keys.
+///
+/// Runs as its own task so segments are scanned concurrently: a table with
+/// hundreds of small segments (the normal shape after continuous ingest) made
+/// the serial key-column scan the dominant merge cost. Only the key columns
+/// are projected and each streamed row is probed against the source key set,
+/// instead of building a key map for the whole segment.
+#[allow(clippy::too_many_arguments)]
+async fn scan_merge_segment(
+    entry: ManifestEntry,
+    base_path: std::sync::Arc<str>,
+    store: std::sync::Arc<dyn object_store::ObjectStore>,
+    data_store: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
+    iceberg_schema: Option<crate::core::manifest::Schema>,
+    table_schema: Option<arrow::datatypes::SchemaRef>,
+    key_schema: arrow::datatypes::SchemaRef,
+    source_schema: arrow::datatypes::SchemaRef,
+    key_columns: std::sync::Arc<Vec<String>>,
+    source_key_to_indices: std::sync::Arc<HashMap<Vec<u8>, Vec<usize>>>,
+) -> Result<MergeSegmentScan> {
+    let base_path_ref: &str = base_path.as_ref();
+    let rel_parquet = crate::core::segment::relativize_against(base_path_ref, &entry.file_path);
+    let seg_id = crate::core::segment::segment_id_from_path(&rel_parquet).to_string();
+    tracing::info!("Checking Segment {} for merge overlaps", seg_id);
+
+    let del_reader = if !entry.delete_files.is_empty() {
+        let mut del_config = SegmentConfig::new("", &seg_id)
+            .with_parquet_path(rel_parquet.clone())
+            .with_delete_files(entry.delete_files.clone())
+            .with_record_count(entry.record_count as u64);
+        if let Some(ds) = data_store.clone() {
+            del_config = del_config.with_data_store(ds);
+        }
+        let mut r =
+            crate::core::reader::HybridReader::new(del_config, store.clone(), base_path_ref);
+        if let Some(ref ischema) = iceberg_schema {
+            r = r.with_iceberg_schema(ischema.clone());
+        }
+        Some(r)
+    } else {
+        None
+    };
+
+    let mut read_config = SegmentConfig::new("", &seg_id)
+        .with_parquet_path(rel_parquet.clone())
+        .with_index_files(entry.index_files.clone())
+        .with_record_count(entry.record_count as u64)
+        .with_file_checksum(entry.file_checksum.clone());
+    if let Some(ds) = data_store.clone() {
+        read_config = read_config.with_data_store(ds);
+    }
+    let mut reader = crate::core::reader::HybridReader::new(read_config, store, base_path_ref);
+    if let Some(ref ischema) = iceberg_schema {
+        reader = reader.with_iceberg_schema(ischema.clone());
+    }
+
+    let (mut del_bm, eq_deletes) = match del_reader {
+        Some(dr) => (
+            dr.load_merged_deletes().await?,
+            dr.load_equality_deletes().await?,
+        ),
+        None => (roaring::RoaringBitmap::new(), Vec::new()),
+    };
+    let scan_schema = if eq_deletes.is_empty() {
+        key_schema.clone()
+    } else {
+        let mut scan_fields = key_schema.fields().to_vec();
+        for eq_del in &eq_deletes {
+            for column in &eq_del.columns {
+                if scan_fields.iter().any(|f| f.name() == column) {
+                    continue;
+                }
+                if let Ok(f) = source_schema.field_with_name(column) {
+                    scan_fields.push(Arc::new(f.clone()));
+                } else if let Some(ref ts) = table_schema {
+                    if let Ok(f) = ts.field_with_name(column) {
+                        scan_fields.push(Arc::new(f.clone()));
+                    }
+                }
+            }
+        }
+        Arc::new(arrow::datatypes::Schema::new(scan_fields))
+    };
+    let eq_cols: Vec<String> = eq_deletes
+        .iter()
+        .flat_map(|d| d.columns.iter().cloned())
+        .collect();
+
+    // Same field order as `source_keys_encoded` (the merge's key columns).
+    let mut fields = Vec::with_capacity(key_columns.len());
+    let mut key_order = Vec::with_capacity(key_columns.len());
+    for col_name in key_columns.iter() {
+        let idx = key_schema.index_of(col_name)?;
+        key_order.push(idx);
+        fields.push(SortField::new(key_schema.field(idx).data_type().clone()));
+    }
+    let converter = RowConverter::new(fields)?;
+
+    let mut stream = reader
+        .stream_raw_row_groups(None, Some(scan_schema))
+        .await?;
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let mut matched_keys: HashSet<Vec<u8>> = HashSet::new();
+    let mut current_row_offset = 0usize;
+    let mut any_rows = false;
+    while let Some(batch_res) = stream.next().await {
+        let b = batch_res?;
+        let num_rows = b.num_rows();
+        if num_rows == 0 {
+            continue;
+        }
+        any_rows = true;
+        if !eq_deletes.is_empty() {
+            let eq_batch = if eq_cols.iter().any(|c| b.column_by_name(c).is_none()) {
+                reader
+                    .pad_missing_schema_columns(b.clone(), &eq_cols)
+                    .await?
+            } else {
+                b.clone()
+            };
+            let eq_keep = crate::core::reader::HybridReader::apply_eq_deletes_keep_mask(
+                &eq_batch,
+                &eq_deletes,
+            )?;
+            for r in 0..num_rows {
+                if !eq_keep.is_valid(r) || !eq_keep.value(r) {
+                    del_bm.insert((current_row_offset + r) as u32);
+                }
+            }
+        }
+
+        if !source_key_to_indices.is_empty() {
+            let aligned = align_batch_to_schema(&b, &key_schema)?;
+            let key_arrays: Vec<Arc<dyn Array>> = key_order
+                .iter()
+                .map(|&i| aligned.column(i).clone())
+                .collect();
+            let seg_rows = converter.convert_columns(&key_arrays)?;
+            for r in 0..num_rows {
+                let row_idx = current_row_offset + r;
+                if del_bm.contains(row_idx as u32) {
+                    continue;
+                }
+                let key = seg_rows.row(r).as_ref().to_vec();
+                if let Some(src_indices) = source_key_to_indices.get(&key) {
+                    // First occurrence of a key inside a segment wins.
+                    if matched_keys.insert(key) {
+                        for &src_idx in src_indices {
+                            matches.push((src_idx, row_idx));
+                        }
+                    }
+                }
+            }
+        }
+        current_row_offset += num_rows;
+    }
+
+    if !any_rows {
+        return Ok(MergeSegmentScan {
+            seg_id,
+            deleted: None,
+            matches: Vec::new(),
+        });
+    }
+    let deleted = if del_bm.is_empty() {
+        None
+    } else {
+        Some(del_bm)
+    };
+    Ok(MergeSegmentScan {
+        seg_id,
+        deleted,
+        matches,
+    })
+}
+
+/// Bloom-prune test for one candidate segment (one metadata + Bloom fetch,
+/// then in-memory checks for the whole key set). A missing Bloom filter cannot
+/// rule the segment out, so the caller keeps it.
+#[allow(clippy::too_many_arguments)]
+async fn bloom_segment_may_match(
+    entry: ManifestEntry,
+    base_path: std::sync::Arc<str>,
+    store: std::sync::Arc<dyn object_store::ObjectStore>,
+    key_column: std::sync::Arc<str>,
+    test_values: std::sync::Arc<Vec<serde_json::Value>>,
+    iceberg_schema: Option<crate::core::manifest::Schema>,
+    data_store: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
+) -> Result<bool> {
+    let base_path_ref: &str = base_path.as_ref();
+    let rel_parquet = crate::core::segment::relativize_against(base_path_ref, &entry.file_path);
+    let seg_id = crate::core::segment::segment_id_from_path(&rel_parquet).to_string();
+    let mut read_config = SegmentConfig::new("", &seg_id)
+        .with_parquet_path(rel_parquet)
+        .with_index_files(entry.index_files.clone())
+        .with_delete_files(entry.delete_files.clone())
+        .with_record_count(entry.record_count as u64)
+        .with_file_size(entry.file_size_bytes as u64)
+        .with_file_checksum(entry.file_checksum.clone());
+    if let Some(ds) = data_store {
+        read_config = read_config.with_data_store(ds);
+    }
+    let mut reader = crate::core::reader::HybridReader::new(read_config, store, base_path_ref);
+    if let Some(ref ischema) = iceberg_schema {
+        reader = reader.with_iceberg_schema(ischema.clone());
+    }
+    Ok(reader
+        .bloom_may_contain_any(&key_column, test_values.as_slice())
+        .await
+        .unwrap_or(true))
+}
+
 impl MergePlanner {
     pub fn new() -> Self {
         Self {
@@ -331,45 +550,60 @@ impl MergePlanner {
             }
         }
 
+        if candidate_entries.is_empty() {
+            return Ok(pruned);
+        }
+
         let store = self.resolve_store(base_path)?;
+        let base_path_owned: Arc<str> = Arc::from(base_path);
+        let key_col_owned: Arc<str> = Arc::from(*key_col_name);
+        let test_values = Arc::new(test_values);
+        let iceberg_schema = self.iceberg_schema.clone();
+        let data_store = self.data_store.clone();
 
-        for entry in candidate_entries {
-            let rel_parquet = crate::core::segment::relativize_against(base_path, &entry.file_path);
-            let seg_id = crate::core::segment::segment_id_from_path(&rel_parquet).to_string();
-            let mut read_config = SegmentConfig::new("", &seg_id)
-                .with_parquet_path(rel_parquet)
-                .with_index_files(entry.index_files.clone())
-                .with_delete_files(entry.delete_files.clone())
-                .with_record_count(entry.record_count as u64)
-                .with_file_checksum(entry.file_checksum.clone());
-            if let Some(ds) = self.data_store.clone() {
-                read_config = read_config.with_data_store(ds);
-            }
-            let mut reader =
-                crate::core::reader::HybridReader::new(read_config, store.clone(), base_path);
-            if let Some(ref ischema) = self.iceberg_schema {
-                reader = reader.with_iceberg_schema(ischema.clone());
-            }
-
-            // Check every candidate key within a single runtime turn; the
-            // reader caches Parquet metadata, so repeated checks per segment
-            // no longer re-open the file or re-create a runtime.
-            let possible = self.runtime_block_on(async {
-                for val in &test_values {
-                    if reader
-                        .check_bloom_filter(key_col_name, val)
-                        .await
-                        .unwrap_or(true)
-                    {
-                        return true;
+        // One metadata + Bloom fetch per segment, in-memory checks for the
+        // whole key set, 16 segments in flight (the serial loop over hundreds
+        // of segments was the dominant cost of a batch merge).
+        let keep: Vec<bool> = self.runtime_block_on(async move {
+            const CONCURRENCY: usize = 16;
+            let mut out: Vec<bool> = Vec::with_capacity(candidate_entries.len());
+            for chunk_start in (0..candidate_entries.len()).step_by(CONCURRENCY) {
+                let mut handles = Vec::new();
+                for entry in candidate_entries.iter().skip(chunk_start).take(CONCURRENCY) {
+                    let entry = entry.clone();
+                    let base_path = Arc::clone(&base_path_owned);
+                    let store = store.clone();
+                    let key_column = Arc::clone(&key_col_owned);
+                    let test_values = Arc::clone(&test_values);
+                    let iceberg_schema = iceberg_schema.clone();
+                    let data_store = data_store.clone();
+                    handles.push(tokio::spawn(bloom_segment_may_match(
+                        entry,
+                        base_path,
+                        store,
+                        key_column,
+                        test_values,
+                        iceberg_schema,
+                        data_store,
+                    )));
+                }
+                for handle in handles {
+                    match handle.await {
+                        Ok(res) => out.push(res?),
+                        Err(e) => anyhow::bail!("merge segment prune task failed: {e}"),
                     }
                 }
-                false
-            });
+            }
+            Ok::<Vec<bool>, anyhow::Error>(out)
+        })?;
 
-            if possible {
+        for (entry, keep) in candidate_entries.iter().zip(keep) {
+            if keep {
                 pruned.push(entry.clone());
             } else {
+                let rel_parquet =
+                    crate::core::segment::relativize_against(base_path, &entry.file_path);
+                let seg_id = crate::core::segment::segment_id_from_path(&rel_parquet);
                 tracing::info!(
                     "Bloom Filter pruned segment: {} for column: {}",
                     seg_id,
@@ -413,171 +647,87 @@ impl MergePlanner {
             .trim_end_matches('/');
 
         // 1. Identify which rows in source match which segments
+        //
+        // Segments are scanned concurrently (16 in flight): a table with hundreds
+        // of small segments made the serial key-column scan the dominant merge
+        // cost. Each task probes the streamed rows against the source key set.
+        // Results are applied in `candidate_entries` order so "first segment
+        // wins" is preserved.
         let mut deleted_by_segment: HashMap<String, roaring::RoaringBitmap> = HashMap::new();
-        for entry in candidate_entries {
-            let rel_parquet = crate::core::segment::relativize_against(base_path, &entry.file_path);
-            let seg_id = crate::core::segment::segment_id_from_path(&rel_parquet).to_string();
-            tracing::info!("Checking Segment {} for merge overlaps", seg_id);
 
-            let del_reader = if !entry.delete_files.is_empty() {
-                let mut del_config = SegmentConfig::new("", &seg_id)
-                    .with_parquet_path(rel_parquet.clone())
-                    .with_delete_files(entry.delete_files.clone())
-                    .with_record_count(entry.record_count as u64);
-                if let Some(ds) = self.data_store.clone() {
-                    del_config = del_config.with_data_store(ds);
-                }
-                let mut r =
-                    crate::core::reader::HybridReader::new(del_config, store.clone(), base_path);
-                if let Some(ref ischema) = self.iceberg_schema {
-                    r = r.with_iceberg_schema(ischema.clone());
-                }
-                Some(r)
-            } else {
-                None
-            };
-
-            let mut read_config = SegmentConfig::new("", &seg_id)
-                .with_parquet_path(rel_parquet)
-                .with_index_files(entry.index_files.clone())
-                .with_record_count(entry.record_count as u64)
-                .with_file_checksum(entry.file_checksum.clone());
-            if let Some(ds) = self.data_store.clone() {
-                read_config = read_config.with_data_store(ds);
-            }
-            let mut reader =
-                crate::core::reader::HybridReader::new(read_config, store.clone(), base_path);
-            if let Some(ref ischema) = self.iceberg_schema {
-                reader = reader.with_iceberg_schema(ischema.clone());
-            }
-
-            // ONLY load the key columns (plus any equality-delete columns) into memory
-            // to prevent OOM. Drain the whole stream within a single runtime turn instead of
-            // re-entering block_on for every batch poll.
-            // Read without delete skipping so `i` equals physical Parquet row offset,
-            // while skipping rows already present in `deleted_bm`.
-            let (original_batches, deleted_bm) = self.runtime_block_on(async {
-                let (mut del_bm, eq_deletes) = match del_reader {
-                    Some(dr) => (
-                        dr.load_merged_deletes().await?,
-                        dr.load_equality_deletes().await?,
-                    ),
-                    None => (roaring::RoaringBitmap::new(), Vec::new()),
-                };
-                let scan_schema = if eq_deletes.is_empty() {
-                    key_schema.clone()
-                } else {
-                    let mut scan_fields = key_schema.fields().to_vec();
-                    for eq_del in &eq_deletes {
-                        for column in &eq_del.columns {
-                            if scan_fields.iter().any(|f| f.name() == column) {
-                                continue;
-                            }
-                            if let Ok(f) = schema.field_with_name(column) {
-                                scan_fields.push(Arc::new(f.clone()));
-                            } else if let Some(ref ts) = self.table_schema {
-                                if let Ok(f) = ts.field_with_name(column) {
-                                    scan_fields.push(Arc::new(f.clone()));
-                                }
-                            }
-                        }
-                    }
-                    Arc::new(arrow::datatypes::Schema::new(scan_fields))
-                };
-                let eq_cols: Vec<String> = eq_deletes
-                    .iter()
-                    .flat_map(|d| d.columns.iter().cloned())
-                    .collect();
-
-                let mut stream = reader
-                    .stream_raw_row_groups(None, Some(scan_schema))
-                    .await?;
-                let mut batches = Vec::new();
-                let mut current_row_offset = 0usize;
-                while let Some(b) = stream.next().await {
-                    let b = b?;
-                    let num_rows = b.num_rows();
-                    if num_rows == 0 {
-                        continue;
-                    }
-                    if !eq_deletes.is_empty() {
-                        let eq_batch = if eq_cols.iter().any(|c| b.column_by_name(c).is_none()) {
-                            reader
-                                .pad_missing_schema_columns(b.clone(), &eq_cols)
-                                .await?
-                        } else {
-                            b.clone()
-                        };
-                        let eq_keep =
-                            crate::core::reader::HybridReader::apply_eq_deletes_keep_mask(
-                                &eq_batch,
-                                &eq_deletes,
-                            )?;
-                        for r in 0..num_rows {
-                            if !eq_keep.is_valid(r) || !eq_keep.value(r) {
-                                del_bm.insert((current_row_offset + r) as u32);
-                            }
-                        }
-                    }
-                    current_row_offset += num_rows;
-                    batches.push(b);
-                }
-                Ok::<(Vec<RecordBatch>, roaring::RoaringBitmap), anyhow::Error>((batches, del_bm))
-            })?;
-
-            if original_batches.is_empty() {
-                continue;
-            }
-            if !deleted_bm.is_empty() {
-                deleted_by_segment.insert(seg_id.clone(), deleted_bm.clone());
-            }
-
-            let aligned_key_batches: Vec<RecordBatch> = original_batches
+        // source key -> source row indices (a batch may repeat a key; both rows
+        // match the same segment row, as before).
+        let mut source_key_to_indices: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (row_idx, key) in source_keys_encoded.iter().enumerate() {
+            source_key_to_indices
+                .entry(key.clone())
+                .or_default()
+                .push(row_idx);
+        }
+        let source_key_to_indices = Arc::new(source_key_to_indices);
+        let key_columns_owned: Arc<Vec<String>> = Arc::new(
+            key_columns
                 .iter()
-                .map(|b| align_batch_to_schema(b, &key_schema))
-                .collect::<Result<Vec<_>>>()?;
-            let original_batch = arrow::compute::concat_batches(&key_schema, &aligned_key_batches)?;
+                .map(|c| (*c).to_string())
+                .collect::<Vec<String>>(),
+        );
+        let base_path_arc: Arc<str> = Arc::from(base_path);
+        let store_for_scans = Arc::clone(&store);
+        let data_store_for_scans = self.data_store.clone();
+        let iceberg_schema_for_scans = self.iceberg_schema.clone();
+        let table_schema_for_scans = self.table_schema.clone();
+        let source_schema_for_scans = schema.clone();
 
-            // Encode segment keys
-            let mut col_indices = Vec::new();
-            let mut fields = Vec::new();
-            for &col_name in key_columns {
-                let idx = key_schema.index_of(col_name)?;
-                col_indices.push(idx);
-                fields.push(SortField::new(key_schema.field(idx).data_type().clone()));
-            }
-
-            let converter = RowConverter::new(fields)?;
-            let key_arrays: Vec<Arc<dyn Array>> = col_indices
-                .iter()
-                .map(|&idx| original_batch.column(idx).clone())
-                .collect();
-            let seg_rows = converter.convert_columns(&key_arrays)?;
-
-            // Index segment rows by their encoded key for O(1) lookups.
-            // First occurrence wins.
-            let mut seg_key_index: HashMap<Vec<u8>, usize> =
-                HashMap::with_capacity(original_batch.num_rows());
-            for i in 0..original_batch.num_rows() {
-                if deleted_bm.contains(i as u32) {
-                    continue;
+        let scans: Vec<MergeSegmentScan> = self.runtime_block_on(async move {
+            const CONCURRENCY: usize = 16;
+            let mut out: Vec<MergeSegmentScan> = Vec::with_capacity(candidate_entries.len());
+            for chunk_start in (0..candidate_entries.len()).step_by(CONCURRENCY) {
+                let mut handles = Vec::new();
+                for entry in candidate_entries.iter().skip(chunk_start).take(CONCURRENCY) {
+                    let entry = entry.clone();
+                    let base_path = Arc::clone(&base_path_arc);
+                    let store = Arc::clone(&store_for_scans);
+                    let data_store = data_store_for_scans.clone();
+                    let iceberg_schema = iceberg_schema_for_scans.clone();
+                    let table_schema = table_schema_for_scans.clone();
+                    let key_schema = key_schema.clone();
+                    let source_schema = source_schema_for_scans.clone();
+                    let key_columns = Arc::clone(&key_columns_owned);
+                    let source_key_to_indices = Arc::clone(&source_key_to_indices);
+                    handles.push(tokio::spawn(scan_merge_segment(
+                        entry,
+                        base_path,
+                        store,
+                        data_store,
+                        iceberg_schema,
+                        table_schema,
+                        key_schema,
+                        source_schema,
+                        key_columns,
+                        source_key_to_indices,
+                    )));
                 }
-                seg_key_index
-                    .entry(seg_rows.row(i).as_ref().to_vec())
-                    .or_insert(i);
-            }
-
-            for (row_idx, encoded_key) in source_keys_encoded.iter().enumerate() {
-                if !unmatched_rows.contains(&row_idx) {
-                    continue;
+                for handle in handles {
+                    match handle.await {
+                        Ok(res) => out.push(res?),
+                        Err(e) => anyhow::bail!("merge segment scan task failed: {e}"),
+                    }
                 }
+            }
+            Ok::<Vec<MergeSegmentScan>, anyhow::Error>(out)
+        })?;
 
-                if let Some(&seg_idx) = seg_key_index.get(encoded_key.as_slice()) {
+        // Apply results in candidate order (first segment wins).
+        for scan in scans {
+            if let Some(deleted) = scan.deleted {
+                deleted_by_segment.insert(scan.seg_id.clone(), deleted);
+            }
+            for (src_idx, seg_idx) in scan.matches {
+                if unmatched_rows.remove(&src_idx) {
                     updates_by_segment
-                        .entry(seg_id.clone())
+                        .entry(scan.seg_id.clone())
                         .or_default()
-                        .push((row_idx, seg_idx));
-                    unmatched_rows.remove(&row_idx);
+                        .push((src_idx, seg_idx));
                 }
             }
         }

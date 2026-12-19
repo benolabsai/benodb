@@ -22,11 +22,19 @@ use super::stats;
 use super::*;
 
 impl HybridReader {
-    pub async fn check_bloom_filter(
+    /// Load the per-row-group Bloom filters for `column` (one fetch per row
+    /// group, cached in `BLOOM_FILTER_CACHE`). Returns `None` when the file
+    /// carries no Bloom filter for the column — callers must treat the
+    /// segment as "may match".
+    async fn load_column_bloom_filters(
         &self,
         column: &str,
-        value: &serde_json::Value,
-    ) -> Result<bool> {
+    ) -> Result<
+        Option<(
+            parquet::basic::Type,
+            Vec<(usize, std::sync::Arc<parquet::bloom_filter::Sbbf>)>,
+        )>,
+    > {
         let metadata: std::sync::Arc<parquet::file::metadata::ParquetMetaData> =
             self.get_parquet_metadata().await?;
         let schema = metadata.file_metadata().schema_descr();
@@ -39,12 +47,10 @@ impl HybridReader {
 
         use parquet::bloom_filter::Sbbf;
 
-        let mut possible = false;
-        let mut checked_any_bloom_filter = false;
         let (pq_path, data_store) = self.resolve_object_location("parquet");
         let pq_path_str = pq_path.to_string();
         if pq_path_str.is_empty() {
-            return Ok(true);
+            return Ok(None);
         }
 
         // Get file size to handle Range correctly
@@ -54,59 +60,56 @@ impl HybridReader {
             data_store.head(&pq_path).await?.size
         };
 
+        let mut filters = Vec::new();
         for i in 0..metadata.num_row_groups() {
             let rg_meta = metadata.row_group(i);
             let col_meta = rg_meta.column(col_idx);
+            let Some(offset) = col_meta.bloom_filter_offset() else {
+                continue;
+            };
+            let cache_key = format!("{}/{}:{}", self.cache_root(), pq_path_str, offset);
 
-            if let Some(offset) = col_meta.bloom_filter_offset() {
-                checked_any_bloom_filter = true;
-                let cache_key = format!("{}/{}:{}", self.cache_root(), pq_path_str, offset);
+            let sbbf = if let Some(cached) = crate::core::cache::BLOOM_FILTER_CACHE
+                .get_with_metrics(&cache_key, "bloom_filter")
+                .await
+            {
+                tracing::debug!("Bloom Cache HIT for key: {}", cache_key);
+                cached
+            } else {
+                tracing::debug!("Bloom Cache MISS for key: {}", cache_key);
+                let start = offset as u64;
+                let end = (start + 2 * 1024 * 1024).min(file_size);
 
-                let sbbf = if let Some(cached) = crate::core::cache::BLOOM_FILTER_CACHE
-                    .get_with_metrics(&cache_key, "bloom_filter")
+                // Fetch the Bloom Filter blob from storage
+                let data_res = data_store
+                    .get_range(&pq_path, start..end)
                     .await
-                {
-                    tracing::debug!("Bloom Cache HIT for key: {}", cache_key);
-                    cached
-                } else {
-                    tracing::debug!("Bloom Cache MISS for key: {}", cache_key);
-                    let start = offset as u64;
-                    let end = (start + 2 * 1024 * 1024).min(file_size);
+                    .inspect(|b| {
+                        crate::telemetry::metrics::IO_BYTES_READ_TOTAL.inc_by(b.len() as u64);
+                    });
+                let data = match data_res {
+                    Ok(d) => d,
+                    Err(_) => {
+                        let b = data_store.get_range(&pq_path, start..file_size).await?;
+                        crate::telemetry::metrics::IO_BYTES_READ_TOTAL.inc_by(b.len() as u64);
+                        b
+                    }
+                };
 
-                    // Fetch the Bloom Filter blob from storage
-                    let data_res = data_store
-                        .get_range(&pq_path, start..end)
-                        .await
-                        .inspect(|b| {
-                            crate::telemetry::metrics::IO_BYTES_READ_TOTAL.inc_by(b.len() as u64);
-                        });
-                    let data = match data_res {
-                        Ok(d) => d,
-                        Err(_) => {
-                            let b = data_store.get_range(&pq_path, start..file_size).await?;
-                            crate::telemetry::metrics::IO_BYTES_READ_TOTAL.inc_by(b.len() as u64);
-                            b
-                        }
-                    };
-
-                    let filter_res = Sbbf::from_bytes(&data);
-                    let filter = match filter_res {
-                        Ok(f) => f,
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if msg.contains("extra bytes") {
-                                // Extract expected length from error: "expected 1048594 total bytes, got ..."
-                                if let Some(expected_pos) = msg.find("expected ") {
-                                    let rest = &msg[expected_pos + 9..];
-                                    if let Some(space_pos) = rest.find(' ') {
-                                        if let Ok(expected_len) = rest[..space_pos].parse::<usize>()
-                                        {
-                                            if expected_len <= data.len() {
-                                                tracing::debug!("Retrying Bloom Filter parse with truncated length: {}", expected_len);
-                                                Sbbf::from_bytes(&data[..expected_len])?
-                                            } else {
-                                                return Err(e.into());
-                                            }
+                let filter_res = Sbbf::from_bytes(&data);
+                let filter = match filter_res {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("extra bytes") {
+                            // Extract expected length from error: "expected 1048594 total bytes, got ..."
+                            if let Some(expected_pos) = msg.find("expected ") {
+                                let rest = &msg[expected_pos + 9..];
+                                if let Some(space_pos) = rest.find(' ') {
+                                    if let Ok(expected_len) = rest[..space_pos].parse::<usize>() {
+                                        if expected_len <= data.len() {
+                                            tracing::debug!("Retrying Bloom Filter parse with truncated length: {}", expected_len);
+                                            Sbbf::from_bytes(&data[..expected_len])?
                                         } else {
                                             return Err(e.into());
                                         }
@@ -119,98 +122,65 @@ impl HybridReader {
                             } else {
                                 return Err(e.into());
                             }
+                        } else {
+                            return Err(e.into());
                         }
-                    };
-
-                    let arc_filter = Arc::new(filter);
-                    crate::core::cache::BLOOM_FILTER_CACHE
-                        .insert(cache_key.clone(), arc_filter.clone())
-                        .await;
-                    tracing::debug!("Bloom Cache INSERTED for key: {}", cache_key);
-                    arc_filter
+                    }
                 };
 
-                let desc = schema.column(col_idx);
-                let physical_type = desc.physical_type();
+                let arc_filter = Arc::new(filter);
+                crate::core::cache::BLOOM_FILTER_CACHE
+                    .insert(cache_key.clone(), arc_filter.clone())
+                    .await;
+                tracing::debug!("Bloom Cache INSERTED for key: {}", cache_key);
+                arc_filter
+            };
+            filters.push((i, sbbf));
+        }
 
-                let matches = match physical_type {
-                    parquet::basic::Type::INT64 => {
-                        if let Some(i) = value.as_i64() {
-                            sbbf.check(&i)
-                        } else {
-                            true
-                        }
-                    }
-                    parquet::basic::Type::INT32 => {
-                        if let Some(i32_val) = value
-                            .as_i64()
-                            .and_then(|i| i32::try_from(i).ok())
-                            .or_else(|| {
-                                value.as_str().and_then(|s| {
-                                    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                                        .ok()
-                                        .and_then(|d| {
-                                            chrono::NaiveDate::from_ymd_opt(1970, 1, 1).and_then(
-                                                |epoch| i32::try_from((d - epoch).num_days()).ok(),
-                                            )
-                                        })
-                                })
-                            })
-                        {
-                            sbbf.check(&i32_val)
-                        } else {
-                            true
-                        }
-                    }
-                    parquet::basic::Type::BYTE_ARRAY
-                    | parquet::basic::Type::FIXED_LEN_BYTE_ARRAY => {
-                        if let Some(s) = value.as_str() {
-                            // s is &str. &s is &&str. &str implements AsBytes.
-                            sbbf.check(&s)
-                        } else if let Some(vals) = value.as_array() {
-                            let bytes: Option<Vec<u8>> = vals
-                                .iter()
-                                .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
-                                .collect();
-                            if let Some(bytes) = bytes {
-                                sbbf.check(&bytes)
-                            } else {
-                                true
-                            }
-                        } else {
-                            true
-                        }
-                    }
-                    parquet::basic::Type::FLOAT => {
-                        if let Some(f) = value.as_f64() {
-                            let f32_val = f as f32;
-                            sbbf.check(&f32_val)
-                        } else {
-                            true
-                        }
-                    }
-                    parquet::basic::Type::DOUBLE => {
-                        if let Some(f) = value.as_f64() {
-                            sbbf.check(&f)
-                        } else {
-                            true
-                        }
-                    }
-                    _ => true,
-                };
+        if filters.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((schema.column(col_idx).physical_type(), filters)))
+    }
 
-                if matches {
-                    possible = true;
-                    break;
+    /// Bloom-filter test for one value. A missing Bloom filter cannot rule a
+    /// segment out, so the caller gets `true`.
+    pub async fn check_bloom_filter(
+        &self,
+        column: &str,
+        value: &serde_json::Value,
+    ) -> Result<bool> {
+        let Some((physical_type, filters)) = self.load_column_bloom_filters(column).await? else {
+            return Ok(true);
+        };
+        Ok(filters
+            .iter()
+            .any(|(_, sbbf)| bloom_filter_may_match(sbbf, physical_type, value)))
+    }
+
+    /// Bloom-filter test for a batch of values: one metadata + Bloom fetch per
+    /// segment instead of one async call per value (the merge prune loop
+    /// checks thousands of keys against every segment).
+    pub async fn bloom_may_contain_any(
+        &self,
+        column: &str,
+        values: &[serde_json::Value],
+    ) -> Result<bool> {
+        if values.is_empty() {
+            return Ok(false);
+        }
+        let Some((physical_type, filters)) = self.load_column_bloom_filters(column).await? else {
+            return Ok(true);
+        };
+        for (_, sbbf) in &filters {
+            for value in values {
+                if bloom_filter_may_match(sbbf, physical_type, value) {
+                    return Ok(true);
                 }
             }
         }
-
-        if !checked_any_bloom_filter {
-            return Ok(true);
-        }
-
-        Ok(possible)
+        Ok(false)
     }
 
     pub async fn check_value_exists(
@@ -1473,6 +1443,80 @@ fn json_to_decimal_i128(value: &serde_json::Value, scale: i8) -> Option<i128> {
         return parse_decimal_unscaled(s, scale);
     }
     None
+}
+
+/// Test one value against a Bloom filter for a physical Parquet type.
+/// Unknown types/values conservatively return `true`.
+fn bloom_filter_may_match(
+    sbbf: &parquet::bloom_filter::Sbbf,
+    physical_type: parquet::basic::Type,
+    value: &serde_json::Value,
+) -> bool {
+    match physical_type {
+        parquet::basic::Type::INT64 => {
+            if let Some(i) = value.as_i64() {
+                sbbf.check(&i)
+            } else {
+                true
+            }
+        }
+        parquet::basic::Type::INT32 => {
+            if let Some(i32_val) =
+                value
+                    .as_i64()
+                    .and_then(|i| i32::try_from(i).ok())
+                    .or_else(|| {
+                        value.as_str().and_then(|s| {
+                            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                                .ok()
+                                .and_then(|d| {
+                                    chrono::NaiveDate::from_ymd_opt(1970, 1, 1).and_then(|epoch| {
+                                        i32::try_from((d - epoch).num_days()).ok()
+                                    })
+                                })
+                        })
+                    })
+            {
+                sbbf.check(&i32_val)
+            } else {
+                true
+            }
+        }
+        parquet::basic::Type::BYTE_ARRAY | parquet::basic::Type::FIXED_LEN_BYTE_ARRAY => {
+            if let Some(s) = value.as_str() {
+                // s is &str. &s is &&str. &str implements AsBytes.
+                sbbf.check(&s)
+            } else if let Some(vals) = value.as_array() {
+                let bytes: Option<Vec<u8>> = vals
+                    .iter()
+                    .map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                    .collect();
+                if let Some(bytes) = bytes {
+                    sbbf.check(&bytes)
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        }
+        parquet::basic::Type::FLOAT => {
+            if let Some(f) = value.as_f64() {
+                let f32_val = f as f32;
+                sbbf.check(&f32_val)
+            } else {
+                true
+            }
+        }
+        parquet::basic::Type::DOUBLE => {
+            if let Some(f) = value.as_f64() {
+                sbbf.check(&f)
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
 }
 
 fn arrow_cell_matches_json(col: &dyn Array, i: usize, value: &serde_json::Value) -> bool {
