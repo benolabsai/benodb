@@ -4,8 +4,18 @@ use anyhow::Result;
 use apache_avro::{types::Value as AvroValue, Reader};
 use std::io::Read;
 
-use super::types::{IcebergDataFile, IcebergManifestEntry, IcebergManifestListEntry};
+use super::types::{
+    IcebergDataFile, IcebergManifestEntry, IcebergManifestListEntry, PartitionSummary,
+};
 use super::value::avro_to_json;
+
+/// Unwrap an Avro union value (`["null", T]` fields read back as `Union`).
+fn avro_unwrap_union(val: AvroValue) -> AvroValue {
+    match val {
+        AvroValue::Union(_, inner) => *inner,
+        other => other,
+    }
+}
 
 /// Read a manifest list (snap-*.avro) and return its entries
 pub fn read_manifest_list<R: Read>(reader: R) -> Result<Vec<IcebergManifestListEntry>> {
@@ -28,6 +38,7 @@ pub fn read_manifest_list<R: Read>(reader: R) -> Result<Vec<IcebergManifestListE
             let mut added_rows_count = 0;
             let mut existing_rows_count = 0;
             let mut deleted_rows_count = 0;
+            let mut partitions: Vec<PartitionSummary> = Vec::new();
 
             for (name, val) in fields {
                 match name.as_str() {
@@ -96,6 +107,45 @@ pub fn read_manifest_list<R: Read>(reader: R) -> Result<Vec<IcebergManifestListE
                             deleted_rows_count = s;
                         }
                     }
+                    "partitions" => {
+                        // Iceberg manifest-list partition summaries, one per
+                        // partition field in spec order (open-addressed pruning).
+                        if let AvroValue::Array(items) = avro_unwrap_union(val) {
+                            for item in items {
+                                if let AvroValue::Record(fs) = avro_unwrap_union(item) {
+                                    let mut summary = PartitionSummary::default();
+                                    for (n, fv) in fs {
+                                        match n.as_str() {
+                                            "contains_null" => {
+                                                if let AvroValue::Boolean(b) = avro_unwrap_union(fv)
+                                                {
+                                                    summary.contains_null = b;
+                                                }
+                                            }
+                                            "contains_nan" => {
+                                                if let AvroValue::Boolean(b) = avro_unwrap_union(fv)
+                                                {
+                                                    summary.contains_nan = Some(b);
+                                                }
+                                            }
+                                            "lower_bound" => {
+                                                if let AvroValue::Bytes(b) = avro_unwrap_union(fv) {
+                                                    summary.lower_bound = Some(b);
+                                                }
+                                            }
+                                            "upper_bound" => {
+                                                if let AvroValue::Bytes(b) = avro_unwrap_union(fv) {
+                                                    summary.upper_bound = Some(b);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    partitions.push(summary);
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -114,6 +164,7 @@ pub fn read_manifest_list<R: Read>(reader: R) -> Result<Vec<IcebergManifestListE
                 added_rows_count,
                 existing_rows_count,
                 deleted_rows_count,
+                partitions,
             });
         }
     }

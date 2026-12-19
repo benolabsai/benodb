@@ -426,7 +426,9 @@ impl ManifestManager {
             crate::core::manifest::types::MANIFEST_TARGET_SIZE_BYTES,
         )?;
 
-        for (chunk_idx, (bytes, file_count, row_count)) in chunks.into_iter().enumerate() {
+        for (chunk_idx, (bytes, file_count, row_count, partition_stats)) in
+            chunks.into_iter().enumerate()
+        {
             let uuid = uuid::Uuid::new_v4();
             let filename = format!("{}-m{}.avro", uuid, chunk_idx);
             let path = self.manifest_dir.clone().join(filename);
@@ -457,7 +459,7 @@ impl ManifestManager {
                     added_rows_count: row_count,
                     existing_rows_count: 0,
                     deleted_rows_count: 0,
-                    partition_stats: HashMap::new(),
+                    partition_stats,
                 })
             });
         }
@@ -509,7 +511,7 @@ impl ManifestManager {
 
         let writer =
             crate::core::iceberg::IcebergWriter::with_format_version(effective_format_version);
-        let list_bytes = writer.write_manifest_list(&manifest_files)?;
+        let list_bytes = writer.write_manifest_list(&manifest_files, table_spec)?;
         self.store.put(&list_path_loc, list_bytes.into()).await?;
         let list_path_str = list_path_loc.to_string();
         written_paths.push(list_path_loc);
@@ -854,7 +856,26 @@ impl ManifestManager {
             let mut prev_manifest_files: Vec<ManifestListEntry> = Vec::new();
             if is_append_only {
                 if let Some(prev_list_path) = &current_manifest.manifest_list_path {
-                    let prev_list = self.load_manifest_list(prev_list_path).await?;
+                    // Decode the carried-forward manifest entries' partition
+                    // summaries as well, so they survive this manifest-list
+                    // rewrite (#157).
+                    let prev_schema = current_manifest
+                        .schemas
+                        .iter()
+                        .find(|s| s.schema_id == current_manifest.current_schema_id)
+                        .or(current_manifest.schemas.last())
+                        .cloned();
+                    let prev_list = match prev_schema.as_ref() {
+                        Some(s) if !current_manifest.partition_spec.fields.is_empty() => {
+                            self.load_manifest_list_decoded(
+                                prev_list_path,
+                                &current_manifest.partition_spec,
+                                s,
+                            )
+                            .await?
+                        }
+                        _ => self.load_manifest_list(prev_list_path).await?,
+                    };
                     if prev_list.manifest_files.len() >= max_manifest_files_before_consolidation() {
                         is_append_only = false;
                     } else {
@@ -979,7 +1000,7 @@ impl ManifestManager {
 
                     let mut new_manifest_files = Vec::new();
                     let mut futures = futures::stream::FuturesUnordered::new();
-                    for (chunk_idx, (bytes, file_count, row_count)) in
+                    for (chunk_idx, (bytes, file_count, row_count, partition_stats)) in
                         chunks.into_iter().enumerate()
                     {
                         let uuid = uuid::Uuid::new_v4();
@@ -1010,7 +1031,7 @@ impl ManifestManager {
                                 added_rows_count: row_count,
                                 existing_rows_count: 0,
                                 deleted_rows_count: 0,
-                                partition_stats: HashMap::new(),
+                                partition_stats,
                             })
                         });
                     }
@@ -1077,7 +1098,7 @@ impl ManifestManager {
                     let writer = crate::core::iceberg::IcebergWriter::with_format_version(
                         effective_format_version,
                     );
-                    let list_bytes = writer.write_manifest_list(&manifest_files)?;
+                    let list_bytes = writer.write_manifest_list(&manifest_files, &table_spec)?;
                     self.store.put(&list_path_loc, list_bytes.into()).await?;
                     let list_path_str = list_path_loc.to_string();
                     written_avro_paths.push(list_path_loc);

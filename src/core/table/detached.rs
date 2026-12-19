@@ -1042,22 +1042,25 @@ mod tests {
         std::fs::write(&manifest_path, &manifest_bytes).unwrap();
 
         let manifest_list_bytes = writer
-            .write_manifest_list(&[ManifestListEntry {
-                manifest_path: bare_manifest_path,
-                manifest_length: manifest_bytes.len() as i64,
-                partition_spec_id: 0,
-                content: 0,
-                sequence_number: 1,
-                min_sequence_number: 1,
-                added_snapshot_id: 100,
-                added_files_count: 1,
-                existing_files_count: 0,
-                deleted_files_count: 0,
-                added_rows_count: 3,
-                existing_rows_count: 0,
-                deleted_rows_count: 0,
-                partition_stats: Default::default(),
-            }])
+            .write_manifest_list(
+                &[ManifestListEntry {
+                    manifest_path: bare_manifest_path,
+                    manifest_length: manifest_bytes.len() as i64,
+                    partition_spec_id: 0,
+                    content: 0,
+                    sequence_number: 1,
+                    min_sequence_number: 1,
+                    added_snapshot_id: 100,
+                    added_files_count: 1,
+                    existing_files_count: 0,
+                    deleted_files_count: 0,
+                    added_rows_count: 3,
+                    existing_rows_count: 0,
+                    deleted_rows_count: 0,
+                    partition_stats: Default::default(),
+                }],
+                &partition_spec,
+            )
             .unwrap();
         std::fs::write(&snap_path, &manifest_list_bytes).unwrap();
 

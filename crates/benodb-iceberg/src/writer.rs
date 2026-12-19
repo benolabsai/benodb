@@ -340,6 +340,7 @@ impl IcebergWriter {
     pub fn write_manifest_list(
         &self,
         entries: &[crate::manifest_types::ManifestListEntry],
+        partition_spec: &crate::manifest_types::PartitionSpec,
     ) -> Result<Vec<u8>> {
         let schema = apache_avro::Schema::parse_str(MANIFEST_LIST_SCHEMA_V2)?;
         let mut writer = apache_avro::Writer::new(&schema, Vec::new());
@@ -361,28 +362,44 @@ impl IcebergWriter {
             record.put("existing_rows_count", entry.existing_rows_count);
             record.put("deleted_rows_count", entry.deleted_rows_count);
 
-            // Build partition field summaries from partition_stats
-            let partition_summaries: Vec<apache_avro::types::Value> = entry
-                .partition_stats
-                .values()
-                .map(|stats| {
-                    use crate::manifest_types::ManifestValue;
-                    let lower_bound = match &stats.min {
-                        None | Some(ManifestValue::Null) => apache_avro::types::Value::Null,
-                        Some(val) => {
-                            apache_avro::types::Value::Bytes(format!("{}", val).into_bytes())
-                        }
-                    };
-                    let upper_bound = match &stats.max {
-                        None | Some(ManifestValue::Null) => apache_avro::types::Value::Null,
-                        Some(val) => {
-                            apache_avro::types::Value::Bytes(format!("{}", val).into_bytes())
-                        }
-                    };
+            // Partition field summaries, in partition-spec field order, with the
+            // Iceberg single-value binary encoding for the bounds (spec:
+            // manifest-lists `partitions`). Readers prune manifest files with
+            // these before decoding any entry (#157).
+            let union_opt_bytes = |b: Option<Vec<u8>>| match b {
+                Some(bytes) => apache_avro::types::Value::Union(
+                    1,
+                    Box::new(apache_avro::types::Value::Bytes(bytes)),
+                ),
+                None => {
+                    apache_avro::types::Value::Union(0, Box::new(apache_avro::types::Value::Null))
+                }
+            };
+            let partition_summaries: Vec<apache_avro::types::Value> = partition_spec
+                .fields
+                .iter()
+                .map(|pf| {
+                    let (contains_null, lower_bound, upper_bound) =
+                        match entry.partition_stats.get(&pf.name) {
+                            Some(stats) => (
+                                stats.null_count > 0,
+                                stats
+                                    .min
+                                    .as_ref()
+                                    .and_then(crate::value::encode_iceberg_value),
+                                stats
+                                    .max
+                                    .as_ref()
+                                    .and_then(crate::value::encode_iceberg_value),
+                            ),
+                            // Unknown summary: "may contain anything" so no
+                            // reader prunes on it.
+                            None => (true, None, None),
+                        };
                     apache_avro::types::Value::Record(vec![
                         (
                             "contains_null".to_string(),
-                            apache_avro::types::Value::Boolean(stats.null_count > 0),
+                            apache_avro::types::Value::Boolean(contains_null),
                         ),
                         (
                             "contains_nan".to_string(),
@@ -391,24 +408,24 @@ impl IcebergWriter {
                                 Box::new(apache_avro::types::Value::Null),
                             ),
                         ),
-                        (
-                            "lower_bound".to_string(),
-                            apache_avro::types::Value::Union(1, Box::new(lower_bound)),
-                        ),
-                        (
-                            "upper_bound".to_string(),
-                            apache_avro::types::Value::Union(1, Box::new(upper_bound)),
-                        ),
+                        ("lower_bound".to_string(), union_opt_bytes(lower_bound)),
+                        ("upper_bound".to_string(), union_opt_bytes(upper_bound)),
                     ])
                 })
                 .collect();
 
             if partition_summaries.is_empty() {
-                record.put("partitions", apache_avro::types::Value::Null);
+                record.put(
+                    "partitions",
+                    apache_avro::types::Value::Union(0, Box::new(apache_avro::types::Value::Null)),
+                );
             } else {
                 record.put(
                     "partitions",
-                    apache_avro::types::Value::Array(partition_summaries),
+                    apache_avro::types::Value::Union(
+                        1,
+                        Box::new(apache_avro::types::Value::Array(partition_summaries)),
+                    ),
                 );
             }
 
@@ -752,13 +769,24 @@ impl IcebergWriter {
         snapshot_id: i64,
         seq_num: i64,
         target_size_bytes: usize,
-    ) -> Result<Vec<(Vec<u8>, usize, i64)>> {
+    ) -> Result<
+        Vec<(
+            Vec<u8>,
+            usize,
+            i64,
+            std::collections::HashMap<String, crate::manifest_types::ColumnStats>,
+        )>,
+    > {
         let schema_json = self.generate_manifest_schema(partition_spec, schema);
         let avro_schema = apache_avro::Schema::parse_str(&schema_json)?;
 
         let mut chunks = Vec::new();
         let mut current_file_count = 0;
         let mut current_row_count = 0;
+        let mut current_partition_stats: std::collections::HashMap<
+            String,
+            crate::manifest_types::ColumnStats,
+        > = std::collections::HashMap::new();
 
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
@@ -953,10 +981,41 @@ impl IcebergWriter {
             current_file_count += 1;
             current_row_count += entry.data_file.record_count;
 
+            // Per-manifest partition summaries (min/max per partition field),
+            // reported in the manifest list so readers can prune manifest files
+            // before decoding entries (#157).
+            for (pi, pv) in entry.data_file.partition.iter().enumerate() {
+                let Some(pf) = partition_spec.fields.get(pi) else {
+                    continue;
+                };
+                if pv.is_null() {
+                    current_partition_stats
+                        .entry(pf.name.clone())
+                        .or_default()
+                        .null_count += 1;
+                    continue;
+                }
+                let mv = crate::value::json_to_manifest_value(pv);
+                let st = current_partition_stats.entry(pf.name.clone()).or_default();
+                st.min = Some(match st.min.take() {
+                    Some(prev) if !crate::value::manifest_value_lt(&mv, &prev) => prev,
+                    _ => mv.clone(),
+                });
+                st.max = Some(match st.max.take() {
+                    Some(prev) if !crate::value::manifest_value_lt(&prev, &mv) => prev,
+                    _ => mv,
+                });
+            }
+
             writer.flush()?;
             if written.load(Ordering::Relaxed) >= target_size_bytes {
                 let tracker = writer.into_inner()?;
-                chunks.push((tracker.inner, current_file_count, current_row_count));
+                chunks.push((
+                    tracker.inner,
+                    current_file_count,
+                    current_row_count,
+                    std::mem::take(&mut current_partition_stats),
+                ));
 
                 written.store(0, Ordering::Relaxed);
                 writer = apache_avro::Writer::new(
@@ -981,7 +1040,12 @@ impl IcebergWriter {
         if current_file_count > 0 {
             writer.flush()?;
             let tracker = writer.into_inner()?;
-            chunks.push((tracker.inner, current_file_count, current_row_count));
+            chunks.push((
+                tracker.inner,
+                current_file_count,
+                current_row_count,
+                std::mem::take(&mut current_partition_stats),
+            ));
         }
 
         Ok(chunks)
@@ -1442,7 +1506,7 @@ mod bounds_roundtrip_tests {
 
         let mut saw_lower = false;
         let mut saw_upper = false;
-        for (bytes, _, _) in &chunks {
+        for (bytes, _, _, _) in &chunks {
             let reader = apache_avro::Reader::new(&bytes[..]).expect("avro reader");
             for rec in reader {
                 let apache_avro::types::Value::Record(top) = rec.expect("avro record") else {

@@ -186,6 +186,44 @@ pub fn json_to_avro_value(v: &serde_json::Value) -> AvroValue {
 /// Used to populate the manifest's `lower_bounds` / `upper_bounds`, which the
 /// reader turns back into `column_stats`. Returns `None` for values with no
 /// binary representation (e.g. `Null`).
+/// Convert a JSON partition value (as stored on data files) into a
+/// [`ManifestValue`](crate::manifest_types::ManifestValue) for stats math.
+pub fn json_to_manifest_value(v: &serde_json::Value) -> crate::manifest_types::ManifestValue {
+    use crate::manifest_types::ManifestValue;
+    match v {
+        serde_json::Value::Bool(b) => ManifestValue::Boolean(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                ManifestValue::Int64(i)
+            } else if let Some(f) = n.as_f64() {
+                ManifestValue::Float64(f)
+            } else {
+                ManifestValue::String(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => ManifestValue::String(s.clone()),
+        serde_json::Value::Null => ManifestValue::Null,
+        other => ManifestValue::String(other.to_string()),
+    }
+}
+
+/// Ordering for two `ManifestValue`s of the same type (`false` for mixed / null).
+pub fn manifest_value_lt(
+    a: &crate::manifest_types::ManifestValue,
+    b: &crate::manifest_types::ManifestValue,
+) -> bool {
+    use crate::manifest_types::ManifestValue as V;
+    match (a, b) {
+        (V::Int32(x), V::Int32(y)) => x < y,
+        (V::Int64(x), V::Int64(y)) => x < y,
+        (V::Float32(x), V::Float32(y)) => x < y,
+        (V::Float64(x), V::Float64(y)) => x < y,
+        (V::String(x), V::String(y)) => x < y,
+        (V::Boolean(x), V::Boolean(y)) => x < y,
+        _ => false,
+    }
+}
+
 pub fn encode_iceberg_value(value: &crate::manifest_types::ManifestValue) -> Option<Vec<u8>> {
     use crate::manifest_types::ManifestValue;
     match value {

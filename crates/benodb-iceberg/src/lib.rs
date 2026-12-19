@@ -53,7 +53,7 @@ pub mod iceberg_delete {
 // ── Types ──────────────────────────────────────────────────────────────────
 pub use types::{
     DeleteContent, IcebergDataFile, IcebergManifestEntry, IcebergManifestListEntry,
-    IcebergSnapshot, IcebergTableMetadata,
+    IcebergSnapshot, IcebergTableMetadata, PartitionSummary,
 };
 
 // ── Manifest reading & conversion ─────────────────────────────────────────
@@ -73,8 +73,8 @@ pub use transform::{murmur3_32_x86, IcebergTransform};
 
 // ── Value conversion ──────────────────────────────────────────────────────
 pub use value::{
-    avro_to_json, decode_iceberg_value, json_to_avro_value, parse_avro_value_bytes,
-    parse_avro_value_bytes_with_type,
+    avro_to_json, decode_iceberg_value, encode_iceberg_value, json_to_avro_value,
+    json_to_manifest_value, parse_avro_value_bytes, parse_avro_value_bytes_with_type,
 };
 
 use moka::future::Cache;

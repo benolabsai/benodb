@@ -54,6 +54,17 @@ pub struct IcebergSnapshot {
     pub summary: std::collections::HashMap<String, String>,
 }
 
+/// One partition-field summary in a manifest-list entry (Iceberg spec):
+/// `contains_null`, optional `contains_nan`, and the single-value-encoded
+/// `lower_bound` / `upper_bound` for that partition field.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PartitionSummary {
+    pub contains_null: bool,
+    pub contains_nan: Option<bool>,
+    pub lower_bound: Option<Vec<u8>>,
+    pub upper_bound: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct IcebergManifestListEntry {
     pub manifest_path: String,
@@ -69,6 +80,8 @@ pub struct IcebergManifestListEntry {
     pub added_rows_count: i64,
     pub existing_rows_count: i64,
     pub deleted_rows_count: i64,
+    /// Partition field summaries, in partition-spec field order (Iceberg `partitions`).
+    pub partitions: Vec<PartitionSummary>,
 }
 
 #[derive(Debug, Clone)]

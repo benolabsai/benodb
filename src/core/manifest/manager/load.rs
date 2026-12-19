@@ -415,6 +415,28 @@ impl ManifestManager {
     }
 
     pub async fn load_all_entries(&self, manifest: &Manifest) -> Result<Vec<ManifestEntry>> {
+        self.load_all_entries_with_expr(manifest, None).await
+    }
+
+    /// Like [`Self::load_all_entries`] but with **manifest-file-level
+    /// pruning** (#157 follow-up): when the manifest list carries per-manifest
+    /// partition summaries (Iceberg `partitions`) and `expr` is a predicate,
+    /// manifest files whose partition summary cannot match are skipped before
+    /// their entries are decoded. Entries of matching manifests are still
+    /// returned unfiltered — the planner prunes at entry level as before.
+    pub async fn load_all_entries_pruned(
+        &self,
+        manifest: &Manifest,
+        expr: &crate::core::planner::FilterExpr,
+    ) -> Result<Vec<ManifestEntry>> {
+        self.load_all_entries_with_expr(manifest, Some(expr)).await
+    }
+
+    async fn load_all_entries_with_expr(
+        &self,
+        manifest: &Manifest,
+        expr: Option<&crate::core::planner::FilterExpr>,
+    ) -> Result<Vec<ManifestEntry>> {
         // Use a HashMap to deduplicate segments by file_path.
         // Entries directly in the Manifest (staged/small tables) should override
         // entries found in Manifest Lists (sharded segments).
@@ -422,11 +444,6 @@ impl ManifestManager {
 
         // 1. Process manifest lists first (lower priority)
         if let Some(list_path) = &manifest.manifest_list_path {
-            let list = self.load_manifest_list(list_path).await?;
-
-            // Parallelize manifest loading using FuturesUnordered
-            let mut futures = futures::stream::FuturesUnordered::new();
-
             // Resolve schema for stats decoding
             let schema = manifest
                 .schemas
@@ -435,7 +452,26 @@ impl ManifestManager {
                 .or(manifest.schemas.last())
                 .cloned();
 
+            // With a predicate on a partitioned table, decode the manifest-list
+            // partition summaries so non-matching manifest files can be skipped
+            // before any of their entries is read (#157 follow-up).
+            let list = match (expr, schema.as_ref()) {
+                (Some(_), Some(s)) if !manifest.partition_spec.fields.is_empty() => {
+                    self.load_manifest_list_decoded(list_path, &manifest.partition_spec, s)
+                        .await?
+                }
+                _ => self.load_manifest_list(list_path).await?,
+            };
+
+            // Parallelize manifest loading using FuturesUnordered
+            let mut futures = futures::stream::FuturesUnordered::new();
+
             for entry in list.manifest_files {
+                if let Some(e) = expr {
+                    if !manifest_partition_summary_matches(&entry, e) {
+                        continue;
+                    }
+                }
                 let filename = entry
                     .manifest_path
                     .split('/')
@@ -506,6 +542,126 @@ impl ManifestManager {
         }
 
         Ok(entry_map.into_values().collect())
+    }
+
+    /// Load a manifest list and decode each entry's Iceberg `partitions`
+    /// summaries into typed `partition_stats` (min/max per partition field,
+    /// decoded with the partition field's source-column type) (#157 follow-up).
+    pub async fn load_manifest_list_decoded(
+        &self,
+        path_str: &str,
+        spec: &PartitionSpec,
+        schema: &Schema,
+    ) -> Result<ManifestList> {
+        let filename = path_str.split('/').next_back().unwrap_or(path_str);
+        let path = self.manifest_dir.clone().join(filename);
+        let bytes = self.store.get(&path).await?.bytes().await?;
+        let iceberg_list = crate::core::iceberg::read_manifest_list(&bytes[..])?;
+
+        let field_types: Vec<Option<serde_json::Value>> = spec
+            .fields
+            .iter()
+            .map(|pf| {
+                let src = pf.source_id.or_else(|| pf.source_ids.first().copied());
+                src.and_then(|id| schema.fields.iter().find(|f| f.id == id))
+                    .map(|f| serde_json::Value::String(f.type_str.to_lowercase()))
+            })
+            .collect();
+
+        let manifest_files = iceberg_list
+            .into_iter()
+            .map(|e| {
+                let mut partition_stats: HashMap<String, ColumnStats> = HashMap::new();
+                for (i, pf) in spec.fields.iter().enumerate() {
+                    let Some(summary) = e.partitions.get(i) else {
+                        continue;
+                    };
+                    let mut cs = ColumnStats {
+                        null_count: i64::from(summary.contains_null),
+                        ..Default::default()
+                    };
+                    if let Some(ty) = &field_types[i] {
+                        if let Some(b) = &summary.lower_bound {
+                            cs.min = Some(crate::core::iceberg::decode_iceberg_value(ty, b));
+                        }
+                        if let Some(b) = &summary.upper_bound {
+                            cs.max = Some(crate::core::iceberg::decode_iceberg_value(ty, b));
+                        }
+                    }
+                    if cs.min.is_some() || cs.max.is_some() || summary.contains_null {
+                        partition_stats.insert(pf.name.clone(), cs);
+                    }
+                }
+                crate::core::manifest::types::ManifestListEntry {
+                    manifest_path: e.manifest_path,
+                    manifest_length: e.manifest_length,
+                    partition_spec_id: e.partition_spec_id,
+                    content: e.content,
+                    sequence_number: e.sequence_number,
+                    min_sequence_number: e.min_sequence_number,
+                    added_snapshot_id: e.added_snapshot_id,
+                    added_files_count: e.added_files_count,
+                    existing_files_count: e.existing_files_count,
+                    deleted_files_count: e.deleted_files_count,
+                    added_rows_count: e.added_rows_count,
+                    existing_rows_count: e.existing_rows_count,
+                    deleted_rows_count: e.deleted_rows_count,
+                    partition_stats,
+                }
+            })
+            .collect();
+        Ok(ManifestList { manifest_files })
+    }
+
+    /// [`Self::load_latest_direct_full_arc`] with manifest-file-level pruning
+    /// when `expr` is given (#157 follow-up).
+    pub async fn load_latest_direct_full_arc_pruned(
+        &self,
+        expr: Option<&crate::core::planner::FilterExpr>,
+    ) -> Result<(
+        std::sync::Arc<Manifest>,
+        std::sync::Arc<Vec<ManifestEntry>>,
+        u64,
+    )> {
+        let Some(expr) = expr else {
+            return self.load_latest_direct_full_arc().await;
+        };
+        let max_ver = self.resolve_latest_version_direct().await?;
+        if max_ver == 0 {
+            return Ok((
+                std::sync::Arc::new(Manifest::default()),
+                std::sync::Arc::new(Vec::new()),
+                0,
+            ));
+        }
+        let manifest = self.load_version_arc(max_ver).await?;
+        if manifest.partition_spec.fields.is_empty() || manifest.manifest_list_path.is_none() {
+            return self.load_version_full_arc(max_ver).await;
+        }
+        let entries = self.load_all_entries_pruned(&manifest, expr).await?;
+        Ok((manifest, std::sync::Arc::new(entries), max_ver))
+    }
+
+    /// [`Self::load_latest_full_arc`] with manifest-file-level pruning when
+    /// `expr` is given (#157 follow-up).
+    pub async fn load_latest_full_arc_pruned(
+        &self,
+        expr: Option<&crate::core::planner::FilterExpr>,
+    ) -> Result<(
+        std::sync::Arc<Manifest>,
+        std::sync::Arc<Vec<ManifestEntry>>,
+        u64,
+    )> {
+        let Some(expr) = expr else {
+            return self.load_latest_full_arc().await;
+        };
+        let (manifest, ver) = self.load_latest().await?;
+        if manifest.partition_spec.fields.is_empty() || manifest.manifest_list_path.is_none() {
+            return self.load_version_full_arc(ver).await;
+        }
+        let manifest = std::sync::Arc::new(manifest);
+        let entries = self.load_all_entries_pruned(&manifest, expr).await?;
+        Ok((manifest, std::sync::Arc::new(entries), ver))
     }
 
     /// Helper to load a manifest from an arbitrary path
@@ -792,4 +948,26 @@ impl ManifestManager {
             .await
             .contains(target)
     }
+}
+
+/// Whether a manifest file's partition summary could match `expr` (#157).
+///
+/// A manifest without summaries (old / foreign manifests, unpartitioned
+/// tables) always passes: pruning only ever uses what the spec summary proves.
+fn manifest_partition_summary_matches(
+    entry: &crate::core::manifest::types::ManifestListEntry,
+    expr: &crate::core::planner::FilterExpr,
+) -> bool {
+    if entry.partition_stats.is_empty() {
+        return true;
+    }
+    // Reuse the entry-level stats prune on a synthetic entry carrying the
+    // manifest's partition summary as column stats. record_count stays at the
+    // max so the "all values null" rule cannot fire without a real row count.
+    let synthetic = ManifestEntry {
+        column_stats: entry.partition_stats.clone(),
+        record_count: i64::MAX,
+        ..Default::default()
+    };
+    crate::core::planner::QueryPlanner::new().might_match_expr(&synthetic, expr)
 }

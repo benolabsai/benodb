@@ -766,7 +766,10 @@ impl Table {
                     .buffer_epoch
                     .load(std::sync::atomic::Ordering::SeqCst);
                 let (m, e, v) = if force_direct {
-                    match manifest_manager.load_latest_direct_full_arc().await {
+                    match manifest_manager
+                        .load_latest_direct_full_arc_pruned(expr.as_ref())
+                        .await
+                    {
                         Ok(full) => full,
                         Err(_) => {
                             if manifest_manager.exists().await.unwrap_or(false) {
@@ -787,7 +790,10 @@ impl Table {
                         }
                     }
                 } else {
-                    match manifest_manager.load_latest_full_arc().await {
+                    match manifest_manager
+                        .load_latest_full_arc_pruned(expr.as_ref())
+                        .await
+                    {
                         Ok(full) => full,
                         Err(_) => {
                             if manifest_manager.exists().await.unwrap_or(false) {
@@ -2115,7 +2121,9 @@ impl Table {
         let start_time = std::time::Instant::now();
 
         let manifest_manager = self.manifest_manager();
-        let (manifest, all_entries, version) = manifest_manager.load_latest_full_arc().await?;
+        let (manifest, all_entries, version) = manifest_manager
+            .load_latest_full_arc_pruned(filter.as_ref())
+            .await?;
         let iceberg_schema = manifest
             .schemas
             .iter()
