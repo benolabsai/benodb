@@ -1195,23 +1195,28 @@ impl Table {
         }
 
         let concurrency = 16usize;
-        let checks: Vec<(usize, bool)> =
-            futures::stream::iter(all_entries.iter().enumerate().map(|(i, entry)| {
-                let store = self.store.clone();
-                let uri = self.uri.clone();
-                let file_path = entry.file_path.clone();
-                async move {
-                    let rel = crate::core::segment::relativize_against(&uri, &file_path);
-                    let path = object_store::path::Path::parse(&rel)
-                        .unwrap_or_else(|_| object_store::path::Path::from(rel));
-                    let present = match store.head(&path).await {
-                        Ok(_) => true,
-                        Err(object_store::Error::NotFound { .. }) => false,
-                        Err(_) => true,
-                    };
-                    (i, present)
-                }
-            }))
+        // Build the per-entry check futures in a plain loop (no closure
+        // returning an async block): the closure form makes `repair_async`'s
+        // future non-Send through a higher-ranked `FnOnce` bound on the
+        // `Arc<dyn ObjectStore>` parameter.
+        let mut check_futures = Vec::with_capacity(all_entries.len());
+        for (i, entry) in all_entries.iter().enumerate() {
+            let store = self.store.clone();
+            let uri = self.uri.clone();
+            let file_path = entry.file_path.clone();
+            check_futures.push(async move {
+                let rel = crate::core::segment::relativize_against(&uri, &file_path);
+                let path = object_store::path::Path::parse(&rel)
+                    .unwrap_or_else(|_| object_store::path::Path::from(rel));
+                let present = match store.head(&path).await {
+                    Ok(_) => true,
+                    Err(object_store::Error::NotFound { .. }) => false,
+                    Err(_) => true,
+                };
+                (i, present)
+            });
+        }
+        let checks: Vec<(usize, bool)> = futures::stream::iter(check_futures)
             .buffer_unordered(concurrency)
             .collect()
             .await;
