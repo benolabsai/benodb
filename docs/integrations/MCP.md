@@ -137,6 +137,21 @@ The MCP server also rejects every write to a schema the catalog policy does not
 allow (`guard_schema_writes`) — the same policy enforcement as the search
 gateway.
 
+### Scratch namespace and TTL
+
+An authenticated session (JWT `sub` or API-key id) gets its **own** writable
+scratch namespace, `scratch_<subject>` (lowercased, non-alphanumerics collapsed
+to `_`, subject part bounded to 40 characters), and loses the shared `scratch`
+write grant — two agents never share scratch tables. Unqualified scratch
+writes (`create_scratch_table`, `ingest_records`, `ingest_file`,
+`store_memory`) land in that namespace; a write to another session's namespace
+is denied by the same policy check as any other schema.
+
+Tables in a session scratch namespace expire after `BDB_MCP_SCRATCH_TTL_SECS`
+(default `86400` = 24 h; `0` disables expiry): a sweep on each `tools/call`
+drops tables whose first-seen time is older than the TTL. Tables in a
+policy-granted shared schema are never collected.
+
 ### Resources
 
 Tables are exposed as read-only resources:

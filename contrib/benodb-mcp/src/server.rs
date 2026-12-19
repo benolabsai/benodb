@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::embedding::{EmbeddingConfig, EmbeddingProvider, LocalEmbedder};
 use crate::protocol::{JsonRpcRequest, JsonRpcResponse};
@@ -13,6 +13,46 @@ use benodb::core::sql::session::BenoDbSession;
 
 /// The default schema the MCP server creates objects in if unqualified.
 pub const SCRATCH_SCHEMA: &str = "scratch";
+
+/// Sanitize a session subject (JWT `sub` / API-key id) into its per-session
+/// scratch schema name `scratch_<subject>` (#113).
+///
+/// Lowercased, non-alphanumerics collapsed to `_`, subject part bounded to 40
+/// characters; a blank subject maps to the shared `scratch` schema.
+pub fn scratch_schema_for_subject(subject: &str) -> String {
+    let cleaned: String = subject
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('_');
+    if cleaned.is_empty() {
+        return SCRATCH_SCHEMA.to_string();
+    }
+    let subject_part = &cleaned[..cleaned.len().min(40)];
+    format!("{}_{}", SCRATCH_SCHEMA, subject_part.trim_end_matches('_'))
+}
+
+/// Default scratch-table TTL (#113): `BDB_MCP_SCRATCH_TTL_SECS` in seconds,
+/// 86400 (24 h) when unset, `None` (never expire) when 0 or unparseable.
+fn default_scratch_ttl() -> Option<std::time::Duration> {
+    let raw = std::env::var("BDB_MCP_SCRATCH_TTL_SECS").ok();
+    match raw
+        .as_deref()
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(secs) => Some(std::time::Duration::from_secs(secs)),
+        None => Some(std::time::Duration::from_secs(24 * 3600)),
+    }
+}
 
 /// Table properties recording which embedding space produced the vectors.
 /// Defined in the engine so Python, SQL, Spark, and Trino share the same keys.
@@ -1094,6 +1134,11 @@ pub struct McpServer {
     embedding_config: RwLock<EmbeddingConfig>,
     /// Lazily loaded so `initialize` and SQL-only sessions pay no model cost.
     local_embedder: Arc<std::sync::Mutex<Option<LocalEmbedder>>>,
+    /// TTL for tables in a subject-derived scratch namespace (#113); `None`
+    /// disables expiry.
+    scratch_ttl: RwLock<Option<std::time::Duration>>,
+    /// First-seen time of scratch tables (`schema.table`) for the TTL sweep.
+    scratch_tables: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl Default for McpServer {
@@ -1170,6 +1215,8 @@ impl McpServer {
             warehouse: RwLock::new(warehouse),
             embedding_config: RwLock::new(embedding_config),
             local_embedder: Arc::new(std::sync::Mutex::new(None)),
+            scratch_ttl: RwLock::new(default_scratch_ttl()),
+            scratch_tables: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -1186,6 +1233,88 @@ impl McpServer {
 
     pub fn warehouse(&self) -> String {
         self.warehouse.read().map(|w| w.clone()).unwrap_or_default()
+    }
+
+    /// TTL applied to subject-derived scratch tables (`None` = never expire).
+    pub fn scratch_ttl(&self) -> Option<std::time::Duration> {
+        self.scratch_ttl.read().ok().and_then(|t| *t)
+    }
+
+    /// Override the scratch-table TTL (tests / embedders).
+    pub fn set_scratch_ttl(&self, ttl: Option<std::time::Duration>) {
+        if let Ok(mut cur) = self.scratch_ttl.write() {
+            *cur = ttl;
+        }
+    }
+
+    /// Permissions for one MCP session identified by `subject` (JWT `sub` /
+    /// API-key id) (#113): the session gets its own writable scratch namespace
+    /// `scratch_<subject>` (its default write schema) and loses the shared
+    /// `scratch` write grant, so two agents never share a scratch namespace.
+    pub fn permissions_for_session(&self, subject: Option<&str>) -> SchemaPermissions {
+        let mut perms = self.permissions();
+        if let Some(subject) = subject.map(str::trim).filter(|s| !s.is_empty()) {
+            let scratch = scratch_schema_for_subject(subject);
+            perms
+                .readwrite_schemas
+                .retain(|s| !s.eq_ignore_ascii_case(SCRATCH_SCHEMA));
+            if !perms
+                .readwrite_schemas
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&scratch))
+            {
+                perms.readwrite_schemas.push(scratch.clone());
+            }
+            perms.default_write_schema = scratch;
+        }
+        perms
+    }
+
+    /// Drop scratch tables in the session namespace whose first-seen time is
+    /// older than the configured TTL (#113). Tables are discovered from the
+    /// session catalog (so every create path is covered); the first sweep that
+    /// sees a table records its first-seen time.
+    async fn sweep_expired_scratch_tables(&self, permissions: &SchemaPermissions) {
+        let Some(ttl) = self.scratch_ttl() else {
+            return;
+        };
+        let schema = permissions.default_write_schema.to_ascii_lowercase();
+        // Only subject-derived scratch namespaces are GC-managed: never drop
+        // from a policy-granted shared schema.
+        if !schema.starts_with("scratch_") {
+            return;
+        }
+        let session = self.session();
+        let tables = session.list_tables_in_schema(&schema);
+        let now = std::time::Instant::now();
+        let prefix = format!("{schema}.");
+        let mut expired: Vec<String> = Vec::new();
+        {
+            let mut tracked = match self.scratch_tables.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            tracked.retain(|k, _| {
+                !k.starts_with(&prefix) || tables.iter().any(|t| format!("{prefix}{t}") == *k)
+            });
+            for t in &tables {
+                let key = format!("{prefix}{t}");
+                let first_seen = *tracked.entry(key).or_insert(now);
+                if now.duration_since(first_seen) >= ttl {
+                    expired.push(t.clone());
+                }
+            }
+        }
+        for t in expired {
+            let stmt = format!("DROP TABLE IF EXISTS {}.{}", schema, t);
+            match session.sql(&stmt).await {
+                Ok(_) => debug!("scratch TTL: dropped expired table {}.{}", schema, t),
+                Err(e) => warn!("scratch TTL: failed to drop {}.{}: {}", schema, t, e),
+            }
+            if let Ok(mut tracked) = self.scratch_tables.lock() {
+                tracked.remove(&format!("{}.{}", schema, t));
+            }
+        }
     }
 
     pub async fn apply_config(&self, config: &McpServerConfig) {
@@ -1307,11 +1436,25 @@ impl McpServer {
     /// identical semantics: notifications run without a response, requests get
     /// one, and a malformed line becomes a `-32700` error.
     pub async fn handle_rpc_line(&self, line: &str) -> Option<JsonRpcResponse> {
+        self.handle_rpc_line_for_session(None, line).await
+    }
+
+    /// Handle one JSON-RPC line for an authenticated session subject — the
+    /// scratch namespace is derived from the subject (#113).
+    pub async fn handle_rpc_line_for_session(
+        &self,
+        subject: Option<&str>,
+        line: &str,
+    ) -> Option<JsonRpcResponse> {
         match serde_json::from_str::<JsonRpcRequest>(line) {
             Ok(req) => match req.id {
                 Some(id) => {
                     let response = self
-                        .handle_request(&req.method, req.params.unwrap_or(json!({})))
+                        .handle_request_for_session(
+                            subject,
+                            &req.method,
+                            req.params.unwrap_or(json!({})),
+                        )
                         .await;
                     Some(match response {
                         Ok(res) => JsonRpcResponse::success(id, res),
@@ -1872,7 +2015,22 @@ impl McpServer {
     }
 
     pub async fn handle_request(&self, method: &str, params: Value) -> Result<Value> {
+        self.handle_request_for_session(None, method, params).await
+    }
+
+    /// Like [`Self::handle_request`], for an authenticated session identified by
+    /// `subject` (JWT `sub` / API-key id): scratch writes use the
+    /// subject-derived namespace `scratch_<subject>` (#113).
+    pub async fn handle_request_for_session(
+        &self,
+        subject: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
         info!("Handling request method: {}", method);
+        // Session-scoped permissions: an authenticated subject gets its own
+        // writable scratch namespace and loses the shared `scratch` grant.
+        let permissions = self.permissions_for_session(subject);
         match method {
             "initialize" => {
                 if let Some(opts) = params.get("initializationOptions") {
@@ -2375,7 +2533,9 @@ impl McpServer {
                 Ok(json!({ "tools": tools }))
             }
             "tools/call" => {
-                let permissions = self.permissions();
+                // Scratch TTL: drop expired session scratch tables before serving
+                // the call (#113).
+                self.sweep_expired_scratch_tables(&permissions).await;
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
 
                 match name {
@@ -3864,6 +4024,7 @@ async fn sse_events(
 async fn sse_message(
     axum::extract::State(state): axum::extract::State<SseState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+    claims: Option<axum::Extension<benodb::core::auth::AuthClaims>>,
     body: String,
 ) -> axum::http::StatusCode {
     use axum::http::StatusCode;
@@ -3880,7 +4041,12 @@ async fn sse_message(
         return StatusCode::NOT_FOUND;
     };
 
-    if let Some(response) = state.server.handle_rpc_line(&body).await {
+    let subject = claims.as_ref().map(|axum::Extension(c)| c.subject.as_str());
+    if let Some(response) = state
+        .server
+        .handle_rpc_line_for_session(subject, &body)
+        .await
+    {
         match serde_json::to_string(&response) {
             Ok(payload) => {
                 if sender.send(payload).is_err() {
@@ -3956,6 +4122,7 @@ mod tests {
                 "sessionId".to_string(),
                 "session-1".to_string(),
             )])),
+            None,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
         )
         .await;
@@ -3981,6 +4148,7 @@ mod tests {
                 "sessionId".to_string(),
                 "missing".to_string(),
             )])),
+            None,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
         )
         .await;
@@ -3995,6 +4163,7 @@ mod tests {
         let status = sse_message(
             State(state),
             Query(std::collections::HashMap::new()),
+            None,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.to_string(),
         )
         .await;
@@ -6595,8 +6764,21 @@ async fn sse_auth_middleware(
     });
 
     match header_token.or(query_token) {
-        Some(token) if cfg.verify(&token).is_ok() => next.run(req).await,
-        _ => (
+        Some(token) => match cfg.verify(&token) {
+            Ok(claims) => {
+                // Attach the verified claims so handlers can derive the session
+                // scratch namespace from the subject (#113).
+                let mut req = req;
+                req.extensions_mut().insert(claims);
+                next.run(req).await
+            }
+            Err(_) => (
+                axum::http::StatusCode::UNAUTHORIZED,
+                "invalid or missing credentials",
+            )
+                .into_response(),
+        },
+        None => (
             axum::http::StatusCode::UNAUTHORIZED,
             "invalid or missing credentials",
         )
@@ -6617,5 +6799,163 @@ mod sse_security_tests {
         assert!(!bind_is_loopback("0.0.0.0:8811"));
         assert!(!bind_is_loopback("[::]:8811"));
         assert!(!bind_is_loopback("10.0.0.5:8811"));
+    }
+}
+
+#[cfg(test)]
+mod scratch_session_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use serde_json::json;
+
+    fn server_with_warehouse(warehouse: &std::path::Path) -> McpServer {
+        let config = McpServerConfig {
+            warehouse: Some(warehouse.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        McpServer::with_config(config)
+    }
+
+    #[test]
+    fn subject_maps_to_a_sanitized_scratch_schema() {
+        assert_eq!(scratch_schema_for_subject("alice"), "scratch_alice");
+        assert_eq!(
+            scratch_schema_for_subject("Alice.Smith@corp"),
+            "scratch_alice_smith_corp"
+        );
+        assert_eq!(scratch_schema_for_subject("  "), SCRATCH_SCHEMA);
+        let long = scratch_schema_for_subject(&"x".repeat(80));
+        assert!(long.len() <= 48, "subject part must be bounded: {long}");
+        assert!(long.starts_with("scratch_"));
+    }
+
+    #[tokio::test]
+    async fn sessions_get_isolated_scratch_namespaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_warehouse(dir.path());
+
+        // Alice's unqualified scratch write lands in scratch_alice.
+        let res = server
+            .handle_request_for_session(
+                Some("alice"),
+                "tools/call",
+                json!({
+                    "name": "create_scratch_table",
+                    "arguments": { "table_name": "notes", "schema_ddl": "id INT, body VARCHAR" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(res.get("isError").is_none(), "alice create failed: {res}");
+        let tools = server.session().list_tables_in_schema("scratch_alice");
+        assert!(
+            tools.iter().any(|t| t == "notes"),
+            "expected scratch_alice.notes, got {tools:?}"
+        );
+        assert_eq!(
+            server
+                .permissions_for_session(Some("alice"))
+                .default_write_schema,
+            "scratch_alice"
+        );
+        assert_eq!(
+            server
+                .permissions_for_session(Some("bob"))
+                .default_write_schema,
+            "scratch_bob"
+        );
+
+        // Bob cannot write to Alice's namespace.
+        let denied = server
+            .handle_request_for_session(
+                Some("bob"),
+                "tools/call",
+                json!({
+                    "name": "execute_sql",
+                    "arguments": { "query": "INSERT INTO scratch_alice.notes VALUES (1, 'x')" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            denied.get("isError").and_then(|v| v.as_bool()),
+            Some(true),
+            "cross-session write must be denied: {denied}"
+        );
+
+        // Bob's own scratch namespace works and is separate from Alice's.
+        let bob = server
+            .handle_request_for_session(
+                Some("bob"),
+                "tools/call",
+                json!({
+                    "name": "create_scratch_table",
+                    "arguments": { "table_name": "notes", "schema_ddl": "id INT" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(bob.get("isError").is_none(), "bob create failed: {bob}");
+        let bob_tables = server.session().list_tables_in_schema("scratch_bob");
+        assert!(
+            bob_tables.iter().any(|t| t == "notes"),
+            "got {bob_tables:?}"
+        );
+        // A session without a subject keeps the shared scratch namespace.
+        assert_eq!(
+            server.permissions_for_session(None).default_write_schema,
+            SCRATCH_SCHEMA
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_scratch_tables_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_with_warehouse(dir.path());
+        server.set_scratch_ttl(Some(std::time::Duration::from_millis(50)));
+
+        let res = server
+            .handle_request_for_session(
+                Some("carol"),
+                "tools/call",
+                json!({
+                    "name": "create_scratch_table",
+                    "arguments": { "table_name": "ephemeral", "schema_ddl": "id INT" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(res.get("isError").is_none(), "create failed: {res}");
+
+        // A tools/call sweep records the first-seen time; the table stays.
+        let _ = server
+            .handle_request_for_session(
+                Some("carol"),
+                "tools/call",
+                json!({ "name": "list_graph_tables", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+        assert!(server
+            .session()
+            .list_tables_in_schema("scratch_carol")
+            .iter()
+            .any(|t| t == "ephemeral"));
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = server
+            .handle_request_for_session(
+                Some("carol"),
+                "tools/call",
+                json!({ "name": "list_graph_tables", "arguments": {} }),
+            )
+            .await
+            .unwrap();
+
+        let left = server.session().list_tables_in_schema("scratch_carol");
+        assert!(
+            !left.iter().any(|t| t == "ephemeral"),
+            "expired scratch table must be dropped, got {left:?}"
+        );
     }
 }

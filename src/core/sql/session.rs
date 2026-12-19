@@ -349,6 +349,29 @@ impl BenoDbSession {
         Ok(out)
     }
 
+    /// Table names currently registered in `schema` (across the session's
+    /// catalogs), sorted. Used by the MCP server's scratch-schema TTL sweep
+    /// (#113).
+    pub fn list_tables_in_schema(&self, schema: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let list = self.ctx.state().catalog_list().clone();
+        for cat_name in list.catalog_names() {
+            let Some(cat) = list.catalog(&cat_name) else {
+                continue;
+            };
+            let Some(sch) = cat.schema(schema) else {
+                continue;
+            };
+            for tbl in sch.table_names() {
+                if !out.contains(&tbl) {
+                    out.push(tbl);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// Return the primary-key column names for a registered table, if any.
     ///
     /// Used by the Flight SQL `GetPrimaryKeys` metadata endpoint.
