@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use arrow::array::{Array, FixedSizeListArray, Float32Array, LargeListArray, ListArray};
 use arrow::record_batch::RecordBatch;
-// use std::sync::Arc; // Unused
+use std::sync::Arc;
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -92,6 +92,10 @@ fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Pre-extracted flat `f32` vectors ready to append to [`InMemoryVectorIndex`].
+///
+/// This is the one transient copy the write path makes from the Arrow payload;
+/// it is *moved* into the index as a chunk (`Arc<Vec<f32>>`), so the index does
+/// not copy the payload a second time (#152).
 #[derive(Debug, Clone)]
 pub struct PreparedVectors {
     pub dim: usize,
@@ -99,10 +103,26 @@ pub struct PreparedVectors {
     pub vectors: Vec<f32>,
 }
 
-/// Flat in-memory storage for buffering writes with brute-force search
+/// One contiguous run of `dim`-length `f32` vectors, shared behind an `Arc`.
+///
+/// Chunking lets an append adopt the prepared buffer without re-copying it
+/// into a growing flat `Vec` (and lets clones of the index — the frozen
+/// snapshot handed to readers — share the payload with no copy).
+#[derive(Clone)]
+struct VectorChunk {
+    /// Global row index of the first vector in this chunk.
+    start_row: usize,
+    data: Arc<Vec<f32>>,
+}
+
+/// Flat in-memory storage for buffering writes with brute-force search.
+///
+/// Storage is a list of contiguous chunks rather than one `Vec<f32>`; search
+/// reads each chunk in parallel and reports global row ids
+/// (`chunk.start_row + local_row`).
 #[derive(Clone)]
 pub struct InMemoryVectorIndex {
-    vectors: Vec<f32>,
+    chunks: Vec<VectorChunk>,
     pub count: usize,
     dim: usize,
 }
@@ -112,6 +132,7 @@ impl std::fmt::Debug for InMemoryVectorIndex {
         f.debug_struct("InMemoryVectorIndex")
             .field("count", &self.count)
             .field("dim", &self.dim)
+            .field("chunks", &self.chunks.len())
             .finish()
     }
 }
@@ -119,28 +140,41 @@ impl std::fmt::Debug for InMemoryVectorIndex {
 impl InMemoryVectorIndex {
     pub fn new(dim: usize) -> Self {
         Self {
-            vectors: Vec::with_capacity(100_000usize.saturating_mul(dim)),
+            chunks: Vec::new(),
             count: 0,
             dim,
         }
     }
 
     pub fn with_capacity(dim: usize, row_capacity: usize) -> Self {
+        let mut chunks = Vec::new();
+        if row_capacity > 0 {
+            chunks.reserve(1);
+        }
         Self {
-            vectors: Vec::with_capacity(row_capacity.saturating_mul(dim)),
+            chunks,
             count: 0,
             dim,
         }
     }
 
+    /// Adopt a prepared flat buffer as this index's storage (no copy).
     pub fn from_prepared(prepared: PreparedVectors) -> Self {
+        let mut chunks = Vec::new();
+        if prepared.count > 0 {
+            chunks.push(VectorChunk {
+                start_row: 0,
+                data: Arc::new(prepared.vectors),
+            });
+        }
         Self {
-            vectors: prepared.vectors,
+            chunks,
             count: prepared.count,
             dim: prepared.dim,
         }
     }
 
+    /// Append a prepared buffer as a new chunk (no copy of the payload).
     pub fn append_prepared(&mut self, prepared: PreparedVectors) -> Result<()> {
         if self.dim != prepared.dim {
             anyhow::bail!(
@@ -149,11 +183,18 @@ impl InMemoryVectorIndex {
                 prepared.dim
             );
         }
-        self.vectors.extend_from_slice(&prepared.vectors);
+        if prepared.count == 0 {
+            return Ok(());
+        }
+        self.chunks.push(VectorChunk {
+            start_row: self.count,
+            data: Arc::new(prepared.vectors),
+        });
         self.count += prepared.count;
         Ok(())
     }
 
+    /// Append another index's chunks, sharing their buffers.
     pub fn extend_from(&mut self, other: &InMemoryVectorIndex) -> Result<()> {
         if self.dim != other.dim {
             anyhow::bail!(
@@ -162,8 +203,18 @@ impl InMemoryVectorIndex {
                 other.dim
             );
         }
-        self.vectors.extend_from_slice(&other.vectors);
-        self.count += other.count;
+        for chunk in &other.chunks {
+            let rows = if self.dim == 0 {
+                0
+            } else {
+                chunk.data.len() / self.dim
+            };
+            self.chunks.push(VectorChunk {
+                start_row: self.count,
+                data: Arc::clone(&chunk.data),
+            });
+            self.count += rows;
+        }
         Ok(())
     }
 
@@ -229,141 +280,37 @@ impl InMemoryVectorIndex {
             Some(d) => d,
             None => return Ok(None),
         };
-        let mut scratch = Self::with_capacity(dim, total_rows);
+        let mut flat: Vec<f32> = Vec::with_capacity(total_rows.saturating_mul(dim));
+        let mut count = 0usize;
         for batch in batches {
-            scratch.insert_batch(batch, column_name, 0)?;
+            count += append_batch_to_flat(&mut flat, batch, column_name, dim)?;
         }
-        if scratch.count == 0 {
+        if count == 0 {
             return Ok(None);
         }
         Ok(Some(PreparedVectors {
-            dim: scratch.dim,
-            count: scratch.count,
-            vectors: scratch.vectors,
+            dim,
+            count,
+            vectors: flat,
         }))
     }
 
-    /// Insert vectors from a batch.
+    /// Insert vectors from a batch as a new chunk.
     pub fn insert_batch(
         &mut self,
         batch: &RecordBatch,
         column_name: &str,
         _start_row_id: usize,
     ) -> Result<()> {
-        let col = batch
-            .column_by_name(column_name)
-            .context(format!("Column {} not found", column_name))?;
-
-        tracing::trace!(
-            "insert_batch: column_name={}, datatype={:?}, len={}",
-            column_name,
-            col.data_type(),
-            col.len()
-        );
-
-        if let Some(fsl) = col.as_any().downcast_ref::<FixedSizeListArray>() {
-            let values = fsl.values();
-            if let Some(f32_values) = values.as_any().downcast_ref::<Float32Array>() {
-                // Respect slicing: only copy the range of the value array that belongs to this FSL slice
-                let start_offset = fsl.offset() * self.dim;
-                let len = fsl.len() * self.dim;
-                let slice = &f32_values.values()[start_offset..start_offset + len];
-                self.vectors.extend_from_slice(slice);
-            } else if let Some(f64_values) =
-                values.as_any().downcast_ref::<arrow::array::Float64Array>()
-            {
-                let start_offset = fsl.offset() * self.dim;
-                let len = fsl.len() * self.dim;
-                let slice = &f64_values.values()[start_offset..start_offset + len];
-                self.vectors.extend(slice.iter().map(|&x| x as f32));
-            } else {
-                return Err(anyhow::anyhow!(
-                    "Expected Float32Array or Float64Array values in FixedSizeListArray"
-                ));
-            }
-            self.count += fsl.len();
-        } else if let Some(list) = col.as_any().downcast_ref::<ListArray>() {
-            for i in 0..list.len() {
-                if list.is_null(i) {
-                    self.vectors.extend(std::iter::repeat_n(0.0, self.dim));
-                } else {
-                    let vector_array = list.value(i);
-                    if let Some(vector) = vector_array.as_any().downcast_ref::<Float32Array>() {
-                        if vector.len() == self.dim {
-                            self.vectors.extend_from_slice(vector.values());
-                        } else {
-                            tracing::warn!(
-                                "insert_batch: vector len {} != dim {}",
-                                vector.len(),
-                                self.dim
-                            );
-                            self.vectors.extend(std::iter::repeat_n(0.0, self.dim));
-                        }
-                    } else if let Some(vector) = vector_array
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float64Array>()
-                    {
-                        if vector.len() == self.dim {
-                            self.vectors
-                                .extend(vector.values().iter().map(|&x| x as f32));
-                        } else {
-                            tracing::warn!(
-                                "insert_batch: vector len {} != dim {}",
-                                vector.len(),
-                                self.dim
-                            );
-                            self.vectors.extend(std::iter::repeat_n(0.0, self.dim));
-                        }
-                    } else {
-                        tracing::warn!("insert_batch: failed to downcast vector_array to Float32Array/Float64Array, type={:?}", vector_array.data_type());
-                        self.vectors.extend(std::iter::repeat_n(0.0, self.dim));
-                    }
-                }
-            }
-            self.count += list.len();
-        } else if let Some(list) = col.as_any().downcast_ref::<LargeListArray>() {
-            for i in 0..list.len() {
-                if list.is_null(i) {
-                    self.vectors.extend(std::iter::repeat_n(0.0, self.dim));
-                } else {
-                    let vector_array = list.value(i);
-                    if let Some(vector) = vector_array.as_any().downcast_ref::<Float32Array>() {
-                        if vector.len() == self.dim {
-                            self.vectors.extend_from_slice(vector.values());
-                        } else {
-                            tracing::warn!(
-                                "insert_batch: vector len {} != dim {}",
-                                vector.len(),
-                                self.dim
-                            );
-                            self.vectors.extend(std::iter::repeat_n(0.0, self.dim));
-                        }
-                    } else if let Some(vector) = vector_array
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float64Array>()
-                    {
-                        if vector.len() == self.dim {
-                            self.vectors
-                                .extend(vector.values().iter().map(|&x| x as f32));
-                        } else {
-                            tracing::warn!(
-                                "insert_batch: vector len {} != dim {}",
-                                vector.len(),
-                                self.dim
-                            );
-                            self.vectors.extend(std::iter::repeat_n(0.0, self.dim));
-                        }
-                    } else {
-                        tracing::warn!("insert_batch: failed to downcast vector_array to Float32Array/Float64Array, type={:?}", vector_array.data_type());
-                        self.vectors.extend(std::iter::repeat_n(0.0, self.dim));
-                    }
-                }
-            }
-            self.count += list.len();
-        } else {
-            tracing::warn!("insert_batch: column did not match any supported list array type!");
+        let mut flat: Vec<f32> = Vec::new();
+        let rows = append_batch_to_flat(&mut flat, batch, column_name, self.dim)?;
+        if rows > 0 {
+            self.chunks.push(VectorChunk {
+                start_row: self.count,
+                data: Arc::new(flat),
+            });
+            self.count += rows;
         }
-
         Ok(())
     }
 
@@ -384,24 +331,26 @@ impl InMemoryVectorIndex {
         };
 
         use rayon::prelude::*;
+        let dim = self.dim;
 
-        // Brute-force L2 search using Rayon for parallelism and SIMD for distance
-        let mut results: Vec<(usize, f32)> = (0..self.count)
-            .into_par_iter()
-            .filter(|&i| {
-                if let Some(f) = filter {
-                    f.contains(i as u32)
-                } else {
-                    true
-                }
-            })
-            .map(|i| {
-                let start = i * self.dim;
-                let end = start + self.dim;
-                let vec = &self.vectors[start..end];
-
-                let dist = l2_distance(vec, query_f32);
-                (i, dist)
+        // Brute-force L2 search using Rayon for parallelism and SIMD for distance.
+        // Each chunk is searched in parallel; the row id is the global index.
+        let mut results: Vec<(usize, f32)> = self
+            .chunks
+            .par_iter()
+            .flat_map(|chunk| {
+                let rows = if dim == 0 { 0 } else { chunk.data.len() / dim };
+                (0..rows).into_par_iter().filter_map(move |local| {
+                    let row = chunk.start_row + local;
+                    if let Some(f) = filter {
+                        if !f.contains(row as u32) {
+                            return None;
+                        }
+                    }
+                    let start = local * dim;
+                    let vec = &chunk.data[start..start + dim];
+                    Some((row, l2_distance(vec, query_f32)))
+                })
             })
             .collect();
 
@@ -420,6 +369,117 @@ impl InMemoryVectorIndex {
     }
 }
 
+/// Append the vectors of `column_name` in `batch` to a flat `f32` buffer.
+/// Returns the number of rows appended (nulls become zero vectors).
+fn append_batch_to_flat(
+    out: &mut Vec<f32>,
+    batch: &RecordBatch,
+    column_name: &str,
+    dim: usize,
+) -> Result<usize> {
+    let col = batch
+        .column_by_name(column_name)
+        .context(format!("Column {} not found", column_name))?;
+
+    tracing::trace!(
+        "insert_batch: column_name={}, datatype={:?}, len={}",
+        column_name,
+        col.data_type(),
+        col.len()
+    );
+
+    let mut rows = 0usize;
+    if let Some(fsl) = col.as_any().downcast_ref::<FixedSizeListArray>() {
+        let values = fsl.values();
+        if let Some(f32_values) = values.as_any().downcast_ref::<Float32Array>() {
+            // Respect slicing: only copy the range of the value array that belongs to this FSL slice
+            let start_offset = fsl.offset() * dim;
+            let len = fsl.len() * dim;
+            out.extend_from_slice(&f32_values.values()[start_offset..start_offset + len]);
+        } else if let Some(f64_values) =
+            values.as_any().downcast_ref::<arrow::array::Float64Array>()
+        {
+            let start_offset = fsl.offset() * dim;
+            let len = fsl.len() * dim;
+            out.extend(f64_values.values()[start_offset..start_offset + len].iter().map(|&x| x as f32));
+        } else {
+            return Err(anyhow::anyhow!(
+                "Expected Float32Array or Float64Array values in FixedSizeListArray"
+            ));
+        }
+        rows += fsl.len();
+    } else if let Some(list) = col.as_any().downcast_ref::<ListArray>() {
+        for i in 0..list.len() {
+            if list.is_null(i) {
+                out.extend(std::iter::repeat_n(0.0, dim));
+            } else {
+                let vector_array = list.value(i);
+                if let Some(vector) = vector_array.as_any().downcast_ref::<Float32Array>() {
+                    if vector.len() == dim {
+                        out.extend_from_slice(vector.values());
+                    } else {
+                        tracing::warn!("insert_batch: vector len {} != dim {}", vector.len(), dim);
+                        out.extend(std::iter::repeat_n(0.0, dim));
+                    }
+                } else if let Some(vector) = vector_array
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float64Array>()
+                {
+                    if vector.len() == dim {
+                        out.extend(vector.values().iter().map(|&x| x as f32));
+                    } else {
+                        tracing::warn!("insert_batch: vector len {} != dim {}", vector.len(), dim);
+                        out.extend(std::iter::repeat_n(0.0, dim));
+                    }
+                } else {
+                    tracing::warn!(
+                        "insert_batch: failed to downcast vector_array to Float32Array/Float64Array, type={:?}",
+                        vector_array.data_type()
+                    );
+                    out.extend(std::iter::repeat_n(0.0, dim));
+                }
+            }
+        }
+        rows += list.len();
+    } else if let Some(list) = col.as_any().downcast_ref::<LargeListArray>() {
+        for i in 0..list.len() {
+            if list.is_null(i) {
+                out.extend(std::iter::repeat_n(0.0, dim));
+            } else {
+                let vector_array = list.value(i);
+                if let Some(vector) = vector_array.as_any().downcast_ref::<Float32Array>() {
+                    if vector.len() == dim {
+                        out.extend_from_slice(vector.values());
+                    } else {
+                        tracing::warn!("insert_batch: vector len {} != dim {}", vector.len(), dim);
+                        out.extend(std::iter::repeat_n(0.0, dim));
+                    }
+                } else if let Some(vector) = vector_array
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float64Array>()
+                {
+                    if vector.len() == dim {
+                        out.extend(vector.values().iter().map(|&x| x as f32));
+                    } else {
+                        tracing::warn!("insert_batch: vector len {} != dim {}", vector.len(), dim);
+                        out.extend(std::iter::repeat_n(0.0, dim));
+                    }
+                } else {
+                    tracing::warn!(
+                        "insert_batch: failed to downcast vector_array to Float32Array/Float64Array, type={:?}",
+                        vector_array.data_type()
+                    );
+                    out.extend(std::iter::repeat_n(0.0, dim));
+                }
+            }
+        }
+        rows += list.len();
+    } else {
+        tracing::warn!("insert_batch: column did not match any supported list array type!");
+    }
+
+    Ok(rows)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +532,49 @@ mod tests {
     }
 
     #[test]
+    fn append_prepared_adopts_the_buffer_and_searches_across_chunks() {
+        let dim = 2;
+        let mut index = InMemoryVectorIndex::new(dim);
+
+        let prep = PreparedVectors {
+            dim,
+            count: 1,
+            vectors: vec![1.0, 2.0],
+        };
+        let ptr = prep.vectors.as_ptr();
+        index.append_prepared(prep).unwrap();
+        assert_eq!(index.chunks.len(), 1);
+        assert_eq!(
+            index.chunks[0].data.as_ptr(),
+            ptr,
+            "the prepared buffer is adopted by the index, not copied again"
+        );
+
+        let prep2 = PreparedVectors {
+            dim,
+            count: 2,
+            vectors: vec![3.0, 4.0, 5.0, 6.0],
+        };
+        index.append_prepared(prep2).unwrap();
+        assert_eq!(index.count, 3);
+        assert_eq!(index.chunks.len(), 2);
+        assert_eq!(index.chunks[1].start_row, 1);
+
+        // Row ids are global across chunks.
+        let query = crate::core::index::VectorValue::Float32(vec![5.0, 6.0]);
+        let results = index.search(&query, 1, None);
+        assert_eq!(results[0].0, 2);
+        assert_eq!(results[0].1, 0.0);
+
+        // extend_from shares the chunks (Arc clone) and re-bases the row ids.
+        let mut merged = InMemoryVectorIndex::new(dim);
+        merged.extend_from(&index).unwrap();
+        assert_eq!(merged.count, 3);
+        assert_eq!(merged.chunks.len(), 2);
+        assert!(Arc::ptr_eq(&merged.chunks[0].data, &index.chunks[0].data));
+    }
+
+    #[test]
     fn test_memory_index_sliced_array() {
         let dim = 4;
         let mut index = InMemoryVectorIndex::new(dim);
@@ -500,7 +603,12 @@ mod tests {
         index.insert_batch(&batch, "vec", 0).unwrap();
 
         assert_eq!(index.count, 1);
-        assert_eq!(index.vectors.len(), dim);
+        assert_eq!(index.count, 1);
+        assert_eq!(index.dim(), dim);
+        assert_eq!(
+            index.chunks.iter().map(|c| c.data.len()).sum::<usize>(),
+            dim
+        );
 
         let query =
             crate::core::index::VectorValue::Float32(v2.into_iter().map(|x| x.unwrap()).collect());
