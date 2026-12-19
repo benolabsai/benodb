@@ -273,6 +273,29 @@ impl BenoDbFlightSqlService {
         }
     }
 
+    /// Build the `benodb.Subscribe` event stream for a ticket / exchange (#117).
+    async fn subscribe_stream(
+        &self,
+        req: SubscribeRequest,
+    ) -> Result<BoxStream<'static, Result<FlightData, Status>>, Status> {
+        if req.table.trim().is_empty() {
+            return Err(Status::invalid_argument("subscribe: 'table' is required"));
+        }
+        let table = self.session.resolve_table(&req.table).await.map_err(|e| {
+            Status::invalid_argument(format!("subscribe: table '{}': {e}", req.table))
+        })?;
+        let sub = if req.filter.trim().is_empty() {
+            table.subscribe()
+        } else {
+            table.subscribe_filtered(req.filter.clone())
+        };
+        let max_events = effective_max_events(&req);
+        let timeout_ms = effective_timeout_ms(&req);
+        Ok(subscribe_flight_stream(
+            sub, max_events, req.follow, timeout_ms,
+        ))
+    }
+
     /// Look up the SQL for a prepared-statement handle.
     async fn prepared_sql(&self, handle: &[u8]) -> Result<String, Status> {
         self.prepared
@@ -332,16 +355,23 @@ impl BenoDbFlightSqlService {
 /// the `subscribe_events` SQL table function.
 const SUBSCRIBE_TYPE_URL: &str = "type.googleapis.com/benodb.Subscribe";
 
-/// JSON body of a subscription ticket.
+/// JSON body of a subscription ticket (`benodb.Subscribe`).
 #[derive(serde::Deserialize)]
 struct SubscribeRequest {
     table: String,
     #[serde(default)]
     filter: String,
-    #[serde(default = "default_max_events")]
-    max_events: u64,
-    #[serde(default = "default_timeout_ms")]
-    timeout_ms: u64,
+    /// Cap on emitted events. Omitted: 100 for a one-shot drain, unbounded in
+    /// `follow` mode. `0` means unbounded in `follow` mode.
+    #[serde(default)]
+    max_events: Option<u64>,
+    /// Wait budget (ms) of a one-shot drain; default 1000.
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    /// Keep the stream open and emit committed changes as they happen (#117)
+    /// until `max_events` is reached (0 = unbounded) or the client disconnects.
+    #[serde(default)]
+    follow: bool,
 }
 
 fn default_max_events() -> u64 {
@@ -351,6 +381,21 @@ fn default_timeout_ms() -> u64 {
     1000
 }
 
+/// Effective one-shot event cap.
+fn effective_max_events(req: &SubscribeRequest) -> u64 {
+    match (req.follow, req.max_events) {
+        // follow + 0 => unbounded
+        (true, Some(0)) => 0,
+        (true, None) => 0,
+        (_, Some(n)) => n,
+        (false, None) => default_max_events(),
+    }
+}
+
+fn effective_timeout_ms(req: &SubscribeRequest) -> u64 {
+    req.timeout_ms.unwrap_or_else(default_timeout_ms).max(1)
+}
+
 /// Arrow schema of the `subscribe_events` result (one row per event).
 fn subscribe_events_schema() -> std::sync::Arc<arrow::datatypes::Schema> {
     use arrow::datatypes::{DataType, Field, Schema};
@@ -358,6 +403,133 @@ fn subscribe_events_schema() -> std::sync::Arc<arrow::datatypes::Schema> {
         Field::new("event_type", DataType::Utf8, false),
         Field::new("rows", DataType::Int64, false),
     ]))
+}
+
+/// Committed-change subscription stream (`benodb.Subscribe`, #117).
+///
+/// Emits the `subscribe_events` schema once, then one `FlightData` message per
+/// change event (`event_type` = `batch` | `commit`, `rows`). Events come from
+/// the table's committed change feed (`Table::subscribe[_filtered]`), so only
+/// committed snapshots are ever streamed.
+///
+/// * `follow = true`: the stream stays open, emitting events as commits land,
+///   until `max_events` (0 = unbounded) or the client drops the stream.
+/// * `follow = false`: a one-shot drain that ends after `max_events` events or
+///   `timeout_ms` without another event.
+///
+/// Backpressure is the stream itself: `recv()` is not awaited until the gRPC
+/// response stream is polled again. A client disconnect drops the stream, which
+/// drops the `Subscription` (unsubscribing) — there is no server-side buffer.
+fn subscribe_flight_stream(
+    sub: benodb::core::table::Subscription,
+    max_events: u64,
+    follow: bool,
+    timeout_ms: u64,
+) -> BoxStream<'static, Result<FlightData, Status>> {
+    use futures::StreamExt as _;
+    use std::time::{Duration, Instant};
+
+    let schema = subscribe_events_schema();
+    let options = datafusion::arrow::ipc::writer::IpcWriteOptions::default();
+    let schema_fd: FlightData = SchemaAsIpc::new(schema.as_ref(), &options).into();
+
+    let deadline: Option<Instant> = if follow {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_millis(timeout_ms))
+    };
+    let limit: Option<u64> = if max_events == 0 {
+        None
+    } else {
+        Some(max_events)
+    };
+
+    let events = futures::stream::unfold(
+        (sub, schema, limit, deadline, false),
+        move |(mut sub, schema, limit, deadline, failed)| async move {
+            if failed {
+                return None;
+            }
+            loop {
+                if limit == Some(0) {
+                    return None;
+                }
+                let recv_fut = sub.recv();
+                let ev = match deadline {
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            return None;
+                        }
+                        match tokio::time::timeout(dl - now, recv_fut).await {
+                            Ok(r) => r,
+                            Err(_) => return None,
+                        }
+                    }
+                    None => recv_fut.await,
+                };
+                match ev {
+                    Ok(event) => {
+                        let (event_type, rows) = match event {
+                            benodb::core::table::TableEvent::Batch(b) => {
+                                ("batch", b.num_rows() as i64)
+                            }
+                            benodb::core::table::TableEvent::Commit { rows } => {
+                                ("commit", rows as i64)
+                            }
+                        };
+                        let batch = match arrow::record_batch::RecordBatch::try_new(
+                            schema.clone(),
+                            vec![
+                                std::sync::Arc::new(arrow::array::StringArray::from(vec![
+                                    event_type,
+                                ])),
+                                std::sync::Arc::new(arrow::array::Int64Array::from(vec![rows])),
+                            ],
+                        ) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return Some((
+                                    Err(Status::internal(format!(
+                                        "subscription batch build failed: {e}"
+                                    ))),
+                                    (sub, schema, limit, deadline, true),
+                                ));
+                            }
+                        };
+                        let fds = match arrow_flight::utils::batches_to_flight_data(
+                            schema.as_ref(),
+                            vec![batch],
+                        ) {
+                            Ok(f) => f,
+                            Err(e) => {
+                                return Some((
+                                    Err(Status::internal(format!(
+                                        "subscription encode failed: {e}"
+                                    ))),
+                                    (sub, schema, limit, deadline, true),
+                                ));
+                            }
+                        };
+                        // Skip the schema message: the schema was emitted once up front.
+                        let Some(fd) = fds.into_iter().skip(1).next() else {
+                            continue;
+                        };
+                        let next_limit = limit.map(|n| n.saturating_sub(1));
+                        return Some((Ok(fd), (sub, schema, next_limit, deadline, false)));
+                    }
+                    Err(e) => {
+                        return Some((
+                            Err(Status::internal(format!("subscription closed: {e}"))),
+                            (sub, schema, limit, deadline, true),
+                        ));
+                    }
+                }
+            }
+        },
+    );
+
+    Box::pin(futures::stream::once(async move { Ok(schema_fd) }).chain(events))
 }
 
 #[tonic::async_trait]
@@ -391,29 +563,39 @@ impl FlightSqlService for BenoDbFlightSqlService {
         }
         let req: SubscribeRequest = serde_json::from_slice(message.value.as_ref())
             .map_err(|e| Status::invalid_argument(format!("invalid subscribe ticket: {e}")))?;
-        let esc = |s: &str| s.replace('\'', "''");
-        let sql = format!(
-            "SELECT * FROM subscribe_events('{}', '{}', {}, {})",
-            esc(&req.table),
-            esc(&req.filter),
-            req.max_events,
-            req.timeout_ms
-        );
-        let df = self
-            .session
-            .sql_to_df(&sql)
+        let stream = self.subscribe_stream(req).await?;
+        Ok(Response::new(stream))
+    }
+
+    /// `DoExchange` subscription (#117): the first client message is a
+    /// `FlightData` whose `data_header` is a prost-encoded Flight SQL `Any`
+    /// (`type_url = type.googleapis.com/benodb.Subscribe`, JSON body as for the
+    /// `DoGet` ticket). The response is the same event stream as `DoGet`.
+    async fn do_exchange_fallback(
+        &self,
+        request: Request<Streaming<FlightData>>,
+    ) -> Result<Response<BoxStream<'static, Result<FlightData, Status>>>, Status> {
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .message()
             .await
-            .map_err(|e| Status::internal(format!("Error planning subscription: {e}")))?;
-        let schema = df.schema().inner().clone();
-        let batches = df
-            .collect()
-            .await
-            .map_err(|e| Status::internal(format!("Error draining subscription: {e}")))?;
-        let flight_data = arrow_flight::utils::batches_to_flight_data(&schema, batches)
-            .map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(Box::pin(futures::stream::iter(
-            flight_data.into_iter().map(Ok),
-        ))))
+            .map_err(|e| Status::internal(format!("do_exchange: read request failed: {e}")))?
+            .ok_or_else(|| Status::invalid_argument("do_exchange: empty request stream"))?;
+        let any = Any::decode(first.data_header.as_ref()).map_err(|e| {
+            Status::invalid_argument(format!(
+                "do_exchange: data_header is not a packaged Any command: {e}"
+            ))
+        })?;
+        if any.type_url != SUBSCRIBE_TYPE_URL {
+            return Err(Status::invalid_argument(format!(
+                "do_exchange: unsupported command type {}",
+                any.type_url
+            )));
+        }
+        let req: SubscribeRequest = serde_json::from_slice(any.value.as_ref())
+            .map_err(|e| Status::invalid_argument(format!("invalid subscribe body: {e}")))?;
+        let stream = self.subscribe_stream(req).await?;
+        Ok(Response::new(stream))
     }
 
     async fn get_flight_info_fallback(

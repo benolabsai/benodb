@@ -65,6 +65,7 @@ REQUIRED_RPCS = {
     # BenoDB extensions
     "do_action_fallback",
     "do_get_fallback",
+    "do_exchange_fallback",
     "get_flight_info_fallback",
 }
 
@@ -112,8 +113,11 @@ def test_flight_custom_actions_match_expectations():
 def test_flight_subscribe_ticket_is_wired():
     src = server_src()
     assert 'const SUBSCRIBE_TYPE_URL: &str = "type.googleapis.com/benodb.Subscribe";' in src
-    assert "subscribe_events(" in src
     assert "SubscribeRequest" in src
+    # Continuous streaming (#117): follow mode + DoExchange share the subscription stream.
+    assert "follow" in src
+    assert "subscribe_flight_stream" in src
+    assert "do_exchange_fallback" in src
 
 
 def test_flight_mutations_are_guarded():
