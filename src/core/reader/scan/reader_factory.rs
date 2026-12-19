@@ -114,10 +114,12 @@ impl HybridReader {
         {
             Ok((meta, size))
         } else {
-            let object_meta = store
-                .head(pq_path)
-                .await
-                .context("Failed to get segment metadata")?;
+            let object_meta = store.head(pq_path).await.with_context(|| {
+                format!(
+                    "Failed to get segment metadata for segment '{}' (missing or unreadable in the object store; if a writer was killed mid-batch, run table.repair() to drop dangling entries)",
+                    pq_path
+                )
+            })?;
             let size = object_meta.size as usize;
             // Reuse the path we asked for, not `object_meta.location`: a
             // prefixed store (object_store 0.13's `PrefixStore`) returns the

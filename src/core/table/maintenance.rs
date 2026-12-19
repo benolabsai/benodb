@@ -26,6 +26,17 @@ use object_store::ObjectStoreExt as _;
 use rayon::ThreadPool;
 use std::sync::OnceLock;
 
+/// Outcome of [`Table::repair_async`] (#161).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct RepairReport {
+    /// Manifest entries inspected.
+    pub entries_checked: usize,
+    /// Entries dropped because their data file is missing.
+    pub entries_removed: usize,
+    /// File paths (table-relative) of the dropped entries.
+    pub missing_files: Vec<String>,
+}
+
 #[allow(clippy::expect_used)] // Thread-pool construction only fails on OS resource exhaustion; unrecoverable at startup.
 fn maintenance_pool() -> &'static ThreadPool {
     static POOL: OnceLock<ThreadPool> = OnceLock::new();
@@ -1161,6 +1172,87 @@ impl Table {
         let _maintenance_guard = self.locks.maintenance_lock.write().await;
         let maintenance = Maintenance::new(&self.uri)?;
         maintenance.remove_orphan_files(older_than_ms).await
+    }
+
+    /// Drop manifest entries whose data file is missing from storage (#161).
+    ///
+    /// A writer killed mid-batch can leave a manifest that references a data
+    /// file which never landed; reads then fail with "Failed to get segment
+    /// metadata". `repair` checks each entry's data file and commits a new
+    /// manifest without the dangling entries, so the table is readable and
+    /// writable again. Unreferenced (orphan) files stay `vacuum`'s job; a
+    /// transient/unknown head error keeps the entry (repair only drops what it
+    /// can prove is gone with `NotFound`).
+    pub async fn repair_async(&self) -> Result<RepairReport> {
+        let _maintenance_guard = self.locks.maintenance_lock.write().await;
+        use futures::StreamExt;
+
+        let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let (_manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
+        let entries_checked = all_entries.len();
+        if all_entries.is_empty() {
+            return Ok(RepairReport::default());
+        }
+
+        let concurrency = 16usize;
+        let checks: Vec<(usize, bool)> =
+            futures::stream::iter(all_entries.iter().enumerate().map(|(i, entry)| {
+                let store = self.store.clone();
+                let uri = self.uri.clone();
+                let file_path = entry.file_path.clone();
+                async move {
+                    let rel = crate::core::segment::relativize_against(&uri, &file_path);
+                    let path = object_store::path::Path::parse(&rel)
+                        .unwrap_or_else(|_| object_store::path::Path::from(rel));
+                    let present = match store.head(&path).await {
+                        Ok(_) => true,
+                        Err(object_store::Error::NotFound { .. }) => false,
+                        Err(_) => true,
+                    };
+                    (i, present)
+                }
+            }))
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+
+        let mut missing: Vec<(usize, String)> = checks
+            .iter()
+            .filter(|(_, present)| !present)
+            .map(|(i, _)| (*i, all_entries[*i].file_path.clone()))
+            .collect();
+        missing.sort_by_key(|(i, _)| *i);
+        let missing_files: Vec<String> = missing.into_iter().map(|(_, f)| f).collect();
+        let entries_removed = missing_files.len();
+
+        if !missing_files.is_empty() {
+            for f in &missing_files {
+                tracing::warn!(file = %f, "repair: dropping manifest entry with missing data file");
+            }
+            let new_manifest = manifest_manager
+                .commit(
+                    &[],
+                    &missing_files,
+                    crate::core::manifest::CommitMetadata::default(),
+                )
+                .await?;
+            self.publish_snapshot_async(&new_manifest, "delete").await?;
+            for f in &missing_files {
+                crate::core::cache::invalidate_file_caches(&self.uri, f).await;
+            }
+            crate::core::memory::trim_heap();
+        }
+
+        Ok(RepairReport {
+            entries_checked,
+            entries_removed,
+            missing_files,
+        })
+    }
+
+    /// Synchronous wrapper around [`Table::repair_async`].
+    pub fn repair(&self) -> Result<RepairReport> {
+        self.runtime().block_on(self.repair_async())
     }
 
     /// Remove orphan files

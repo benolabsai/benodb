@@ -1701,6 +1701,19 @@ impl PyTable {
             .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
+    /// Repair the table: drop manifest entries whose data file is missing (#161).
+    /// Returns {entries_checked, entries_removed, missing_files}.
+    fn repair(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let report = py
+            .detach(|| TOKIO_RUNTIME.block_on(self.table.repair_async()))
+            .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let d = pyo3::types::PyDict::new(py);
+        d.set_item("entries_checked", report.entries_checked)?;
+        d.set_item("entries_removed", report.entries_removed)?;
+        d.set_item("missing_files", report.missing_files)?;
+        Ok(d.into())
+    }
+
     /// Truncate the table (metadata-only operation)
     fn truncate(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.table.truncate())

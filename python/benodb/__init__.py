@@ -3482,6 +3482,16 @@ class Table:
         """Wait for all background tasks (like index building) to complete."""
         return self._inner.wait_for_background_tasks()
 
+    def repair(self) -> Dict[str, Any]:
+        """Repair the table: drop manifest entries whose data file is missing.
+
+        A writer killed mid-batch can leave a manifest entry pointing at a data
+        file that never landed; reads then fail with "Failed to get segment
+        metadata". ``repair()`` removes those dangling entries (committing a new
+        manifest) and returns ``{entries_checked, entries_removed, missing_files}``.
+        """
+        return self._inner.repair()
+
     def delete_by_keys(self, column: str, values) -> int:
         """Delete rows whose ``column`` is in ``values`` (keyset delete; #165).
 
