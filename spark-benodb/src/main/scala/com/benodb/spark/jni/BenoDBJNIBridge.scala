@@ -9,6 +9,7 @@ class BenoDBJNIBridge private () {
   @native def setPrimaryKey(table: String, columns: String): Boolean
   @native def dropPrimaryKey(table: String, columns: String): Boolean
   @native def setGpuContext(deviceType: String): Boolean
+  @native def setGpuDevicePool(devices: String): Boolean
   @native def dropIndex(table: String, column: String, indexType: String): Boolean
   @native def compactTable(table: String): Boolean
   @native def listIndexes(table: String): String

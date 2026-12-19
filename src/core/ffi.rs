@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jdouble, jint, jlong, jstring};
 use jni::JNIEnv;
 // use std::sync::Arc;
@@ -136,105 +136,9 @@ impl BenoDbSession {
     }
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_benodb_trino_BenoDBPageSource_openSession(
-    mut env: JNIEnv,
-    _class: JClass,
-    path: JString,
-    row_selection: JString,
-) -> jlong {
-    let path_str: String = match env.get_string(&path) {
-        Ok(s) => s.into(),
-        Err(_) => return 0,
-    };
-
-    let row_selection_str: Option<String> = if row_selection.is_null() {
-        None
-    } else {
-        match env.get_string(&row_selection) {
-            Ok(s) => Some(s.into()),
-            Err(_) => None,
-        }
-    };
-
-    if path_str.is_empty() || path_str.len() > 4096 {
-        tracing::warn!("FFI: Path validation failed (empty or exceeds 4KB limit)");
-        return 0;
-    }
-    if path_str.contains('\0') {
-        tracing::warn!("FFI: Path contains NULL bytes");
-        return 0;
-    }
-
-    tracing::info!(
-        "FFI: Opening Session to {} with filter {:?}",
-        path_str,
-        row_selection_str
-    );
-
-    match BenoDbSession::new(&path_str, row_selection_str) {
-        Ok(session) => Box::into_raw(Box::new(session)) as jlong,
-        Err(e) => {
-            tracing::error!("FFI Error opening session: {}", e);
-            0
-        }
-    }
-}
-
 use arrow::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
 
 use arrow::array::Array; // Fix E0599
-
-/// Native method implementation for `com.benodb.trino.BenoDbPageSource.readBatch`
-///
-/// Expected Java Signature:
-/// long readBatch(long handle, long outArrayPtr, long outSchemaPtr)
-#[no_mangle]
-pub extern "system" fn Java_com_benodb_trino_BenoDBPageSource_readBatch(
-    _env: JNIEnv,
-    _class: JClass,
-    handle: jlong,
-    out_array_ptr: jlong,
-    out_schema_ptr: jlong,
-) -> jlong {
-    // Bounds check: reject null handles and null output pointers
-    if handle == 0 || out_array_ptr == 0 || out_schema_ptr == 0 {
-        tracing::warn!("FFI: readBatch called with null handle or output pointers");
-        return 0;
-    }
-
-    let session = unsafe { &mut *(handle as *mut BenoDbSession) };
-
-    match session.next_batch() {
-        Some(batch) => {
-            tracing::debug!("FFI: Read batch with {} rows", batch.num_rows());
-
-            // 1. Convert RecordBatch to StructArray
-            let struct_array: arrow::array::StructArray = batch.into();
-            let array_data = struct_array.to_data(); // to_data is often inherent, or via Array trait
-
-            // 2. Export to C Data Interface
-            // to_ffi returns (FFI_ArrowArray, FFI_ArrowSchema)
-            // We need to move these into the pointers provided by Java
-
-            let (ffi_array, ffi_schema) = match to_ffi(&array_data) {
-                Ok(tuple) => tuple,
-                Err(e) => {
-                    tracing::error!("FFI Error exporting to C Data Interface: {}", e);
-                    return 0;
-                }
-            };
-
-            unsafe {
-                std::ptr::write(out_array_ptr as *mut FFI_ArrowArray, ffi_array);
-                std::ptr::write(out_schema_ptr as *mut FFI_ArrowSchema, ffi_schema);
-            }
-
-            1 // Success
-        }
-        None => 0, // Finished
-    }
-}
 
 /// Trino: open a session over a single Parquet file (one scan split).
 ///
@@ -296,75 +200,6 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_closeFileSession(
         unsafe {
             drop(Box::from_raw(handle as *mut BenoDbSession));
         }
-    }
-}
-
-/// Trino Integration: Split Generation
-#[no_mangle]
-pub extern "system" fn Java_com_benodb_trino_BenoDBSplitManager_getSplits(
-    mut env: JNIEnv,
-    _class: JClass,
-    table_uri: JString,
-    max_split_size: jlong,
-    filter_str: JString,
-) -> jstring {
-    let uri: String = match env.get_string(&table_uri) {
-        Ok(s) => s.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-
-    let filter: String = match env.get_string(&filter_str) {
-        Ok(s) => s.into(),
-        Err(_) => String::new(),
-    };
-    let filter_opt = if filter.is_empty() {
-        None
-    } else {
-        Some(filter.as_str())
-    };
-
-    // Bounds check: reject empty URIs and URIs exceeding 4KB
-    if uri.is_empty() || uri.len() > 4096 {
-        tracing::warn!("FFI: getSplits URI validation failed");
-        return std::ptr::null_mut();
-    }
-    // Reject URIs with NULL bytes
-    if uri.contains('\0') {
-        tracing::warn!("FFI: getSplits URI contains NULL bytes");
-        return std::ptr::null_mut();
-    }
-
-    // Default 64MB if invalid
-    let split_size = if max_split_size <= 0 {
-        64 * 1024 * 1024
-    } else {
-        max_split_size as usize
-    };
-
-    // Bounds check: reject absurdly large split sizes (>1GB)
-    if split_size > 1_073_741_824 {
-        tracing::warn!("FFI: getSplits split size exceeds 1GB limit, capping at 256MB");
-    }
-
-    tracing::info!("FFI: Getting splits for {} (max size: {})", uri, split_size);
-
-    let splits_json = match Table::new(uri.clone()) {
-        Ok(table) => match table.get_splits(split_size, filter_opt) {
-            Ok(splits) => serde_json::to_string(&splits).unwrap_or_else(|_| "[]".to_string()),
-            Err(e) => {
-                tracing::error!("FFI Error getting splits: {}", e);
-                "[]".to_string()
-            }
-        },
-        Err(e) => {
-            tracing::error!("FFI Error creating table: {}", e);
-            "[]".to_string()
-        }
-    };
-
-    match env.new_string(splits_json) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
     }
 }
 
@@ -481,20 +316,6 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_listSplits(
 }
 
 /// Spark Integration: Get Splits (Legacy/Fallback)
-#[no_mangle]
-pub extern "system" fn Java_com_benodb_spark_BenoDBScanBuilder_getSplits(
-    env: JNIEnv,
-    _class: JClass,
-    _options: JObject,
-) -> jstring {
-    // Deprecated in favor of listDataFiles for V2 connector
-    let splits_json = "[]";
-    match env.new_string(splits_json) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
 // -----------------------------------------------------------------------------
 // Spark Connector JNI Bridge
 // -----------------------------------------------------------------------------
@@ -1422,6 +1243,20 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_deleteRows(
             0
         }
     }
+}
+
+/// Trino: apply a JSON array of delete predicates, OR-combined per commit.
+///
+/// Mirrors the Spark bridge so both JVM connectors expose the same write
+/// surface; delegates to the shared implementation.
+#[no_mangle]
+pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_deleteRowsBatch(
+    mut env: JNIEnv,
+    _class: JClass,
+    table_uri: JString,
+    predicates_json: JString,
+) -> jboolean {
+    delete_rows_batch_impl(&mut env, table_uri, predicates_json)
 }
 
 // -----------------------------------------------------------------------------

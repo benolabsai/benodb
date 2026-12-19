@@ -144,6 +144,9 @@ public class BenoDBJNIBridge {
     // Delete path: delete rows matching a SQL filter.
     public static native boolean deleteRows(String tableUri, String filter);
 
+    // Delete path (batch): apply a JSON array of SQL predicates, OR-combined per commit.
+    public static native boolean deleteRowsBatch(String tableUri, String predicatesJson);
+
     // Observability: render the engine's Prometheus metrics as text.
     public static native String gatherMetrics();
 }

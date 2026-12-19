@@ -78,4 +78,5 @@ BenoDB provides native connectors and API bridges for data engineering and AI ec
 * **[MuSiQue GraphRAG Results](MUSIQUE_GRAPHRAG.md)**: Multi-hop retrieval parity with Zilliz/HippoRAG (engine-native two-stage, no hosted LLM).
 * **[Production Readiness Assessment](PRODUCTION_READINESS_ASSESSMENT.md)**: Verification of core invariants and stability milestones.
 * **[Supported Surface & Build Matrix](SUPPORT_MATRIX.md)**: Shipped platforms/ABIs, cargo feature gates, trusted vs untrusted surfaces, and known limitations.
+* **[API & Surface Parity](API_PARITY.md)**: The parity contract across core, Python (PyO3), JNI (Trino/Spark) and the SQL connectors, enforced by tests, plus the tracked parity gaps.
 * **[Project Roadmap](ROADMAP.md)**: Architecture status, shipped milestones, and planned roadmap items.

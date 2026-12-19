@@ -60,10 +60,16 @@ object GpuContextResolver {
     if (BenoDBJNIBridge.isLoaded) {
       try {
         val jni = BenoDBJNIBridge.getInstance()
-        jni.setGpuContext(device)
+        // Multi-GPU: install the device pool (no-op for a single device) so the
+        // engine's worker threads spread across GPUs; otherwise bind the single
+        // configured device process-wide (same contract as the Trino connector).
+        jni.setGpuDevicePool(device)
+        if (device == null || !device.contains(",")) {
+          jni.setGpuContext(device)
+        }
       } catch {
         case e: UnsatisfiedLinkError =>
-          logger.warn(s"Native setGpuContext not linked, skipping GPU binding: ${e.getMessage}")
+          logger.warn(s"Native GPU binding not linked, skipping GPU binding: ${e.getMessage}")
       }
     }
     device

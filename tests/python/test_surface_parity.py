@@ -105,6 +105,7 @@ TABLE_ACTIONS = {
     "expire_snapshots",
     "rebuild_cluster_index",
     "warmup",
+    "repair",
 }
 
 

@@ -119,6 +119,7 @@ pub fn table_action_names() -> Vec<String> {
         "expire_snapshots",
         "rebuild_cluster_index",
         "warmup",
+        "repair",
     ]
     .into_iter()
     .map(String::from)
@@ -477,6 +478,9 @@ async fn execute_action(
             let n_probes = parse_named_i64(args, "n_probes").unwrap_or(100) as usize;
             let max_memory_gb = parse_named_f64(args, "max_memory_gb").unwrap_or(8.0);
             table.warmup(Some(n_probes), Some(max_memory_gb)).await?;
+        }
+        "repair" => {
+            table.repair_async().await?;
         }
         other => bail!("unsupported EXECUTE action: {}", other),
     }
