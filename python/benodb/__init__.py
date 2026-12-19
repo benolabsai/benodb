@@ -716,6 +716,59 @@ class GraphRagResult:
         n_edges = len(self.edges) if self.edges is not None else 0
         return f"GraphRagResult(mode='{self.mode}', nodes={n_nodes}, edges={n_edges}, seeds={self.seeds})"
 
+
+def _coerce_arrow_to_schema(arrow_table, schema, keep_integer_types: bool = False):
+    """Project / cast ``arrow_table`` onto ``schema`` (#168).
+
+    Columns are matched by name; missing columns are filled with nulls; extra
+    columns are dropped; differing types are cast. Raises ``ValueError`` naming
+    the column and both types when a cast fails.
+
+    With ``keep_integer_types=True`` an integer-to-integer difference (width or
+    signedness, e.g. a uint64 graph id against the manifest's signed long) is
+    left as-is so the Rust write path keeps the input type; the Iceberg schema
+    itself cannot represent unsigned ints, and casting uint64 to int64 would
+    silently change graph ids.
+    """
+    if pa is None:
+        raise ImportError("pyarrow is required for schema coercion")
+    if isinstance(schema, (list, tuple)):
+        fields = []
+        for name in schema:
+            if name in arrow_table.column_names:
+                fields.append(arrow_table.schema.field(name))
+            else:
+                raise ValueError(
+                    f"schema coercion: column '{name}' is not in the input and a "
+                    "names-only schema carries no type for it"
+                )
+        schema = pa.schema(fields)
+    elif not isinstance(schema, pa.Schema):
+        schema = pa.schema(schema)
+    cols = []
+    out_fields = []
+    for field in schema:
+        if field.name in arrow_table.column_names:
+            col = arrow_table.column(field.name)
+            if col.type != field.type:
+                if keep_integer_types and pa.types.is_integer(col.type) and pa.types.is_integer(field.type):
+                    out_fields.append(field.with_type(col.type))
+                    cols.append(col)
+                    continue
+                try:
+                    col = col.cast(field.type)
+                except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError) as e:
+                    raise ValueError(
+                        f"cannot coerce column '{field.name}' from {col.type} to {field.type}: {e}"
+                    ) from e
+            cols.append(col)
+            out_fields.append(field)
+        else:
+            cols.append(pa.nulls(arrow_table.num_rows, type=field.type))
+            out_fields.append(field)
+    return pa.table(cols, schema=pa.schema(out_fields))
+
+
 class Table:
     """
     BenoDB Table — Apache Iceberg/Parquet-compatible columnar vector store.
@@ -3414,12 +3467,34 @@ class Table:
         """Alias for write() for compatibility with common vector DB APIs."""
         return self.write(data, device=device)
 
-    def write_pandas(self, df: pd.DataFrame, device: Optional[Any] = None):
-        """High-level Pandas ingestion with auto-vectorization."""
+    def write_pandas(self, df: pd.DataFrame, device: Optional[Any] = None, schema=None):
+        """High-level Pandas ingestion with auto-vectorization.
+
+        Columns are matched to the target schema by name; missing columns are
+        filled with nulls and values are cast. ``schema`` (optional
+        ``pyarrow.Schema``) is an explicit target; without it the table's own
+        schema is used. A failed cast raises ``ValueError`` naming the column
+        and both types (#168).
+        """
+        if schema is not None:
+            if pa is None:
+                raise ImportError("pyarrow is required for schema coercion")
+            processed = self._auto_vectorize(df)
+            arrow_table = pa.Table.from_pandas(processed, preserve_index=False)
+            arrow_table = _coerce_arrow_to_schema(arrow_table, schema)
+            return self._write_arrow(arrow_table, device=device)
         return self._write_pandas(df, device=device)
 
-    def write_arrow(self, table: 'pa.Table', device: Optional[Any] = None):
-        """High-level Arrow ingestion with auto-vectorization."""
+    def write_arrow(self, table: 'pa.Table', device: Optional[Any] = None, schema=None):
+        """High-level Arrow ingestion with auto-vectorization.
+
+        ``schema`` (optional ``pyarrow.Schema``) is an explicit target layout:
+        columns are selected by name, missing ones filled with nulls and
+        differing types cast; a failed cast raises ``ValueError`` naming the
+        column and both types (#168).
+        """
+        if schema is not None:
+            table = _coerce_arrow_to_schema(table, schema)
         return self._write_arrow(table, device=device)
 
     def upsert(self, data: Any, key_column: Union[str, List[str]], mode: str = "merge_on_read", device: Optional[Any] = None):
@@ -3512,17 +3587,36 @@ class Table:
 
     def _write_pandas(self, df: pd.DataFrame, device: Optional[Any] = None):
         processed_df = self._auto_vectorize(df)
+        # Fill columns the table expects but the frame omits with nulls instead
+        # of letting pyarrow raise a KeyError for the missing name (#168).
+        target = self.schema
+        if pa is not None and target is not None and len(target) > 0:
+            missing = [f.name for f in target if f.name not in processed_df.columns]
+            if missing:
+                processed_df = processed_df.copy()
+                for name in missing:
+                    processed_df[name] = None
         return self._inner.write_pandas(processed_df, device=device)
 
     def _write_arrow(self, table: 'pa.Table', device: Optional[Any] = None):
         if self._embedding_configs:
             df = table.to_pandas()
             return self._write_pandas(df, device=device)
-            
+
         if pa and isinstance(table, pa.RecordBatch):
             from pyarrow import Table as paTable
             table = paTable.from_batches([table])
-            
+
+        # Default: coerce to the table schema (select by name, fill nulls, cast)
+        # when the input introduces no new columns. Extra columns still go
+        # through schema evolution on the Rust write path.
+        if pa is not None and isinstance(table, pa.Table):
+            target = self.schema
+            if target is not None and len(target) > 0:
+                target_names = {f.name for f in target}
+                if all(c in target_names for c in table.column_names):
+                    table = _coerce_arrow_to_schema(table, target, keep_integer_types=True)
+
         return self._inner.write_arrow(table, device=device)
 
     def _write_polars(self, df: 'pl.DataFrame', device: Optional[Any] = None):

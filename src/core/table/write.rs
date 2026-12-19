@@ -695,8 +695,16 @@ impl Table {
                             } else {
                                 // Cast to the declared type (e.g. the Float32 a
                                 // declared vector index forces) instead of
-                                // failing the write.
-                                arrow::compute::cast(c, field.data_type())?
+                                // failing the write (#168: name the column and
+                                // both types when the cast fails).
+                                arrow::compute::cast(c, field.data_type()).with_context(|| {
+                                    format!(
+                                        "write: cannot coerce column '{}' from {} to {}",
+                                        field.name(),
+                                        c.data_type(),
+                                        field.data_type()
+                                    )
+                                })?
                             }
                         } else {
                             arrow::array::new_null_array(field.data_type(), b.num_rows())
