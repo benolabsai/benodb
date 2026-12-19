@@ -25,11 +25,15 @@ Trino and Spark `openQuery`, MCP `execute_sql`, dbt models. The engine
 intercepts a documented SQL surface, so anything reachable there is reachable
 from every connector with no per-connector wiring:
 
-- **UDFs / UDAFs / graph table functions** — `benodb.registered_functions()`
+- **UDFs / UDAFs / table functions** — `benodb.registered_functions()`, `benodb.registered_table_functions()`
+  (graph traversal, `subscribe_events`, and the read-only metadata functions)
 - **DDL** — `CREATE/DROP/ALTER TABLE|SCHEMA|DATABASE`, `CREATE INDEX`,
   `OPTIMIZE TABLE`, `TRUNCATE TABLE`, `VACUUM`, `COMPACT`, `MSCK REPAIR TABLE`
 - **Table actions** — `ALTER TABLE t EXECUTE <action>` (`benodb.registered_table_actions()`)
-- **Snapshot time travel** — `SELECT ... FROM t AS OF <snapshot-id>` (`AT SNAPSHOT`)
+- **Snapshot time travel** — `SELECT ... FROM t AS OF <snapshot-id>` (`AT SNAPSHOT`);
+  snapshot ids come from `benodb_snapshots('t')`
+- **Observability** — `benodb_snapshots('t'[, limit])` and `benodb_table_stats('t')`
+  (metadata only: rows, files, bytes, partitions, `needs_compaction`, index coverage)
 - **Search** — vector / hybrid / keyword SQL functions, `hybrid_score`, `rrf`
 
 Adding a DDL statement, table action or function to the core without exposing
@@ -87,7 +91,7 @@ connector; four dead exports were removed — `trino.BenoDBPageSource.openSessio
 | hybrid search | `hybrid_score`, `rrf` | `hybrid_search` | `hybridSearch` | SQL path only (native `hybridSearch` not bound) |
 | regional drift | — | `drift_search`, `regional_drift_search` | `regionalDriftSearch` | `regionalDriftSearch` |
 | maintenance | `ALTER TABLE EXECUTE remove_orphan_files / expire_snapshots / checkpoint / verify_integrity / recover_indexes (MSCK REPAIR) / compact / rewrite_data_files / rollback_to_snapshot / preload_indexes / warmup / rebuild_cluster_index / repair` | `vacuum`, `remove_orphan_files`, `checkpoint`, `repair`, `recover_indexes`, `rewrite_data_files`, `compact`, `warmup`, … | via SQL `ALTER TABLE … EXECUTE` | via SQL `ALTER TABLE … EXECUTE` |
-| observability | — | `stats()`, `snapshots()`, `statistics` | `gatherMetrics` (Prometheus text; table stats not bound) | `gatherMetrics` |
+| observability | `benodb_table_stats('t')`, `benodb_snapshots('t')` | `stats()`, `snapshots()`, `statistics` | via SQL (plus `gatherMetrics` Prometheus text) | via SQL (plus `gatherMetrics`) |
 | time travel | `AS OF` / `AT SNAPSHOT`, rollback action | `at_version`, `pinned_version`, `snapshots` | via SQL `AS OF` | via SQL `AS OF` |
 | subscribe | `subscribe(...)` table function | `subscribe`, `subscribe_filtered` | — (Flight SQL `benodb.Subscribe` ticket) | — |
 | GPU | — | `set_default_device` | `setGpuContext`, `setGpuDevicePool` | `setGpuContext`, `setGpuDevicePool` |
@@ -106,10 +110,8 @@ connector; four dead exports were removed — `trino.BenoDBPageSource.openSessio
 5. Update this document's table when a connector-specific exception is
    introduced.
 
-## 5. Known parity gaps (tracked, not yet closed)
+## 5. Documented connector boundaries (by design)
 
-- **Table stats/snapshots have no SQL form** — only Python exposes
-  `stats()` / `snapshots()`; JVM/SQL connectors cannot read them natively.
 - **`hybridSearch` is not bound on the Spark bridge** — Spark reaches hybrid
   ranking via SQL (`hybrid_score`, `rrf`), not the native split path Trino has.
 - **`delete_by_keys` (keyset delete) is Python-only** — the connectors use

@@ -4,6 +4,7 @@ pub mod catalog_ddl;
 pub mod graph_udf;
 pub mod literal;
 pub mod merge_into;
+pub mod metadata_table_functions;
 pub mod optimizer;
 pub mod partition_rewriter;
 pub mod pgvector_rewriter;

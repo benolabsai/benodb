@@ -21,6 +21,7 @@ Surfaces:
 import pathlib
 import re
 
+import pyarrow as pa
 import pytest
 
 import benodb
@@ -307,12 +308,22 @@ def test_trino_gaps_are_documented():
     )
 
 
+# Every non-graph registered table function (change feed + read-only metadata).
+OTHER_TABLE_FUNCTIONS = {
+    "subscribe_events": "('__no_such_table__', '', 1, 1)",
+    "benodb_snapshots": "('__no_such_table__')",
+    "benodb_table_stats": "('__no_such_table__')",
+}
+
+
 def test_graph_table_functions_are_registered():
-    """The graph traversal table functions are registered in the engine."""
+    """The graph traversal, change-feed and metadata table functions are
+    registered in the engine."""
     registered = set(benodb.registered_table_functions())
-    assert registered == GRAPH_TABLE_FUNCTIONS, (
-        f"graph table functions drifted: registered={sorted(registered)} "
-        f"expected={sorted(GRAPH_TABLE_FUNCTIONS)}"
+    expected = GRAPH_TABLE_FUNCTIONS | set(OTHER_TABLE_FUNCTIONS)
+    assert registered == expected, (
+        f"table functions drifted: registered={sorted(registered)} "
+        f"expected={sorted(expected)}"
     )
 
 
@@ -327,8 +338,9 @@ def test_graph_table_functions_resolve_in_the_session():
         "graph_shortest_path": "('__no_such_table__', 1, 2)",
         "graph_all_shortest_paths": "('__no_such_table__', 1, 2)",
         "graph_connecting_paths": "('__no_such_table__', '1')",
+        **OTHER_TABLE_FUNCTIONS,
     }
-    for fn in sorted(GRAPH_TABLE_FUNCTIONS):
+    for fn in sorted(calls):
         try:
             session.sql(f"select * from {fn}{calls[fn]}")
         except Exception as exc:  # noqa: BLE001 - the message is inspected
@@ -348,3 +360,24 @@ def test_flight_surface_inherits_the_engine_session():
         "the Flight SQL server no longer uses BenoDbSession; the function "
         "parity assumptions in this test need revisiting"
     )
+
+
+def test_metadata_table_functions_query_a_real_table(tmp_path):
+    """`benodb_snapshots('t')` and `benodb_table_stats('t')` are the SQL form of
+    `Table.snapshots()` / `Table.stats()` — inherited by every SQL surface."""
+    table = benodb.Table.from_arrow(
+        f"file://{tmp_path}/meta", pa.table({"id": [1, 2, 3]})
+    )
+    session = benodb.Session()
+    session.register("t", table)
+
+    snaps = session.sql("SELECT snapshot_id FROM benodb_snapshots('t')").to_pandas()
+    assert len(snaps) >= 1, "a committed table has at least one snapshot"
+    assert int(snaps["snapshot_id"].iloc[0]) > 0
+
+    stats = session.sql(
+        "SELECT row_count, physical_row_count, needs_compaction, index_coverage "
+        "FROM benodb_table_stats('t')"
+    ).to_pandas()
+    assert int(stats["row_count"].iloc[0]) == 3
+    assert int(stats["physical_row_count"].iloc[0]) == 3

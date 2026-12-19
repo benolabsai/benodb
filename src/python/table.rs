@@ -4067,6 +4067,7 @@ impl PyTable {
             crate::core::sql::subscribe_table_function::register_subscribe_table_functions(
                 &mut ctx,
             );
+            crate::core::sql::metadata_table_functions::register_metadata_table_functions(&mut ctx);
 
             // Execute
             let df = ctx.sql(&query).await.map_err(|e| e.to_string())?;

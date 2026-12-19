@@ -879,7 +879,10 @@ pub fn reset_reader_stats() {
 /// [`registered_functions`] for the `FROM graph_*(...)` surface.
 #[pyfunction]
 pub fn registered_table_functions() -> Vec<String> {
-    crate::core::sql::graph_udf::graph_table_function_names()
+    let mut names = crate::core::sql::graph_udf::graph_table_function_names();
+    names.extend(crate::core::sql::subscribe_table_function::subscribe_table_function_names());
+    names.extend(crate::core::sql::metadata_table_functions::metadata_table_function_names());
+    names
 }
 
 /// Every index algorithm name the engine understands. Source of truth for the

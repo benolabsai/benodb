@@ -848,6 +848,16 @@ pinned handle without moving the head. And a pin can be outlived by maintenance.
 `expire_snapshots` delete old versions and files, so a pinned reader has to
 finish before retention removes what it resolves.
 
+To discover snapshot ids from SQL on any surface, query the read-only metadata
+table functions: `SELECT snapshot_id, parent_snapshot_id, committed_at FROM
+benodb_snapshots('t')` lists the snapshot history (feed a `snapshot_id` into
+`AS OF`), and `SELECT * FROM benodb_table_stats('t')` returns the metadata-only
+summary — logical/physical row counts, data/delete/manifest file counts, total
+bytes, partition count, snapshot count, `needs_compaction`, and `index_coverage`
+(JSON). Both are registered on the engine session, so Python `Session`, Flight
+SQL, the Spark/Trino pass-through reader, dbt and MCP all inherit them.
+
+
 ## Spark Connector
 
 ```scala

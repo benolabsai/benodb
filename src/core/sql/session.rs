@@ -154,6 +154,7 @@ impl BenoDbSession {
         // Register graph traversal table functions (`FROM graph_neighbors(...)`).
         crate::core::sql::graph_udf::register_graph_table_functions(&mut ctx);
         crate::core::sql::subscribe_table_function::register_subscribe_table_functions(&mut ctx);
+        crate::core::sql::metadata_table_functions::register_metadata_table_functions(&mut ctx);
 
         // Register vector operators (validates UDFs are present)
         if let Err(e) = crate::core::sql::vector_operators::register_vector_operators(&mut ctx) {
