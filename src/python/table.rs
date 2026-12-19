@@ -1703,6 +1703,15 @@ impl PyTable {
             .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
     }
 
+    /// Register externally-written Parquet files into the table in place
+    /// (zero-copy ingest, #155). Returns the number of newly registered files.
+    fn register_parquet_files(&self, py: Python<'_>, files: Vec<String>) -> PyResult<usize> {
+        let entries = py
+            .detach(|| TOKIO_RUNTIME.block_on(self.table.register_parquet_files_async(&files)))
+            .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        Ok(entries.len())
+    }
+
     /// Repair the table: drop manifest entries whose data file is missing (#161).
     /// Returns {entries_checked, entries_removed, missing_files}.
     fn repair(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

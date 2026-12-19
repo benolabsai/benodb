@@ -750,3 +750,363 @@ impl Table {
         Ok(())
     }
 }
+
+impl Table {
+    /// Register externally-written Parquet files into the table **in place**
+    /// (zero-copy ingest, #155).
+    ///
+    /// `files` are table-relative paths (`seg_x.parquet`, or a hive partition
+    /// path `year=2024/seg_x.parquet`) or absolute paths/URIs under the table
+    /// root. Only each file's Parquet footer is read — the data is **never
+    /// copied or rewritten**. Requirements:
+    ///
+    /// * the file's Parquet schema must match the table schema (column names,
+    ///   Arrow types) and carry the table's Iceberg field ids in its
+    ///   `PARQUET:field_id` metadata (what `write_batch` emits);
+    /// * `record_count` and `column_stats` come from the footer (min/max merged
+    ///   across row groups), `file_size_bytes` from the object metadata;
+    /// * for a partitioned table the hive segments `name=value` supply the
+    ///   partition values;
+    /// * format version 2 tables only (v3 assigns `_row_id` at commit);
+    /// * the whole batch lands in **one** manifest commit (reusing
+    ///   [`Table::commit_staged_entries_async`], which also skips
+    ///   already-registered paths and enforces the primary-key invariant —
+    ///   that check reads only the PK columns of the registered files);
+    /// * no index artifacts are attached. A detached overlay can index the
+    ///   registered files read-only; per-segment indexes can be built later
+    ///   with `build_deferred_indexes_async`.
+    ///
+    /// Returns the newly-registered manifest entries (already-known paths are
+    /// skipped).
+    pub async fn register_parquet_files_async(
+        &self,
+        files: &[String],
+    ) -> Result<Vec<ManifestEntry>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let (manifest, existing_entries, _version) = manifest_manager.load_latest_full().await?;
+        let schema = manifest
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == manifest.current_schema_id)
+            .or_else(|| manifest.schemas.last())
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "register_parquet_files: table has no schema — create the table with a schema first"
+                )
+            })?;
+        if manifest.format_version >= 3 {
+            anyhow::bail!(
+                "register_parquet_files: format version {} assigns _row_id at commit; in-place registration supports format version 2 tables",
+                manifest.format_version
+            );
+        }
+        let expected_arrow = schema.to_arrow();
+        let spec = manifest.partition_spec.clone();
+
+        let existing_paths: std::collections::HashSet<String> = existing_entries
+            .iter()
+            .map(|e| crate::core::segment::relativize_against(&self.uri, &e.file_path))
+            .collect();
+
+        let mut new_entries: Vec<ManifestEntry> = Vec::new();
+        for file in files {
+            let raw = file.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            if (raw.contains("://") || raw.starts_with('/'))
+                && !crate::core::segment::path_is_under(raw, &self.uri)
+            {
+                anyhow::bail!(
+                    "register_parquet_files: '{raw}' is outside the table root '{}'",
+                    self.uri
+                );
+            }
+            let rel = crate::core::segment::relativize_against(&self.uri, raw);
+            if existing_paths.contains(&rel) {
+                tracing::debug!(file = %rel, "register_parquet_files: already registered — skipping");
+                continue;
+            }
+            let path = object_store::path::Path::parse(&rel)
+                .unwrap_or_else(|_| object_store::path::Path::from(rel.clone()));
+            let head = self.store.head(&path).await.with_context(|| {
+                format!("register_parquet_files: '{raw}' not found in the object store")
+            })?;
+
+            // Footer only — the data pages are never read here.
+            let mut reader = crate::core::reader::object_store_reader::ObjectStoreReader::new(
+                self.store.clone(),
+                path.clone(),
+            );
+            let options = parquet::arrow::arrow_reader::ArrowReaderOptions::new();
+            let arrow_meta =
+                parquet::arrow::arrow_reader::ArrowReaderMetadata::load_async(&mut reader, options)
+                    .await
+                    .with_context(|| {
+                        format!("register_parquet_files: cannot read Parquet footer of '{rel}'")
+                    })?;
+            let pq_meta = arrow_meta.metadata();
+
+            validate_registered_parquet_schema(&schema, &expected_arrow, arrow_meta.schema())
+                .with_context(|| format!("register_parquet_files: '{rel}'"))?;
+            let partition_values = partition_values_from_hive_path(&rel, &spec, &schema)
+                .with_context(|| format!("register_parquet_files: '{rel}'"))?;
+
+            new_entries.push(ManifestEntry {
+                file_path: rel,
+                file_size_bytes: head.size as i64,
+                record_count: pq_meta.file_metadata().num_rows(),
+                column_stats: column_stats_from_parquet_metadata(pq_meta),
+                partition_values,
+                ..Default::default()
+            });
+        }
+
+        if new_entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let count = new_entries.len();
+        self.commit_staged_entries_async(new_entries.clone())
+            .await?;
+        tracing::info!(
+            files = count,
+            "register_parquet_files: registered externally-written Parquet files in place"
+        );
+        Ok(new_entries)
+    }
+
+    /// Synchronous wrapper around [`Table::register_parquet_files_async`].
+    pub fn register_parquet_files(&self, files: &[String]) -> Result<Vec<ManifestEntry>> {
+        self.runtime()
+            .block_on(self.register_parquet_files_async(files))
+    }
+}
+
+/// Validate an externally-written Parquet file against the table schema: same
+/// column set and Arrow types, and the table's Iceberg field ids in the
+/// `PARQUET:field_id` metadata (#155).
+fn validate_registered_parquet_schema(
+    schema: &crate::core::manifest::Schema,
+    expected: &arrow::datatypes::Schema,
+    actual: &arrow::datatypes::Schema,
+) -> Result<()> {
+    for field in expected.fields() {
+        let Some(actual_field) = actual.field_with_name(field.name()).ok() else {
+            anyhow::bail!("column '{}' is missing from the Parquet file", field.name());
+        };
+        if actual_field.data_type() != field.data_type() {
+            anyhow::bail!(
+                "column '{}' has type {:?} in the Parquet file, the table expects {:?}",
+                field.name(),
+                actual_field.data_type(),
+                field.data_type()
+            );
+        }
+        if let Some(id) = schema
+            .fields
+            .iter()
+            .find(|f| f.name == *field.name())
+            .map(|f| f.id)
+        {
+            let found = actual_field
+                .metadata()
+                .get(parquet::arrow::PARQUET_FIELD_ID_META_KEY)
+                .cloned();
+            let expected_id = id.to_string();
+            if found.as_deref() != Some(expected_id.as_str()) {
+                anyhow::bail!(
+                    "column '{}' must carry Iceberg field id {expected_id} in PARQUET:field_id metadata (found {:?})",
+                    field.name(),
+                    found
+                );
+            }
+        }
+    }
+    for field in actual.fields() {
+        if expected.field_with_name(field.name()).is_err() {
+            anyhow::bail!(
+                "column '{}' is in the Parquet file but not in the table schema",
+                field.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Derive partition values from a hive-style path (`name=value/.../file.parquet`)
+/// for a partitioned table; an unpartitioned table yields an empty map (#155).
+fn partition_values_from_hive_path(
+    rel: &str,
+    spec: &crate::core::manifest::PartitionSpec,
+    schema: &crate::core::manifest::Schema,
+) -> Result<HashMap<String, serde_json::Value>> {
+    if spec.fields.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut out = HashMap::new();
+    for field in &spec.fields {
+        let mut prefix = field.name.clone();
+        prefix.push('=');
+        let Some(seg) = rel.split('/').find_map(|s| s.strip_prefix(&prefix)) else {
+            anyhow::bail!(
+                "partitioned table: path '{rel}' has no hive segment '{}{}' (expected 'name=value' directories)",
+                field.name,
+                '='
+            );
+        };
+        let decoded = percent_decode(seg);
+        let source_type = field
+            .source_id
+            .or_else(|| field.source_ids.first().copied())
+            .and_then(|id| schema.fields.iter().find(|f| f.id == id))
+            .map(|f| f.type_str.to_lowercase());
+        let value = if field.transform == "identity" {
+            let t = source_type.as_deref().unwrap_or("string");
+            if t.contains("int") || t.contains("long") {
+                decoded
+                    .parse::<i64>()
+                    .map(serde_json::Value::from)
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "partition value '{decoded}' is not an integer for column '{}'",
+                            field.name
+                        )
+                    })?
+            } else if t.contains("float") || t.contains("double") {
+                decoded
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(serde_json::Number::from_f64)
+                    .map(serde_json::Value::Number)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "partition value '{decoded}' is not a number for column '{}'",
+                            field.name
+                        )
+                    })?
+            } else if t.contains("bool") {
+                decoded
+                    .parse::<bool>()
+                    .map(serde_json::Value::Bool)
+                    .map_err(|_| {
+                        anyhow::anyhow!(
+                            "partition value '{decoded}' is not a boolean for column '{}'",
+                            field.name
+                        )
+                    })?
+            } else {
+                serde_json::Value::String(decoded)
+            }
+        } else {
+            // Numeric transforms (year/month/day/bucket/truncate) encode numbers.
+            match decoded.parse::<i64>() {
+                Ok(n) => serde_json::Value::from(n),
+                Err(_) => serde_json::Value::String(decoded),
+            }
+        };
+        out.insert(field.name.clone(), value);
+    }
+    Ok(out)
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Column stats from an external file's Parquet footer: min/max merged across
+/// row groups, null counts summed (#155). Mirrors `merge_parquet_stats`.
+fn column_stats_from_parquet_metadata(
+    meta: &parquet::file::metadata::ParquetMetaData,
+) -> HashMap<String, crate::core::manifest::ColumnStats> {
+    use parquet::file::statistics::Statistics as ParquetStats;
+    let mut out: HashMap<String, crate::core::manifest::ColumnStats> = HashMap::new();
+    for rg in meta.row_groups() {
+        for col in rg.columns() {
+            let name = col.column_path().string();
+            let entry = out.entry(name).or_default();
+            let Some(stats) = col.statistics() else {
+                continue;
+            };
+            entry.null_count += stats.null_count_opt().unwrap_or(0) as i64;
+            if entry.distinct_count.is_none() {
+                entry.distinct_count = stats.distinct_count_opt().map(|v| v as i64);
+            }
+            let (min, max): (Option<ManifestValue>, Option<ManifestValue>) = match stats {
+                ParquetStats::Int32(s) => (
+                    s.min_opt().map(|&v| ManifestValue::Int32(v)),
+                    s.max_opt().map(|&v| ManifestValue::Int32(v)),
+                ),
+                ParquetStats::Int64(s) => (
+                    s.min_opt().map(|&v| ManifestValue::Int64(v)),
+                    s.max_opt().map(|&v| ManifestValue::Int64(v)),
+                ),
+                ParquetStats::Float(s) => (
+                    s.min_opt().map(|&v| ManifestValue::Float32(v)),
+                    s.max_opt().map(|&v| ManifestValue::Float32(v)),
+                ),
+                ParquetStats::Double(s) => (
+                    s.min_opt().map(|&v| ManifestValue::Float64(v)),
+                    s.max_opt().map(|&v| ManifestValue::Float64(v)),
+                ),
+                ParquetStats::ByteArray(s) => {
+                    let to_v = |b: &parquet::data_type::ByteArray| {
+                        std::str::from_utf8(b.as_ref())
+                            .ok()
+                            .map(|v| ManifestValue::String(v.to_string()))
+                    };
+                    (s.min_opt().and_then(to_v), s.max_opt().and_then(to_v))
+                }
+                ParquetStats::Boolean(s) => (
+                    s.min_opt().map(|&v| ManifestValue::Boolean(v)),
+                    s.max_opt().map(|&v| ManifestValue::Boolean(v)),
+                ),
+                _ => (None, None),
+            };
+            if let Some(m) = min {
+                entry.min = Some(match entry.min.take() {
+                    Some(prev) if !manifest_value_lt(&m, &prev) => prev,
+                    _ => m,
+                });
+            }
+            if let Some(m) = max {
+                entry.max = Some(match entry.max.take() {
+                    Some(prev) if !manifest_value_lt(&prev, &m) => prev,
+                    _ => m,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn manifest_value_lt(a: &ManifestValue, b: &ManifestValue) -> bool {
+    match (a, b) {
+        (ManifestValue::Int32(x), ManifestValue::Int32(y)) => x < y,
+        (ManifestValue::Int64(x), ManifestValue::Int64(y)) => x < y,
+        (ManifestValue::Float32(x), ManifestValue::Float32(y)) => x < y,
+        (ManifestValue::Float64(x), ManifestValue::Float64(y)) => x < y,
+        (ManifestValue::String(x), ManifestValue::String(y)) => x < y,
+        (ManifestValue::Boolean(x), ManifestValue::Boolean(y)) => x < y,
+        _ => false,
+    }
+}

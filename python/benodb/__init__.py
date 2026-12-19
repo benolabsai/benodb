@@ -3567,6 +3567,18 @@ class Table:
         """Wait for all background tasks (like index building) to complete."""
         return self._inner.wait_for_background_tasks()
 
+    def register_parquet_files(self, files) -> int:
+        """Register externally-written Parquet files into the table in place (#155).
+
+        ``files`` are table-relative paths (or absolute paths/URIs under the
+        table root). Each Parquet file must match the table schema and carry
+        the table's Iceberg field ids in its ``PARQUET:field_id`` metadata.
+        Only the footers are read — the data is never copied or rewritten; the
+        whole batch lands in one manifest commit. Returns the number of newly
+        registered files (already-registered paths are skipped).
+        """
+        return self._inner.register_parquet_files(list(files))
+
     def repair(self) -> Dict[str, Any]:
         """Repair the table: drop manifest entries whose data file is missing.
 
