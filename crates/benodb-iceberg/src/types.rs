@@ -88,6 +88,11 @@ pub struct IcebergManifestListEntry {
 pub struct IcebergManifestEntry {
     pub status: i32,
     pub snapshot_id: Option<i64>,
+    /// Iceberg data-file sequence number (v2): assigned when the file is added
+    /// and never changed (`None` → inherit the manifest's sequence number).
+    pub sequence_number: Option<i64>,
+    /// File sequence number (v2); same inheritance rule.
+    pub file_sequence_number: Option<i64>,
     pub data_file: IcebergDataFile,
     /// BenoDB extension: the delete files associated with this data entry,
     /// written as spec-compliant delete records in the same manifest.

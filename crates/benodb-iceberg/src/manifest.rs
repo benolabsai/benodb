@@ -181,9 +181,12 @@ pub fn read_manifest<R: Read>(reader: R) -> Result<Vec<IcebergManifestEntry>> {
         if let AvroValue::Record(fields) = value {
             let mut status = 0;
             let mut snapshot_id = None;
+            let mut sequence_number = None;
+            let mut file_sequence_number = None;
             let mut data_file = None;
 
             for (name, val) in fields {
+                let val = avro_unwrap_union(val);
                 match name.as_str() {
                     "status" => {
                         if let AvroValue::Int(s) = val {
@@ -193,6 +196,16 @@ pub fn read_manifest<R: Read>(reader: R) -> Result<Vec<IcebergManifestEntry>> {
                     "snapshot_id" => {
                         if let AvroValue::Long(s) = val {
                             snapshot_id = Some(s);
+                        }
+                    }
+                    "sequence_number" => {
+                        if let AvroValue::Long(s) = val {
+                            sequence_number = Some(s);
+                        }
+                    }
+                    "file_sequence_number" => {
+                        if let AvroValue::Long(s) = val {
+                            file_sequence_number = Some(s);
                         }
                     }
                     "data_file" => {
@@ -208,6 +221,8 @@ pub fn read_manifest<R: Read>(reader: R) -> Result<Vec<IcebergManifestEntry>> {
                 entries.push(IcebergManifestEntry {
                     status,
                     snapshot_id,
+                    sequence_number,
+                    file_sequence_number,
                     data_file: df,
                     delete_files: Vec::new(),
                 });

@@ -2506,6 +2506,9 @@ mod tests {
             normalization_mins: None,
             normalization_maxs: None,
             first_row_id: None,
+            added_snapshot_id: None,
+            sequence_number: None,
+            file_sequence_number: None,
         };
 
         let mut candidates = HashSet::new();

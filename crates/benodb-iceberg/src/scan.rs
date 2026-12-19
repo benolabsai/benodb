@@ -330,6 +330,8 @@ mod tests {
         let mut entry = IcebergManifestEntry {
             status: 1,
             snapshot_id: None,
+            sequence_number: None,
+            file_sequence_number: None,
             data_file: crate::types::IcebergDataFile {
                 content: 2,
                 file_path: "del.avro".to_string(),

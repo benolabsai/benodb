@@ -461,26 +461,33 @@ impl IcebergWriter {
         for entry in entries {
             let mut record = apache_avro::types::Record::new(&schema)
                 .ok_or_else(|| anyhow::anyhow!("Failed to create Record"))?;
-            record.put("status", apache_avro::types::Value::Int(1)); // 1=ADDED
+            // Entry lineage (Iceberg spec): a file carried over from an earlier
+            // manifest stays EXISTING with its original snapshot/sequence
+            // numbers; only new files are ADDED and stamped with this snapshot
+            // (#157 follow-up).
+            let entry_snapshot_id = entry.snapshot_id.unwrap_or(snapshot_id);
+            let entry_seq = entry.sequence_number.unwrap_or(seq_num);
+            let entry_file_seq = entry.file_sequence_number.unwrap_or(entry_seq);
+            record.put("status", apache_avro::types::Value::Int(entry.status));
             record.put(
                 "snapshot_id",
                 apache_avro::types::Value::Union(
                     1,
-                    Box::new(apache_avro::types::Value::Long(snapshot_id)),
+                    Box::new(apache_avro::types::Value::Long(entry_snapshot_id)),
                 ),
             );
             record.put(
                 "sequence_number",
                 apache_avro::types::Value::Union(
                     1,
-                    Box::new(apache_avro::types::Value::Long(seq_num)),
+                    Box::new(apache_avro::types::Value::Long(entry_seq)),
                 ),
             );
             record.put(
                 "file_sequence_number",
                 apache_avro::types::Value::Union(
                     1,
-                    Box::new(apache_avro::types::Value::Long(seq_num)),
+                    Box::new(apache_avro::types::Value::Long(entry_file_seq)),
                 ),
             );
 
@@ -826,26 +833,33 @@ impl IcebergWriter {
         for entry in entries {
             let mut record = apache_avro::types::Record::new(&avro_schema)
                 .ok_or_else(|| anyhow::anyhow!("Failed to create Record"))?;
-            record.put("status", apache_avro::types::Value::Int(1));
+            // Entry lineage (Iceberg spec): a file carried over from an earlier
+            // manifest stays EXISTING with its original snapshot/sequence
+            // numbers; only new files are ADDED and stamped with this snapshot
+            // (#157 follow-up).
+            let entry_snapshot_id = entry.snapshot_id.unwrap_or(snapshot_id);
+            let entry_seq = entry.sequence_number.unwrap_or(seq_num);
+            let entry_file_seq = entry.file_sequence_number.unwrap_or(entry_seq);
+            record.put("status", apache_avro::types::Value::Int(entry.status));
             record.put(
                 "snapshot_id",
                 apache_avro::types::Value::Union(
                     1,
-                    Box::new(apache_avro::types::Value::Long(snapshot_id)),
+                    Box::new(apache_avro::types::Value::Long(entry_snapshot_id)),
                 ),
             );
             record.put(
                 "sequence_number",
                 apache_avro::types::Value::Union(
                     1,
-                    Box::new(apache_avro::types::Value::Long(seq_num)),
+                    Box::new(apache_avro::types::Value::Long(entry_seq)),
                 ),
             );
             record.put(
                 "file_sequence_number",
                 apache_avro::types::Value::Union(
                     1,
-                    Box::new(apache_avro::types::Value::Long(seq_num)),
+                    Box::new(apache_avro::types::Value::Long(entry_file_seq)),
                 ),
             );
 
@@ -1451,6 +1465,8 @@ mod bounds_roundtrip_tests {
         let entry = IcebergManifestEntry {
             status: 1,
             snapshot_id: None,
+            sequence_number: None,
+            file_sequence_number: None,
             data_file: IcebergDataFile {
                 content: 0,
                 file_path: "seg_x.parquet".to_string(),

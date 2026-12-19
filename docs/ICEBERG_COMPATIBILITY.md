@@ -35,7 +35,8 @@ Validated against **pyiceberg 0.12.0** / **pyarrow 25.0.1**.
 | Manifest list (`snap-*.avro`) | V2 | ✅ Conformant | All fields carry spec `field-id`s; `manifest_path` and `partitions.element-id` present. |
 | Data manifest (`*-m*.avro`) | V2 | ✅ Conformant | `field-id`s on every field; maps annotated `logicalType: map`; arrays carry `element-id`. |
 | Absolute artifact paths | V2 | ✅ Conformant | Snapshot `manifest-list`, manifest-list `manifest_path`, and data-manifest `file_path` are absolute URIs (required by external readers). |
-| Snapshot log / metadata log | V2 | ✅ Conformant | `snapshot-log` populated; `metadata-log` present. |
+| Snapshot log / metadata log | V2 | ✅ Conformant | `snapshot-log` populated; `metadata-log` present. `vacuum` expires snapshots outside the retention window, trims `snapshot-log`/`metadata-log`, and reclaims old `metadata/v{N}.metadata.json` files. |
+| Manifest entry lineage (`status`, `snapshot-id`, `sequence-number`) | V2 | ✅ Conformant | Entries carried over a manifest rewrite stay `EXISTING` (0) with the snapshot and sequence numbers that added them; new files are `ADDED` (1) stamped with the adding snapshot (`tests/test_manifest_entry_lineage.rs`). |
 | Sort orders | V2 | ✅ Conformant | Persisted in metadata JSON (`sort-orders`, `default-sort-order-id`). |
 | Partition specs / evolution | V2 | ✅ Conformant | `partition-specs`, `default-spec-id`; evolution preserves the manifest list (see §2.4 in the plan). |
 | Column statistics (NDV / bounds) | V2 | ✅ Conformant | `null_value_counts`, `lower_bounds`, `upper_bounds` written per field id. |

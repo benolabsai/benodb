@@ -327,9 +327,15 @@ fn to_iceberg_manifest_entry(
         }
     }
 
+    // Lineage (#157 follow-up): an entry carried over from an earlier manifest
+    // stays EXISTING with its original snapshot/sequence numbers; only new
+    // files are ADDED and stamped with the new snapshot.
+    let existing = entry.added_snapshot_id.is_some();
     IcebergManifestEntry {
-        status: 1, // ADDED
-        snapshot_id: None,
+        status: if existing { 0 } else { 1 }, // 0=EXISTING, 1=ADDED
+        snapshot_id: entry.added_snapshot_id,
+        sequence_number: entry.sequence_number,
+        file_sequence_number: entry.file_sequence_number,
         data_file: IcebergDataFile {
             content: 0,
             file_path: entry.file_path.clone(),

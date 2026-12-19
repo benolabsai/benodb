@@ -1010,6 +1010,8 @@ mod tests {
                 &[IcebergManifestEntry {
                     status: 1,
                     snapshot_id: Some(100),
+                    sequence_number: None,
+                    file_sequence_number: None,
                     data_file: IcebergDataFile {
                         content: 0,
                         file_path: bare_parquet_path,

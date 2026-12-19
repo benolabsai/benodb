@@ -301,6 +301,16 @@ pub struct ManifestEntry {
     /// this data file. A row's `_row_id` is `first_row_id + row_position`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_row_id: Option<i64>,
+    /// Iceberg manifest-entry lineage (#157 follow-up): the snapshot that
+    /// originally added the file and the data-file sequence numbers assigned at
+    /// that time. `None` means the entry is new in the snapshot being written
+    /// (ADDED); `Some` makes it an EXISTING entry that keeps its lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_snapshot_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_sequence_number: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -542,6 +552,9 @@ pub fn convert_iceberg_to_object(
             index_files,
             file_checksum: df.file_checksum.clone(),
             first_row_id: df.first_row_id,
+            added_snapshot_id: iceberg_entry.snapshot_id,
+            sequence_number: iceberg_entry.sequence_number,
+            file_sequence_number: iceberg_entry.file_sequence_number,
             ..Default::default()
         })))
     } else {
