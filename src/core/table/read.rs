@@ -22,6 +22,53 @@ use crate::core::search::{HybridSearchCoordinator, KeywordSearchParams, ScoredRe
 use futures::stream::BoxStream;
 use object_store::ObjectStoreExt as _;
 
+/// Coalesce a `RecordBatch` stream into batches of at least `batch_size` rows.
+///
+/// Scanner chunk sizes are chosen for I/O, not for downstream consumers: a
+/// stream may deliver many small batches (e.g. one per row group / segment).
+/// This re-chunks it: batches are concatenated until the accumulated row count
+/// reaches `batch_size`; the remainder is flushed when the stream ends.
+/// `batch_size` of 0 or 1 leaves the stream untouched.
+pub fn coalesce_record_batch_stream(
+    stream: BoxStream<'static, Result<RecordBatch>>,
+    batch_size: usize,
+) -> BoxStream<'static, Result<RecordBatch>> {
+    if batch_size <= 1 {
+        return stream;
+    }
+    let state = (stream, Vec::<RecordBatch>::new(), 0usize, false);
+    Box::pin(futures::stream::unfold(
+        state,
+        move |(mut stream, mut buf, mut rows, mut eof)| async move {
+            loop {
+                if eof || rows >= batch_size {
+                    if buf.is_empty() {
+                        return None;
+                    }
+                    let schema = buf[0].schema();
+                    let merged = if buf.len() == 1 {
+                        buf.pop().expect("non-empty batch buffer")
+                    } else {
+                        match arrow::compute::concat_batches(&schema, &buf) {
+                            Ok(m) => m,
+                            Err(e) => return Some((Err(e.into()), (stream, Vec::new(), 0, true))),
+                        }
+                    };
+                    return Some((Ok(merged), (stream, Vec::new(), 0, eof)));
+                }
+                match stream.next().await {
+                    Some(Ok(b)) => {
+                        rows += b.num_rows();
+                        buf.push(b);
+                    }
+                    Some(Err(e)) => return Some((Err(e), (stream, Vec::new(), 0, true))),
+                    None => eof = true,
+                }
+            }
+        },
+    ))
+}
+
 /// Restore hydrated rows to the rank order of the search that produced them.
 ///
 /// `read_rows_by_id` addresses Parquet by row group and bitmap, so it returns

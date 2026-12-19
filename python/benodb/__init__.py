@@ -3680,6 +3680,7 @@ class Table:
         vector_filter: Optional[Union[Dict[str, Any], List[float]]] = None,
         columns: Optional[List[str]] = None,
         device: Optional[Any] = None,
+        batch_size: Optional[int] = None,
         **kwargs,
     ):
         """
@@ -3690,9 +3691,78 @@ class Table:
         interchange surface: to get a ``pandas`` or ``polars`` frame, materialize
         Arrow and convert there (``pl.from_arrow(table.to_arrow())`` is
         zero-copy). Rust never emits a dataframe directly.
+
+        Args:
+            batch_size: Optional row count to coalesce small scanner batches
+                into (the stream delivers whatever chunks the reader produced;
+                set e.g. 65536 for steadier downstream batch sizes).
         """
         vf = self._prepare_vector_filter(vector_filter, **kwargs)
-        return self._inner.to_arrow_stream(filter, vf, columns, device=device)
+        return self._inner.to_arrow_stream(
+            filter, vf, columns, device=device, batch_size=batch_size
+        )
+
+    def iter_batches(
+        self,
+        filter: Optional[str] = None,
+        vector_filter: Optional[Union[Dict[str, Any], List[float]]] = None,
+        columns: Optional[List[str]] = None,
+        batch_size: int = 65536,
+        device: Optional[Any] = None,
+        **kwargs,
+    ):
+        """Iterate over the result as ``pyarrow.RecordBatch`` objects.
+
+        Bounded memory: unlike ``to_arrow()`` / ``to_polars()`` this never
+        materializes the whole result. Batches are coalesced to about
+        ``batch_size`` rows (the tail batch may be smaller).
+
+        Example::
+
+            for batch in table.iter_batches(columns=["id", "text"], batch_size=65536):
+                ...
+        """
+        reader = self.to_arrow_stream(
+            filter=filter,
+            vector_filter=vector_filter,
+            columns=columns,
+            device=device,
+            batch_size=batch_size,
+            **kwargs,
+        )
+        yield from reader
+
+    def scan(
+        self,
+        filter: Optional[str] = None,
+        vector_filter: Optional[Union[Dict[str, Any], List[float]]] = None,
+        columns: Optional[List[str]] = None,
+        batch_size: int = 65536,
+        device: Optional[Any] = None,
+        **kwargs,
+    ):
+        """Return a ``polars.LazyFrame`` streaming the result (lazy read).
+
+        The scan is backed by the table's ``RecordBatchReader`` (via
+        ``pl.scan_arrow_c_stream``), so the query is pushed down to the engine
+        and rows are pulled in batches of about ``batch_size`` — no full
+        materialization until ``.collect()``.
+
+        Example:::
+
+            table.scan(filter="year = 2024").select("id").head(10).collect()
+        """
+        import polars as pl
+
+        reader = self.to_arrow_stream(
+            filter=filter,
+            vector_filter=vector_filter,
+            columns=columns,
+            device=device,
+            batch_size=batch_size,
+            **kwargs,
+        )
+        return pl.scan_arrow_c_stream(reader)
 
     def to_polars(
         self,

@@ -812,7 +812,7 @@ impl PyTable {
         kwargs: Option<Bound<'_, PyDict>>,
     ) -> PyResult<Py<PyAny>> {
         // Use streaming API under the hood to stabilize memory usage
-        let reader = self.to_arrow_stream(py, filter, vector_filter, columns, device)?;
+        let reader = self.to_arrow_stream(py, filter, vector_filter, columns, device, None)?;
 
         // Convert to Table first, then to Pandas
         let arrow_table = reader.call_method0(py, "read_all")?;
@@ -832,7 +832,7 @@ impl PyTable {
         device: Option<Py<PyDevice>>,
     ) -> PyResult<Py<PyAny>> {
         // Use streaming API under the hood to stabilize memory usage
-        let reader = self.to_arrow_stream(py, filter, vector_filter, columns, device)?;
+        let reader = self.to_arrow_stream(py, filter, vector_filter, columns, device, None)?;
         reader.call_method0(py, "read_all")
     }
 
@@ -964,7 +964,7 @@ impl PyTable {
     ///
     /// Returns:
     ///     pyarrow.RecordBatchReader
-    #[pyo3(signature = (filter=None, vector_filter=None, columns=None, device=None))]
+    #[pyo3(signature = (filter=None, vector_filter=None, columns=None, device=None, batch_size=None))]
     fn to_arrow_stream(
         &self,
         py: Python<'_>,
@@ -972,6 +972,7 @@ impl PyTable {
         vector_filter: Option<Bound<'_, PyDict>>,
         columns: Option<Vec<String>>,
         device: Option<Py<PyDevice>>,
+        batch_size: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
         let columns_clone = columns.clone();
 
@@ -1116,6 +1117,13 @@ impl PyTable {
             })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))?;
 
+        // Optional coalescing: many small scanner batches -> ~batch_size rows.
+        let stream_res = match batch_size {
+            Some(size) if size > 1 => {
+                crate::core::table::read::coalesce_record_batch_stream(stream_res, size)
+            }
+            _ => stream_res,
+        };
         arrow_stream_to_pyarrow(py, stream_res, projected_schema)
     }
 
