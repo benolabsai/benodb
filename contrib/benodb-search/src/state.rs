@@ -262,6 +262,7 @@ impl AppState {
         if self.permissions.is_schema_writable(&schema) {
             return Ok(());
         }
+        benodb::core::catalog::record_policy_denial(&schema, "write");
         let allowed = if self.permissions.readwrite_schemas.is_empty() {
             "<none>".to_string()
         } else {
@@ -290,6 +291,7 @@ impl AppState {
         if self.permissions.is_schema_readable(&schema) {
             return Ok(());
         }
+        benodb::core::catalog::record_policy_denial(&schema, "read");
         let mut readable = self.permissions.readwrite_schemas.clone();
         readable.extend(self.permissions.readonly_schemas.iter().cloned());
         let readable = if readable.is_empty() {

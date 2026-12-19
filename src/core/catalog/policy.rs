@@ -778,6 +778,130 @@ impl SchemaPermissions {
         }
         perms
     }
+
+    /// Effective-permissions snapshot for operators and clients (#114): what
+    /// this connector may read and write under the resolved policy.
+    pub fn effective_permissions_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "read_only_posture": self.readwrite_schemas.is_empty(),
+            "readwrite_schemas": self.readwrite_schemas,
+            "readonly_schemas": self.readonly_schemas,
+            "no_access_schemas": self.no_access_schemas,
+            "default_write_schema": self.default_write_schema,
+            "read_schemas_all": self.read_schemas_all,
+        })
+    }
+}
+
+/// Record a catalog-policy denial in the engine's Prometheus registry
+/// (`bdb_policy_denials_total{schema,action}`) (#114).
+///
+/// `action` is `"read"` or `"write"`. The untrusted connectors call this when
+/// they refuse an operation, so over-restriction is visible instead of looking
+/// like missing data.
+pub fn record_policy_denial(schema: &str, action: &str) {
+    let schema = schema.trim().to_ascii_lowercase();
+    crate::telemetry::metrics::POLICY_DENIALS_TOTAL
+        .with_label_values(&[schema.as_str(), action])
+        .inc();
+}
+
+/// Result of `bdb policy lint` (#114).
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct PolicyLintReport {
+    /// Schemas present in storage that no policy list mentions — under an
+    /// explicit policy they are unreadable to untrusted connectors.
+    pub uncovered_schemas: Vec<String>,
+    /// Contradictions in the policy itself.
+    pub errors: Vec<String>,
+    /// Operational warnings (e.g. no policy file).
+    pub warnings: Vec<String>,
+}
+
+impl PolicyLintReport {
+    /// True when nothing needs fixing.
+    pub fn is_clean(&self) -> bool {
+        self.uncovered_schemas.is_empty() && self.errors.is_empty()
+    }
+}
+
+/// Lint a catalog policy against the schemas present in storage (#114).
+///
+/// Flags:
+/// * schemas present in storage that no policy list mentions (skipping the
+///   implicit `scratch` and immutable system schemas);
+/// * schemas listed in more than one of read-write / read-only / immutable /
+///   no-access (the veto lists win, so the read-write grant is dead);
+/// * a wildcard `"*"` in `readwrite_schemas` (writes to every future schema);
+/// * a missing policy file (untrusted connectors fall back to scratch-only).
+pub fn lint_policy(policy: Option<&CatalogPolicy>, storage_schemas: &[String]) -> PolicyLintReport {
+    let mut report = PolicyLintReport::default();
+    let lower_set = |v: &Option<Vec<String>>| -> BTreeSet<String> {
+        v.clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect()
+    };
+    let is_implicit = |l: &str| {
+        l == SCRATCH_SCHEMA
+            || IMMUTABLE_SYSTEM_SCHEMAS
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(l))
+    };
+
+    let Some(policy) = policy else {
+        report.warnings.push(
+            "no .benodb-policy.json in the warehouse: untrusted connectors run in              conservative lockdown (scratch-only writes)"
+                .to_string(),
+        );
+        report.uncovered_schemas = storage_schemas
+            .iter()
+            .filter(|s| !is_implicit(&s.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        return report;
+    };
+
+    let rw = lower_set(&policy.readwrite_schemas);
+    let ro = lower_set(&policy.readonly_schemas);
+    let imm = lower_set(&policy.immutable_schemas);
+    let na = lower_set(&policy.no_access_schemas);
+
+    if rw.contains("*") {
+        report.errors.push(
+            "readwrite_schemas contains '*': every schema (including future ones) is writable"
+                .to_string(),
+        );
+    }
+    for (name, veto) in [("read-only", &ro), ("immutable", &imm), ("no-access", &na)] {
+        for s in rw.intersection(veto) {
+            if s == "*" {
+                continue;
+            }
+            report.errors.push(format!(
+                "schema '{s}' is in readwrite_schemas and {name} (the veto list wins, so the write grant is dead)"
+            ));
+        }
+    }
+
+    for s in storage_schemas {
+        let l = s.to_ascii_lowercase();
+        if is_implicit(&l) {
+            continue;
+        }
+        let covered = rw.contains("*")
+            || rw.contains(&l)
+            || ro.contains(&l)
+            || imm.contains(&l)
+            || na.contains(&l);
+        if !covered {
+            report.uncovered_schemas.push(s.clone());
+        }
+    }
+    report.uncovered_schemas.sort();
+    report.uncovered_schemas.dedup();
+    report
 }
 
 #[cfg(test)]
@@ -1195,5 +1319,91 @@ mod tests {
         assert!(!server.read_schemas_all);
         assert!(!server.is_schema_readable("analytics"));
         assert!(!server.is_schema_writable(SCRATCH_SCHEMA));
+    }
+}
+
+#[cfg(test)]
+mod lint_and_observability_tests {
+    use super::*;
+
+    #[test]
+    fn lint_flags_uncovered_schemas_and_contradictions() {
+        let mut policy = CatalogPolicy::new();
+        policy.readwrite_schemas = Some(vec!["edgar".into(), "features".into(), "labels".into()]);
+        policy.readonly_schemas = Some(vec!["features".into(), "workspace".into()]);
+        let storage = vec![
+            "edgar".to_string(),
+            "features".to_string(),
+            "workspace".to_string(),
+            "mystery".to_string(),
+            "scratch".to_string(),
+        ];
+        let report = lint_policy(Some(&policy), &storage);
+        assert_eq!(report.uncovered_schemas, vec!["mystery".to_string()]);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("'features'") && e.contains("read-only")),
+            "a readwrite+readonly overlap is an error: {:?}",
+            report.errors
+        );
+        assert!(!report.is_clean());
+    }
+
+    #[test]
+    fn lint_without_policy_warns_and_lists_storage_schemas() {
+        let storage = vec!["edgar".to_string(), "scratch".to_string()];
+        let report = lint_policy(None, &storage);
+        assert_eq!(report.uncovered_schemas, vec!["edgar".to_string()]);
+        assert!(!report.warnings.is_empty());
+        assert!(!report.is_clean());
+    }
+
+    #[test]
+    fn lint_accepts_a_covering_policy() {
+        let policy = CatalogPolicy {
+            readwrite_schemas: Some(vec!["edgar".into()]),
+            readonly_schemas: Some(vec!["workspace".into()]),
+            ..CatalogPolicy::new()
+        };
+        let report = lint_policy(Some(&policy), &["edgar".into(), "workspace".into()]);
+        assert!(report.is_clean(), "{report:?}");
+    }
+
+    #[test]
+    fn effective_permissions_json_reports_the_posture() {
+        let perms = SchemaPermissions::default();
+        let v = perms.effective_permissions_json();
+        assert_eq!(v["default_write_schema"], "scratch");
+        assert_eq!(v["read_schemas_all"], true);
+        assert_eq!(v["read_only_posture"], false);
+
+        let locked = SchemaPermissions {
+            readwrite_schemas: Vec::new(),
+            ..SchemaPermissions::default()
+        };
+        assert_eq!(
+            locked.effective_permissions_json()["read_only_posture"],
+            true
+        );
+    }
+
+    #[test]
+    fn policy_denials_are_exported_as_a_labelled_counter() {
+        record_policy_denial("Edgar", "write");
+        let text = crate::telemetry::metrics::gather_text();
+        assert!(
+            text.contains("bdb_policy_denials_total"),
+            "missing metric:\n{text}"
+        );
+        assert!(
+            text.contains("schema=\"edgar\""),
+            "missing schema label:\n{text}"
+        );
+        assert!(
+            text.contains("action=\"write\""),
+            "missing action label:\n{text}"
+        );
     }
 }

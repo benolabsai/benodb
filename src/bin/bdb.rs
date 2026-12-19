@@ -44,6 +44,57 @@ enum Commands {
         #[arg(short, long)]
         uri: String,
     },
+    /// Catalog storage policy (`.benodb-policy.json`) tooling
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommands {
+    /// Print the warehouse catalog policy (or the untrusted-connector floor)
+    Show {
+        /// Warehouse root (local path or object-store URI)
+        #[arg(long)]
+        warehouse: String,
+    },
+    /// Update the warehouse catalog policy
+    Set {
+        /// Warehouse root (local path or object-store URI)
+        #[arg(long)]
+        warehouse: String,
+        /// Comma-separated schemas to grant read-write (replaces the list)
+        #[arg(long)]
+        readwrite: Option<String>,
+        /// Comma-separated schemas to lock read-only (added to the list)
+        #[arg(long)]
+        readonly: Option<String>,
+        /// Comma-separated schemas with no access at all (added to the list)
+        #[arg(long)]
+        no_access: Option<String>,
+        /// Comma-separated immutable schemas (added to the list)
+        #[arg(long)]
+        immutable: Option<String>,
+        /// Default schema for unqualified table names
+        #[arg(long)]
+        default_write_schema: Option<String>,
+        /// Policy description
+        #[arg(long)]
+        description: Option<String>,
+        /// Lock every schema read-only (only scratch stays writable)
+        #[arg(long, default_value_t = false)]
+        lock_all_read_only: bool,
+    },
+    /// Lint the policy against the schemas present in storage
+    Lint {
+        /// Warehouse root (local path or object-store URI)
+        #[arg(long)]
+        warehouse: String,
+        /// Print the report as JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -169,6 +220,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             session.register_table(&name, Arc::new(table))?;
             println!("Table registered.");
         }
+        Some(Commands::Policy { command }) => match command {
+            PolicyCommands::Show { warehouse } => policy_show(&warehouse)?,
+            PolicyCommands::Set {
+                warehouse,
+                readwrite,
+                readonly,
+                no_access,
+                immutable,
+                default_write_schema,
+                description,
+                lock_all_read_only,
+            } => policy_set(
+                &warehouse,
+                readwrite.as_deref(),
+                readonly.as_deref(),
+                no_access.as_deref(),
+                immutable.as_deref(),
+                default_write_schema.as_deref(),
+                description.as_deref(),
+                lock_all_read_only,
+            )?,
+            PolicyCommands::Lint { warehouse, json } => {
+                let clean = policy_lint(&warehouse, json).await?;
+                if !clean {
+                    std::process::exit(1);
+                }
+            }
+        },
         Some(Commands::Repl) | None => {
             run_repl(session).await?;
         }
@@ -364,4 +443,136 @@ async fn run_query(session: &BenoDbSession, query: &str) {
             println!("Error executing query: {}", e);
         }
     }
+}
+
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn union_list(existing: Option<Vec<String>>, add: Vec<String>) -> Option<Vec<String>> {
+    let mut set: std::collections::BTreeSet<String> = existing
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    set.extend(add);
+    Some(set.into_iter().collect())
+}
+
+/// `bdb policy show`: print the authoritative policy, or the untrusted-connector
+/// floor when no policy file exists (#114).
+fn policy_show(warehouse: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use benodb::core::catalog::{get_catalog_policy, SchemaPermissions, CATALOG_POLICY_FILE};
+    match get_catalog_policy(warehouse)? {
+        Some(policy) => println!("{}", serde_json::to_string_pretty(&policy)?),
+        None => {
+            println!("no {CATALOG_POLICY_FILE} at {warehouse}");
+            let perms = SchemaPermissions::for_untrusted_connector(warehouse);
+            println!(
+                "effective permissions for untrusted connectors:
+{}",
+                serde_json::to_string_pretty(&perms.effective_permissions_json())?
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `bdb policy set`: update the warehouse policy (#114).
+#[allow(clippy::too_many_arguments)]
+fn policy_set(
+    warehouse: &str,
+    readwrite: Option<&str>,
+    readonly: Option<&str>,
+    no_access: Option<&str>,
+    immutable: Option<&str>,
+    default_write_schema: Option<&str>,
+    description: Option<&str>,
+    lock_all_read_only: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use benodb::core::catalog::{get_catalog_policy, set_catalog_policy, CatalogPolicy};
+    let mut policy = match get_catalog_policy(warehouse)? {
+        Some(p) => p,
+        None => CatalogPolicy::new(),
+    };
+    if let Some(rw) = readwrite {
+        policy.readwrite_schemas = Some(parse_csv_list(rw));
+    }
+    if let Some(ro) = readonly {
+        policy.readonly_schemas = union_list(policy.readonly_schemas.clone(), parse_csv_list(ro));
+    }
+    if let Some(na) = no_access {
+        policy.no_access_schemas = union_list(policy.no_access_schemas.clone(), parse_csv_list(na));
+    }
+    if let Some(imm) = immutable {
+        policy.immutable_schemas =
+            union_list(policy.immutable_schemas.clone(), parse_csv_list(imm));
+    }
+    if let Some(dw) = default_write_schema {
+        policy.default_write_schema = Some(dw.trim().to_ascii_lowercase());
+    }
+    if let Some(desc) = description {
+        policy.description = Some(desc.to_string());
+    }
+    if lock_all_read_only {
+        policy.lock_all_read_only();
+    }
+    set_catalog_policy(warehouse, &policy)?;
+    println!("{}", serde_json::to_string_pretty(&policy)?);
+    Ok(())
+}
+
+/// List the top-level schema prefixes present in a warehouse (storage layout
+/// `{warehouse}/{schema}/{table}`).
+async fn list_storage_schemas(warehouse: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    use benodb::core::storage::create_object_store;
+    use object_store::ObjectStore;
+    let store = create_object_store(warehouse)?;
+    let listing = store.list_with_delimiter(None).await?;
+    let mut schemas: Vec<String> = listing
+        .common_prefixes
+        .into_iter()
+        .map(|p| p.as_ref().trim_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    schemas.sort();
+    schemas.dedup();
+    Ok(schemas)
+}
+
+/// `bdb policy lint`: flag schemas present in storage that the policy does not
+/// cover, plus policy contradictions (#114). Returns true when clean.
+async fn policy_lint(warehouse: &str, json_out: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    use benodb::core::catalog::{get_catalog_policy, lint_policy};
+    let storage = list_storage_schemas(warehouse).await?;
+    let policy = get_catalog_policy(warehouse)?;
+    let report = lint_policy(policy.as_ref(), &storage);
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("warehouse: {warehouse}");
+        println!("schemas in storage: {}", storage.join(", "));
+        if report.is_clean() {
+            println!("policy lint: OK (no findings)");
+        } else {
+            println!("policy lint: findings present");
+        }
+        for s in &report.uncovered_schemas {
+            println!("  uncovered: schema '{s}' is present in storage but absent from the policy");
+        }
+        for e in &report.errors {
+            println!("  error: {e}");
+        }
+        for w in &report.warnings {
+            println!("  warning: {w}");
+        }
+    }
+    Ok(report.is_clean())
 }

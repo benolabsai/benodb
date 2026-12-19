@@ -28,6 +28,7 @@ the gaps.
 | `GET /_xpack`, `GET /_license` | Compatibility shims for official Elastic clients probing security/license status. |
 | `GET /_ingest/pipeline*`, `PUT /_ingest/pipeline*` | Pipeline definition stubs acknowledging ingest pipeline configuration. |
 | `GET /metrics` | Prometheus text format (0.0.4) operational telemetry. |
+| `GET /_benodb/permissions` | BenoDB extension: the effective catalog-policy permissions this gateway enforces — `{permissions: {read_only_posture, readwrite_schemas, readonly_schemas, no_access_schemas, default_write_schema, read_schemas_all}, read_only}` (the same JSON the engine exposes via `SchemaPermissions::effective_permissions_json`). |
 
 ### Index management
 | Endpoint | Notes |

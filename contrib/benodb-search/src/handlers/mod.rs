@@ -10,6 +10,7 @@ pub mod graph_search;
 pub mod indices;
 pub mod mapping;
 pub mod metrics;
+pub mod permissions;
 pub mod qdrant;
 pub mod query_string;
 pub mod search;

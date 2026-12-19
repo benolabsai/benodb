@@ -720,6 +720,7 @@ fn guard_schema_writes(query: &str, permissions: &SchemaPermissions) -> anyhow::
         };
 
         if schema.is_empty() {
+            benodb::core::catalog::record_policy_denial("<unqualified>", "write");
             anyhow::bail!(
                 "MCP write statements must qualify the table with a writable schema (e.g. '{}.{}'). Allowed writable schemas: {:?}, locked schemas: {:?}",
                 permissions.default_write_schema,
@@ -730,6 +731,7 @@ fn guard_schema_writes(query: &str, permissions: &SchemaPermissions) -> anyhow::
         }
 
         if !permissions.is_schema_writable(&schema) {
+            benodb::core::catalog::record_policy_denial(&schema, "write");
             anyhow::bail!(
                 "MCP write denied: schema '{}' is read-only or not in writable schemas (table '{}'). Allowed writable schemas: {:?}, locked schemas: {:?}",
                 schema,
@@ -758,6 +760,7 @@ fn guard_schema_writes(query: &str, permissions: &SchemaPermissions) -> anyhow::
                     }
                 };
                 if name.is_empty() || !permissions.is_schema_writable(&name) {
+                    benodb::core::catalog::record_policy_denial(&name, "write");
                     anyhow::bail!(
                         "MCP may not create schema '{}': schema is not in writable schemas {:?}",
                         name,
@@ -991,6 +994,7 @@ fn resolve_table_name_and_schema(
                 .iter()
                 .any(|r| r.eq_ignore_ascii_case(prefix))
         {
+            benodb::core::catalog::record_policy_denial(prefix, "write");
             anyhow::bail!(
                 "MCP write denied: schema '{}' is locked as read-only. Allowed writable schemas: {:?}, locked schemas: {:?}",
                 prefix,
@@ -1006,6 +1010,7 @@ fn resolve_table_name_and_schema(
             let full_name = format!("{}.{}", schema_lower, clean_table);
             return Ok((schema_lower, clean_table, full_name));
         } else {
+            benodb::core::catalog::record_policy_denial(prefix, "write");
             anyhow::bail!(
                 "MCP write denied: schema '{}' is not in allowed writable schemas. Allowed writable schemas: {:?}, locked schemas: {:?}",
                 prefix,
@@ -1020,6 +1025,7 @@ fn resolve_table_name_and_schema(
     validate_sql_identifier(&schema)?;
     validate_sql_identifier(&clean_table)?;
     if !permissions.is_schema_writable(&schema) {
+        benodb::core::catalog::record_policy_denial(&schema, "write");
         anyhow::bail!(
             "MCP write denied: default schema '{}' is not writable. Allowed writable schemas: {:?}",
             schema,

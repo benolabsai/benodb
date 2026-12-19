@@ -110,6 +110,28 @@ EOF
 
 Add `sessions` to `readwrite_schemas` if you capture transcripts. The subcommands write through the engine directly and are not subject to the policy, which governs MCP clients; keep both pointing at the same warehouse.
 
+### Policy tooling and observability
+
+`bdb` manages the same `.benodb-policy.json` (local path or `s3://` warehouse):
+
+```zsh
+bdb policy show --warehouse ~/.benodb/warehouse          # policy JSON (or the untrusted-connector floor)
+bdb policy set  --warehouse ~/.benodb/warehouse     --readwrite scratch,code --readonly edgar --no-access secrets     --default-write-schema scratch
+bdb policy lint --warehouse ~/.benodb/warehouse          # exit 1 when there are findings
+```
+
+`bdb policy lint` lists the schema prefixes present in storage (`{warehouse}/{schema}/…`),
+flags any that the policy does not mention (`uncovered`), and reports contradictions
+(a schema both read-write and read-only/immutable/no-access, a `"*"` write wildcard,
+or a missing policy).
+
+Every policy denial increments `bdb_policy_denials_total{schema,action}` (`action` is
+`read` or `write`) in the engine's Prometheus registry — served by the MCP server, the
+search gateway's `/metrics`, and Flight SQL — so over-restriction is visible in
+dashboards instead of looking like missing data. The search gateway also exposes its
+effective permissions as JSON at `GET /_benodb/permissions`
+(`{permissions: {read_only_posture, readwrite_schemas, readonly_schemas, no_access_schemas, default_write_schema, read_schemas_all}, read_only}`).
+
 ## Register the server with your editor
 
 Every entry below runs the same stdio command. Once one client is connected, the index is available to all of them; they share the warehouse and each holds its own reader.

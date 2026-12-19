@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use benodb_search::handlers::{
-    bulk, cluster, docs, graph_search, indices, mapping, metrics, search, snapshots,
+    bulk, cluster, docs, graph_search, indices, mapping, metrics, permissions, search, snapshots,
 };
 use benodb_search::state::{resolve_catalog, resolve_storage_uri, AppState};
 
@@ -202,6 +202,7 @@ async fn main() {
         .route("/_aliases", post(indices::post_aliases))
         .route("/_alias", get(indices::get_all_aliases))
         .route("/metrics", get(metrics::metrics))
+        .route("/_benodb/permissions", get(permissions::get_permissions))
         .route("/:index/_alias", get(indices::get_index_aliases))
         .route(
             "/:index/_alias/:alias",

@@ -267,6 +267,16 @@ lazy_static! {
         "Parquet-metadata cache lookups by outcome",
         &["result"]
     ).unwrap();
+
+    /// Catalog-policy denials recorded by the untrusted connectors (MCP, REST
+    /// search gateway) and the engine (#114). Labels: `schema`, `action`
+    /// (`read` or `write`). Makes over-restriction (a schema the policy does
+    /// not grant) visible instead of looking like missing data.
+    pub static ref POLICY_DENIALS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "bdb_policy_denials_total",
+        "Catalog-policy denials by schema and action",
+        &["schema", "action"]
+    ).unwrap();
 }
 
 pub use benodb_iceberg::metrics::DELETE_FILE_CACHE_TOTAL;

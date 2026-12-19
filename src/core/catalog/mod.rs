@@ -49,9 +49,10 @@ pub(crate) fn catalog_http_client_with_options(no_proxy: bool) -> reqwest::Clien
 use arrow::datatypes::SchemaRef;
 pub use config::CatalogConfig;
 pub use policy::{
-    get_catalog_policy, lock_catalog_read_only, resolve_permissions_for_untrusted_connector,
-    set_catalog_policy, set_catalog_schema_access, CatalogPolicy, SchemaPermissions,
-    CATALOG_POLICY_FILE, IMMUTABLE_SYSTEM_SCHEMAS, SCRATCH_SCHEMA,
+    get_catalog_policy, lint_policy, lock_catalog_read_only, record_policy_denial,
+    resolve_permissions_for_untrusted_connector, set_catalog_policy, set_catalog_schema_access,
+    CatalogPolicy, PolicyLintReport, SchemaPermissions, CATALOG_POLICY_FILE,
+    IMMUTABLE_SYSTEM_SCHEMAS, SCRATCH_SCHEMA,
 };
 
 /// Abstract Catalog Interface (Iceberg Compatible)
