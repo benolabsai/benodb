@@ -643,46 +643,60 @@ impl HybridReader {
                 }
                 let mut key_check_exact = analyzer == "identity" && !is_timestamp_day;
 
+                // High-cardinality point-lookup fast path (#154): the identity
+                // posting map is sorted, so an equality / `IN` filter
+                // binary-searches instead of scanning every distinct key.
+                let fast_equality =
+                    if key_check_exact && filter.min.is_none() && filter.max.is_none() {
+                        lookup_equal_keys_binary(&batches, filter)
+                    } else {
+                        None
+                    };
+
                 let mut bitmap = RoaringBitmap::new();
 
                 // The inverted index schema is [key, row_ids (List<UInt32>)]
-                for batch in &batches {
-                    let key_array = batch.column(0);
-                    let row_ids_list = batch
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<arrow::array::ListArray>()
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("Expected ListArray in inverted index column 1")
-                        })?;
+                if let Some(fast) = fast_equality {
+                    bitmap = fast;
+                } else {
+                    for batch in &batches {
+                        let key_array = batch.column(0);
+                        let row_ids_list = batch
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<arrow::array::ListArray>()
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("Expected ListArray in inverted index column 1")
+                            })?;
 
-                    for i in 0..batch.num_rows() {
-                        if key_array.is_null(i) {
-                            continue;
-                        }
-                        let key_ok = evaluate_inverted_key(
-                            key_array,
-                            i,
-                            filter,
-                            is_timestamp_day,
-                            &mut key_check_exact,
-                        )?;
+                        for i in 0..batch.num_rows() {
+                            if key_array.is_null(i) {
+                                continue;
+                            }
+                            let key_ok = evaluate_inverted_key(
+                                key_array,
+                                i,
+                                filter,
+                                is_timestamp_day,
+                                &mut key_check_exact,
+                            )?;
 
-                        if key_ok {
-                            let row_ids = row_ids_list.value(i);
-                            let row_ids_array = row_ids
-                                .as_any()
-                                .downcast_ref::<arrow::array::UInt32Array>()
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "Expected UInt32Array in inverted index row_ids"
-                                    )
-                                })?;
+                            if key_ok {
+                                let row_ids = row_ids_list.value(i);
+                                let row_ids_array = row_ids
+                                    .as_any()
+                                    .downcast_ref::<arrow::array::UInt32Array>()
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "Expected UInt32Array in inverted index row_ids"
+                                        )
+                                    })?;
 
-                            let mut current_id = 0;
-                            for ri in 0..row_ids_array.len() {
-                                current_id += row_ids_array.value(ri);
-                                bitmap.insert(current_id);
+                                let mut current_id = 0;
+                                for ri in 0..row_ids_array.len() {
+                                    current_id += row_ids_array.value(ri);
+                                    bitmap.insert(current_id);
+                                }
                             }
                         }
                     }
@@ -1654,6 +1668,144 @@ fn arrow_cell_matches_json(col: &dyn Array, i: usize, value: &serde_json::Value)
     }
 }
 
+/// Read the string key at `i` from any Arrow string array.
+fn key_str_at(col: &dyn Array, i: usize) -> Option<&str> {
+    use arrow::array::{LargeStringArray, StringArray, StringViewArray};
+    if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
+        return Some(a.value(i));
+    }
+    if let Some(a) = col.as_any().downcast_ref::<LargeStringArray>() {
+        return Some(a.value(i));
+    }
+    if let Some(a) = col.as_any().downcast_ref::<StringViewArray>() {
+        return Some(a.value(i));
+    }
+    None
+}
+
+/// Read an integer key at `i` as i128 from any Arrow integer array.
+fn key_int_at(col: &dyn Array, i: usize) -> Option<i128> {
+    macro_rules! read_int {
+        ($ty:ty) => {
+            if let Some(a) = col.as_any().downcast_ref::<$ty>() {
+                return Some(a.value(i) as i128);
+            }
+        };
+    }
+    read_int!(arrow::array::Int8Array);
+    read_int!(arrow::array::Int16Array);
+    read_int!(arrow::array::Int32Array);
+    read_int!(arrow::array::Int64Array);
+    read_int!(arrow::array::UInt8Array);
+    read_int!(arrow::array::UInt16Array);
+    read_int!(arrow::array::UInt32Array);
+    read_int!(arrow::array::UInt64Array);
+    None
+}
+
+/// Append the delta-encoded row ids of posting row `row` into `bitmap`.
+fn append_posting_row_ids(
+    bitmap: &mut RoaringBitmap,
+    batch: &arrow::record_batch::RecordBatch,
+    row: usize,
+) -> Option<()> {
+    let row_ids_list = batch
+        .column(1)
+        .as_any()
+        .downcast_ref::<arrow::array::ListArray>()?;
+    let row_ids = row_ids_list.value(row);
+    let row_ids_array = row_ids
+        .as_any()
+        .downcast_ref::<arrow::array::UInt32Array>()?;
+    let mut current_id = 0u32;
+    for ri in 0..row_ids_array.len() {
+        current_id = current_id.saturating_add(row_ids_array.value(ri));
+        bitmap.insert(current_id);
+    }
+    Some(())
+}
+
+/// Binary-search fast path for equality / `IN` filters over the sorted
+/// identity posting map (#154).
+///
+/// The scalar ("lexical", identity) posting map is written from a `BTreeMap`,
+/// so its keys are sorted across the decoded batches. A lookup binary-searches
+/// each wanted key — O(log n) key comparisons per batch — instead of scanning
+/// every distinct key (O(distinct keys) per query, which made 10M-distinct
+/// point lookups linear). Returns `None` when keys/values are not comparable
+/// here (the caller falls back to the scan).
+fn lookup_equal_keys_binary(
+    batches: &[arrow::record_batch::RecordBatch],
+    filter: &crate::core::planner::QueryFilter,
+) -> Option<RoaringBitmap> {
+    let values = filter.values.as_ref()?;
+    if values.is_empty() {
+        return Some(RoaringBitmap::new());
+    }
+    let mut bitmap = RoaringBitmap::new();
+
+    if values.iter().all(|v| v.is_string()) {
+        let targets: Vec<&str> = values.iter().filter_map(|v| v.as_str()).collect();
+        for batch in batches {
+            let n = batch.num_rows();
+            if n == 0 {
+                continue;
+            }
+            let col = batch.column(0);
+            for target in &targets {
+                let mut lo = 0usize;
+                let mut hi = n;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let k = key_str_at(col.as_ref(), mid)?;
+                    if k < *target {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo < n && key_str_at(col.as_ref(), lo)? == *target {
+                    append_posting_row_ids(&mut bitmap, batch, lo)?;
+                }
+            }
+        }
+        return Some(bitmap);
+    }
+
+    if values.iter().all(|v| v.is_i64() || v.is_u64()) {
+        let targets: Vec<i128> = values
+            .iter()
+            .map(json_to_exact_i128)
+            .collect::<Option<Vec<_>>>()?;
+        for batch in batches {
+            let n = batch.num_rows();
+            if n == 0 {
+                continue;
+            }
+            let col = batch.column(0);
+            for target in &targets {
+                let mut lo = 0usize;
+                let mut hi = n;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let k = key_int_at(col.as_ref(), mid)?;
+                    if k < *target {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if lo < n && key_int_at(col.as_ref(), lo)? == *target {
+                    append_posting_row_ids(&mut bitmap, batch, lo)?;
+                }
+            }
+        }
+        return Some(bitmap);
+    }
+
+    None
+}
+
 fn evaluate_ord_filter<'a, T: Ord>(
     key: T,
     filter: &'a crate::core::planner::QueryFilter,
@@ -2115,5 +2267,113 @@ mod intersection_tests {
         assert_eq!(super::super::scan::selectivity_rank(&range), 1);
         assert_eq!(super::super::scan::selectivity_rank(&one_sided), 2);
         assert_eq!(super::super::scan::selectivity_rank(&negated), 4);
+    }
+}
+
+#[cfg(test)]
+mod lookup_binary_tests {
+    use super::*;
+    use crate::core::planner::QueryFilter;
+    use arrow::array::{Int64Array, ListBuilder, StringArray, UInt32Builder};
+    use arrow::datatypes::DataType;
+    use arrow::record_batch::RecordBatch;
+    use std::sync::Arc;
+
+    fn row_ids_array(row_ids: &[Vec<u32>]) -> arrow::array::ArrayRef {
+        let mut lb = ListBuilder::new(UInt32Builder::new());
+        for ids in row_ids {
+            for id in ids {
+                lb.values().append_value(*id);
+            }
+            lb.append(true);
+        }
+        Arc::new(lb.finish())
+    }
+
+    fn make_batch(
+        key: arrow::array::ArrayRef,
+        row_ids: &[Vec<u32>],
+        key_type: DataType,
+    ) -> RecordBatch {
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("key", key_type, false),
+            arrow::datatypes::Field::new(
+                "row_ids",
+                DataType::List(Arc::new(arrow::datatypes::Field::new(
+                    "item",
+                    DataType::UInt32,
+                    true,
+                ))),
+                false,
+            ),
+        ]));
+        RecordBatch::try_new(schema, vec![key, row_ids_array(row_ids)]).unwrap()
+    }
+
+    fn want(values: &[serde_json::Value]) -> QueryFilter {
+        QueryFilter {
+            column: "key".to_string(),
+            min: None,
+            min_inclusive: true,
+            max: None,
+            max_inclusive: true,
+            values: Some(values.to_vec()),
+            negated: false,
+        }
+    }
+
+    #[test]
+    fn binary_lookup_strings_across_sorted_batches() {
+        let batches = vec![
+            make_batch(
+                Arc::new(StringArray::from(vec!["alpha", "beta"])),
+                &[vec![1], vec![2]],
+                DataType::Utf8,
+            ),
+            make_batch(
+                Arc::new(StringArray::from(vec!["delta", "gamma"])),
+                &[vec![3], vec![4]],
+                DataType::Utf8,
+            ),
+        ];
+        let bm = lookup_equal_keys_binary(
+            &batches,
+            &want(&[serde_json::json!("beta"), serde_json::json!("gamma")]),
+        )
+        .expect("string fast path");
+        assert_eq!(bm.iter().collect::<Vec<_>>(), vec![2, 4]);
+
+        let miss = lookup_equal_keys_binary(&batches, &want(&[serde_json::json!("zeta")]))
+            .expect("miss still uses fast path");
+        assert!(miss.is_empty());
+
+        // Non-string filter values are not comparable here -> fallback.
+        assert!(lookup_equal_keys_binary(&batches, &want(&[serde_json::json!(1)])).is_none());
+    }
+
+    #[test]
+    fn binary_lookup_ints_across_sorted_batches() {
+        let batches = vec![
+            make_batch(
+                Arc::new(Int64Array::from(vec![10i64, 20])),
+                &[vec![1], vec![2]],
+                DataType::Int64,
+            ),
+            make_batch(
+                Arc::new(Int64Array::from(vec![30i64, 40])),
+                &[vec![3], vec![4]],
+                DataType::Int64,
+            ),
+        ];
+        let bm = lookup_equal_keys_binary(
+            &batches,
+            &want(&[serde_json::json!(20), serde_json::json!(40)]),
+        )
+        .expect("int fast path");
+        assert_eq!(bm.iter().collect::<Vec<_>>(), vec![2, 4]);
+
+        let miss = lookup_equal_keys_binary(&batches, &want(&[serde_json::json!(25)]))
+            .expect("miss still uses fast path");
+        assert!(miss.is_empty());
     }
 }

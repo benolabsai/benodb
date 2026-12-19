@@ -677,6 +677,17 @@ table.add_index(
     {"type": "composite_bitmap", "columns": ["tenant_id", "status"]},
 )
 
+# Secondary equality index on a high-cardinality key (#154)
+# The scalar ("identity") posting map is written sorted by key; an equality /
+# IN lookup binary-searches it instead of scanning every distinct key. Memory:
+# the decoded map holds one entry per distinct key (key + delta-encoded row ids)
+# and is cached in process, so 10M distinct string keys means roughly a few
+# hundred MB of decoded Arrow arrays — workable, but not free. Per-value Roaring
+# bitmaps are the low-cardinality shape (a handful of values over many rows);
+# at 10M+ distinct values the sorted posting map + binary search is the right
+# choice, and partitioning / sort order still prune whole segments first.
+table.add_index("code", {"type": "bitmap"})
+
 # Maintenance & Index Compaction
 
 # 1. Rebuild table-level cluster index across sequential 512 MiB Puffin shards
@@ -830,8 +841,10 @@ no index and falls back to a full scan, which is the correct answer.
 
 Two boundaries. `at_version` is a Rust and Python API. The Spark, Trino, and
 Flight SQL connectors do not expose it: those engines resolve a snapshot through
-catalog metadata instead of holding a handle, and the SQL surface has no `AS OF`
-clause. And a pin can be outlived by maintenance. `vacuum` and
+catalog metadata instead of holding a handle. The embedded SQL surface can pin a
+snapshot per query — `SELECT ... FROM t AS OF <version>` or
+`FROM t AT SNAPSHOT <version>` (issue #153) rewrites the table reference to a
+pinned handle without moving the head. And a pin can be outlived by maintenance. `vacuum` and
 `expire_snapshots` delete old versions and files, so a pinned reader has to
 finish before retention removes what it resolves.
 
