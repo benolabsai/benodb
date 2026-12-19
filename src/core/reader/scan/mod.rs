@@ -1134,6 +1134,133 @@ impl HybridReader {
         Ok(matches)
     }
 
+    /// Build the derived BM25 query structures for one inverted index (#151):
+    /// a `term -> (batch, row)` dictionary over the decoded posting batches and
+    /// the decoded doc-length sidecar (dense by row id), with the document
+    /// count and average length.
+    async fn build_bm25_aux(
+        &self,
+        column: &str,
+        full_inv_path_str: &str,
+        batches: &[arrow::record_batch::RecordBatch],
+    ) -> Result<crate::core::index::bm25::Bm25AuxIndex> {
+        // 1. Term dictionary: one entry per (batch, row) whose key is the term.
+        let mut term_index: std::collections::HashMap<String, Vec<(u32, u32)>> =
+            std::collections::HashMap::new();
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            let key_array = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .ok_or_else(|| anyhow::anyhow!("Expected StringArray in inverted index keys"))?;
+            for row_idx in 0..batch.num_rows() {
+                if key_array.is_null(row_idx) {
+                    continue;
+                }
+                term_index
+                    .entry(key_array.value(row_idx).to_string())
+                    .or_default()
+                    .push((batch_idx as u32, row_idx as u32));
+            }
+        }
+
+        // 2. Doc-length sidecar (per-row token counts) written by finish_indexing.
+        //    Recorded as a companion blob (Puffin) or a standalone loose sidecar.
+        let doclen_idx_info = self.config.index_files.iter().find(|f| {
+            f.column_name == column && f.algorithm == "doclen" && self.config.is_index_valid(f)
+        });
+        let doclen_bytes_opt: Option<bytes::Bytes> = if let Some(d_info) = doclen_idx_info {
+            let full_d_path = self.resolve_index_path(&d_info.file_path);
+            if let (Some(offset), Some(length)) = (d_info.blob_offset, d_info.blob_length) {
+                self.store
+                    .get_range(
+                        &Path::from(full_d_path.as_str()),
+                        (offset as u64)..(offset as u64 + length as u64),
+                    )
+                    .await
+                    .ok()
+            } else {
+                match self.store.get(&Path::from(full_d_path.as_str())).await {
+                    Ok(res) => res.bytes().await.ok(),
+                    Err(_) => None,
+                }
+            }
+        } else {
+            let doclen_path_str = full_inv_path_str
+                .strip_suffix(".inv.parquet")
+                .map(|p| format!("{}.doclen.parquet", p))
+                .unwrap_or_default();
+            if !doclen_path_str.is_empty() {
+                if let Ok(res) = self.store.get(&Path::from(doclen_path_str.as_str())).await {
+                    res.bytes().await.ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        let mut doc_lengths_map: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+        if let Some(doclen_bytes) = doclen_bytes_opt {
+            crate::telemetry::metrics::IO_BYTES_READ_TOTAL.inc_by(doclen_bytes.len() as u64);
+            if let Ok(dl_builder) =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(doclen_bytes)
+            {
+                if let Ok(dl_reader) = dl_builder.build() {
+                    for batch in dl_reader.filter_map(Result::ok) {
+                        if let (Some(row_ids), Some(counts)) = (
+                            batch
+                                .column(0)
+                                .as_any()
+                                .downcast_ref::<arrow::array::UInt32Array>(),
+                            batch
+                                .column(1)
+                                .as_any()
+                                .downcast_ref::<arrow::array::UInt32Array>(),
+                        ) {
+                            for i in 0..batch.num_rows() {
+                                doc_lengths_map.insert(row_ids.value(i), counts.value(i));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dense by row id for O(1) lookup while scoring.
+        let max_row_id = doc_lengths_map.keys().copied().max();
+        let mut doc_lengths: Vec<u32> = match max_row_id {
+            Some(max_id) => vec![0u32; max_id as usize + 1],
+            None => Vec::new(),
+        };
+        let mut total_doc_len: u64 = 0;
+        for (row_id, len) in &doc_lengths_map {
+            if let Some(slot) = doc_lengths.get_mut(*row_id as usize) {
+                *slot = *len;
+            }
+            total_doc_len += *len as u64;
+        }
+
+        let mut n_docs = self.config.record_count.unwrap_or(0) as usize;
+        if n_docs == 0 {
+            n_docs = doc_lengths_map.len();
+        }
+        let avg_doc_len = if n_docs == 0 {
+            0.0
+        } else {
+            total_doc_len as f32 / n_docs as f32
+        };
+
+        Ok(crate::core::index::bm25::Bm25AuxIndex {
+            term_index,
+            doc_lengths,
+            n_docs,
+            avg_doc_len,
+        })
+    }
+
     /// `1/(1+score)` at the boundary so row order stays aligned with scores.
     pub async fn keyword_search_index(
         &self,
@@ -1283,96 +1410,42 @@ impl HybridReader {
             return Ok(vec![]);
         }
 
-        // 4. Doc-length sidecar (per-row token counts) written by finish_indexing.
-        // Check if recorded as companion blob (Puffin) or standalone loose sidecar.
-        let doclen_idx_info = self.config.index_files.iter().find(|f| {
-            f.column_name == column && f.algorithm == "doclen" && self.config.is_index_valid(f)
-        });
-
-        let mut doc_lengths: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-
-        let doclen_bytes_opt: Option<bytes::Bytes> = if let Some(d_info) = doclen_idx_info {
-            let full_d_path = self.resolve_index_path(&d_info.file_path);
-            if let (Some(offset), Some(length)) = (d_info.blob_offset, d_info.blob_length) {
-                self.store
-                    .get_range(
-                        &Path::from(full_d_path.as_str()),
-                        (offset as u64)..(offset as u64 + length as u64),
-                    )
-                    .await
-                    .ok()
-            } else {
-                match self.store.get(&Path::from(full_d_path.as_str())).await {
-                    Ok(res) => res.bytes().await.ok(),
-                    Err(_) => None,
-                }
-            }
-        } else {
-            let doclen_path_str = full_inv_path_str
-                .strip_suffix(".inv.parquet")
-                .map(|p| format!("{}.doclen.parquet", p))
-                .unwrap_or_default();
-            if !doclen_path_str.is_empty() {
-                if let Ok(res) = self.store.get(&Path::from(doclen_path_str.as_str())).await {
-                    res.bytes().await.ok()
-                } else {
-                    None
-                }
-            } else {
-                None
+        // 4. Derived BM25 structures (#151): a term -> (batch, row) dictionary
+        // over the decoded posting batches plus the doc-length sidecar, built
+        // once per cached index. A query then looks each token up (instead of
+        // scanning every distinct key) and reads doc lengths from a dense
+        // vector (instead of re-parsing the doclen Parquet blob).
+        let aux = match crate::core::cache::BM25_AUX_CACHE.get(&cache_key).await {
+            Some(cached) => cached,
+            None => {
+                let built = std::sync::Arc::new(
+                    self.build_bm25_aux(column, &full_inv_path_str, &batches)
+                        .await?,
+                );
+                crate::core::cache::BM25_AUX_CACHE
+                    .insert(cache_key.clone(), built.clone())
+                    .await;
+                built
             }
         };
-
-        if let Some(doclen_bytes) = doclen_bytes_opt {
-            crate::telemetry::metrics::IO_BYTES_READ_TOTAL.inc_by(doclen_bytes.len() as u64);
-            if let Ok(dl_builder) =
-                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(doclen_bytes)
-            {
-                if let Ok(dl_reader) = dl_builder.build() {
-                    for batch in dl_reader.filter_map(Result::ok) {
-                        if let (Some(row_ids), Some(counts)) = (
-                            batch
-                                .column(0)
-                                .as_any()
-                                .downcast_ref::<arrow::array::UInt32Array>(),
-                            batch
-                                .column(1)
-                                .as_any()
-                                .downcast_ref::<arrow::array::UInt32Array>(),
-                        ) {
-                            for i in 0..batch.num_rows() {
-                                doc_lengths.insert(row_ids.value(i), counts.value(i));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut n_docs = self.config.record_count.unwrap_or(0) as usize;
-        if n_docs == 0 {
-            n_docs = doc_lengths.len();
-        }
-        let avg_doc_len = if n_docs == 0 {
-            0.0
-        } else {
-            doc_lengths.values().sum::<u32>() as f32 / n_docs as f32
-        };
+        let n_docs = aux.n_docs;
+        let avg_doc_len = aux.avg_doc_len;
 
         // 5. Scoring Map: RowID -> BM25 Score
         let mut scores: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
 
         for token in &query_tokens {
+            let Some(slots) = aux.posting_slots(token.as_str()) else {
+                continue;
+            };
             // Aggregate per-document term frequencies for this term across all batches
             let mut current_doc_counts: std::collections::HashMap<u32, u32> =
                 std::collections::HashMap::new();
-            for batch in batches.iter() {
-                let key_array = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Expected StringArray in inverted index keys")
-                    })?;
+            for &(batch_idx, row_idx) in slots {
+                let Some(batch) = batches.get(batch_idx as usize) else {
+                    continue;
+                };
+                let i = row_idx as usize;
                 let row_ids_list = batch
                     .column(1)
                     .as_any()
@@ -1390,41 +1463,35 @@ impl HybridReader {
                     None
                 };
 
-                for i in 0..batch.num_rows() {
-                    let key = key_array.value(i);
-                    if key == token.as_str() {
-                        // Delta-decode row ids
-                        let list = row_ids_list.value(i);
-                        let row_ids = list
-                            .as_any()
-                            .downcast_ref::<arrow::array::UInt32Array>()
-                            .context("Invalid cast")?;
+                let list = row_ids_list.value(i);
+                let row_ids = list
+                    .as_any()
+                    .downcast_ref::<arrow::array::UInt32Array>()
+                    .context("Invalid cast")?;
 
-                        if let Some(pos_list_col) = positions_list {
-                            let docs_pos_list = pos_list_col.value(i);
-                            let docs_pos = docs_pos_list
-                                .as_any()
-                                .downcast_ref::<arrow::array::ListArray>()
-                                .context("Invalid cast")?;
+                if let Some(pos_list_col) = positions_list {
+                    let docs_pos_list = pos_list_col.value(i);
+                    let docs_pos = docs_pos_list
+                        .as_any()
+                        .downcast_ref::<arrow::array::ListArray>()
+                        .context("Invalid cast")?;
 
-                            let mut last_id = 0;
-                            for j in 0..row_ids.len() {
-                                let rid = last_id + row_ids.value(j);
-                                last_id = rid;
-                                // In the 3-column position-aware index, row_ids has unique doc IDs
-                                // and docs_pos.value_length(j) gives the exact term frequency in O(1)!
-                                let tf = docs_pos.value_length(j) as u32;
-                                *current_doc_counts.entry(rid).or_default() += tf;
-                            }
-                        } else {
-                            // Backward compatibility: 2-column format where duplicate row_ids encode tf
-                            let mut last_id = 0;
-                            for j in 0..row_ids.len() {
-                                let rid = last_id + row_ids.value(j);
-                                *current_doc_counts.entry(rid).or_default() += 1;
-                                last_id = rid;
-                            }
-                        }
+                    let mut last_id = 0;
+                    for j in 0..row_ids.len() {
+                        let rid = last_id + row_ids.value(j);
+                        last_id = rid;
+                        // In the 3-column position-aware index, row_ids has unique doc IDs
+                        // and docs_pos.value_length(j) gives the exact term frequency in O(1)!
+                        let tf = docs_pos.value_length(j) as u32;
+                        *current_doc_counts.entry(rid).or_default() += tf;
+                    }
+                } else {
+                    // Backward compatibility: 2-column format where duplicate row_ids encode tf
+                    let mut last_id = 0;
+                    for j in 0..row_ids.len() {
+                        let rid = last_id + row_ids.value(j);
+                        *current_doc_counts.entry(rid).or_default() += 1;
+                        last_id = rid;
                     }
                 }
             }
@@ -1433,7 +1500,7 @@ impl HybridReader {
             }
             let df = current_doc_counts.len();
             for (rid, tf) in current_doc_counts {
-                let doc_len = doc_lengths.get(&rid).copied().unwrap_or(0);
+                let doc_len = aux.doc_len(rid);
                 let score_inc = crate::core::index::bm25::term_score(
                     tf as f32,
                     df,

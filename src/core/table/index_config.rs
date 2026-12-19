@@ -120,8 +120,12 @@ impl Table {
                     // Extract tokenizer from algorithms if present
                     let tokenizer = algs.iter().find_map(|alg| match alg {
                         IndexAlgorithm::Bm25 { tokenizer, .. } => {
-                            if tokenizer.is_empty() || tokenizer == "default" {
-                                Some("default".to_string())
+                            if tokenizer.is_empty() {
+                                // Omitted tokenizer: leave `config.tokenizer`
+                                // unset so `build_inverted` applies the BM25
+                                // default analyzer (`analyzer:english`), not the
+                                // plain standard tokenizer (#151).
+                                None
                             } else {
                                 Some(tokenizer.clone())
                             }
@@ -140,6 +144,13 @@ impl Table {
                     config.algorithms = algs.clone();
                     if let Some(tok) = tokenizer {
                         config.tokenizer = Some(tok);
+                    } else if algs
+                        .iter()
+                        .any(|a| matches!(a, IndexAlgorithm::Bm25 { .. }))
+                    {
+                        // A BM25 entry with no explicit tokenizer clears any
+                        // stale one so the default analyzer applies.
+                        config.tokenizer = None;
                     }
                 }
             }

@@ -153,7 +153,8 @@ pub fn parse_index_algorithm(val: Bound<'_, PyAny>) -> PyResult<IndexAlgorithm> 
             "bm25" => Ok(IndexAlgorithm::Bm25 {
                 k1: 1.2,
                 b: 0.75,
-                tokenizer: "default".to_string(),
+                // Empty = engine default analyzer (`analyzer:english`, #151).
+                tokenizer: String::new(),
             }),
             "bloom" => Ok(IndexAlgorithm::Bloom { fpr: 0.05 }),
             "bitmap" | "inverted" => Ok(IndexAlgorithm::Bitmap),
@@ -364,10 +365,11 @@ pub fn parse_index_algorithm(val: Bound<'_, PyAny>) -> PyResult<IndexAlgorithm> 
                     .get_item("b")?
                     .and_then(|v| v.extract().ok())
                     .unwrap_or(0.75);
-                let tokenizer = dict
+                let tokenizer: String = dict
                     .get_item("tokenizer")?
                     .and_then(|v| v.extract().ok())
-                    .unwrap_or_else(|| "default".to_string());
+                    // Empty = engine default analyzer (`analyzer:english`, #151).
+                    .unwrap_or_default();
                 Ok(IndexAlgorithm::Bm25 { k1, b, tokenizer })
             }
             "bloom" => {

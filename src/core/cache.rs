@@ -766,6 +766,28 @@ pub static INVERTED_INDEX_CACHE: Lazy<Cache<String, Arc<Vec<RecordBatch>>>> = La
         .build()
 });
 
+/// Derived BM25 query structures (`term -> (batch,row)` dictionary + decoded
+/// doc-lengths) keyed like `INVERTED_INDEX_CACHE` (#151). A fraction of the
+/// global cache budget; rebuilt lazily from the cached posting batches.
+pub static BM25_AUX_CACHE: Lazy<Cache<String, Arc<crate::core::index::bm25::Bm25AuxIndex>>> =
+    Lazy::new(|| {
+        let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
+            .unwrap_or_else(|_| "1".to_string())
+            .parse()
+            .unwrap_or(1);
+        // 12.5% of the global cache (half of the inverted-index budget).
+        let limit_bytes = cache_gb * 1024 * 1024 * 1024 / 8;
+        let max_kb = limit_bytes / 1024;
+        Cache::builder()
+            .support_invalidation_closures()
+            .weigher(|_key, value: &Arc<crate::core::index::bm25::Bm25AuxIndex>| -> u32 {
+                (value.size_in_bytes() / 1024).min(u32::MAX as usize) as u32
+            })
+            .max_capacity(max_kb)
+            .time_to_idle(Duration::from_secs(60 * 15))
+            .build()
+    });
+
 /// Analyzer-name cache keyed by inverted-index file path. Readers pull the
 /// analyzer name from the inv file's key/value metadata once and cache it so
 /// repeated queries re-tokenize identically without re-reading the footer.
@@ -878,6 +900,7 @@ pub async fn invalidate_file_caches(root_uri: &str, path: &str) {
         HNSW_CACHE.invalidate(*k).await;
         HNSW_IVF_CACHE.invalidate(*k).await;
         INVERTED_INDEX_CACHE.invalidate(*k).await;
+        BM25_AUX_CACHE.invalidate(*k).await;
         ANALYZER_META_CACHE.invalidate(*k).await;
         POSITION_DELETE_CACHE.invalidate(*k).await;
         FULL_DELETE_FILE_CACHE.invalidate(*k).await;
@@ -911,6 +934,7 @@ pub async fn invalidate_column_caches_async(
 
     for k in &keys {
         INVERTED_INDEX_CACHE.invalidate(k).await;
+        BM25_AUX_CACHE.invalidate(k).await;
         ANALYZER_META_CACHE.invalidate(k).await;
         BYTE_CACHE.invalidate(k).await;
         INDEX_CACHE.invalidate(k).await;
@@ -985,6 +1009,7 @@ pub async fn invalidate_table_caches(uri: &str) {
     invalidate_scoped!(INDEX_CACHE);
     invalidate_scoped!(CSR_GRAPH_CACHE);
     invalidate_scoped!(INVERTED_INDEX_CACHE);
+    invalidate_scoped!(BM25_AUX_CACHE);
     // Data-plane and metadata caches derived from the same data files: a
     // rebuilt or compacted table must not serve bytes, Parquet metadata,
     // blocks, bloom filters, analyzer state, or delete maps from the previous
@@ -1014,6 +1039,7 @@ pub fn invalidate_index_caches() {
     INDEX_CACHE.invalidate_all();
     CSR_GRAPH_CACHE.invalidate_all();
     INVERTED_INDEX_CACHE.invalidate_all();
+    BM25_AUX_CACHE.invalidate_all();
     MANIFEST_CACHE.invalidate_all();
     MANIFEST_FULL_CACHE.invalidate_all();
     MANIFEST_LIST_CACHE.invalidate_all();

@@ -455,7 +455,8 @@ impl IndexAlgorithm {
             "bm25" | "lexical" | "inverted" => Some(IndexAlgorithm::Bm25 {
                 k1: 1.2,
                 b: 0.75,
-                tokenizer: "default".to_string(),
+                // Empty = engine default analyzer (`analyzer:english`, #151).
+                tokenizer: String::new(),
             }),
             "bloom" => Some(IndexAlgorithm::Bloom { fpr: 0.05 }),
             "bitmap" | "scalar" => Some(IndexAlgorithm::Bitmap),

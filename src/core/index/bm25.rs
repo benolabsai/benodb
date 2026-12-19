@@ -12,6 +12,8 @@
 //! IDF uses the Lucene-variant (positive, `+1`) formula:
 //! `IDF(t) = ln((N - df + 0.5) / (df + 0.5) + 1)`.
 
+use std::collections::HashMap;
+
 /// Tunable BM25 parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bm25Params {
@@ -69,6 +71,50 @@ pub fn term_score(
 ) -> f32 {
     let norm = doc_len_norm(doc_len, avg_doc_len, params.b);
     idf(df, n_docs) * (tf * (params.k1 + 1.0) / (tf + params.k1 * norm))
+}
+
+/// Derived per-index structures for BM25 query evaluation (#151).
+///
+/// Built once per cached inverted index and reused across queries:
+///
+/// * `term_index` maps a term to the `(batch, row)` slots of its posting
+///   list (usually one slot) so a query looks the term up instead of scanning
+///   every distinct key of every decoded batch (`O(tokens * vocab)`);
+/// * `doc_lengths` is the decoded doc-length sidecar, dense by row id, with
+///   `n_docs` and `avg_doc_len` precomputed, so a query no longer re-reads and
+///   re-parses the doclen Parquet blob.
+#[derive(Debug, Default)]
+pub struct Bm25AuxIndex {
+    /// term -> [(batch index, row index)] posting slots in the cached batches.
+    pub term_index: HashMap<String, Vec<(u32, u32)>>,
+    /// row id -> document length (token count); 0 when the sidecar is absent.
+    pub doc_lengths: Vec<u32>,
+    /// Document count used for IDF / average length.
+    pub n_docs: usize,
+    /// Average document length (`0.0` when no doclen sidecar exists).
+    pub avg_doc_len: f32,
+}
+
+impl Bm25AuxIndex {
+    /// Document length for `row_id` (0 when the doclen sidecar is absent).
+    pub fn doc_len(&self, row_id: u32) -> u32 {
+        self.doc_lengths.get(row_id as usize).copied().unwrap_or(0)
+    }
+
+    /// Posting slots `(batch, row)` for `term`, if the term is in the index.
+    pub fn posting_slots(&self, term: &str) -> Option<&[(u32, u32)]> {
+        self.term_index.get(term).map(|v| v.as_slice())
+    }
+
+    /// Approximate heap footprint in bytes (for cache weighing).
+    pub fn size_in_bytes(&self) -> usize {
+        let terms: usize = self
+            .term_index
+            .iter()
+            .map(|(k, v)| k.len() + 64 + v.len() * 8)
+            .sum();
+        terms + self.doc_lengths.len() * std::mem::size_of::<u32>()
+    }
 }
 
 #[cfg(test)]
