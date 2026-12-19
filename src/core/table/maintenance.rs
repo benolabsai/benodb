@@ -202,6 +202,12 @@ impl Table {
         self.runtime().block_on(self.delete_async(filter))
     }
 
+    /// Synchronous wrapper around [`Table::delete_by_keys_async`].
+    pub fn delete_by_keys(&self, column: &str, keys: &[String]) -> Result<usize> {
+        self.runtime()
+            .block_on(self.delete_by_keys_async(column, keys))
+    }
+
     /// Async implementation of delete
     pub async fn delete_async(&self, filter: &str) -> Result<()> {
         let _maintenance_guard = self.locks.maintenance_lock.write().await;
@@ -385,38 +391,9 @@ impl Table {
                 // V3 deletes are deletion vectors: one Puffin blob per data file per
                 // snapshot. V2 tables keep Parquet position-delete files, which
                 // external V2 readers expect and can decode without the V3 spec.
-                let delete_file = if self.get_format_version() >= 3 {
-                    self.write_deletion_vector_file_async(&entry, &rel_parent, &new_deletes)
-                        .await?
-                } else {
-                    let mut file_paths = arrow::array::StringBuilder::new();
-                    let mut positions = arrow::array::Int64Builder::new();
-
-                    for &pos in &new_deletes {
-                        file_paths.append_value(&entry.file_path);
-                        positions.append_value(pos);
-                    }
-
-                    let file_path_array = file_paths.finish();
-                    let pos_array = positions.finish();
-
-                    let delete_writer =
-                        crate::core::iceberg::iceberg_delete::IcebergDeleteWriter::new(
-                            self.uri.clone(),
-                            2, // Format V2
-                            self.store.clone(),
-                        );
-
-                    let partition_data = if !entry.partition_values.is_empty() {
-                        Some((rel_parent.clone(), entry.partition_values.clone()))
-                    } else {
-                        None
-                    };
-
-                    delete_writer
-                        .write_position_delete(partition_data, &file_path_array, &pos_array)
-                        .await?
-                };
+                let delete_file = self
+                    .write_delete_artifact_async(&entry, &rel_parent, &new_deletes)
+                    .await?;
 
                 let mut new_entry = entry.clone();
                 new_entry.delete_files.push(delete_file);
@@ -467,6 +444,232 @@ impl Table {
             &entry.partition_values,
         )
         .await
+    }
+
+    /// Write the delete artifact for `entry` that marks the given physical row
+    /// `new_deletes` positions deleted: a V3 deletion-vector Puffin blob or a V2
+    /// Parquet position-delete file.
+    async fn write_delete_artifact_async(
+        &self,
+        entry: &crate::core::manifest::ManifestEntry,
+        rel_parent: &str,
+        new_deletes: &[i64],
+    ) -> Result<crate::core::manifest::DeleteFile> {
+        if self.get_format_version() >= 3 {
+            self.write_deletion_vector_file_async(entry, rel_parent, new_deletes)
+                .await
+        } else {
+            let mut file_paths = arrow::array::StringBuilder::new();
+            let mut positions = arrow::array::Int64Builder::new();
+
+            for &pos in new_deletes {
+                file_paths.append_value(&entry.file_path);
+                positions.append_value(pos);
+            }
+
+            let file_path_array = file_paths.finish();
+            let pos_array = positions.finish();
+
+            let delete_writer = crate::core::iceberg::iceberg_delete::IcebergDeleteWriter::new(
+                self.uri.clone(),
+                2, // Format V2
+                self.store.clone(),
+            );
+
+            let partition_data = if !entry.partition_values.is_empty() {
+                Some((rel_parent.to_string(), entry.partition_values.clone()))
+            } else {
+                None
+            };
+
+            delete_writer
+                .write_position_delete(partition_data, &file_path_array, &pos_array)
+                .await
+        }
+    }
+
+    /// Delete the rows whose `column` value is in `keys` (keyset delete, #165).
+    ///
+    /// The keyset counterpart of [`Table::delete_async`]: values are passed as
+    /// data (string form, compared via `ManifestValue::to_string`, so numeric
+    /// columns match too) and looked up in a hash set. A large SQL `IN (...)`
+    /// literal is never parsed or evaluated per row. Candidate segments are
+    /// pruned by a coarse `column >= min AND column <= max` statistics filter
+    /// derived from the key range; each surviving segment's column is scanned
+    /// once (projected to that column unless equality deletes need more).
+    ///
+    /// Returns the number of rows marked deleted.
+    pub async fn delete_by_keys_async(&self, column: &str, keys: &[String]) -> Result<usize> {
+        let _maintenance_guard = self.locks.maintenance_lock.write().await;
+        use futures::StreamExt;
+        use std::collections::{HashMap, HashSet};
+
+        let want: HashSet<&str> = keys
+            .iter()
+            .map(|k| k.as_str())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if want.is_empty() {
+            return Ok(0);
+        }
+        let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let (manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
+        if all_entries.is_empty() {
+            return Ok(0);
+        }
+
+        let arrow_schema = self.arrow_schema();
+        let field = arrow_schema
+            .field_with_name(column)
+            .with_context(|| format!("delete_by_keys: column '{column}' not found"))?
+            .clone();
+        let key_col_schema = Arc::new(arrow::datatypes::Schema::new(vec![field.clone()]));
+
+        let latest_iceberg_schema = manifest
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == manifest.current_schema_id)
+            .or_else(|| manifest.schemas.last())
+            .cloned();
+
+        // Coarse statistics pruning from the key range (typed by the column).
+        let candidates: Vec<crate::core::manifest::ManifestEntry> =
+            if let Some((lo, hi)) = key_range_sql_literals(keys, &field) {
+                let sql = format!("{column} >= {lo} AND {column} <= {hi}");
+                match FilterExpr::parse_sql(&sql, arrow_schema).await {
+                    Ok(expr) => QueryPlanner::new()
+                        .prune_entries(&all_entries, Some(&expr), None)
+                        .into_iter()
+                        .map(|(e, _)| e)
+                        .collect(),
+                    Err(_) => all_entries.clone(),
+                }
+            } else {
+                all_entries.clone()
+            };
+        let candidate_paths: HashSet<String> =
+            candidates.iter().map(|e| e.file_path.clone()).collect();
+        let mut candidates_by_path: HashMap<String, crate::core::manifest::ManifestEntry> =
+            candidates
+                .into_iter()
+                .map(|e| (e.file_path.clone(), e))
+                .collect();
+
+        let mut all_updated_entries: Vec<crate::core::manifest::ManifestEntry> = Vec::new();
+        let mut any_changed = false;
+        let mut deleted_rows = 0usize;
+
+        for entry in all_entries {
+            if !candidate_paths.contains(&entry.file_path) {
+                all_updated_entries.push(entry);
+                continue;
+            }
+            let entry = candidates_by_path.remove(&entry.file_path).unwrap_or(entry);
+
+            let rel_parquet = crate::core::segment::relativize_against(&self.uri, &entry.file_path);
+            let rel_parent = match rel_parquet.rfind('/') {
+                Some(pos) => rel_parquet[..pos].trim_matches('/').to_string(),
+                None => String::new(),
+            };
+            let full_base_path = if rel_parent.is_empty() {
+                self.uri.clone()
+            } else {
+                format!("{}/{}", self.uri.trim_end_matches('/'), rel_parent)
+            };
+            let segment_id = crate::core::segment::segment_id_from_path(&rel_parquet);
+
+            let mut config = SegmentConfig::new(&full_base_path, segment_id)
+                .with_parquet_path(rel_parquet)
+                .with_index_files(entry.index_files.clone())
+                .with_delete_files(entry.delete_files.clone())
+                .with_record_count(entry.record_count as u64)
+                .with_file_checksum(entry.file_checksum.clone());
+            if let Some(ds) = self.data_store.clone() {
+                config = config.with_data_store(ds);
+            }
+            let mut reader = HybridReader::new(config, self.store.clone(), &self.uri);
+            if let Some(ref schema) = latest_iceberg_schema {
+                reader = reader.with_iceberg_schema(schema.clone());
+            }
+
+            let prior_deletes = reader.load_merged_deletes().await?;
+            let eq_deletes = reader.load_equality_deletes().await?;
+
+            // Equality deletes may reference columns beyond the key column; in
+            // that case the scan has to read the whole batch.
+            let projection = if eq_deletes.is_empty() {
+                Some(key_col_schema.clone())
+            } else {
+                None
+            };
+            let mut new_deletes: Vec<i64> = Vec::new();
+            let mut stream = reader.stream_raw_row_groups(None, projection).await?;
+            let mut current_row_offset = 0usize;
+            while let Some(batch_res) = stream.next().await {
+                let batch = batch_res?;
+                let num_rows = batch.num_rows();
+                if num_rows == 0 {
+                    continue;
+                }
+                let eq_keep = if eq_deletes.is_empty() {
+                    None
+                } else {
+                    Some(HybridReader::apply_eq_deletes_keep_mask(
+                        &batch,
+                        &eq_deletes,
+                    )?)
+                };
+                let col = batch.column_by_name(column).with_context(|| {
+                    format!("delete_by_keys: column '{column}' missing from scan")
+                })?;
+                for i in 0..num_rows {
+                    let row_id = current_row_offset + i;
+                    if prior_deletes.contains(row_id as u32) {
+                        continue;
+                    }
+                    if let Some(ref eq_k) = eq_keep {
+                        if !eq_k.is_valid(i) || !eq_k.value(i) {
+                            continue;
+                        }
+                    }
+                    let k = crate::core::manifest::ManifestValue::from_array(col, i).to_string();
+                    if want.contains(k.as_str()) {
+                        new_deletes.push(row_id as i64);
+                    }
+                }
+                current_row_offset += num_rows;
+            }
+
+            if new_deletes.is_empty() {
+                all_updated_entries.push(entry);
+            } else {
+                deleted_rows += new_deletes.len();
+                any_changed = true;
+                let delete_file = self
+                    .write_delete_artifact_async(&entry, &rel_parent, &new_deletes)
+                    .await?;
+                let mut new_entry = entry;
+                new_entry.delete_files.push(delete_file);
+                all_updated_entries.push(new_entry);
+            }
+        }
+
+        if any_changed {
+            for path in &candidate_paths {
+                crate::core::cache::invalidate_file_caches(&self.uri, path).await;
+            }
+            crate::core::memory::trim_heap();
+            let new_manifest = manifest_manager
+                .commit(
+                    &all_updated_entries,
+                    &[],
+                    crate::core::manifest::CommitMetadata::default(),
+                )
+                .await?;
+            self.publish_snapshot_async(&new_manifest, "delete").await?;
+        }
+
+        Ok(deleted_rows)
     }
 
     /// Resolve the object store and root location where Iceberg `TableMetadata`
@@ -2101,5 +2304,47 @@ mod cluster_override_tests {
                 .any(|t| t.column_name == "embedding" && t.algorithm == "hnsw_tq4"),
             "the persisted spec must still read hnsw_tq4 after the rebuild"
         );
+    }
+}
+
+/// Min/max bounds of a keyset as SQL literals for coarse range pruning.
+///
+/// Typed by the target column: numeric columns compare as numbers, string
+/// columns lexicographically; any other column (or mixed/unparsable keys) gets
+/// no pruning predicate.
+fn key_range_sql_literals(
+    keys: &[String],
+    field: &arrow::datatypes::Field,
+) -> Option<(String, String)> {
+    use arrow::datatypes::DataType;
+    match field.data_type() {
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            let nums: Option<Vec<i64>> = keys.iter().map(|k| k.parse::<i64>().ok()).collect();
+            let nums = nums?;
+            let lo = nums.iter().min()?;
+            let hi = nums.iter().max()?;
+            Some((lo.to_string(), hi.to_string()))
+        }
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            let nums: Option<Vec<u64>> = keys.iter().map(|k| k.parse::<u64>().ok()).collect();
+            let nums = nums?;
+            let lo = nums.iter().min()?;
+            let hi = nums.iter().max()?;
+            Some((lo.to_string(), hi.to_string()))
+        }
+        DataType::Float32 | DataType::Float64 => {
+            let nums: Option<Vec<f64>> = keys.iter().map(|k| k.parse::<f64>().ok()).collect();
+            let nums = nums?;
+            let lo = nums.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            Some((lo.to_string(), hi.to_string()))
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            let lo = keys.iter().min()?;
+            let hi = keys.iter().max()?;
+            let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+            Some((quote(lo), quote(hi)))
+        }
+        _ => None,
     }
 }

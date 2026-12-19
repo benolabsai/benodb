@@ -3482,6 +3482,20 @@ class Table:
         """Wait for all background tasks (like index building) to complete."""
         return self._inner.wait_for_background_tasks()
 
+    def delete_by_keys(self, column: str, values) -> int:
+        """Delete rows whose ``column`` is in ``values`` (keyset delete; #165).
+
+        The keyset counterpart of ``delete()``: the values are passed as data
+        and looked up in a hash set, instead of a giant SQL ``IN (...)``
+        literal. Returns the number of rows marked deleted.
+
+        Values are compared in their string form (``str(v)``, matching how
+        numeric columns are represented), so ``[123, 456]`` and``['123', '456']``
+        are equivalent.
+        """
+        keys = [v if isinstance(v, str) else str(v) for v in values]
+        return self._inner.delete_by_keys(column, keys)
+
     def delete(self, filter: str):
         """Delete rows matching the filter expression."""
         return self._inner.delete(filter)

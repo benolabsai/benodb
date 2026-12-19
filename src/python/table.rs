@@ -1690,6 +1690,17 @@ impl PyTable {
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
+    /// Keyset delete (#165): delete rows whose `column` value is in `keys`.
+    ///
+    /// The values are passed as data (strings, compared via
+    /// `ManifestValue::to_string`) and looked up in a hash set; a large SQL
+    /// `IN (...)` literal is never parsed. Returns the number of rows marked
+    /// deleted.
+    fn delete_by_keys(&self, py: Python<'_>, column: String, keys: Vec<String>) -> PyResult<usize> {
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.delete_by_keys_async(&column, &keys)))
+            .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+
     /// Truncate the table (metadata-only operation)
     fn truncate(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.table.truncate())
