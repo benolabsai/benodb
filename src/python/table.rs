@@ -389,6 +389,21 @@ impl PyTable {
         self.table.get_primary_key()
     }
 
+    /// Bulk-load mode (#167): skip index builds for appended segments.
+    fn set_defer_indexes(&self, enabled: bool) {
+        self.table.set_defer_indexes(enabled);
+    }
+
+    fn get_defer_indexes(&self) -> bool {
+        self.table.get_defer_indexes()
+    }
+
+    /// Build the indexes deferred by `set_defer_indexes(true)` (idempotent).
+    fn build_deferred_indexes(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| TOKIO_RUNTIME.block_on(self.table.build_deferred_indexes_async()))
+            .map_err(|e: anyhow::Error| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+    }
+
     /// Access graph algorithms and graph manipulation APIs
     #[getter]
     fn graph(&self) -> super::graph::PyGraphAPI {

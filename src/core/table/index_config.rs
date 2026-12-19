@@ -513,6 +513,21 @@ impl Table {
         self.backfill_indexes_inner(target_columns, true).await
     }
 
+    /// Build the indexes that bulk-load mode (`set_defer_indexes(true)`) did
+    /// not build for the appended segments.
+    ///
+    /// Idempotent: `backfill_indexes_inner` skips segments that already carry
+    /// the required index types, so calling it after every bulk-load batch is
+    /// safe; call it once when the load is done.
+    pub async fn build_deferred_indexes_async(&self) -> Result<()> {
+        let target_columns = self.indexing.index_columns.read().clone();
+        self.backfill_indexes_inner(target_columns, false).await
+    }
+
+    pub fn build_deferred_indexes(&self) -> Result<()> {
+        self.runtime().block_on(self.build_deferred_indexes_async())
+    }
+
     async fn backfill_indexes_inner(&self, target_columns: Vec<String>, force: bool) -> Result<()> {
         use futures::StreamExt;
         let manager = ManifestManager::new(self.store.clone(), "", &self.uri);

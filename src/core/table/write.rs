@@ -1558,6 +1558,9 @@ impl Table {
             let mut pending_builds: Vec<PendingIndexBuild> = Vec::new();
             let index_cols = self.indexing.index_columns.read().clone();
             let index_all_flag = self.indexing.index_all;
+            // Bulk-load mode: segments land without index artifacts; the load
+            // calls `build_deferred_indexes_async` once at the end.
+            let defer_indexes = self.get_defer_indexes();
             let default_device = self.indexing.default_device.read().clone();
 
             let concurrency = self
@@ -1653,7 +1656,7 @@ impl Table {
                 }
                 all_new_entries.push(entry.clone());
 
-                if index_all_flag || !index_cols.is_empty() || has_pks {
+                if (index_all_flag || !index_cols.is_empty() || has_pks) && !defer_indexes {
                     pending_builds.push((entry, batch, partition_values, segment_id));
                 }
             }

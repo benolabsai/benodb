@@ -1,4 +1,5 @@
 from typing import List, Optional, Union, Dict, Any
+import contextlib
 import os
 import logging
 
@@ -3908,6 +3909,47 @@ class Table:
     @index_all.setter
     def index_all(self, value):
         self._inner.set_index_all(value)
+
+    @property
+    def defer_indexes(self):
+        """Bulk-load mode (#167): defer index maintenance during appends.
+
+        While true, the write paths append segments **without** index
+        artifacts and do not queue background index builds. Call
+        ``build_deferred_indexes()`` (or use the ``with table.bulk_load():``
+        context manager) once at the end of the load to build them in a
+        single pass. Idempotent; safe to call after every batch.
+        """
+        return self._inner.get_defer_indexes()
+
+    @defer_indexes.setter
+    def defer_indexes(self, value):
+        self._inner.set_defer_indexes(bool(value))
+
+    def build_deferred_indexes(self):
+        """Build indexes skipped while ``defer_indexes`` was set (idempotent)."""
+        return self._inner.build_deferred_indexes()
+
+    @contextlib.contextmanager
+    def bulk_load(self):
+        """Context manager: defer index builds in the block, build once on exit.
+
+        Example::
+
+            with table.bulk_load():
+                for chunk in chunks:
+                    table.write_pandas(chunk)
+                    table.commit()
+        """
+        prev = self.defer_indexes
+        self.defer_indexes = True
+        try:
+            yield self
+        except BaseException:
+            self.defer_indexes = prev
+            raise
+        self.defer_indexes = prev
+        self.build_deferred_indexes()
 
     @property
     def row_count(self) -> int:

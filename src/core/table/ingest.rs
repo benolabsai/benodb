@@ -899,7 +899,9 @@ impl Table {
             writer.set_store(self.store.clone());
 
             writer.write_batch(&part_batch)?;
-            writer.build_indexes(&part_batch, 0)?;
+            if !self.get_defer_indexes() {
+                writer.build_indexes(&part_batch, 0)?;
+            }
             writer.finish_indexing().await?;
 
             // Capture manifest entry before `upload_to_store()` removes temporary

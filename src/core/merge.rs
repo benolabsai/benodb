@@ -70,6 +70,9 @@ pub struct MergePlanner {
     format_version: i32,
     v3_row_id_base: i64,
     v3_sequence_number: i64,
+    /// Bulk-load mode (#167): skip building index artifacts for segments the
+    /// merge creates/rewrites (built once by `build_deferred_indexes_async`).
+    defer_indexes: bool,
 }
 
 fn strip_v3_columns(schema: &arrow::datatypes::SchemaRef) -> arrow::datatypes::SchemaRef {
@@ -448,7 +451,16 @@ impl MergePlanner {
             format_version: 2,
             v3_row_id_base: 0,
             v3_sequence_number: 1,
+            defer_indexes: false,
         }
+    }
+
+    /// Bulk-load mode (#167): skip building index artifacts for the segments
+    /// this merge creates or rewrites. `Table::build_deferred_indexes_async`
+    /// builds them once at the end of the load.
+    pub fn with_defer_indexes(mut self, defer: bool) -> Self {
+        self.defer_indexes = defer;
+        self
     }
 
     pub fn with_v3_lineage(mut self, row_id_base: i64, sequence_number: i64) -> Self {
@@ -496,6 +508,9 @@ impl MergePlanner {
     }
 
     fn should_build_indexes(&self, batch: &RecordBatch) -> bool {
+        if self.defer_indexes {
+            return false;
+        }
         self.index_all
             || !self.index_columns.is_empty()
             || !self.index_configs.is_empty()

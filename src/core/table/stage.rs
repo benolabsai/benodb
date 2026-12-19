@@ -108,7 +108,8 @@ impl Table {
             self.indexing.index_configs.read().clone();
         let default_device = self.indexing.default_device.read().clone();
         let primary_key = self.schema_state.primary_key.read().clone();
-        let build_indexes = index_all || !index_columns.is_empty() || !primary_key.is_empty();
+        let build_indexes = (index_all || !index_columns.is_empty() || !primary_key.is_empty())
+            && !self.get_defer_indexes();
 
         let mut entries = Vec::with_capacity(grouped.len());
         for (partition_values, list) in grouped {

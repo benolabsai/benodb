@@ -629,6 +629,7 @@ impl TableBuilder {
                     std::collections::HashMap::new(),
                 )),
                 indexed_through_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                defer_indexes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
 
             catalog_state: crate::core::table::TableCatalogState {

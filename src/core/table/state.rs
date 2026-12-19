@@ -69,6 +69,10 @@ pub(crate) struct TableIndexState {
     /// Newest manifest version at which every segment present had index
     /// artifacts. Used to publish `bdb_index_lag_versions`.
     pub indexed_through_version: Arc<std::sync::atomic::AtomicU64>,
+    /// Bulk-load mode (#167): while set, writes/staged writes/ingest skip
+    /// building index artifacts for the appended segments. The end of the load
+    /// calls `build_deferred_indexes_async` to build them in one pass.
+    pub defer_indexes: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Catalog identity and synchronization state for a Table
@@ -168,6 +172,31 @@ impl Table {
 
     pub fn get_index_all(&self) -> bool {
         self.indexing.index_all
+    }
+
+    /// Bulk-load mode (#167): while enabled, the write paths skip building
+    /// index artifacts for the appended segments (they are attached by
+    /// [`Table::build_deferred_indexes_async`] at the end of the load).
+    ///
+    /// Cost: indexed writes pay one index build (and its follow-up manifest
+    /// commit) per commit; deferred writes pay a single `backfill_indexes`
+    /// pass at the end, which re-reads each segment from Parquet. Deferring
+    /// therefore wins when a load is many small commits (one index build per
+    /// commit), and is roughly neutral for a handful of large writes.
+    ///
+    /// `Relaxed` is sufficient: a user-facing mode toggle, not a
+    /// synchronization primitive (same rationale as `set_autocommit`).
+    pub fn set_defer_indexes(&self, defer: bool) {
+        self.indexing
+            .defer_indexes
+            .store(defer, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether index builds are deferred (see [`Table::set_defer_indexes`]).
+    pub fn get_defer_indexes(&self) -> bool {
+        self.indexing
+            .defer_indexes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_autocommit(&self, enabled: bool) {

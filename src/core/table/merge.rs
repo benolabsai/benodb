@@ -139,7 +139,8 @@ impl Table {
                         self.indexing.global_centroids.read().clone(),
                         effective_fv,
                     )
-                    .with_v3_lineage(row_id_base, sequence_number);
+                    .with_v3_lineage(row_id_base, sequence_number)
+                    .with_defer_indexes(self.get_defer_indexes());
 
                 // Prune segments
                 let pruned_entries = planner.prune_segments(
