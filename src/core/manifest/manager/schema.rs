@@ -106,6 +106,10 @@ impl ManifestManager {
             // embedding-space contract at the commit point. This covers SQL,
             // Python, MCP, and catalog-driven `set-properties` calls.
             crate::core::table::properties::normalize_embedding_properties(&mut properties);
+            // Validate/normalize the analyzer properties on the same path
+            // (#118): unknown analyzer names are rejected at the commit point
+            // (including CREATE TABLE ... WITH (analyzer = ...)).
+            crate::core::table::properties::normalize_analyzer_properties(&mut properties)?;
             // `entries` is the legacy inline list and stays empty — data entries
             // live in the Avro manifest list, which `manifest_list_path` names.
             // The first clause is kept only so an older, inline-entries manifest

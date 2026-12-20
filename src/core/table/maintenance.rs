@@ -176,8 +176,55 @@ impl Table {
         properties: std::collections::HashMap<String, String>,
     ) -> Result<()> {
         let _maintenance_guard = self.locks.maintenance_lock.write().await;
+        self.ensure_declared_analyzer_matches_indexes(&properties)
+            .await?;
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
         manifest_manager.update_properties(properties).await?;
+        Ok(())
+    }
+
+    /// Fail closed when the table's declared `analyzer` property disagrees with
+    /// the analyzer recorded in an existing BM25 index (#118).
+    ///
+    /// Scalar inverted indexes record `identity` in the same footer field and
+    /// are skipped: only full-text indexes (`analyzer:<name>`) are compared.
+    async fn ensure_declared_analyzer_matches_indexes(
+        &self,
+        properties: &std::collections::HashMap<String, String>,
+    ) -> Result<()> {
+        let Some(declared) = crate::core::table::properties::declared_analyzer(properties)? else {
+            return Ok(());
+        };
+        let manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let Ok((_manifest, entries, _)) = manager.load_latest_full().await else {
+            return Ok(());
+        };
+        for entry in &entries {
+            for inv in entry.index_files.iter().filter(|f| f.is_lexical()) {
+                let Some(existing) = crate::core::table::index_config::read_inverted_analyzer(
+                    &self.store,
+                    &self.uri,
+                    entry,
+                    inv,
+                )
+                .await
+                else {
+                    continue;
+                };
+                if existing == "identity" {
+                    // Scalar inverted index, not a BM25/full-text index.
+                    continue;
+                }
+                if existing != declared {
+                    anyhow::bail!(
+                        "table property `analyzer` = '{declared}' disagrees with the existing \
+                         BM25 index on column '{}' built with '{existing}'; rebuild the index \
+                         (add_index / rebuild_index) or set `analyzer` to '{existing}'",
+                        inv.column_name
+                    );
+                }
+            }
+        }
         Ok(())
     }
 

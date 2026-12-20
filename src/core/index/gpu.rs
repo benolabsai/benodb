@@ -320,6 +320,12 @@ pub struct CudaBackend {
     /// removes one H2D copy per call.
     query_cache: Mutex<Option<(Vec<f32>, Arc<CudaSlice<f32>>)>>,
     binary_query_cache: Mutex<Option<(Vec<u8>, Arc<CudaSlice<u8>>)>>,
+    /// Last vector batch uploaded to this device (#108). Repeated distance
+    /// calls over the same batch (a SQL vector UDF evaluated for every row of
+    /// the same column, repeated searches) reuse the device copy instead of
+    /// paying an H2D copy per call.
+    vector_cache: Mutex<Option<(Vec<f32>, Arc<CudaSlice<f32>>)>>,
+    binary_vector_cache: Mutex<Option<(Vec<u8>, Arc<CudaSlice<u8>>)>>,
     /// Crossover measured by `calibrate_dispatch_threshold` at construction.
     dispatch_threshold: AtomicUsize,
 }
@@ -451,6 +457,8 @@ impl CudaBackend {
             functions,
             query_cache: Mutex::new(None),
             binary_query_cache: Mutex::new(None),
+            vector_cache: Mutex::new(None),
+            binary_vector_cache: Mutex::new(None),
             dispatch_threshold: AtomicUsize::new(GPU_DISPATCH_THRESHOLD),
         };
         let threshold = backend.calibrate_dispatch_threshold();
@@ -488,6 +496,42 @@ impl CudaBackend {
         }
         let buffer = Arc::new(self.stream.clone_htod(query)?);
         *cache = Some((query.to_vec(), Arc::clone(&buffer)));
+        Ok(buffer)
+    }
+
+    /// Reuse the device copy of a vector batch when the same bytes are passed
+    /// to the distance kernel again (#108).
+    ///
+    /// Keyed by content (a host copy is kept only for the equality check), so a
+    /// mutated or different batch always re-uploads; a stale pointer cannot
+    /// produce wrong distances.
+    fn cached_vectors(&self, vectors: &[f32]) -> Result<Arc<cudarc::driver::CudaSlice<f32>>> {
+        let mut cache = self
+            .vector_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CUDA vector cache poisoned"))?;
+        if let Some((cached, buffer)) = cache.as_ref() {
+            if cached.as_slice() == vectors {
+                return Ok(Arc::clone(buffer));
+            }
+        }
+        let buffer = Arc::new(self.stream.clone_htod(vectors)?);
+        *cache = Some((vectors.to_vec(), Arc::clone(&buffer)));
+        Ok(buffer)
+    }
+
+    fn cached_binary_vectors(&self, vectors: &[u8]) -> Result<Arc<cudarc::driver::CudaSlice<u8>>> {
+        let mut cache = self
+            .binary_vector_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CUDA binary vector cache poisoned"))?;
+        if let Some((cached, buffer)) = cache.as_ref() {
+            if cached.as_slice() == vectors {
+                return Ok(Arc::clone(buffer));
+            }
+        }
+        let buffer = Arc::new(self.stream.clone_htod(vectors)?);
+        *cache = Some((vectors.to_vec(), Arc::clone(&buffer)));
         Ok(buffer)
     }
 
@@ -573,7 +617,7 @@ impl GpuBackend for CudaBackend {
         };
         let n_vectors = vectors.len() / dim;
         let d_q = self.cached_query(query)?;
-        let d_v = self.stream.clone_htod(vectors)?;
+        let d_v = self.cached_vectors(vectors)?;
         let mut d_d = self.stream.alloc_zeros::<f32>(n_vectors)?;
         let func = self
             .functions
@@ -603,7 +647,7 @@ impl GpuBackend for CudaBackend {
             func,
             config,
             &*d_q,
-            &d_v,
+            &*d_v,
             &mut d_d,
             &dim_u32,
             &n_vectors_u32
@@ -656,7 +700,7 @@ impl GpuBackend for CudaBackend {
         };
         let n_vectors = vectors.len() / dim_bytes;
         let d_q = self.cached_binary_query(query)?;
-        let d_v = self.stream.clone_htod(vectors)?;
+        let d_v = self.cached_binary_vectors(vectors)?;
         let mut d_d = self.stream.alloc_zeros::<f32>(n_vectors)?;
         let func = self
             .functions
@@ -677,7 +721,7 @@ impl GpuBackend for CudaBackend {
             func,
             config,
             &*d_q,
-            &d_v,
+            &*d_v,
             &mut d_d,
             &dim_bytes_u32,
             &n_vectors_u32
@@ -2307,6 +2351,34 @@ mod tests {
                     "index {i}: gpu {a} != cpu {b}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn cuda_vector_upload_is_cached_for_repeated_calls() {
+        #[cfg(feature = "cuda")]
+        {
+            let Ok(backend) = CudaBackend::new(0) else {
+                return;
+            };
+            let vectors = vec![0.5f32; 64 * 8];
+            let first = backend.cached_vectors(&vectors).unwrap();
+            let second = backend.cached_vectors(&vectors).unwrap();
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "the same vector batch must reuse the device upload (#108)"
+            );
+            let changed = vec![0.25f32; 64 * 8];
+            let third = backend.cached_vectors(&changed).unwrap();
+            assert!(
+                !Arc::ptr_eq(&first, &third),
+                "a changed vector batch must re-upload"
+            );
+
+            let bin = vec![7u8; 128];
+            let b1 = backend.cached_binary_vectors(&bin).unwrap();
+            let b2 = backend.cached_binary_vectors(&bin).unwrap();
+            assert!(Arc::ptr_eq(&b1, &b2));
         }
     }
 

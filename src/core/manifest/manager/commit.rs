@@ -1328,6 +1328,11 @@ impl ManifestManager {
             crate::core::table::properties::normalize_embedding_properties(
                 &mut new_manifest.properties,
             );
+            if let Err(e) = crate::core::table::properties::normalize_analyzer_properties(
+                &mut new_manifest.properties,
+            ) {
+                return Err(e);
+            }
             if metadata.updated_properties.is_some() || metadata.removed_properties.is_some() {
                 crate::core::table::properties::validate_embedding_property_transition(
                     &current_manifest.properties,

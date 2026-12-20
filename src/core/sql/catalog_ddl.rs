@@ -918,6 +918,15 @@ fn apply_table_options(table: &Table, ct: &CreateTable) -> Result<()> {
                 let ascending = vec![true; cols.len()];
                 table.replace_sort_order(&cols, &ascending)?;
             }
+            // Analyzer properties (#118): validated and persisted through the
+            // same property path as ALTER TABLE SET TBLPROPERTIES, so an
+            // unknown analyzer fails the CREATE TABLE instead of being
+            // silently ignored.
+            "analyzer" | "stopwords" => {
+                let mut props = std::collections::HashMap::new();
+                props.insert(key.clone(), value.clone());
+                table.set_properties(props)?;
+            }
             _ => {}
         }
     }

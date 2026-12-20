@@ -59,6 +59,37 @@ extra; the minimum supported Python is now 3.11.
 - `benodb[torch]` now also installs `safetensors>=0.4` (the checkpoint format
   shared with Candle and tch).
 
+### Table-property analyzer configuration (#118)
+
+- **`analyzer` and `stopwords` table properties**: `analyzer = 'english' | 'standard'`
+  (normalized to `analyzer:english` / `analyzer:standard`) and `stopwords = 'en'`.
+  They are validated on every property commit (including
+  `CREATE TABLE … WITH (analyzer = …)` and `ALTER TABLE SET TBLPROPERTIES`), so
+  an unknown analyzer is rejected instead of being silently ignored.
+- **BM25 build/query honour the property**: `set_index_columns` and the
+  backfill/reindex paths apply the declared analyzer to BM25 columns that do not
+  carry their own tokenizer, and an explicit index tokenizer that disagrees is
+  rejected. Changing the property to a value that disagrees with an existing
+  BM25 index fails closed with the column and the recorded analyzer in the error.
+  Tests: `tests/test_analyzer_properties.rs`.
+
+### GPU: cached vector uploads (#108)
+
+- **`CudaBackend` caches the uploaded vector batch** (`cached_vectors` /
+  `cached_binary_vectors`, keyed by content like the existing query cache), so
+  repeated `compute_distance` calls over the same batch (e.g. a vector UDF
+  evaluated row by row) reuse the device copy instead of re-uploading it. The
+  k-means path already keeps vectors resident across iterations.
+
+### AVX-512BW u4 codebook distance (#147 follow-up)
+
+- **`l2_distance_u4_levels_avx512bw`** (AVX-512F + AVX-512BW, runtime
+  detection, scalar tail) uses `_mm512_permutexvar_ps` for the 16-level lookup;
+  dispatched ahead of AVX2 in `l2_distance_u4_levels`. Differential test
+  `avx512bw_u4_levels_matches_scalar` gated on `BDB_REQUIRE_AVX512BW` for the
+  `simd-avx512.yml` lane. Remaining from #147: AVX-512 FWHT and the asymmetric
+  u4 scan kernels.
+
 ### Graph table functions run off the JVM thread (stack-overflow fix)
 
 - **`GraphTraversalTableProvider::scan`** now resolves the graph view and runs

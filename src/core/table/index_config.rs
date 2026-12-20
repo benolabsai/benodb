@@ -63,6 +63,21 @@ pub(crate) fn deduplicate_column_indexes(
     }
 }
 
+/// True when two analyzer names denote the same tokenizer (#118).
+///
+/// Accepts the short property spelling (`english`) and the registry form
+/// (`analyzer:english`), case-insensitively.
+fn same_analyzer_name(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let lower = s.trim().to_ascii_lowercase();
+        lower
+            .strip_prefix("analyzer:")
+            .unwrap_or(&lower)
+            .to_string()
+    };
+    norm(a) == norm(b)
+}
+
 impl Table {
     fn record_virtual_column_index(&self, column: &str, algorithm: &IndexAlgorithm) {
         let mut index_configs = self.indexing.index_configs.write();
@@ -97,6 +112,13 @@ impl Table {
         &self,
         column_indexes: HashMap<String, Vec<IndexAlgorithm>>,
     ) -> Result<()> {
+        // Table-level analyzer declaration (#118). A BM25 index that does not
+        // name its own tokenizer builds with this; an explicit tokenizer that
+        // disagrees fails closed instead of silently overriding the property.
+        let table_analyzer = {
+            let manifest = self.manifest().await?;
+            crate::core::table::properties::declared_analyzer(&manifest.properties)?
+        };
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
         manifest_manager
             .update_index_specs(column_indexes.clone())
@@ -133,6 +155,26 @@ impl Table {
                         _ => None,
                     });
 
+                    let is_bm25 = algs
+                        .iter()
+                        .any(|a| matches!(a, IndexAlgorithm::Bm25 { .. }));
+                    // #118: the table property `analyzer` applies to BM25 columns
+                    // that do not name a tokenizer; an explicit, conflicting
+                    // tokenizer is rejected (fail closed) rather than silently
+                    // overriding the declared analyzer.
+                    let tokenizer = match (&table_analyzer, tokenizer) {
+                        (Some(declared), Some(tok)) => {
+                            if !same_analyzer_name(&tok, declared) {
+                                anyhow::bail!(
+                                    "column '{col}' BM25 tokenizer '{tok}' disagrees with the table `analyzer` property '{declared}'"
+                                );
+                            }
+                            Some(tok)
+                        }
+                        (Some(declared), None) => Some(declared.clone()),
+                        (None, tok) => tok,
+                    };
+
                     // Update config
                     let config = index_configs.entry(col.clone()).or_insert_with(|| {
                         crate::core::table::state::ColumnIndexConfig {
@@ -144,12 +186,10 @@ impl Table {
                     config.algorithms = algs.clone();
                     if let Some(tok) = tokenizer {
                         config.tokenizer = Some(tok);
-                    } else if algs
-                        .iter()
-                        .any(|a| matches!(a, IndexAlgorithm::Bm25 { .. }))
-                    {
-                        // A BM25 entry with no explicit tokenizer clears any
-                        // stale one so the default analyzer applies.
+                    } else if is_bm25 {
+                        // A BM25 entry with no explicit tokenizer and no table
+                        // analyzer clears any stale one so the default analyzer
+                        // applies.
                         config.tokenizer = None;
                     }
                 }
@@ -595,7 +635,28 @@ impl Table {
             .clone()
             .unwrap_or_else(|| self.store.clone());
         let index_columns = self.indexing.index_columns.read().clone();
-        let index_configs = self.indexing.index_configs.read().clone();
+        let mut index_configs = self.indexing.index_configs.read().clone();
+        // #118: honour the table's declared analyzer for BM25 columns that do
+        // not already carry a tokenizer (e.g. after a reopen or a new segment).
+        if let Ok(Some(declared)) =
+            crate::core::table::properties::declared_analyzer(&_manifest.properties)
+        {
+            for cfg in index_configs.values_mut() {
+                let bm25_explicit = cfg.algorithms.iter().find_map(|a| match a {
+                    IndexAlgorithm::Bm25 { tokenizer, .. } if !tokenizer.is_empty() => {
+                        Some(tokenizer.clone())
+                    }
+                    _ => None,
+                });
+                let is_bm25 = cfg
+                    .algorithms
+                    .iter()
+                    .any(|a| matches!(a, IndexAlgorithm::Bm25 { .. }));
+                if is_bm25 && cfg.tokenizer.is_none() && bm25_explicit.is_none() {
+                    cfg.tokenizer = Some(declared.clone());
+                }
+            }
+        }
         let index_all = self.indexing.index_all;
         let primary_key = self.schema_state.primary_key.read().clone();
         let gate = self.resource_limits.index_build_gate.clone();
@@ -859,7 +920,9 @@ impl Table {
         let _maintenance_guard = self.locks.maintenance_lock.write().await;
 
         let manager = ManifestManager::new(self.store.clone(), "", &self.uri);
-        let (_manifest, entries, _) = manager.load_latest_full().await?;
+        let (reindex_manifest, entries, _) = manager.load_latest_full().await?;
+        let table_analyzer =
+            crate::core::table::properties::declared_analyzer(&reindex_manifest.properties)?;
 
         let store = self.store.clone();
         let data_store = self
@@ -894,6 +957,7 @@ impl Table {
             let analyzer = read_inverted_analyzer(&store, &table_uri, &entry, inv)
                 .await
                 .or(configured_analyzer)
+                .or_else(|| table_analyzer.clone())
                 .unwrap_or_else(|| "identity".to_string());
 
             // Force the exact analyzer on the rebuild. `build_inverted_index`
@@ -1215,7 +1279,7 @@ fn entry_has_index(entry: &crate::core::manifest::ManifestEntry, col: &str, ty: 
 /// index was originally built with. Returns `None` when the file is missing or
 /// carries no analyzer metadata (legacy indexes), in which case the caller
 /// falls back to `identity`.
-async fn read_inverted_analyzer(
+pub(crate) async fn read_inverted_analyzer(
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
     table_uri: &str,
     entry: &crate::core::manifest::ManifestEntry,

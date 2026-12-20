@@ -731,6 +731,18 @@ pub fn l2_distance_u4_levels(a: &[u8], b: &[u8], levels: &[f32; 16]) -> f32 {
         };
 
     #[cfg(target_arch = "x86_64")]
+    if slice_a.len() >= 16
+        && slice_a.len() == slice_b.len()
+        && is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512bw")
+    {
+        // SAFETY: both AVX-512 features were verified above and the lengths match.
+        return unsafe {
+            l2_distance_u4_levels_avx512bw(slice_a, slice_b, levels, alpha_a, alpha_b)
+        };
+    }
+
+    #[cfg(target_arch = "x86_64")]
     if slice_a.len() >= 8
         && slice_a.len() == slice_b.len()
         && is_x86_feature_detected!("avx2")
@@ -818,6 +830,74 @@ unsafe fn l2_distance_u4_levels_avx2(
     }
 
     let mut total = crate::core::index::benoquant::hsum256_ps(_mm256_add_ps(sum0, sum1));
+    if i < len {
+        total += l2_distance_u4_levels_scalar(
+            &slice_a[i..len],
+            &slice_b[i..len],
+            levels,
+            alpha_a,
+            alpha_b,
+        );
+    }
+    total
+}
+
+/// AVX-512BW version of [`l2_distance_u4_levels_avx2`]: 16 bytes (32 nibbles)
+/// per iteration. `_mm512_permutexvar_ps` looks up 16 levels in one
+/// instruction instead of the AVX2 two-register blend.
+///
+/// Floating-point accumulation order differs from the scalar path (associative
+/// reassociation), so the differential test compares within a small tolerance.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn l2_distance_u4_levels_avx512bw(
+    slice_a: &[u8],
+    slice_b: &[u8],
+    levels: &[f32; 16],
+    alpha_a: f32,
+    alpha_b: f32,
+) -> f32 {
+    use std::arch::x86_64::*;
+
+    let len = slice_a.len().min(slice_b.len());
+    let levels_v = _mm512_loadu_ps(levels.as_ptr());
+    let alpha_a_v = _mm512_set1_ps(alpha_a);
+    let alpha_b_v = _mm512_set1_ps(alpha_b);
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let mut sum = _mm512_setzero_ps();
+
+    let a_ptr = slice_a.as_ptr();
+    let b_ptr = slice_b.as_ptr();
+    let mut i = 0usize;
+
+    while i + 16 <= len {
+        let pa = _mm_loadu_si128(a_ptr.add(i) as *const __m128i);
+        let pb = _mm_loadu_si128(b_ptr.add(i) as *const __m128i);
+
+        let a_lo = _mm_and_si128(pa, mask_0f);
+        let a_hi = _mm_and_si128(_mm_srli_epi16(pa, 4), mask_0f);
+        let a_lo16 = _mm_unpacklo_epi8(a_lo, a_hi);
+        let a_hi16 = _mm_unpackhi_epi8(a_lo, a_hi);
+
+        let b_lo = _mm_and_si128(pb, mask_0f);
+        let b_hi = _mm_and_si128(_mm_srli_epi16(pb, 4), mask_0f);
+        let b_lo16 = _mm_unpacklo_epi8(b_lo, b_hi);
+        let b_hi16 = _mm_unpackhi_epi8(b_lo, b_hi);
+
+        let va0 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(a_lo16), levels_v);
+        let vb0 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(b_lo16), levels_v);
+        let d0 = _mm512_fmsub_ps(alpha_a_v, va0, _mm512_mul_ps(alpha_b_v, vb0));
+        sum = _mm512_fmadd_ps(d0, d0, sum);
+
+        let va1 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(a_hi16), levels_v);
+        let vb1 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(b_hi16), levels_v);
+        let d1 = _mm512_fmsub_ps(alpha_a_v, va1, _mm512_mul_ps(alpha_b_v, vb1));
+        sum = _mm512_fmadd_ps(d1, d1, sum);
+
+        i += 16;
+    }
+
+    let mut total = _mm512_reduce_add_ps(sum);
     if i < len {
         total += l2_distance_u4_levels_scalar(
             &slice_a[i..len],
@@ -1186,6 +1266,48 @@ mod simd_tier_tests {
                 avx512.to_bits(),
                 portable.to_bits(),
                 "len={len}: avx512 {avx512} != portable {portable}"
+            );
+        }
+    }
+
+    /// AVX-512BW u4 codebook distance must agree with the scalar reference
+    /// (within float reassociation tolerance) for every length, including
+    /// non-multiple-of-16 tails.
+    #[test]
+    fn avx512bw_u4_levels_matches_scalar() {
+        let have_avx512 =
+            is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw");
+        let required = std::env::var_os("BDB_REQUIRE_AVX512BW").is_some();
+        assert!(
+            !required || have_avx512,
+            "BDB_REQUIRE_AVX512BW is set but the CPU does not report avx512f + avx512bw"
+        );
+        if !have_avx512 {
+            return;
+        }
+
+        let levels: [f32; 16] = std::array::from_fn(|i| -1.5 + i as f32 * 0.2);
+        let mut state: u64 = 0x243F_6A88_85A3_08D3;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        };
+        let n = 96usize;
+        let a: Vec<u8> = (0..n).map(|_| next()).collect();
+        let b: Vec<u8> = (0..n).map(|_| next()).collect();
+
+        for len in 0..=n {
+            let expected = l2_distance_u4_levels_scalar(&a[..len], &b[..len], &levels, 1.25, 0.75);
+            // SAFETY: AVX-512F + AVX-512BW were detected above.
+            let got = unsafe {
+                l2_distance_u4_levels_avx512bw(&a[..len], &b[..len], &levels, 1.25, 0.75)
+            };
+            let tol = 1e-4 * (1.0 + expected.abs());
+            assert!(
+                (got - expected).abs() <= tol,
+                "len={len}: avx512 {got} vs scalar {expected}"
             );
         }
     }

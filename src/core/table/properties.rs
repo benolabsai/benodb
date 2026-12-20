@@ -26,6 +26,64 @@ pub const EMBEDDING_PROVIDER_PROP: &str = "benodb.embedding.provider";
 pub const EMBEDDING_ENDPOINT_PROP: &str = "benodb.embedding.endpoint";
 pub const EMBEDDING_QUERY_PREFIX_PROP: &str = "benodb.embedding.query_prefix";
 
+/// Table property keys for the BM25 text analyzer (#118).
+///
+/// `analyzer` selects the analyzer (`english` / `standard`, or the registry
+/// form `analyzer:english` / `analyzer:standard`); `stopwords` optionally names
+/// the stop-word set (`en` is the only set available). Both are table
+/// properties so the analyzer is a property of the table, not of one builder
+/// call.
+pub const ANALYZER_PROP: &str = "analyzer";
+pub const STOPWORDS_PROP: &str = "stopwords";
+
+/// Normalize and validate the analyzer-related table properties in place.
+///
+/// Rewrites `analyzer` to its canonical registry name (`analyzer:english` /
+/// `analyzer:standard`) so build and query paths compare one string. Unknown
+/// analyzer names and unsupported stop-word sets are rejected (#118).
+pub(crate) fn normalize_analyzer_properties(
+    properties: &mut HashMap<String, String>,
+) -> Result<()> {
+    if let Some(stop) = properties.get(STOPWORDS_PROP).cloned() {
+        let normalized = stop.trim().to_ascii_lowercase();
+        if normalized != "en" {
+            bail!("unsupported `{STOPWORDS_PROP}` value '{stop}': only 'en' is available");
+        }
+        properties.insert(STOPWORDS_PROP.to_string(), "en".to_string());
+    }
+    let Some(raw) = properties.get(ANALYZER_PROP).cloned() else {
+        return Ok(());
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("analyzer:").unwrap_or(&lower);
+    let canonical = match stripped {
+        "english" | "en" => "analyzer:english",
+        "standard" => "analyzer:standard",
+        other => bail!(
+            "unknown `{ANALYZER_PROP}` value '{other}': supported analyzers are \
+             'english' (analyzer:english) and 'standard' (analyzer:standard)"
+        ),
+    };
+    properties.insert(ANALYZER_PROP.to_string(), canonical.to_string());
+    Ok(())
+}
+
+/// The analyzer declared by table properties, canonicalized, or `None`.
+///
+/// Validates the declared value; unknown analyzers and unsupported stop-word
+/// sets are an error so callers see the failure instead of falling back to a
+/// default analyzer silently (#118).
+pub fn declared_analyzer(properties: &HashMap<String, String>) -> Result<Option<String>> {
+    let mut scoped = HashMap::new();
+    for key in [ANALYZER_PROP, STOPWORDS_PROP] {
+        if let Some(value) = properties.get(key) {
+            scoped.insert(key.to_string(), value.clone());
+        }
+    }
+    normalize_analyzer_properties(&mut scoped)?;
+    Ok(scoped.get(ANALYZER_PROP).cloned())
+}
+
 /// Dimension produced by a known embedding model.
 ///
 /// This is a curated catalogue, not a downloaded model registry: it lets the
