@@ -2203,6 +2203,48 @@ impl Table {
     }
 }
 
+/// Min/max bounds of a keyset as SQL literals for coarse range pruning.
+///
+/// Typed by the target column: numeric columns compare as numbers, string
+/// columns lexicographically; any other column (or mixed/unparsable keys) gets
+/// no pruning predicate.
+fn key_range_sql_literals(
+    keys: &[String],
+    field: &arrow::datatypes::Field,
+) -> Option<(String, String)> {
+    use arrow::datatypes::DataType;
+    match field.data_type() {
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            let nums: Option<Vec<i64>> = keys.iter().map(|k| k.parse::<i64>().ok()).collect();
+            let nums = nums?;
+            let lo = nums.iter().min()?;
+            let hi = nums.iter().max()?;
+            Some((lo.to_string(), hi.to_string()))
+        }
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            let nums: Option<Vec<u64>> = keys.iter().map(|k| k.parse::<u64>().ok()).collect();
+            let nums = nums?;
+            let lo = nums.iter().min()?;
+            let hi = nums.iter().max()?;
+            Some((lo.to_string(), hi.to_string()))
+        }
+        DataType::Float32 | DataType::Float64 => {
+            let nums: Option<Vec<f64>> = keys.iter().map(|k| k.parse::<f64>().ok()).collect();
+            let nums = nums?;
+            let lo = nums.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            Some((lo.to_string(), hi.to_string()))
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+            let lo = keys.iter().min()?;
+            let hi = keys.iter().max()?;
+            let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+            Some((quote(lo), quote(hi)))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod cluster_override_tests {
     use crate::core::index::Quantizer;
@@ -2401,47 +2443,5 @@ mod cluster_override_tests {
                 .any(|t| t.column_name == "embedding" && t.algorithm == "hnsw_tq4"),
             "the persisted spec must still read hnsw_tq4 after the rebuild"
         );
-    }
-}
-
-/// Min/max bounds of a keyset as SQL literals for coarse range pruning.
-///
-/// Typed by the target column: numeric columns compare as numbers, string
-/// columns lexicographically; any other column (or mixed/unparsable keys) gets
-/// no pruning predicate.
-fn key_range_sql_literals(
-    keys: &[String],
-    field: &arrow::datatypes::Field,
-) -> Option<(String, String)> {
-    use arrow::datatypes::DataType;
-    match field.data_type() {
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-            let nums: Option<Vec<i64>> = keys.iter().map(|k| k.parse::<i64>().ok()).collect();
-            let nums = nums?;
-            let lo = nums.iter().min()?;
-            let hi = nums.iter().max()?;
-            Some((lo.to_string(), hi.to_string()))
-        }
-        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-            let nums: Option<Vec<u64>> = keys.iter().map(|k| k.parse::<u64>().ok()).collect();
-            let nums = nums?;
-            let lo = nums.iter().min()?;
-            let hi = nums.iter().max()?;
-            Some((lo.to_string(), hi.to_string()))
-        }
-        DataType::Float32 | DataType::Float64 => {
-            let nums: Option<Vec<f64>> = keys.iter().map(|k| k.parse::<f64>().ok()).collect();
-            let nums = nums?;
-            let lo = nums.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            Some((lo.to_string(), hi.to_string()))
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            let lo = keys.iter().min()?;
-            let hi = keys.iter().max()?;
-            let quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
-            Some((quote(lo), quote(hi)))
-        }
-        _ => None,
     }
 }
