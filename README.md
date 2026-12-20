@@ -502,7 +502,7 @@ pip install benodb
 pip install "benodb[torch]"
 ```
 
-Optional extras: `benodb[torch]` adds the PyTorch interop (the `torch` package), `benodb[dev]` the test suite, `benodb[src]` `maturin`. The optional Rust `tch` adapter (`--features torch`) is a source build against LibTorch 2.15 — see [Tensor Interoperability](https://github.com/benolabsai/benodb/blob/main/docs/TENSOR_INTEROP.md).
+Optional extras: `benodb[torch]` adds the PyTorch interop (`torch` + `safetensors`), `benodb[dev]` the test suite, `benodb[src]` `maturin`. The optional Rust tensor adapters (`--features candle`, `--features torch`) are source builds — see [Tensor Stack](https://github.com/benolabsai/benodb/blob/main/docs/TENSOR_STACK.md) for how PyTorch, safetensors and Candle fit together and [Tensor Interoperability](https://github.com/benolabsai/benodb/blob/main/docs/TENSOR_INTEROP.md) for the API contract.
 
 **Windows Users:**
 BenoDB is optimized for Linux/POSIX. Windows users should use **WSL2**.
@@ -539,6 +539,56 @@ clinfo | grep Intel
 ```
 
 See [Python Vector API Documentation](https://benolabsai.com/docs/guides/python_vector_api.html) for detailed GPU setup instructions.
+
+### Tensor Stack: PyTorch, safetensors, and Candle
+
+BenoDB stores vectors as Arrow `FixedSizeList<Float32>` columns and does **not** bundle a tensor runtime. Four pieces make up the boundary:
+
+| Piece | What it is | Role in BenoDB |
+| :--- | :--- | :--- |
+| **safetensors** | checkpoint file format (JSON header + raw bytes, no pickle, mmap-able) | shared weights between runtimes: `tch` 0.27 (`Tensor::read_safetensors` / `write_safetensors`), Candle (`candle_core::safetensors`), Python (`safetensors.torch` / `safetensors.numpy`) |
+| **PyTorch (Python)** | `torch` + `benodb[torch]` | zero-copy CPU via DLPack: `table.write(torch.Tensor)`, `table.to_torch()`, `table.search(col, torch.Tensor)`; `to_torch(device="mps" \| "cuda" \| "rocm")` copies to a device |
+| **Candle (Rust)** | `--features candle`, pure Rust | `write_candle_tensor_async`, `vector_search_candle_async`, `to_candle_tensors_async`; `candle-cuda` / `candle-metal` accept GPU tensors (staged to CPU) |
+| **tch / LibTorch (Rust)** | `--features torch`, links LibTorch 2.15 | `write_tensor_async`, `vector_search_tensor_async`, `to_tensors_async(device)`, `tensor_stream_async`; `Device::Mps`, `Device::Cuda` (CUDA or AMD ROCm) |
+
+**How they interact:** safetensors is the hub between runtimes (save in Python, load in Candle or tch); Arrow is the hub between a runtime and BenoDB (embeddings written by one runtime are readable by the other). There is no direct PyTorch ↔ Candle in-memory bridge.
+
+```text
+model.safetensors ──┬─> PyTorch (Python)  ──DLPack (CPU, zero copy)──┐
+                    ├─> tch / LibTorch    ──copy + device staging────┤──> Arrow ──> BenoDB table
+                    └─> Candle (Rust)     ──copy + device staging────┘
+```
+
+**Install**
+
+```bash
+# Python — engine + PyTorch interop (installs torch and safetensors)
+pip install benodb
+pip install "benodb[torch]"
+# Linux CPU-only torch (PyPI's wheel is the CUDA build):
+pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+# AMD ROCm 10.0:  pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/rocm10.0
+# macOS arm64:    pip install torch==2.15.0   (the wheel bundles MPS)
+```
+
+```toml
+# Rust — Candle (pure Rust, no C++); add "candle-cuda" (CUDA toolkit) or "candle-metal" (macOS)
+benodb = { version = "0.20", features = ["candle"] }
+```
+
+```bash
+# Rust — tch/LibTorch: link LibTorch 2.15.0 (release asset libtorch-2.15.0)
+gh release download libtorch-2.15.0 --repo benolabsai/benodb \
+    --pattern 'libtorch-shared-with-deps-2.15.0+cpu.zip*'   # or libtorch-macos-arm64-2.15.0.zip*
+sha256sum -c libtorch-shared-with-deps-2.15.0+cpu.zip.sha256
+unzip -q libtorch-shared-with-deps-2.15.0+cpu.zip
+export LIBTORCH="$PWD/libtorch" LD_LIBRARY_PATH="$PWD/libtorch/lib"
+cargo build --features torch
+```
+
+**Which one?** Python training/inference → `benodb[torch]`. Rust without a C++ runtime → Candle. Rust already using LibTorch → `tch`. Sharing weights → safetensors. Sharing embeddings → the BenoDB table.
+
+Full walkthrough — layers, pairwise interop, install matrix for CPU / CUDA / Metal / ROCm, worked examples, copy semantics, pitfalls: **[Tensor Stack](https://github.com/benolabsai/benodb/blob/main/docs/TENSOR_STACK.md)** · API contract: **[Tensor Interoperability](https://github.com/benolabsai/benodb/blob/main/docs/TENSOR_INTEROP.md)**.
 
 ### pgvector SQL Compatibility
 

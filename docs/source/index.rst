@@ -79,6 +79,8 @@ Key Architecture Highlights
    guides/python_vector_api
    guides/graph_rag_edge_tables
    guides/gpu_setup_guide
+   guides/tensor_stack
+   guides/tensor_interop
 
 .. toctree::
    :maxdepth: 2

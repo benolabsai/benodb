@@ -71,12 +71,13 @@ all_gpu = []
 src = ["maturin>=1.7"]
 # Python PyTorch interoperability: `Table.write(torch.Tensor)` /
 # `Table.search(torch.Tensor)` / `Table.to_torch()` (DLPack, zero copy) and
-# `benodb.torch.IcebergIterableDataset`. Installs the `torch` Python package
-# only: the optional Rust `tch` adapter (`cargo build --features torch`) is a
-# source build that links LibTorch and is never part of the wheels
+# `benodb.torch.IcebergIterableDataset`. Installs `torch` plus `safetensors`
+# (the checkpoint format shared with Candle/tch; docs/TENSOR_STACK.md); the
+# optional Rust `tch` adapter (`cargo build --features torch`) is a source
+# build that links LibTorch and is never part of the wheels
 # (docs/TENSOR_INTEROP.md). PyPI's Linux wheel is the CUDA build; for CPU-only
 # install `torch` from https://download.pytorch.org/whl/cpu first.
-torch = ["torch>=2.0,<3"]
+torch = ["torch>=2.0,<3", "safetensors>=0.4"]
 
 # A hang must fail fast and name the test, instead of being reported as a
 # cancelled job with no stack. `thread` method works even when the block is

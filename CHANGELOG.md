@@ -23,6 +23,17 @@
   device (`"mps"`, `"cuda"`, `"xpu"`; `"rocm"` aliases `"cuda"`), and
   `Device.auto_detect()` now detects torch's MPS backend on Apple Silicon.
 
+### Tensor stack guide and `safetensors` in the torch extra
+
+- New `docs/TENSOR_STACK.md` ("Tensor Stack: PyTorch, safetensors, and
+  Candle"): how Arrow/DLPack, PyTorch (`torch`, `tch`/LibTorch), Candle and the
+  safetensors checkpoint format relate; pairwise interop; which runtime to
+  pick; install recipes for Python, Candle and tch on CPU/CUDA/MPS/ROCm;
+  worked cross-runtime examples; copy semantics and pitfalls. Linked from the
+  README and registered in the docs toctree alongside `TENSOR_INTEROP.md`.
+- `benodb[torch]` now also installs `safetensors>=0.4` (the checkpoint format
+  shared with Candle and tch).
+
 
 ## [0.20.0] - 2026-12-19
 

@@ -83,7 +83,7 @@ See [Python Vector API Documentation](PYTHON_VECTOR_API.md) for detailed GPU set
 
 | Extra | Installs | For |
 |:---|:---|:---|
-| `torch` | `torch>=2.0,<3` | Python PyTorch interop: `Table.write(torch.Tensor)` / `Table.search(torch.Tensor)` / `Table.to_torch()` (DLPack, zero copy) and `benodb.torch.IcebergIterableDataset` |
+| `torch` | `torch>=2.0,<3`, `safetensors>=0.4` | Python PyTorch interop: `Table.write(torch.Tensor)` / `Table.search(torch.Tensor)` / `Table.to_torch()` (DLPack, zero copy) and `benodb.torch.IcebergIterableDataset`; `safetensors` is the checkpoint format shared with Candle and tch |
 | `dev` | pytest, boto3, duckdb, pyiceberg, … | running the test suite |
 | `src` | `maturin` | building from source |
 

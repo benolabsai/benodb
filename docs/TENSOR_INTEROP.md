@@ -1,5 +1,11 @@
 # Tensor Interoperability
 
+> **New to the stack?** Read [Tensor Stack: PyTorch, safetensors, and
+> Candle](TENSOR_STACK.md) first: it explains how the four pieces (Arrow,
+> DLPack, PyTorch/Candle, safetensors) relate, which one to choose, and how to
+> install every dependency combination. This page is the API and contract
+> reference for BenoDB's tensor boundaries.
+
 BenoDB has three tensor boundaries: a zero copy **DLPack** bridge in the core
 crate, an optional **Candle** adapter (`--features candle`, pure Rust), and an
 optional **PyTorch (`tch`)** adapter (`--features torch`) that links LibTorch.
