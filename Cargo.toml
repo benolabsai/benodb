@@ -82,6 +82,12 @@ candle = ["dep:candle-core"]
 # Candle's CUDA backend on top of `candle`. Requires nvcc and a CUDA toolkit at
 # build time; the default `candle` feature stays CPU only.
 candle-cuda = ["candle", "candle-core/cuda"]
+# PyTorch (`tch` / LibTorch bindings, issue #138). Optional so the default
+# build, `--features java` and the published wheels never link LibTorch. Point
+# the build at a LibTorch 2.15 distribution with `LIBTORCH=/path/to/libtorch`.
+torch = ["dep:tch"]
+# Fetch the matching CPU LibTorch at build time instead of using a local one.
+torch-download = ["torch", "tch/download-libtorch"]
 
 # GPU Acceleration Features
 wgpu = ["dep:wgpu", "benodb-gpu-ann/wgpu"]
@@ -120,6 +126,7 @@ hudi-core = { version = "0.6.0", default-features = false, optional = true }
 # Candle is pure Rust and already builds for contrib/benodb-mcp. Optional here
 # so `cargo build` stays free of tensor machinery.
 candle-core = { version = "0.11.0", default-features = false, optional = true }
+tch = { version = "0.27", optional = true }
 zstd = "0.13"
 bzip2 = "0.4.4"
 quick-xml = { version = "0.31", features = ["serialize"] }

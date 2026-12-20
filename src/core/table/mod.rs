@@ -65,6 +65,8 @@ pub mod write;
 
 #[cfg(feature = "candle")]
 pub mod candle;
+#[cfg(feature = "torch")]
+pub mod torch;
 
 #[cfg(test)]
 mod tests;

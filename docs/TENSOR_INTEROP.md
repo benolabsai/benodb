@@ -39,6 +39,12 @@ them. Pass `copy=True` for writable tensors that own their storage. Columns
 outside the DLPack set, such as `float64` or `int32`, fall back to pyarrow's
 numpy view and may copy.
 
+`Table.write(torch.Tensor)` is the reverse direction: for a contiguous CPU
+float32 tensor the Arrow vector column is built over `pa.foreign_buffer`, so
+the payload is not copied at ingest (the Parquet encode that follows still
+transforms it); other dtypes and non-CPU tensors copy (`.cpu()`,
+`.contiguous()`).
+
 `benodb.torch.IcebergIterableDataset` pins one manifest version and gives every
 DataLoader worker its own table handle at that version, so a multi worker epoch
 reads a single Iceberg snapshot even while another writer commits. Batches are
@@ -139,8 +145,28 @@ tensor write, export, and search through the CPU staging path.
 
 ## LibTorch (`tch-rs`)
 
-The `torch` feature described in issue #138 is not part of this release. It
-requires a LibTorch installation or `LIBTORCH_USE_PYTORCH=1`, and the acceptance
-criteria require every constructor to route through fallible `tch::Tensor::f_*`
-methods under the no panic policy. Landing it without a LibTorch test lane
-would add an unverified C++ ABI to the feature matrix, so it stays open.
+The `torch` feature (issue #138) links `tch` 0.27 against **LibTorch 2.15**.
+It is optional: the default build, `--features java` and the published wheels
+never link LibTorch.
+
+```bash
+# Build against a local LibTorch 2.15 distribution
+LIBTORCH=/path/to/libtorch cargo check --features torch
+# or let the build fetch the matching CPU distribution
+cargo check --features torch-download
+```
+
+The adapter (`src/core/table/torch.rs`) mirrors the Candle one and routes every
+constructor through the fallible `tch::Tensor::f_*` API:
+
+- `write_tensor_async(ids, vec_col, vectors)` — rank-2 `(B, d)` vector tensor,
+  optional rank-1 `id` tensor;
+- `vector_search_tensor_async(col, query, k, filter, max_concurrent)` — rank-1
+  `(d,)` or rank-2 `(B, d)` query through `vector_search_batch_async`;
+- `to_tensors_async(filter, columns, device)` — columns as tensors on the
+  requested device (vector columns rank 2 `(rows, d)`, primitive columns rank 1).
+  Values are copied once into torch-owned storage: `tch::Tensor::f_from_blob`
+  has no deleter hook, so a zero-copy CPU tensor could not be tied to the Arrow
+  batch's lifetime (the zero-copy tensor boundary is the DLPack path above);
+- `tensor_stream_async(version, filter, columns, batch_size)` — snapshot-pinned
+  (`at_version_owned`) coalesced `RecordBatch` stream for Rust training loops.

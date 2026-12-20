@@ -127,3 +127,19 @@ def test_round_trip_torch_write_to_torch_read(tmp_path):
     np.testing.assert_allclose(
         out["vector"].numpy(), payload.numpy(), rtol=0, atol=0
     )
+
+
+def test_torch_float32_ingest_is_zero_copy():
+    """The Arrow FixedSizeList buffer aliases the tensor's storage (#138)."""
+    from benodb import _torch_tensor_to_arrow
+
+    t = torch.arange(4 * DIM, dtype=torch.float32).reshape(4, DIM)
+    arr = _torch_tensor_to_arrow(t)
+    flat = arr.flatten()
+    assert pa.types.is_float32(flat.type)
+    assert (
+        flat.buffers()[1].address == t.data_ptr()
+    ), "the Arrow data buffer must alias the tensor allocation"
+    np.testing.assert_array_equal(
+        flat.to_numpy(zero_copy_only=False), t.reshape(-1).numpy()
+    )

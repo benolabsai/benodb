@@ -72,6 +72,33 @@ def _coerce_query_matrix(queries):
     return queries
 
 
+
+def _torch_tensor_to_arrow(t):
+    """Convert a contiguous CPU ``torch.Tensor`` to a FixedSizeList Arrow array.
+
+    Zero copy for a float32 tensor (issue #138): the Arrow data buffer is a
+    ``pa.foreign_buffer`` that aliases the tensor's storage, and ``base=t`` keeps
+    the tensor alive while the array is referenced. Other dtypes fall back to a
+    numpy copy through ``pa.array``.
+    """
+    import torch
+
+    if t.dim() == 1:
+        t = t.unsqueeze(0)
+    if t.dim() != 2:
+        raise TypeError(f"write() accepts a 1-D or 2-D float tensor, got {t.dim()}-D")
+    if pa is None:
+        raise TypeError("pyarrow is required to ingest torch tensors")
+    rows, d = int(t.shape[0]), int(t.shape[1])
+    if rows == 0 or d == 0:
+        raise ValueError("write() requires a non-empty tensor")
+    if t.dtype == torch.float32 and t.is_cpu:
+        buf = pa.foreign_buffer(t.data_ptr(), rows * d * 4, base=t)
+        flat = pa.Array.from_buffers(pa.float32(), rows * d, [None, buf])
+    else:
+        flat = pa.array(t.numpy().reshape(-1))
+    return pa.FixedSizeListArray.from_arrays(flat, d)
+
 def _writable(arr):
     """Return a writable numpy view of ``arr``.
 
@@ -3456,18 +3483,7 @@ class Table:
                     # which copied the payload twice and produced d scalar
                     # columns instead of one vector column.
                     t = data.detach().cpu().contiguous()
-                    if t.dim() == 1:
-                        t = t.unsqueeze(0)
-                    if t.dim() != 2:
-                        raise TypeError(
-                            f"write() accepts a 1-D or 2-D float tensor, got {t.dim()}-D"
-                        )
-                    if not pa:
-                        raise TypeError("pyarrow is required to ingest torch tensors")
-                    np_view = t.numpy()
-                    d = np_view.shape[1]
-                    flat = pa.array(np_view.reshape(-1))
-                    vectors = pa.FixedSizeListArray.from_arrays(flat, d)
+                    vectors = _torch_tensor_to_arrow(t)
                     return self._write_arrow(pa.table({"vector": vectors}), device=device)
             except ImportError:
                 pass

@@ -35,6 +35,24 @@ migration path, and resolution record once cleared.
 
 ---
 
+## Optional native runtimes (feature-gated)
+
+These dependencies are **not** in the default build, `--features java`, or the
+published wheels; `cargo deny` sees them only because `deny.toml` sets
+`all-features = true`.
+
+| Feature | Crate | Native dependency | Risk |
+|---|---|---|---|
+| `candle` / `candle-cuda` | `candle-core` 0.11 | none on CPU (pure Rust); CUDA backend needs nvcc + a CUDA toolkit | compile-time only; dynamic dispatch for kernels |
+| `torch` / `torch-download` | `tch` 0.27 → `torch-sys` 0.27 | **LibTorch 2.15** C++ ABI (`LIBTORCH=/path/to/libtorch`, or `LIBTORCH_USE_PYTORCH=1` against `torch==2.15.0`; `torch-download` fetches the CPU distribution) | pins the LibTorch major/minor (`torch-sys` refuses other versions unless `LIBTORCH_BYPASS_VERSION_CHECK` is set); only built on request |
+
+`tch` is used strictly through the fallible `Tensor::f_*` API (no panic
+policy), so a torch error is an `anyhow::Error`, never an abort
+(`src/core/table/torch.rs`). The Python wheels reach PyTorch through DLPack
+without linking LibTorch.
+
+---
+
 ## Accepted Advisories (Active)
 
 ### RUSTSEC-2025-0141 — `bincode` is unmaintained
