@@ -47,7 +47,10 @@ pub fn coalesce_record_batch_stream(
                     }
                     let schema = buf[0].schema();
                     let merged = if buf.len() == 1 {
-                        buf.pop().expect("non-empty batch buffer")
+                        let Some(single) = buf.pop() else {
+                            return None;
+                        };
+                        single
                     } else {
                         match arrow::compute::concat_batches(&schema, &buf) {
                             Ok(m) => m,

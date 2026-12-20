@@ -204,11 +204,7 @@ impl InMemoryVectorIndex {
             );
         }
         for chunk in &other.chunks {
-            let rows = if self.dim == 0 {
-                0
-            } else {
-                chunk.data.len() / self.dim
-            };
+            let rows = chunk.data.len().checked_div(self.dim).unwrap_or(0);
             self.chunks.push(VectorChunk {
                 start_row: self.count,
                 data: Arc::clone(&chunk.data),
@@ -339,7 +335,7 @@ impl InMemoryVectorIndex {
             .chunks
             .par_iter()
             .flat_map(|chunk| {
-                let rows = if dim == 0 { 0 } else { chunk.data.len() / dim };
+                let rows = chunk.data.len().checked_div(dim).unwrap_or(0);
                 (0..rows).into_par_iter().filter_map(move |local| {
                     let row = chunk.start_row + local;
                     if let Some(f) = filter {

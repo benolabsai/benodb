@@ -16,14 +16,16 @@ use super::session::BenoDbSession;
 use super::BenoDbTableProvider;
 
 /// `<ident>[.<ident>] AS OF <digits>` or `... AT SNAPSHOT <digits>`.
-fn time_travel_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn time_travel_re() -> Result<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
             r"(?i)\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s+(?:AS\s+OF|AT\s+SNAPSHOT)\s+(\d+)\b",
         )
-        .expect("time-travel regex")
+        .ok()
     })
+    .as_ref()
+    .ok_or_else(|| anyhow::anyhow!("time-travel regex failed to compile"))
 }
 
 /// Rewrite every `t AS OF <v>` / `t AT SNAPSHOT <v>` table reference in `sql`
@@ -32,17 +34,20 @@ fn time_travel_re() -> &'static Regex {
 /// `sql` must already be comment-stripped. Returns the rewritten SQL (or the
 /// input unchanged when it has no time-travel clause).
 pub async fn rewrite_sql(session: &BenoDbSession, sql: &str) -> Result<String> {
-    if !time_travel_re().is_match(sql) {
+    let re = time_travel_re()?;
+    if !re.is_match(sql) {
         return Ok(sql.to_string());
     }
     let mut out = String::with_capacity(sql.len() + 32);
     let mut last = 0usize;
-    for caps in time_travel_re().captures_iter(sql) {
-        let whole = caps.get(0).expect("group 0");
-        let table_name = caps.get(1).expect("group 1").as_str();
-        let version: u64 = caps
-            .get(2)
-            .expect("group 2")
+    for caps in re.captures_iter(sql) {
+        let (Some(whole), Some(table_name), Some(version_raw)) =
+            (caps.get(0), caps.get(1), caps.get(2))
+        else {
+            continue;
+        };
+        let table_name = table_name.as_str();
+        let version: u64 = version_raw
             .as_str()
             .parse()
             .context("AS OF: invalid snapshot version")?;
