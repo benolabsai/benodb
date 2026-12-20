@@ -24,6 +24,13 @@ reverse proxy that terminates TLS.
 See [docs/INSTALLATION.md](docs/INSTALLATION.md) for the recommended deployment
 topology.
 
+The cryptographic boundaries, algorithm allow-list, key ownership and the
+post-quantum migration path are recorded in
+[ADR-012](docs/architecture/ADR_012_cryptography_and_post_quantum.md). In
+short: the core ships **no TLS and no signing keys**; `HS256` (≥256-bit secret)
+is preferred, `RS256` is the OIDC interop exception, and hybrid X25519+ML-KEM
+TLS is expected at the terminating proxy.
+
 ## Dependency Advisories
 
 Reviewed-and-accepted advisories (unmaintained or low-reachability transitive

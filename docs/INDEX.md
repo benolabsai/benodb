@@ -39,6 +39,8 @@ BenoDB provides native connectors and API bridges for data engineering and AI ec
 * **[ADR-008: PendingCommit Transaction State Machine](https://benolabsai.com/docs/guides/adr_008.html)**: Explicit `Staging -> ManifestCommitted -> IcebergPublished` commit phases, linearizable `buffer_epoch` read double-check, segmented WAL rotation/watermark pruning, and V3/REST CAS convergence.
 * **[ADR-009: Catalog Parity & CAS Hardening](https://benolabsai.com/docs/guides/adr_009.html)**: Every catalog adapter compare-and-swaps on `metadata_location` and surfaces a lost race as a retryable conflict.
 * **[ADR-010: Iceberg V3 & Cross-Engine Conformance](https://benolabsai.com/docs/guides/adr_010.html)**: Spec-exact `deletion-vector-v1` writes, published row lineage, and a foreign reader that shares no engine code as the acceptance test.
+* **[ADR-011: Iceberg Format Layer as a Standalone Spec-Only Crate](https://benolabsai.com/docs/guides/adr_011.html)**: The Iceberg metadata layer lives in `benodb-iceberg`, and its public API speaks only spec concepts.
+* **[ADR-012: Standard Primitives Only, No Signing Keys in the Core, Hybrid-PQ Migration](https://benolabsai.com/docs/guides/adr_012.html)**: JWT algorithm allow-list (`HS256` / `RS256`), TLS terminated at the proxy (hybrid X25519+ML-KEM target), no private keys in the core, and the NIST IR 8547 migration timeline.
 
 ### 2. Table Storage & Catalogs
 * **[Apache Iceberg Storage & Zero-Copy Interop](ICEBERG_STORAGE.md)**: Unified architecture guide to native Iceberg V2/V3 storage, PyIceberg validation, metadata specifications, partition/sort evolution, and multi-engine zero-copy reads (DuckDB, Spark, Trino).

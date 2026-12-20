@@ -15,6 +15,10 @@ It also adds MPS and AMD ROCm tensor-device support (`candle-metal`,
 (`docs/TENSOR_STACK.md`), and the `safetensors` dependency in the `torch`
 extra; the minimum supported Python is now 3.11.
 
+Documentation: ADR-012 records the core's cryptography boundary — standard
+primitives only, no signing keys in the core, and the dated hybrid post-quantum
+migration — and `SECURITY.md` points at it. No behaviour change.
+
 ### Tensor adapters: MPS (`candle-metal`, `Device::Mps`) and AMD ROCm (#138)
 
 - **`candle-metal`** feature enables Candle's Metal backend on Apple Silicon

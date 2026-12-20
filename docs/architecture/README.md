@@ -86,13 +86,14 @@ log.
 | [008](ADR_008_PENDING_COMMIT_STATE_MACHINE.md) | An explicit `PendingCommit` state machine with a fixed lock order governs every flush |
 | [009](ADR_009_CATALOG_PARITY_AND_CAS_HARDENING.md) | Every catalog must compare-and-swap on `metadata_location` and surface a lost race as a retryable conflict |
 | [010](ADR_010_ICEBERG_V3_DELETION_VECTORS_AND_CROSS_ENGINE_CONFORMANCE.md) | V3 writes follow the published spec, and a foreign reader that shares no engine code is the acceptance test |
+| [011](ADR_011_BENODB_ICEBERG_STANDALONE_FORMAT_CRATE.md) | The Iceberg format layer is a standalone crate whose public API speaks only spec concepts |
+| [012](ADR_012_cryptography_and_post_quantum.md) | Standard primitives only, no signing keys in the core, and a dated hybrid post-quantum migration |
 
 The series is contiguous. Numbers are never reused, so a future record continues
-at 011.
+at 013.
 
 Three documents that had been numbered as ADRs were deleted in `v0.16.0` because
 they were not decisions: a graph-RAG feature set with a post-mortem, a binding
 ergonomics fix list, and a partitioned-indexing fix list. Their surviving content
 is in [`CHANGELOG.md`](https://github.com/benolabsai/benodb/blob/main/CHANGELOG.md).
 Deleting them is the reason the series could be renumbered contiguously.
-- [`ADR-011`](ADR_011_BENODB_ICEBERG_STANDALONE_FORMAT_CRATE.md): The Iceberg format layer is a standalone crate, and its public API speaks only spec concepts.
