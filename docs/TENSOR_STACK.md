@@ -1,5 +1,7 @@
 # Tensor Stack: PyTorch, safetensors, and Candle
 
+> Verified against: benodb 0.20 · `tch` 0.27 · `candle-core` 0.11 · torch/LibTorch 2.15.0 · 2026-12-20.
+
 BenoDB stores vectors as Apache Arrow `FixedSizeList<Float32>` (or `Float64`)
 columns inside Iceberg tables. It does **not** bundle a tensor runtime: models,
 training loops, and checkpoints stay in your process. Four pieces make up the
@@ -25,7 +27,7 @@ Two boundaries worth stating up front:
   `float32` `torch.Tensor` can enter Arrow without an intermediate copy, but
   the Parquet encode on `commit()` materialises the column in the table — the
   storage representation is always written. See the lifecycle and lifetime
-  contract under [DLPack](#dlpack-zero-copy-cpu-tensor-bridge-python-pytorch).
+  contract under [DLPack](#2-dlpack--zero-copy-cpu-tensor-bridge-python-pytorch).
 - **The adapters are data-interchange boundaries, not a GPU-resident vector
   store.** Candle and `tch` accept CUDA/ROCm/MPS tensors, but stage them to the
   CPU before they become Arrow batches; the engine does not hold tensors
@@ -67,8 +69,12 @@ runtimes (kernel and precision differences).
 
 ### 1. Arrow — the native data plane
 
-- A vector column is `FixedSizeList<Float32>` (Candle also exports
-  `FixedSizeList<Float64>`) with element type `float32`.
+- A vector column is `FixedSizeList<Float32>` (element type `float32`, length =
+  the embedding dimension). `FixedSizeList<Float64>` columns are also accepted —
+  the Candle adapter can export them, and a `float64` torch tensor written via
+  `write(torch.Tensor)` produces one — but the Rust Candle / `tch` ingest
+  adapters always write `Float32`, and a column with a declared vector index is
+  coerced to `Float32` on write.
 - Every write goes through the engine's own Arrow ingest path — schema
   validation, dimension checks, WAL durability — regardless of which runtime
   produced the tensors.
@@ -103,22 +109,32 @@ already do this).
 **Lifetime and ownership contract (zero-copy write).** The Arrow vector column
 is built over `pa.foreign_buffer(t.data_ptr(), rows * dim * 4, base=t)`: the
 buffer's `base` keeps the torch tensor alive for as long as the Arrow array (or
-anything derived from it) is referenced, and Arrow buffers are immutable. Two
-obligations follow for the caller:
+anything derived from it) is referenced, and Arrow buffers are immutable.
 
-1. **Do not mutate the tensor** while `write(...)` is running — the engine reads
-   the foreign buffer during the call and encodes it into Parquet at commit.
-2. **Do not rely on the tensor after `write` returns** to hold the written data:
-   the commit writes its own Arrow/Parquet representation. `.cpu()` on a GPU
-   tensor is a host transfer and allocation — it is not avoided by the
-   zero-copy ingest path, so batch size should be chosen against embedding
-   dimension, GPU memory, and Parquet row-group size (the ingest helper reads
-   the buffer once per call).
+`write(...)` appends a serialised copy to the WAL immediately (so a crash
+before commit can still recover the rows), **but the in-memory pending batch
+still aliases the tensor**, and that buffered batch is what the Parquet encode
+reads when the buffer is flushed — on `commit()`, or earlier on spillover past
+`BDB_CACHE_GB` / autocommit. The obligations that follow:
+
+1. **Do not mutate the tensor until `commit()` completes.** A write to the
+   tensor (or another thread reusing its storage) between `write(...)` and the
+   flush changes what gets encoded into the committed Parquet segment, and the
+   WAL replay would disagree with it.
+2. **Freeing the tensor is safe; reusing its memory is not.** Arrow's `base=t`
+   reference keeps the tensor alive, but the next batch reusing the same
+   storage buffer is the same violation as mutating it.
+
+`.cpu()` on a GPU tensor is a host transfer and allocation — it is not avoided
+by the zero-copy ingest path, so batch size should be chosen against embedding
+dimension, GPU memory, and Parquet row-group size.
 
 The zero-copy *read* direction (`to_torch()`) is the mirror image: the returned
 tensor aliases read-only Arrow memory, stays valid only while the table scan
 holds that buffer alive (the tensor keeps its reference), and must not be
-mutated — pass `copy=True` when you need writable storage.
+mutated — pass `copy=True` when you need writable storage. The capsule is a
+v0.x `DLManagedTensor` and carries no read-only flag, so torch does not enforce
+this; an in-place write is undetected.
 
 ### 3. Candle adapter (`--features candle`)
 
@@ -179,21 +195,22 @@ Which API loads and saves it, per runtime:
 
 | Runtime | Read | Write | Notes |
 | :--- | :--- | :--- | :--- |
-| Python · torch (`safetensors.torch`) | `load_file(path, device=...)`, `safe_open(path, framework="pt", device=...)` | `save_file(dict[str, Tensor], path)` | tensors must be contiguous and not share storage; `device=` moves on load; `safe_open(...).get_slice(name)[a:b]` reads part of a tensor without materialising it |
+| Python · torch (`safetensors.torch`) | `load_file(path, device=...)`, `safe_open(path, framework="pt", device=...)` | `save_file(dict[str, Tensor], path)`; `save_model(model, path)` for tied weights | tensors must be contiguous and not share storage; `device=` moves on load; `safe_open(...).get_slice(name)[a:b]` reads part of a tensor without materialising it |
 | Python · numpy (`safetensors.numpy`) | `load_file(path)`, `safe_open(path, framework="numpy")` | `save_file(dict[str, ndarray], path)` | no torch required |
 | Python · bytes | `safetensors.load(blob)` | `safetensors.save(dict) -> bytes` | `save_file` accepts a path only (no `BytesIO`) |
 | Candle (`candle_core::safetensors`) | `load(path, &device)`, `load_buffer(&[u8], &device)`, `unsafe { MmapedSafetensors::new(path) }` + `.load(name, &dev)` | `save(&HashMap<String, Tensor>, path)`, `Tensor::save_safetensors(name, path)` | `candle-core` 0.11 already depends on `safetensors` 0.8; `VarBuilder::from_mmaped_safetensors` lives in `candle-nn` |
 | tch / LibTorch (`tch::Tensor`) | `Tensor::read_safetensors(path) -> Vec<(String, Tensor)>`, `VarStore::read_safetensors(path)`, `VarStore::load(path)` | `Tensor::write_safetensors(&named, path)`, `VarStore::save(path)` | `VarStore::load` / `save` pick the format from the extension (`.safetensors` vs `.bin`/`.pt` vs C++ module); tch 0.27 bundles `safetensors` 0.3.3 internally; `write_safetensors` rejects sparse and non-contiguous tensors |
 
-Candle cannot read `pytorch_model.bin` (the pickle format) — it needs
-`safetensors`, which is why Hugging Face repositories publish
-`model.safetensors`.
+Candle can also load legacy PyTorch pickle checkpoints (`pytorch_model.bin`,
+`.pt`) through `VarBuilder::from_pth` or `candle_core::pickle`, but safetensors
+is the better choice: mmap-able, no pickle parsing, and what Hugging Face
+repositories publish as `model.safetensors`.
 
 ## Which runtime should I use?
 
 | You are… | Use | Install |
 | :--- | :--- | :--- |
-| Python, training or inference with PyTorch | `benodb[torch]` (DLPack, zero-copy CPU) | `pip install "benodb[torch]"` |
+| Python, training or inference with PyTorch | `benodb[torch]` (DLPack, zero-copy CPU) — not CI-tested, see Status | `pip install "benodb[torch]"` |
 | Python, only reading/writing checkpoints | `safetensors` (numpy backend) | `pip install safetensors` |
 | Rust, cannot ship a C++ runtime | Candle (`--features candle`) | `cargo build --features candle` |
 | Rust, already linking LibTorch | `tch` (`--features torch`) | `cargo build --features torch` + LibTorch 2.15 |
@@ -203,13 +220,15 @@ Candle cannot read `pytorch_model.bin` (the pickle format) — it needs
 
 ## Installing every dependency combination
 
-Prerequisites common to the source builds: Rust **1.100** (pinned in
-`rust-toolchain.toml`) and `protoc` (the engine's build script needs it).
-Python wheels need **Python ≥ 3.11** and nothing else. The PyTorch interop
-additionally follows the torch wheel: the examples below pin `torch==2.15.0`,
-whose Linux/macOS wheels require Python 3.11+ (PyTorch 2.15 publishes no 3.10
-wheels); `benodb[torch]` itself accepts any `torch>=2.0,<3` the interpreter can
-resolve.
+Prerequisites common to the source builds: Rust **1.100** (`rust-version =
+"1.100"` in `Cargo.toml` and the pin in `rust-toolchain.toml`; a downstream
+crate depending on `benodb = "0.20"` therefore needs Rust 1.100 or newer) and
+`protoc` (the engine's build script needs it). Python wheels need **Python ≥
+3.11** and nothing else. The PyTorch interop additionally follows the torch
+wheel: the examples below pin `torch==2.15.0`, whose Linux/macOS wheels require
+Python 3.11+ (PyTorch 2.15 publishes no 3.10 wheels). `benodb[torch]` declares
+`torch>=2.0,<3`; only one torch version is exercised locally (CPU) — no CI job
+installs torch — so other versions in the range are untested.
 
 ### A. Python — the wheel plus PyTorch (DLPack interop)
 
@@ -273,24 +292,10 @@ tch = "0.27"
 **do not** set `LIBTORCH_BYPASS_VERSION_CHECK`, because the generated C++ wrapper
 is version-specific and an ABI mismatch fails at link or run time.
 
-| Platform | LibTorch 2.15.0 source | Loader path variable |
-| :--- | :--- | :--- |
-| Linux x86_64 CPU | release asset `libtorch-2.15.0`: `libtorch-shared-with-deps-2.15.0+cpu.zip` | `LD_LIBRARY_PATH` |
-| macOS arm64 (MPS) | release asset `libtorch-2.15.0`: `libtorch-macos-arm64-2.15.0.zip` (upstream `libtorch/cpu/libtorch-macos-arm64-2.15.0.zip`) | `DYLD_LIBRARY_PATH` |
-| AMD ROCm (HIP) | `download.pytorch.org/libtorch/rocm10.0/libtorch-shared-with-deps-2.15.0+rocm10.0.zip`, or the ROCm 10.0 `torch==2.15.0` wheel + `LIBTORCH_USE_PYTORCH=1` | `LD_LIBRARY_PATH` |
-| NVIDIA CUDA | no standalone 2.15.0 archive at `libtorch/cu*`; use a CUDA `torch==2.15.0` wheel + `LIBTORCH_USE_PYTORCH=1` | `LD_LIBRARY_PATH` |
-
-```bash
-gh release download libtorch-2.15.0 --repo benolabsai/benodb \
-    --pattern 'libtorch-shared-with-deps-2.15.0+cpu.zip*'   # or libtorch-macos-arm64-2.15.0.zip*
-sha256sum -c libtorch-shared-with-deps-2.15.0+cpu.zip.sha256
-unzip -q libtorch-shared-with-deps-2.15.0+cpu.zip
-export LIBTORCH="$PWD/libtorch" LD_LIBRARY_PATH="$PWD/libtorch/lib"
-cargo test --features torch --lib table::torch
-```
-
-The exact archives, sha256 checksums, ROCm/CUDA constraints, and the
-`--features torch-download` caveat (it does not work on aarch64 macOS) live in
+Per-platform LibTorch 2.15.0 sources — Linux x86_64 CPU, macOS arm64 (MPS), AMD
+ROCm 10.0, NVIDIA CUDA 13.2 / 13.4 — the `libtorch-2.15.0` release assets, the
+sha256 checksums to verify them against, the loader path variables, and the
+`--features torch-download` caveat (it does not work for aarch64 macOS) live in
 [Tensor Interoperability](TENSOR_INTEROP.md#where-the-libtorch-build-comes-from).
 `safetensors` comes built in with tch (`Tensor::read_safetensors` /
 `write_safetensors`, `VarStore::load` / `save`).
@@ -322,37 +327,64 @@ process share both the **checkpoint** (safetensors) and the **embeddings**
 ```python
 import torch
 import benodb as bdb
-from benodb.torch import IcebergIterableDataset
-from safetensors.torch import save_file
+from safetensors.torch import save_model
 
-# 1. Stream a table at one pinned Iceberg snapshot, sharded across workers.
-#    DataLoader workers must use the `spawn` start method.
-dataset = IcebergIterableDataset(
-    "file:///data/edgar/chunks", columns=["id", "content"]
-)
+# 1. Pin one Iceberg snapshot on this handle (a multi-worker pass reads the same
+#    data while another writer commits) and stream text batches.
+src = bdb.Table("file:///data/edgar/chunks")
+src.at_version(src.snapshot_version())
+batches = src.to_arrow_stream(columns=["id", "content"])
 
-# 2. Compute embeddings and write the batch. write(torch.Tensor) ingests one
-#    FixedSizeList column named `vector`; a contiguous CPU float32 tensor is
-#    zero copy into the Arrow buffer. Batch the GPU forward pass so that
-#    `.cpu()` stays a reasonable host transfer: batch size trades GPU memory
-#    and transfer time against the number of commits (and Parquet row groups).
-embeddings = my_model(ids, tokenizer, device="cuda")   # torch.Tensor (N, d), float32
+# 2. Compute embeddings and write each batch. `write(torch.Tensor)` writes a
+#    single FixedSizeList column named `vector` (no row ids); a contiguous CPU
+#    float32 tensor is zero copy into the Arrow buffer. The tensor must stay
+#    unmodified until commit() — the buffered Arrow batch aliases it (see the
+#    lifetime contract above). Batch the GPU forward pass so `.cpu()` stays a
+#    reasonable host transfer.
 out = bdb.Table("file:///data/edgar/chunk_embeddings")
-out.write(embeddings.cpu())     # `.cpu()` is a host copy; zero-copy starts after it
+for batch in batches:
+    with torch.inference_mode():
+        emb = my_model(batch["content"].to_pylist(), device="cuda").float()
+    out.write(emb.detach().cpu().contiguous())   # .cpu() is the host copy
 out.commit()
 
 # 3. Export back to a device for analysis (copies; DLPack capsules are CPU).
 tensors = out.to_torch(columns=["vector"], device="mps")
 
 # 4. Save the weights in safetensors — readable by Candle and tch.
-save_file(my_model.state_dict(), "encoder.safetensors",
-          metadata={"model": "my-encoder", "dim": "2560"})
+#    save_model handles tied weights (save_file rejects shared storage).
+save_model(my_model, "encoder.safetensors",
+           metadata={"model": "my-encoder", "dim": "2560"})
+```
+
+For **numeric** training tables, `benodb.torch.IcebergIterableDataset` wraps this
+snapshot-pinned stream as a PyTorch `IterableDataset` (one table handle per
+DataLoader worker, batches sharded by scan batch index; use the `spawn` start
+method). It converts every selected column to a torch tensor, so it accepts
+numeric and bool columns only — a string column raises `TypeError`; stream text
+with `to_arrow_stream` as above.
+
+`write(torch.Tensor)` carries no row ids — the batch it builds has a single
+`vector` column, so embeddings written that way cannot be joined back to their
+source rows by id. To keep an `id` alongside the vectors, write an Arrow table
+with both columns (this copies the vectors from numpy into Arrow; the
+tensor-only path stays zero copy). The Rust Candle / `tch` adapters accept an
+optional id tensor directly and write it as an `id` `Int64` column:
+
+```python
+import pyarrow as pa
+
+ids = batch["id"].to_numpy()                     # int64 ids for this batch
+vec = pa.FixedSizeListArray.from_arrays(
+    pa.array(emb.numpy().reshape(-1), type=pa.float32()), emb.shape[1])
+out.write(pa.table({"id": pa.array(ids, type=pa.int64()), "vector": vec}))
+out.commit()
 ```
 
 ### Rust (Candle) — load the same checkpoint, embed, search
 
 ```rust
-use candle_core::{DType, Device};
+use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use benodb::Table;
 
@@ -364,7 +396,13 @@ let model = build_encoder(vb)?;                          // your model code
 
 let table = Table::new_async("file:///data/edgar/chunk_embeddings".into()).await?;
 let vectors = model.encode(&texts, &device)?;            // (N, d) Candle Tensor
-table.write_candle_tensor_async(None, "vector", &vectors).await?;
+// Optional ids: rank-1 tensor (any integer dtype, converted to Int64), written
+// to the `id` column so embeddings join back to their source rows. Passing
+// `None` writes the vector column only.
+let ids = Tensor::from_vec(row_ids, (rows,), &Device::Cpu)?;
+table
+    .write_candle_tensor_async(Some(&ids), "vector", &vectors)
+    .await?;
 table.commit_async().await?;
 
 let query = model.encode(&["phantom stock deferred compensation"], &device)?;
@@ -416,6 +454,25 @@ column.
 | Arrow ↔ tch (any device) | one, plus device transfer | adapter owns staging |
 | safetensors → runtime | mmap or copy | Candle `MmapedSafetensors` maps the file lazily; the Python `safetensors.torch` / `safetensors.numpy` loaders and tch's `read_safetensors` copy into tensor storage |
 
+### Measured on one host
+
+AMD Ryzen 9 5900XT (32 threads), 121 GB RAM, local NVMe; benodb 0.20 source
+build (Python, CPU tensors, torch 2.14.1); 100 000 × 1024 float32 = 410 MB;
+`BDB_CACHE_GB` default, fresh table per run, two runs each:
+
+| Path | Time |
+| :--- | :--- |
+| `write(torch.Tensor)` (zero copy at ingest) | 190–230 ms, then `commit()` 850 ms (1.7 s on the cold first run) |
+| numpy → Arrow `FixedSizeList`, `write(pa.Table)` (one copy) | 145–150 ms, then `commit()` 865–890 ms (1.1 s cold) |
+| `to_torch(columns=["vector"], copy=False)` (scan + DLPack) | 660–760 ms |
+| `to_torch(columns=["vector"], copy=True)` | 630–820 ms (within noise) |
+
+What it says: at this size the boundary copy is small next to the Parquet
+encode on `commit()`, which dominates the write, and `to_torch` is dominated by
+the scan — the zero-copy path mostly buys latency per small batch and one fewer
+copy of the embedding matrix in memory. One host's numbers (±100 ms), not a
+general benchmark; a full sweep is tracked in issue #187.
+
 ## Status: what is covered by CI
 
 | Surface | Coverage |
@@ -433,15 +490,35 @@ column.
 - **DLPack is CPU only.** `to_torch(device="mps")` copies, and an MPS/CUDA
   tensor passed to `write` / `search` is staged to CPU first. There is no
   device-resident tensor across the engine boundary.
-- **`to_torch()` is read-only.** The default tensors alias Arrow memory; use
-  `copy=True` before mutating.
+- **`to_torch()` is read-only by convention, not enforced.** The default tensors
+  alias read-only Arrow memory. The DLPack capsule is a v0.x
+  `DLManagedTensor`, which has no read-only flag, so torch cannot detect an
+  in-place write: mutating the tensor corrupts shared Arrow memory, or faults
+  when the buffer is mmap-backed. Use `copy=True` before mutating.
+- **There is no zero-copy Arrow → tensor path in Rust.** `tch`'s
+  `Tensor::f_from_blob` has no deleter hook and Candle owns a `Vec<T>`, so both
+  Rust adapters copy once. `core::dlpack::export_buffer` produces a DLPack
+  capsule over the Arrow buffer, but consuming it needs your own FFI.
 - **LibTorch must be exactly 2.15.0** for `tch` 0.27. Do not bypass the version
   check.
 - **`candle-metal` is macOS only** (the `objc2` crates refuse other targets);
   `candle-cuda` needs the CUDA toolkit at build time, and the driver's PTX
   ceiling can be tighter than the toolkit (see TENSOR_INTEROP.md).
-- **Candle needs safetensors**, not `pytorch_model.bin`. Convert existing
-  checkpoints with `safetensors.torch.save_file({k: torch.load(...)[k]}, ...)`.
+- **Prefer safetensors for Candle.** Candle can read `pytorch_model.bin` via
+  `VarBuilder::from_pth`, but safetensors loads by mmap and needs no pickle
+  parsing. Converting an existing checkpoint is a one-off in a trusted
+  environment (`weights_only=True` refuses arbitrary pickled objects); if
+  `save_file` rejects shared storage (tied weights), save the instantiated
+  model with `safetensors.torch.save_model`:
+
+  ```python
+  import torch
+  from safetensors.torch import save_file
+
+  sd = torch.load("pytorch_model.bin", map_location="cpu", weights_only=True)
+  save_file({k: v.contiguous() for k, v in sd.items()}, "model.safetensors",
+            metadata={"format": "pt"})
+  ```
 - **Nulls are rejected** by the torch and Candle adapters: a tensor has no null
   bitmap, and filling nulls with zero would change the data.
 - **DataLoader workers**: use the `spawn` start method for
@@ -449,7 +526,8 @@ column.
   supported.
 - **safetensors Python writes**: `save_file` takes a path (not a `BytesIO`);
   use `safetensors.save(...)` for bytes. Torch tensors must be contiguous and
-  not share storage; sparse tensors are rejected.
+  not share storage; sparse tensors are rejected, and tied weights (shared
+  storage) need `save_model(model, path)` instead of `save_file(state_dict)`.
 
 ## See also
 

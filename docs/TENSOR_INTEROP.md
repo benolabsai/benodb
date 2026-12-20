@@ -6,6 +6,8 @@
 > install every dependency combination. This page is the API and contract
 > reference for BenoDB's tensor boundaries.
 
+Verified against: benodb 0.20 · `tch` 0.27 · `candle-core` 0.11 · torch/LibTorch 2.15.0 · 2026-12-20.
+
 BenoDB has three tensor boundaries: a zero copy **DLPack** bridge in the core
 crate, an optional **Candle** adapter (`--features candle`, pure Rust), and an
 optional **PyTorch (`tch`)** adapter (`--features torch`) that links LibTorch.
@@ -55,8 +57,10 @@ runtime; Python reaches PyTorch through DLPack.
   API, `core::dlpack`, or the pure-Rust Candle adapter (`--features candle`) for
   Rust tensor work.
 - **You need zero-copy Arrow → tensor in Rust.** `tch::Tensor::f_from_blob` has
-  no deleter hook, so the adapter copies once into torch-owned storage;
-  `core::dlpack::import_tensor` yields borrowed read-only views instead.
+  no deleter hook, so the adapter copies once into torch-owned storage.
+  `core::dlpack::export_buffer` produces a DLPack capsule over the Arrow buffer
+  (the zero-copy primitive), but consuming it needs your own FFI: neither `tch`
+  nor Candle can adopt it.
 - **You need device-resident or streamed GPU tensors.** `to_tensors_async`
   copies to the CPU first and stages with `f_to_device` per call — no
   persistent VRAM residency, no CUDA-stream batching, and ingest stages every
@@ -80,33 +84,31 @@ from an Arrow `Buffer`:
   producer's deleter exactly once. Typed accessors are `f32_view`, `i64_view`,
   `u8_view`, and `f16_bits_view`, the last returning raw 16 bit words.
 
-Exported Arrow memory is read only. A consumer that needs mutable memory must
-copy, because Arrow buffers are shared immutably and may be backed by a memory
-map. The import side enforces the same rule: every typed view is an immutable
-slice.
+Exported Arrow memory is read only — by convention, not enforcement: the capsule
+is a v0.x `DLManagedTensor`, which has no read-only flag, so a consumer such as
+torch cannot detect an in-place write. A consumer that needs mutable memory
+must copy, because Arrow buffers are shared immutably and may be backed by a
+memory map. The import side enforces the same rule: every typed view is an
+immutable slice.
 
-Scope for this release is the CPU device and the four element types above.
-CUDA, ROCm, XPU, and Metal staging are out of scope, and a tensor on one of
-those devices is rejected at import rather than copied implicitly.
+As of `benodb` 0.20, the DLPack boundary supports the CPU device and the four
+element types above. CUDA, ROCm, XPU, and Metal staging are out of scope, and a
+tensor on one of those devices is rejected at import rather than copied
+implicitly.
 
 ## Python PyTorch (`Table.to_torch`)
 
 BenoDB wheels require Python ≥ 3.11. The `torch` extra installs `torch` and
-`safetensors`; the wheel you install decides the GPU backend (`torch==2.15.0`
-publishes Linux/macOS wheels for Python 3.11+, and no 3.10 wheels):
+`safetensors` (`torch>=2.0,<3`, `safetensors>=0.4`; only one torch version is
+exercised locally — see the Status table in [Tensor Stack](TENSOR_STACK.md)):
 
 ```bash
-pip install "benodb[torch]"   # installs torch>=2.0,<3 and safetensors>=0.4; the
-                              # extra is only for this Python interop; the Rust
-                              # `tch` adapter below is a source build
+pip install "benodb[torch]"   # the extra is only for this Python interop; the
+                              # Rust `tch` adapter below is a source build
 ```
 
-| Hardware | Torch wheel | Then use |
-| :--- | :--- | :--- |
-| Linux, CPU only | `pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu` (then `benodb[torch]` is already satisfied) | `to_torch(device="cpu")` |
-| Linux, NVIDIA CUDA | `pip install torch==2.15.0` — PyPI's Linux wheel is the CUDA build (several GB with `nvidia-*`) | `to_torch(device="cuda")` |
-| Linux, AMD ROCm 10.0 | `pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/rocm10.0` | `to_torch(device="cuda")` or `"rocm"` |
-| macOS, Apple Silicon | `pip install torch==2.15.0` — the arm64 wheel bundles MPS | `to_torch(device="mps")` |
+The per-hardware torch wheel commands (CPU, CUDA, ROCm 10.0, macOS/MPS) live in
+[Tensor Stack § A](TENSOR_STACK.md#a-python--the-wheel-plus-pytorch-dlpack-interop).
 
 `Table.to_torch` requests DLPack capsules for the supported columns and wraps
 each with `torch.utils.dlpack.from_dlpack`. The default is zero copy: the
@@ -119,7 +121,9 @@ numpy view and may copy.
 float32 tensor the Arrow vector column is built over `pa.foreign_buffer`, so
 the payload is not copied at ingest (the Parquet encode that follows still
 transforms it); other dtypes and non-CPU tensors copy (`.cpu()`,
-`.contiguous()`).
+`.contiguous()`). The tensor must stay unmodified until `commit()` completes —
+the buffered Arrow batch still aliases it; see the lifetime contract in
+[Tensor Stack](TENSOR_STACK.md#2-dlpack--zero-copy-cpu-tensor-bridge-python-pytorch).
 
 `benodb.torch.IcebergIterableDataset` pins one manifest version and gives every
 DataLoader worker its own table handle at that version, so a multi worker epoch
@@ -127,6 +131,9 @@ reads a single Iceberg snapshot even while another writer commits. Batches are
 sharded by scan batch index, and each row is yielded once across the workers.
 Use the `spawn` start method for DataLoader workers; the engine owns a Tokio
 runtime, and inheriting it through `fork` is not a supported start method.
+Every selected column is converted to a torch tensor, so the dataset accepts
+numeric and bool columns only — a string column raises `TypeError`; for text,
+stream `to_arrow_stream` on a pinned handle instead.
 
 ## Candle adapter (optional Cargo feature)
 
@@ -179,8 +186,8 @@ read only, so aliasing one as the other would violate both ownership models.
   the batch search entry point.
 
 A caller that needs the tensor to outlive the table should keep its own copy or
-move it to a device. The zero copy path in this release is the DLPack boundary
-above, which the Python bindings drive.
+move it to a device. As of `benodb` 0.20, the only zero-copy path is the DLPack
+boundary above (the Python bindings drive it); the Rust adapters always copy.
 
 ### CUDA staging (`candle-cuda`)
 
@@ -191,19 +198,21 @@ WAL durability, and search orchestration are unchanged.
 
 The build needs a CUDA toolkit that both Candle's `cudarc` and the installed
 driver can consume. Candle 0.11.1 pins `cudarc 0.19.10`, which accepts toolkit
-versions up to CUDA 13.4. The driver is the tighter limit. On driver
-595.112.07, `nvidia-smi` reports CUDA 13.2, and `cuModuleLoadData` accepts 12.9
-PTX (`.version 8.8`) but rejects 13.4 (`.version 9.4`) and 13.5
-(`.version 9.5`) with `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`. That host builds
-Candle with the 12.9 toolkit even though Cargo would accept 13.4. A driver
-upgrade is the only way to raise the ceiling.
+versions up to CUDA 13.4. The driver is the tighter limit. Example from one
+tested host: on driver 595.112.07, `nvidia-smi` reports CUDA 13.2, and
+`cuModuleLoadData` accepts 12.9 PTX (`.version 8.8`) but rejects 13.4
+(`.version 9.4`) and 13.5 (`.version 9.5`) with
+`CUDA_ERROR_UNSUPPORTED_PTX_VERSION`. That host builds Candle with the 12.9
+toolkit even though Cargo would accept 13.4. A driver upgrade is the only way
+to raise the ceiling.
 
 `nvcc` also enforces a host compiler range. CUDA 12.9 accepts gcc up to 14, so
 a host whose default gcc is newer should pass a supported compiler through
 `NVCC_CCBIN`.
 
-Verified on two RTX 5070 Ti devices with CUDA 12.9: a CUDA tensor and a CUDA id
-tensor write, export, and search through the CPU staging path.
+As of `benodb` 0.20, verified on two RTX 5070 Ti devices with CUDA 12.9: a CUDA
+tensor and a CUDA id tensor write, export, and search through the CPU staging
+path.
 
 ### Metal staging (`candle-metal`)
 
@@ -240,7 +249,7 @@ only.
 
 ## LibTorch (`tch-rs`)
 
-The `torch` feature (issue #138) links `tch` 0.27 against **LibTorch 2.15**.
+The `torch` feature links `tch` 0.27 against **LibTorch 2.15**.
 It is optional: the default build, `--features java` and the published wheels
 never link LibTorch.
 
@@ -284,9 +293,10 @@ The adapter accepts any `tch::Device` the linked LibTorch exposes:
   `c10_hip`; `Device::Cuda(n)` is the HIP device (PyTorch keeps the `cuda`
   device name on ROCm builds). Keep the ROCm runtime libraries on the loader
   path and see the archive below.
-- **NVIDIA CUDA** uses the same code path with a CUDA LibTorch distribution;
-  the `torch` CI job links the CPU archive, so the accelerator test skips
-  there.
+- **NVIDIA CUDA** uses the same code path with a CUDA LibTorch distribution
+  (standalone `cu132` / `cu134` archives, or a CUDA `torch==2.15.0` wheel with
+  `LIBTORCH_USE_PYTORCH=1` — see "Where the LibTorch build comes from"); the
+  `torch` CI job links the CPU archive, so the accelerator test skips there.
 
 ### Where the LibTorch build comes from
 
@@ -310,6 +320,9 @@ sha256 f26d7550019005bac238fec4ae316b220b006cfcca29b40d7313c50f26875f60
   gh release download libtorch-2.15.0 --repo benolabsai/benodb \
       --pattern 'libtorch-shared-with-deps-2.15.0+cpu.zip*'
   sha256sum -c libtorch-shared-with-deps-2.15.0+cpu.zip.sha256
+  # the release asset is a mirror: its .sha256 proves the download matched the
+  # mirror, the upstream hash proves the archive is PyTorch's (tamper-evidence)
+  echo "f26d7550019005bac238fec4ae316b220b006cfcca29b40d7313c50f26875f60  libtorch-shared-with-deps-2.15.0+cpu.zip" | sha256sum -c
   unzip -q libtorch-shared-with-deps-2.15.0+cpu.zip
   export LIBTORCH="$PWD/libtorch" LD_LIBRARY_PATH="$PWD/libtorch/lib"
   cargo test --features torch --lib table::torch
@@ -326,6 +339,7 @@ sha256 f26d7550019005bac238fec4ae316b220b006cfcca29b40d7313c50f26875f60
   gh release download libtorch-2.15.0 --repo benolabsai/benodb \
       --pattern 'libtorch-macos-arm64-2.15.0.zip*'
   shasum -a 256 -c libtorch-macos-arm64-2.15.0.zip.sha256
+  echo "9fb883c4defb251733a068c6776bc9937e5a20543ed9d5d9c88a395c287a6b70  libtorch-macos-arm64-2.15.0.zip" | shasum -a 256 -c
   unzip -q libtorch-macos-arm64-2.15.0.zip
   export LIBTORCH="$PWD/libtorch" DYLD_LIBRARY_PATH="$PWD/libtorch/lib"
   cargo test --features torch --lib table::torch
@@ -349,7 +363,14 @@ sha256 f26d7550019005bac238fec4ae316b220b006cfcca29b40d7313c50f26875f60
   aarch64 macOS: `torch-sys` 0.27 looks for
   `torch-2.15.0-cp311-none-macosx_11_0_arm64.whl`, a filename PyPI does not
   publish (the wheels are `cp3xx-cp3xx-macosx_14_0_arm64`).
-- Do not use the CUDA Python wheel for this (1.1 GB extracted, CUDA libraries
-  included) and do not try to publish LibTorch to PyPI.
-- Local dev box: `/home/ralbright/data/toolchains/libtorch-2.15.0/libtorch`
-  (on the data HDD; `/tmp` is not persistent).
+- **NVIDIA CUDA**: standalone LibTorch 2.15.0 archives are published for CUDA
+  13.2 and 13.4 (checked 2026-12-20; ~1.83 GiB and ~1.89 GiB):
+  `https://download.pytorch.org/libtorch/cu132/libtorch-shared-with-deps-2.15.0%2Bcu132.zip`
+  and
+  `https://download.pytorch.org/libtorch/cu134/libtorch-shared-with-deps-2.15.0%2Bcu134.zip`
+  (there is no `cu130` / `cu128` 2.15.0 archive). A CUDA `torch==2.15.0` wheel
+  with `LIBTORCH_USE_PYTORCH=1` also works. Neither CUDA source is CI-tested —
+  the `torch` CI job links the CPU archive.
+- For the CPU/CI setup above, do not use the CUDA Python wheel (1.1 GB extracted,
+  CUDA libraries included) — use the CPU archive or a standalone CUDA archive
+  above. Do not try to publish LibTorch to PyPI.
