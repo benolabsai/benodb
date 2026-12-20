@@ -44,7 +44,7 @@ published wheels; `cargo deny` sees them only because `deny.toml` sets
 | Feature | Crate | Native dependency | Risk |
 |---|---|---|---|
 | `candle` / `candle-cuda` | `candle-core` 0.11 | none on CPU (pure Rust); CUDA backend needs nvcc + a CUDA toolkit | compile-time only; dynamic dispatch for kernels |
-| `torch` / `torch-download` | `tch` 0.27 → `torch-sys` 0.27 | **LibTorch 2.15** C++ ABI (`LIBTORCH=/path/to/libtorch`, or `LIBTORCH_USE_PYTORCH=1` against `torch==2.15.0`; `torch-download` fetches the CPU distribution) | pins the LibTorch major/minor (`torch-sys` refuses other versions unless `LIBTORCH_BYPASS_VERSION_CHECK` is set); only built on request |
+| `torch` / `torch-download` | `tch` 0.27 → `torch-sys` 0.27 | **LibTorch 2.15** C++ ABI (`LIBTORCH=/path/to/libtorch`, or `LIBTORCH_USE_PYTORCH=1` against `torch==2.15.0`; `torch-download` fetches the official 129 MB CPU archive `libtorch-shared-with-deps-2.15.0+cpu.zip` from download.pytorch.org; checksum + internal mirror guidance in `docs/TENSOR_INTEROP.md`) | pins the LibTorch major/minor (`torch-sys` refuses other versions unless `LIBTORCH_BYPASS_VERSION_CHECK` is set); only built on request |
 
 `tch` is used strictly through the fallible `Tensor::f_*` API (no panic
 policy), so a torch error is an `anyhow::Error`, never an abort
