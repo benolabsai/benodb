@@ -93,7 +93,7 @@ the code changed".
 |---|---|
 | Docker Engine + Compose v2.30+ | `gpus: all` in the GPU override needs Compose ≥ 2.30 |
 | NVIDIA Container Toolkit | GPU pass only (`--gpu` / `--both`) |
-| Python 3.10+ with `maturin[zig]` | `--build-wheel` builds the abi3 manylinux wheel |
+| Python 3.11+ with `maturin[zig]` | `--build-wheel` builds the abi3 manylinux wheel |
 | ~10 GB free disk | SIFT HDF5 (~525 MB) + runner images (~9 GB GPU) |
 
 The runner image installs every competitor client, so no host Python packages

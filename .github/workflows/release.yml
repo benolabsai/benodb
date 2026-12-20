@@ -39,7 +39,7 @@ jobs:
       fail-fast: true
       matrix:
         target: [x86_64, aarch64]
-        python-version: ["3.10"] # ABI3 Universal Wheels
+        python-version: ["3.11"] # ABI3 Universal Wheels
     steps:
       - uses: actions/checkout@v7
       # The wheel carries the opt-in `hudi` feature, which pulls
@@ -154,7 +154,7 @@ jobs:
       fail-fast: true
       matrix:
         target: [x86_64, aarch64]
-        python-version: ["3.10"] # ABI3 Universal Wheels
+        python-version: ["3.11"] # ABI3 Universal Wheels
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/protoc-setup
@@ -246,7 +246,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [x86_64]  # aarch64 not yet supported on Windows — no aarch64 Python interpreter available
-        python-version: ["3.10"] # ABI3 Universal Wheels
+        python-version: ["3.11"] # ABI3 Universal Wheels
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/protoc-setup
@@ -407,7 +407,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.11"
       - name: Install maturin
         run: pip install maturin
       - name: Build twice and compare hashes
@@ -506,7 +506,7 @@ jobs:
         with:
           # Reuse the linux job's cached registry / target so the engine does
           # not have to be recompiled from scratch here.
-          shared-key: "linux-x86_64-3.10"
+          shared-key: "linux-x86_64-3.11"
           cache-targets: true
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -587,7 +587,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "linux-x86_64-3.10"
+          shared-key: "linux-x86_64-3.11"
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
       - name: Install Rust

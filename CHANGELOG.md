@@ -23,14 +23,24 @@
   device (`"mps"`, `"cuda"`, `"xpu"`; `"rocm"` aliases `"cuda"`), and
   `Device.auto_detect()` now detects torch's MPS backend on Apple Silicon.
 
-### Tensor stack guide and `safetensors` in the torch extra
+### Python 3.11 minimum
+
+- `requires-python` is now `>=3.11` in the core wheel and the connector
+  packages (`benodb-search`, `benodb-mcp`, `bdb-flight`, `dbt-benodb`); the
+  `Programming Language :: Python :: 3.10` classifier is removed and the PyO3
+  stable ABI is `abi3-py311`. Release and docs workflows build on Python 3.11.
+  Python 3.10 is no longer supported — PyTorch 2.15, the interop version in the
+  tensor guides, requires 3.11+.
+
+### Tensor stack guide, review fixes, and `safetensors` in the torch extra
 
 - New `docs/TENSOR_STACK.md` ("Tensor Stack: PyTorch, safetensors, and
   Candle"): how Arrow/DLPack, PyTorch (`torch`, `tch`/LibTorch), Candle and the
   safetensors checkpoint format relate; pairwise interop; which runtime to
   pick; install recipes for Python, Candle and tch on CPU/CUDA/MPS/ROCm;
-  worked cross-runtime examples; copy semantics and pitfalls. Linked from the
-  README and registered in the docs toctree alongside `TENSOR_INTEROP.md`.
+  worked cross-runtime examples; copy semantics, the `pa.foreign_buffer`
+  lifetime contract, and pitfalls; a CI coverage table. Linked from the README
+  and registered in the docs toctree alongside `TENSOR_INTEROP.md`.
 - `benodb[torch]` now also installs `safetensors>=0.4` (the checkpoint format
   shared with Candle and tch).
 

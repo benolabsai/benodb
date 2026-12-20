@@ -27,7 +27,7 @@ uv pip install --python ~/.venvs/benodb/bin/python benodb-mcp
 
 ## Prerequisites
 
-- Python 3.10 or newer, `git`, and `gh` (run `gh auth login` once) for issues and pull requests.
+- Python 3.11 or newer, `git`, and `gh` (run `gh auth login` once) for issues and pull requests.
 - `uv` for a fast virtual environment; `python -m venv` works too.
 - Disk: about 1 GB for the environment and an embedding model, plus the index. A 100k row table of 384 dimension vectors and text is on the order of 200 MB.
 

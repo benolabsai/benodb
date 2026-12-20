@@ -91,16 +91,22 @@ those devices is rejected at import rather than copied implicitly.
 
 ## Python PyTorch (`Table.to_torch`)
 
+BenoDB wheels require Python ≥ 3.11. The `torch` extra installs `torch` and
+`safetensors`; the wheel you install decides the GPU backend (`torch==2.15.0`
+publishes Linux/macOS wheels for Python 3.11+, and no 3.10 wheels):
+
 ```bash
-pip install "benodb[torch]"   # pulls the `torch` Python package (the extra is
-                              # only for this Python interop; the Rust `tch`
-                              # adapter below is a source build)
+pip install "benodb[torch]"   # installs torch>=2.0,<3 and safetensors>=0.4; the
+                              # extra is only for this Python interop; the Rust
+                              # `tch` adapter below is a source build
 ```
 
-PyPI's Linux `torch` wheel is the CUDA build; for a CPU-only environment install
-it from the PyTorch CPU index first (`pip install torch==2.15.0 --index-url
-https://download.pytorch.org/whl/cpu`), after which `benodb[torch]` is already
-satisfied.
+| Hardware | Torch wheel | Then use |
+| :--- | :--- | :--- |
+| Linux, CPU only | `pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu` (then `benodb[torch]` is already satisfied) | `to_torch(device="cpu")` |
+| Linux, NVIDIA CUDA | `pip install torch==2.15.0` — PyPI's Linux wheel is the CUDA build (several GB with `nvidia-*`) | `to_torch(device="cuda")` |
+| Linux, AMD ROCm 10.0 | `pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/rocm10.0` | `to_torch(device="cuda")` or `"rocm"` |
+| macOS, Apple Silicon | `pip install torch==2.15.0` — the arm64 wheel bundles MPS | `to_torch(device="mps")` |
 
 `Table.to_torch` requests DLPack capsules for the supported columns and wraps
 each with `torch.utils.dlpack.from_dlpack`. The default is zero copy: the

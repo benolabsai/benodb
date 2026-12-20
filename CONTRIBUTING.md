@@ -13,7 +13,7 @@ Before contributing, please read [.instructions.md](.instructions.md) for our de
 ### Prerequisites
 
 - **Rust** (stable, 1.80+) — install via [rustup](https://rustup.rs/)
-- **Python** (3.10–3.14) — for binding development and testing
+- **Python** (3.11–3.15) — for binding development and testing
 - **Docker** — for integration tests against RustFS and Nessie
 - **Cargo** and **maturin** — for building Python wheels
 

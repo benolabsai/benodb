@@ -9,7 +9,7 @@ name = "dbt-benodb"
 dynamic = ["version"]
 description = "The BenoDB adapter plugin for dbt"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Richard Albright", email = "rla3rd@gmail.com" }]
 keywords = ["dbt", "benodb", "iceberg", "vector-search", "analytics"]
@@ -29,7 +29,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

@@ -8,7 +8,7 @@ name = "benodb-search"
 dynamic = ["version"]
 description = "BenoDB Search - OpenSearch and Qdrant REST compatibility gateway for BenoDB"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT AND Apache-2.0" }
 authors = [
     { name = "Richard Albright and BenoDB Contributors" }
@@ -19,7 +19,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",

@@ -493,7 +493,7 @@ Full setup for each connector: [Flight SQL](https://benolabsai.com/docs/integrat
 
 ### Python Installation
 
-**Standard Install (CPU + WGPU/Vulkan):**
+**Standard Install (CPU + WGPU/Vulkan):** Requires Python 3.11+.
 The default package includes automatic high-performance hardware detection for NVIDIA CUDA, Apple Metal, Intel Graphics/XPU, and AMD ROCm.
 
 ```bash
@@ -552,6 +552,8 @@ BenoDB stores vectors as Arrow `FixedSizeList<Float32>` columns and does **not**
 | **tch / LibTorch (Rust)** | `--features torch`, links LibTorch 2.15 | `write_tensor_async`, `vector_search_tensor_async`, `to_tensors_async(device)`, `tensor_stream_async`; `Device::Mps`, `Device::Cuda` (CUDA or AMD ROCm) |
 
 **How they interact:** safetensors is the hub between runtimes (save in Python, load in Candle or tch); Arrow is the hub between a runtime and BenoDB (embeddings written by one runtime are readable by the other). There is no direct PyTorch ↔ Candle in-memory bridge.
+
+**Two boundaries to keep straight:** zero-copy ingestion is *not* zero-copy persistence (the Parquet encode on commit materialises the column), and the Rust adapters are data-interchange boundaries, not a GPU-resident vector store (CUDA/ROCm/MPS tensors are staged to CPU before they enter Arrow).
 
 ```text
 model.safetensors ──┬─> PyTorch (Python)  ──DLPack (CPU, zero copy)──┐

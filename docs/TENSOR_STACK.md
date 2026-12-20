@@ -19,6 +19,18 @@ zero-copy tensor bridge for CPU PyTorch in Python.** Pick one runtime you
 already have in-process, write and read embeddings through the adapter for that
 runtime, and use safetensors when two runtimes need to share weights.
 
+Two boundaries worth stating up front:
+
+- **Zero-copy ingestion is not zero-copy persistence.** A contiguous CPU
+  `float32` `torch.Tensor` can enter Arrow without an intermediate copy, but
+  the Parquet encode on `commit()` materialises the column in the table — the
+  storage representation is always written. See the lifecycle and lifetime
+  contract under [DLPack](#dlpack-zero-copy-cpu-tensor-bridge-python-pytorch).
+- **The adapters are data-interchange boundaries, not a GPU-resident vector
+  store.** Candle and `tch` accept CUDA/ROCm/MPS tensors, but stage them to the
+  CPU before they become Arrow batches; the engine does not hold tensors
+  resident on a device.
+
 ## How the pieces fit together
 
 ```mermaid
@@ -44,6 +56,12 @@ The **checkpoint file is the hub between runtimes**; **Arrow is the hub between
 a runtime and BenoDB**. There is no direct in-memory bridge between PyTorch and
 Candle: they exchange weights through safetensors on disk, or embeddings through
 a BenoDB table.
+
+safetensors makes **tensor weights** portable across runtimes, not whole models:
+it stores tensor names, dtypes, shapes, and raw bytes — not the architecture,
+configuration, tokenizer, or code. Tensor names and shapes must line up with
+the consuming architecture, and numerical results can still differ between
+runtimes (kernel and precision differences).
 
 ## The boundaries in detail
 
@@ -78,6 +96,26 @@ tensors for ingest and query. This path is **CPU only** and covers `float32`,
 A tensor on CUDA, ROCm, XPU or Metal is **rejected at the DLPack import** rather
 than copied implicitly — stage it with `.cpu()` first (the Python helpers above
 already do this).
+
+**Lifetime and ownership contract (zero-copy write).** The Arrow vector column
+is built over `pa.foreign_buffer(t.data_ptr(), rows * dim * 4, base=t)`: the
+buffer's `base` keeps the torch tensor alive for as long as the Arrow array (or
+anything derived from it) is referenced, and Arrow buffers are immutable. Two
+obligations follow for the caller:
+
+1. **Do not mutate the tensor** while `write(...)` is running — the engine reads
+   the foreign buffer during the call and encodes it into Parquet at commit.
+2. **Do not rely on the tensor after `write` returns** to hold the written data:
+   the commit writes its own Arrow/Parquet representation. `.cpu()` on a GPU
+   tensor is a host transfer and allocation — it is not avoided by the
+   zero-copy ingest path, so batch size should be chosen against embedding
+   dimension, GPU memory, and Parquet row-group size (the ingest helper reads
+   the buffer once per call).
+
+The zero-copy *read* direction (`to_torch()`) is the mirror image: the returned
+tensor aliases read-only Arrow memory, stays valid only while the table scan
+holds that buffer alive (the tensor keeps its reference), and must not be
+mutated — pass `copy=True` when you need writable storage.
 
 ### 3. Candle adapter (`--features candle`)
 
@@ -163,8 +201,12 @@ Candle cannot read `pytorch_model.bin` (the pickle format) — it needs
 ## Installing every dependency combination
 
 Prerequisites common to the source builds: Rust **1.100** (pinned in
-`rust-toolchain.toml`) and `protoc` (the engine's build script needs it). Python
-wheels need Python ≥ 3.10 and nothing else.
+`rust-toolchain.toml`) and `protoc` (the engine's build script needs it).
+Python wheels need **Python ≥ 3.11** and nothing else. The PyTorch interop
+additionally follows the torch wheel: the examples below pin `torch==2.15.0`,
+whose Linux/macOS wheels require Python 3.11+ (PyTorch 2.15 publishes no 3.10
+wheels); `benodb[torch]` itself accepts any `torch>=2.0,<3` the interpreter can
+resolve.
 
 ### A. Python — the wheel plus PyTorch (DLPack interop)
 
@@ -228,67 +270,27 @@ tch = "0.27"
 **do not** set `LIBTORCH_BYPASS_VERSION_CHECK`, because the generated C++ wrapper
 is version-specific and an ABI mismatch fails at link or run time.
 
-**Linux x86_64 CPU** — the `libtorch-2.15.0` release asset on
-`benolabsai/benodb` (129 MB, sha256
-`f26d7550019005bac238fec4ae316b220b006cfcca29b40d7313c50f26875f60`):
+| Platform | LibTorch 2.15.0 source | Loader path variable |
+| :--- | :--- | :--- |
+| Linux x86_64 CPU | release asset `libtorch-2.15.0`: `libtorch-shared-with-deps-2.15.0+cpu.zip` | `LD_LIBRARY_PATH` |
+| macOS arm64 (MPS) | release asset `libtorch-2.15.0`: `libtorch-macos-arm64-2.15.0.zip` (upstream `libtorch/cpu/libtorch-macos-arm64-2.15.0.zip`) | `DYLD_LIBRARY_PATH` |
+| AMD ROCm (HIP) | `download.pytorch.org/libtorch/rocm10.0/libtorch-shared-with-deps-2.15.0+rocm10.0.zip`, or the ROCm 10.0 `torch==2.15.0` wheel + `LIBTORCH_USE_PYTORCH=1` | `LD_LIBRARY_PATH` |
+| NVIDIA CUDA | no standalone 2.15.0 archive at `libtorch/cu*`; use a CUDA `torch==2.15.0` wheel + `LIBTORCH_USE_PYTORCH=1` | `LD_LIBRARY_PATH` |
 
 ```bash
 gh release download libtorch-2.15.0 --repo benolabsai/benodb \
-    --pattern 'libtorch-shared-with-deps-2.15.0+cpu.zip*'
+    --pattern 'libtorch-shared-with-deps-2.15.0+cpu.zip*'   # or libtorch-macos-arm64-2.15.0.zip*
 sha256sum -c libtorch-shared-with-deps-2.15.0+cpu.zip.sha256
 unzip -q libtorch-shared-with-deps-2.15.0+cpu.zip
 export LIBTORCH="$PWD/libtorch" LD_LIBRARY_PATH="$PWD/libtorch/lib"
 cargo test --features torch --lib table::torch
 ```
 
-**macOS / Apple Silicon (MPS)** — second asset of the same release (114 MB,
-sha256 `9fb883c4defb251733a068c6776bc9937e5a20543ed9d5d9c88a395c287a6b70`):
-
-```bash
-gh release download libtorch-2.15.0 --repo benolabsai/benodb \
-    --pattern 'libtorch-macos-arm64-2.15.0.zip*'
-shasum -a 256 -c libtorch-macos-arm64-2.15.0.zip.sha256
-unzip -q libtorch-macos-arm64-2.15.0.zip
-export LIBTORCH="$PWD/libtorch" DYLD_LIBRARY_PATH="$PWD/libtorch/lib"
-cargo test --features torch --lib table::torch
-```
-
-The upstream archive is
-`https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.15.0.zip`.
-Note that `--features torch-download` does **not** work on aarch64 macOS:
-`torch-sys` 0.27 looks for `torch-2.15.0-cp311-none-macosx_11_0_arm64.whl`, a
-filename PyPI does not publish.
-
-**AMD ROCm (HIP)** — no prebuilt ROCm LibTorch exists under the older
-`rocm*` archive paths; the 2.15.0 build is under `rocm10.0` (1.97 GB, not
-mirrored as a release asset):
-
-```bash
-curl -sSL -o libtorch-rocm10.0.zip \
-  'https://download.pytorch.org/libtorch/rocm10.0/libtorch-shared-with-deps-2.15.0%2Brocm10.0.zip'
-unzip -q libtorch-rocm10.0.zip
-export LIBTORCH="$PWD/libtorch" LD_LIBRARY_PATH="$PWD/libtorch/lib:$LD_LIBRARY_PATH"
-cargo build --features torch
-```
-
-or use a ROCm 10.0 PyTorch wheel with `LIBTORCH_USE_PYTORCH=1`. `torch-sys`
-links `torch_hip` / `c10_hip`; `Device::Cuda(0)` is the HIP device. Keep the ROCm
-runtime libraries (`libamdhip64.so`, …) on the loader path.
-
-**NVIDIA CUDA** — no standalone CUDA LibTorch 2.15.0 archive is published at
-`download.pytorch.org/libtorch/cu*`; use a CUDA PyTorch 2.15.0 wheel
-(`pip install torch==2.15.0`) with `LIBTORCH_USE_PYTORCH=1`:
-
-```bash
-python -m venv .venv && . .venv/bin/activate
-pip install torch==2.15.0
-VIRTUAL_ENV="$VIRTUAL_ENV" LIBTORCH_USE_PYTORCH=1 cargo build --features torch
-# If the loader cannot find LibTorch at run time:
-# export LD_LIBRARY_PATH="$VIRTUAL_ENV/lib/python3.x/site-packages/torch/lib:$LD_LIBRARY_PATH"
-```
-
-`safetensors` with tch comes built in — see the `safetensors` table above
-(`Tensor::read_safetensors` / `write_safetensors`, `VarStore::load` / `save`).
+The exact archives, sha256 checksums, ROCm/CUDA constraints, and the
+`--features torch-download` caveat (it does not work on aarch64 macOS) live in
+[Tensor Interoperability](TENSOR_INTEROP.md#where-the-libtorch-build-comes-from).
+`safetensors` comes built in with tch (`Tensor::read_safetensors` /
+`write_safetensors`, `VarStore::load` / `save`).
 
 ### D. Rust — safetensors without a tensor runtime
 
@@ -328,10 +330,12 @@ dataset = IcebergIterableDataset(
 
 # 2. Compute embeddings and write the batch. write(torch.Tensor) ingests one
 #    FixedSizeList column named `vector`; a contiguous CPU float32 tensor is
-#    zero copy into the Arrow buffer.
+#    zero copy into the Arrow buffer. Batch the GPU forward pass so that
+#    `.cpu()` stays a reasonable host transfer: batch size trades GPU memory
+#    and transfer time against the number of commits (and Parquet row groups).
 embeddings = my_model(ids, tokenizer, device="cuda")   # torch.Tensor (N, d), float32
 out = bdb.Table("file:///data/edgar/chunk_embeddings")
-out.write(embeddings.cpu())
+out.write(embeddings.cpu())     # `.cpu()` is a host copy; zero-copy starts after it
 out.commit()
 
 # 3. Export back to a device for analysis (copies; DLPack capsules are CPU).
@@ -389,10 +393,13 @@ let exported = table
     .await?;
 ```
 
-Moving tensors between two Rust runtimes needs no conversion code: save from
-one with `Tensor::save_safetensors` / `tch::Tensor::write_safetensors` and load
-with the other. Moving embeddings between runtimes needs no code either — both
-adapters read and write the same Arrow column.
+At the serialization boundary, moving weights between the two Rust runtimes
+needs no conversion code: save from one with `Tensor::save_safetensors` /
+`tch::Tensor::write_safetensors` and load with the other. The model-loading
+boundary still needs matching tensor names, shapes, and compatible architecture
+code (safetensors stores weights, not the model). Moving embeddings between
+runtimes needs no code either — both adapters read and write the same Arrow
+column.
 
 ## What copies, what does not
 
@@ -405,6 +412,18 @@ adapters read and write the same Arrow column.
 | Arrow ↔ Candle (any device) | one, plus device transfer | adapter owns staging |
 | Arrow ↔ tch (any device) | one, plus device transfer | adapter owns staging |
 | safetensors → runtime | mmap or copy | Candle `MmapedSafetensors` maps the file lazily; the Python `safetensors.torch` / `safetensors.numpy` loaders and tch's `read_safetensors` copy into tensor storage |
+
+## Status: what is covered by CI
+
+| Surface | Coverage |
+| :--- | :--- |
+| Rust `tch` adapter, CPU | `torch` CI job (Linux, LibTorch 2.15.0 CPU release asset): `table::torch` tests incl. write/export/search and snapshot-pinned streaming; the accelerator probe skips |
+| Rust `tch` adapter, macOS | `torch-macos` CI job (macos-15, arm64 LibTorch 2.15.0 release asset): same tests. The GitHub runner is a paravirtualised device without Metal 2.0, so `Device::Mps` is unavailable there and the accelerator test skips; on Apple Silicon hardware the MPS path executes |
+| Candle, CPU | `cargo clippy --features candle --lib`; the `table::candle` unit tests |
+| Candle, Metal | `metal` CI job (macos-15): `cargo check --features candle,candle-metal` and `table::candle::metal_tests` — runs on the runner's Metal device |
+| Python torch interop | Local suite (`test_torch_interop.py`, `test_torch_dlpack.py`, `test_gpu_device.py`) on CPU; no CI job installs `torch` today and the DLPack path has no device coverage |
+| AMD ROCm | Documented (ROCm 10.0 LibTorch / wheel); **not** CI-tested on AMD hardware |
+| CUDA | `candle-cuda` verified on RTX 5070 Ti / CUDA 12.9 (TENSOR_INTEROP.md); no CUDA CI job |
 
 ## Common pitfalls
 
