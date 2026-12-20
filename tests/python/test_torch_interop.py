@@ -3,9 +3,9 @@
 
 Covers the 0.18.0 slice: zero-copy tensor ingest through ``write``, tensor
 and numpy query inputs through ``search``, batched search through
-``search_batch``, and tensor export through ``to_torch``. All CPU; device
-staging (CUDA/HIP/MPS/XPU), tch-rs, Candle, and the DataLoader adapter are
-the 0.19.0 scope.
+``search_batch``, and tensor export through ``to_torch``. Device staging
+(``to_torch(device=...)``; CUDA/HIP/MPS/XPU) is exercised where the runtime
+exposes the device and skipped elsewhere.
 """
 
 import numpy as np
@@ -143,3 +143,25 @@ def test_torch_float32_ingest_is_zero_copy():
     np.testing.assert_array_equal(
         flat.to_numpy(zero_copy_only=False), t.reshape(-1).numpy()
     )
+
+
+def test_to_torch_device_kwarg_moves_tensors(table):
+    """``to_torch(device=...)`` honors an explicit torch device."""
+    out = table.to_torch(device="cpu")
+    assert out["vector"].device.type == "cpu"
+    assert out["id"].device.type == "cpu"
+    np.testing.assert_allclose(out["vector"].numpy(), _vectors(64), rtol=0, atol=0)
+
+
+def _mps_available():
+    return bool(
+        hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    )
+
+
+@pytest.mark.skipif(not _mps_available(), reason="torch MPS backend not available")
+def test_to_torch_mps_device(table):
+    """On Apple Silicon, ``to_torch(device='mps')`` stages tensors on MPS."""
+    out = table.to_torch(device="mps")
+    assert out["vector"].device.type == "mps"
+    assert out["id"].device.type == "mps"

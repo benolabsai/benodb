@@ -118,6 +118,12 @@ export LIBTORCH="$PWD/libtorch" LD_LIBRARY_PATH="$PWD/libtorch/lib"
 maturin develop --features torch        # or: cargo build --features torch
 ```
 
+Apple Silicon (MPS), AMD ROCm and CUDA tensors use the same adapter on a
+matching LibTorch distribution: `candle-metal` enables Candle's Metal backend,
+and `to_torch(device="mps" | "cuda" | "rocm")` moves exported Python tensors
+(copies; the DLPack capsules are CPU). The macOS arm64 archive
+(`libtorch-macos-arm64-2.15.0.zip`) is a second asset of the same release.
+
 See [Tensor Interoperability](TENSOR_INTEROP.md) for the interop contract and the
 decision guide (when the Rust `tch` adapter is worth it vs. the Python extra /
 Candle / DLPack), and `docs/governance/DEPENDENCY_RISK.md` for the optional

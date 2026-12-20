@@ -25,6 +25,12 @@
 //! into torch-owned storage (same trade-off as the Candle adapter). The
 //! zero-copy tensor boundary is DLPack: `crate::core::dlpack` and
 //! `Table::to_dlpack_tensors`.
+//!
+//! Tensors may live on any device the linked LibTorch distribution exposes:
+//! `Device::Cuda(n)` (the HIP device when LibTorch is a ROCm build) and
+//! `Device::Mps` on Apple Silicon. Ingest and search stage the tensor to the
+//! CPU first; [`Table::to_tensors_async`] stages the exported copy onto the
+//! requested device.
 
 use anyhow::{bail, Context, Result};
 use arrow::array::{Array, FixedSizeListArray, Float32Array, Float64Array, Int64Array};
@@ -426,7 +432,70 @@ mod tests {
             .await
             .expect("rank 1 search");
         assert_eq!(two.len(), 1);
+
         assert_eq!(two[0][0].row_id, one[0][0].row_id);
+    }
+
+    /// Accelerator tensors are accepted and staged through the CPU. Probes
+    /// `Device::Cuda(0)` (NVIDIA CUDA or AMD ROCm, whichever the linked
+    /// LibTorch exposes) and `Device::Mps` (Apple Silicon); a CPU-only
+    /// LibTorch, as in the Linux CI job, skips both.
+    #[tokio::test]
+    async fn torch_accelerator_tensors_stage_through_cpu() {
+        let mut devices: Vec<(&str, Device)> = Vec::new();
+        if Tensor::f_zeros(&[1i64][..], (Kind::Float, Device::Cuda(0))).is_ok() {
+            devices.push(("cuda/rocm", Device::Cuda(0)));
+        }
+        if Tensor::f_zeros(&[1i64][..], (Kind::Float, Device::Mps)).is_ok() {
+            devices.push(("mps", Device::Mps));
+        }
+        if devices.is_empty() {
+            return;
+        }
+        let dim = 4usize;
+        let rows = 8usize;
+        let values: Vec<f32> = (0..rows * dim).map(|i| i as f32 * 0.25).collect();
+        for (label, device) in devices {
+            let dir = tempdir().unwrap();
+            let uri = format!("file://{}", dir.path().to_str().unwrap());
+            let table = Table::create_async(uri, schema(dim)).await.expect("table");
+
+            let vectors = f32_tensor(&values, &[rows as i64, dim as i64])
+                .f_to_device(device)
+                .expect("vectors to device");
+            let ids_vec: Vec<i64> = (0..rows as i64).collect();
+            let ids = Tensor::f_from_slice(&ids_vec)
+                .expect("ids")
+                .f_to_device(device)
+                .expect("ids to device");
+            table
+                .write_tensor_async(Some(&ids), "embedding", &vectors)
+                .await
+                .expect("accelerator write stages to cpu");
+            table.commit_async().await.expect("commit");
+
+            // Export onto the same device: the tensors come back there.
+            let exported = table
+                .to_tensors_async(None, Some(&["id", "embedding"]), device)
+                .await
+                .expect("export");
+            let embedding = exported.get("embedding").expect("embedding");
+            assert_eq!(embedding.device(), device);
+            assert_eq!(embedding.size(), vec![rows as i64, dim as i64]);
+            let (flat, _) = tensor_to_f32_vec(embedding, "embedding").unwrap();
+            assert_eq!(flat, values);
+
+            let query = f32_tensor(&values[..dim], &[dim as i64])
+                .f_to_device(device)
+                .expect("query to device");
+            let hits = table
+                .vector_search_tensor_async("embedding", &query, 2, None, 1)
+                .await
+                .expect("accelerator query stages to cpu");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].len(), 2);
+            eprintln!("{label}: write, export, and search staged through CPU");
+        }
     }
 
     #[tokio::test]

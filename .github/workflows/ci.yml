@@ -362,6 +362,59 @@ jobs:
           LD_LIBRARY_PATH: ${{ runner.temp }}/libtorch/libtorch/lib
         run: cargo clippy --features torch --lib -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
 
+  # macOS / Apple Silicon torch (MPS). The arm64 LibTorch 2.15.0 archive is
+  # published as a second asset of the same `libtorch-2.15.0` release
+  # (`torch-sys`'s own `download-libtorch` path looks for a PyPI wheel
+  # filename that does not exist for aarch64 macOS).
+  torch-macos:
+    name: Rust Tests (torch feature, macOS / MPS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/protoc-setup
+
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+
+      - name: Cache LibTorch 2.15.0 arm64 macOS archive
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/libtorch
+          key: libtorch-2.15.0-macos-arm64-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Fetch LibTorch 2.15.0 arm64 macOS archive (release asset)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="${{ runner.temp }}/libtorch"
+          mkdir -p "$dir"
+          cd "$dir"
+          if [ ! -d libtorch ]; then
+            gh release download libtorch-2.15.0 \
+              --repo "${{ github.repository }}" \
+              --pattern 'libtorch-macos-arm64-2.15.0.zip*' \
+              --dir "$dir" \
+              --clobber
+            shasum -a 256 -c libtorch-macos-arm64-2.15.0.zip.sha256
+            unzip -q -o libtorch-macos-arm64-2.15.0.zip
+          fi
+          ls -d "$dir/libtorch"
+
+      - name: Run torch adapter tests (macOS / MPS)
+        timeout-minutes: 40
+        env:
+          SKIP_GPU_TESTS: "1"
+          RUST_LOG: error
+          LIBTORCH: ${{ runner.temp }}/libtorch/libtorch
+          DYLD_LIBRARY_PATH: ${{ runner.temp }}/libtorch/libtorch/lib
+        run: cargo test --features torch --lib table::torch -- --nocapture
+
   #########################
   # macOS / Metal correctness
   #########################
@@ -385,6 +438,14 @@ jobs:
 
       - name: Cross-backend correctness harness (CPU gold vs Metal)
         run: cargo test --lib cross_backend -- --nocapture
+
+      # `candle-metal` is the macOS-only Candle Metal backend. Building and
+      # testing it here keeps `cargo check --features candle,candle-metal`
+      # honest on Apple Silicon.
+      - name: Build and test the Candle Metal adapter
+        run: |
+          cargo check --features candle,candle-metal --lib
+          cargo test --features candle,candle-metal --lib table::candle::metal_tests -- --nocapture
 
   #########################
   # Python tests

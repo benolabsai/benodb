@@ -1,3 +1,27 @@
+## [Unreleased]
+
+### Tensor adapters: MPS (`candle-metal`, `Device::Mps`) and AMD ROCm (#138)
+
+- **`candle-metal`** feature enables Candle's Metal backend on Apple Silicon
+  (`candle-core/metal`); a Metal tensor is accepted and staged to CPU like the
+  CUDA path. The macOS `metal` CI job builds the feature and runs
+  `table::candle::metal_tests`.
+- **PyTorch MPS**: `Table::to_tensors_async(..., Device::Mps)` and the other
+  adapter entry points accept MPS tensors (staged to CPU first);
+  `torch_accelerator_tensors_stage_through_cpu` covers MPS (and `Device::Cuda`
+  on a ROCm build) and skips on a CPU-only LibTorch. New `torch-macos` CI job
+  runs `table::torch` against the arm64 LibTorch 2.15.0 archive, published as
+  `libtorch-macos-arm64-2.15.0.zip` on the `libtorch-2.15.0` release.
+- **AMD ROCm**: no new feature — link a ROCm LibTorch
+  (`rocm10.0`, `libtorch-shared-with-deps-2.15.0+rocm10.0.zip`, or a ROCm 10.0
+  PyTorch wheel with `LIBTORCH_USE_PYTORCH=1`); `torch-sys` links `torch_hip` /
+  `c10_hip` and `Device::Cuda(n)` is the HIP device. Documented in
+  `docs/TENSOR_INTEROP.md`.
+- **Python**: `Table.to_torch(device=...)` moves exported tensors to a torch
+  device (`"mps"`, `"cuda"`, `"xpu"`; `"rocm"` aliases `"cuda"`), and
+  `Device.auto_detect()` now detects torch's MPS backend on Apple Silicon.
+
+
 ## [0.20.0] - 2026-12-19
 
 v0.20.0 is a minor release. It adds SQL snapshot time travel (`AS OF` /

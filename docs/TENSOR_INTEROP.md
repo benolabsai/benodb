@@ -12,7 +12,7 @@ runtime; Python reaches PyTorch through DLPack.
 |---|---|---|
 | Python: `Table.write(torch.Tensor)`, `search(torch.Tensor)`, `Table.to_torch()`, `benodb.torch.IcebergIterableDataset` | `pip install "benodb[torch]"` (the extra installs the `torch` package) | no — DLPack at runtime |
 | Rust: `Table::write_tensor_async`, `vector_search_tensor_async`, `to_tensors_async`, `tensor_stream_async` | `cargo build --features torch` + LibTorch 2.15.0 (the `libtorch-2.15.0` release asset, or `--features torch-download`) | yes — C++ ABI, opt-in |
-| Rust: Candle adapter | `cargo build --features candle` | no — pure Rust |
+| Rust: Candle adapter | `cargo build --features candle` (`candle-cuda` / `candle-metal` to accept a GPU tensor) | no — pure Rust |
 | Rust: zero-copy Arrow ↔ tensor views/export | default build (`core::dlpack`) | no |
 
 ## When to use the Rust `tch` adapter — and when not to
@@ -193,6 +193,24 @@ a host whose default gcc is newer should pass a supported compiler through
 Verified on two RTX 5070 Ti devices with CUDA 12.9: a CUDA tensor and a CUDA id
 tensor write, export, and search through the CPU staging path.
 
+### Metal staging (`candle-metal`)
+
+`candle-metal = ["candle", "candle-core/metal"]` enables Candle's Metal
+backend on Apple Silicon (macOS only — `candle-core/metal` pulls
+`objc2-metal` / `candle-metal-kernels`, which do not build elsewhere). A
+`Tensor` can then live on `Device::new_metal(0)`. The adapter accepts that
+tensor and stages it to the CPU before it builds the Arrow batch, exactly like
+the CUDA path; ingest, schema validation, WAL durability, and search
+orchestration are unchanged.
+
+```bash
+cargo test --features candle,candle-metal --lib table::candle::metal_tests
+```
+
+The `metal` CI job (macos-15) builds the feature and runs that test; it skips
+when the host exposes no Metal device. The default `candle` feature stays CPU
+only.
+
 ### What is not supported
 
 - The adapter rejects columns with nulls. A Candle tensor has no null bitmap,
@@ -204,8 +222,9 @@ tensor write, export, and search through the CPU staging path.
   column has a different name or type should write through the ordinary Arrow
   path.
 - Device placement is the caller's job. The base feature stages every tensor
-  to CPU. `candle-cuda` lets a CUDA tensor exist, but ingest still copies it to
-  the host; the adapter does not keep it device resident.
+  to CPU. `candle-cuda` / `candle-metal` let a CUDA or Metal tensor exist, but
+  ingest still copies it to the host; the adapter does not keep it device
+  resident.
 
 ## LibTorch (`tch-rs`)
 
@@ -235,6 +254,25 @@ constructor through the fallible `tch::Tensor::f_*` API:
 - `tensor_stream_async(version, filter, columns, batch_size)` — snapshot-pinned
   (`at_version_owned`) coalesced `RecordBatch` stream for Rust training loops.
 
+### Accelerator devices (`Device::Mps`, `Device::Cuda` / AMD ROCm)
+
+The adapter accepts any `tch::Device` the linked LibTorch exposes:
+
+- **Apple Silicon (MPS)** — `Device::Mps`. Use the arm64 macOS LibTorch 2.15.0
+  archive (below); `to_tensors_async(…, Device::Mps)` returns tensors on MPS
+  and writes/searches accept MPS tensors (staged to CPU first). The
+  `torch-macos` CI job (macos-15) runs `table::torch` against it, including
+  `torch_accelerator_tensors_stage_through_cpu`.
+- **AMD ROCm (HIP)** — there is no Cargo feature: link a **ROCm LibTorch**
+  distribution instead of the CPU archive. `torch-sys` detects
+  `libtorch_hip.so` in the LibTorch `lib` directory and links `torch_hip` and
+  `c10_hip`; `Device::Cuda(n)` is the HIP device (PyTorch keeps the `cuda`
+  device name on ROCm builds). Keep the ROCm runtime libraries on the loader
+  path and see the archive below.
+- **NVIDIA CUDA** uses the same code path with a CUDA LibTorch distribution;
+  the `torch` CI job links the CPU archive, so the accelerator test skips
+  there.
+
 ### Where the LibTorch build comes from
 
 Nothing is published to a package index. `torch-sys` pins **LibTorch 2.15.0**
@@ -249,7 +287,9 @@ sha256 f26d7550019005bac238fec4ae316b220b006cfcca29b40d7313c50f26875f60
 - **Release asset (source of truth for CI and offline builds):** the archive and
   its checksum are published on this repository as release **`libtorch-2.15.0`**:
   `libtorch-shared-with-deps-2.15.0+cpu.zip` +
-  `libtorch-shared-with-deps-2.15.0+cpu.zip.sha256`.
+  `libtorch-shared-with-deps-2.15.0+cpu.zip.sha256`, plus the Apple Silicon
+  archive `libtorch-macos-arm64-2.15.0.zip` +
+  `libtorch-macos-arm64-2.15.0.zip.sha256`.
 
   ```bash
   gh release download libtorch-2.15.0 --repo benolabsai/benodb \
@@ -264,9 +304,36 @@ sha256 f26d7550019005bac238fec4ae316b220b006cfcca29b40d7313c50f26875f60
   it under `$RUNNER_TEMP/libtorch` (keyed on version/os/arch) and runs
   `cargo test --features torch --lib table::torch` plus the no-panic clippy
   lints for the feature.
+
+  macOS / Apple Silicon (MPS):
+
+  ```bash
+  gh release download libtorch-2.15.0 --repo benolabsai/benodb \
+      --pattern 'libtorch-macos-arm64-2.15.0.zip*'
+  shasum -a 256 -c libtorch-macos-arm64-2.15.0.zip.sha256
+  unzip -q libtorch-macos-arm64-2.15.0.zip
+  export LIBTORCH="$PWD/libtorch" DYLD_LIBRARY_PATH="$PWD/libtorch/lib"
+  cargo test --features torch --lib table::torch
+  ```
+
+  Upstream archive (114 MB, sha256
+  `9fb883c4defb251733a068c6776bc9937e5a20543ed9d5d9c88a395c287a6b70`):
+  `https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.15.0.zip`.
+  The CI `torch-macos` job (macos-15) downloads the release asset, verifies the
+  checksum and runs the same test module.
+- **AMD ROCm**: no prebuilt `libtorch-shared-with-deps-2.15.0+rocm*` is
+  published on the older ROCm archive directories; the 2.15.0 build is under
+  `rocm10.0` (1.97 GB, not mirrored as a release asset):
+  `https://download.pytorch.org/libtorch/rocm10.0/libtorch-shared-with-deps-2.15.0%2Brocm10.0.zip`.
+  A PyTorch ROCm 10.0 wheel (`torch==2.15.0` from
+  `https://download.pytorch.org/whl/rocm10.0`) also works with
+  `LIBTORCH_USE_PYTORCH=1`. `Device::Cuda(0)` is the HIP device on either.
 - `cargo check --features torch-download` is the alternative that lets
   `torch-sys` fetch/extract the upstream archive directly into
-  `target/<profile>/build/torch-sys-*/out/libtorch`.
+  `target/<profile>/build/torch-sys-*/out/libtorch`. It does not work for
+  aarch64 macOS: `torch-sys` 0.27 looks for
+  `torch-2.15.0-cp311-none-macosx_11_0_arm64.whl`, a filename PyPI does not
+  publish (the wheels are `cp3xx-cp3xx-macosx_14_0_arm64`).
 - Do not use the CUDA Python wheel for this (1.1 GB extracted, CUDA libraries
   included) and do not try to publish LibTorch to PyPI.
 - Local dev box: `/home/ralbright/data/toolchains/libtorch-2.15.0/libtorch`

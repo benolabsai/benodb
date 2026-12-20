@@ -238,6 +238,17 @@ class Device:
                 except Exception:
                     pass
 
+            # Apple Silicon: torch's MPS backend is the Metal device.
+            if (
+                hasattr(torch, "backends")
+                and hasattr(torch.backends, "mps")
+                and torch.backends.mps.is_available()
+            ):
+                try:
+                    return _Device("mps")
+                except Exception:
+                    pass
+
             # Check for Intel IPEX
             if hasattr(torch, "xpu") and torch.xpu.is_available():
                 try:
@@ -4041,14 +4052,21 @@ class Table:
         filter: Optional[str] = None,
         columns: Optional[List[str]] = None,
         copy: bool = False,
+        device: Optional[Any] = None,
     ):
-        """Export columns as a dict of CPU torch tensors (issue #138).
+        """Export columns as a dict of torch tensors (issue #138).
 
         Supported columns cross the DLPack boundary and share the scan's Arrow
         buffers, so the default is zero copy. Those tensors alias read only
         Arrow memory: do not mutate them. Pass ``copy=True`` for writable
         tensors that own their storage. Columns outside the DLPack set, such as
         float64 or int32, fall back to pyarrow's numpy view and may copy.
+
+        ``device`` moves the exported tensors after they are built (for example
+        ``"mps"`` on Apple Silicon, ``"cuda"`` / ``"cuda:0"`` for an NVIDIA or
+        AMD ROCm torch build, or ``"xpu"``); the DLPack capsules are CPU, so a
+        device move copies. ``"rocm"`` is accepted as an alias for ``"cuda"``,
+        matching :class:`Device`.
         """
         import torch
         selected = list(columns) if columns is not None else list(self.columns)
@@ -4081,6 +4099,11 @@ class Table:
 
         if copy:
             out = {name: tensor.clone() for name, tensor in out.items()}
+        if device is not None:
+            dev = str(device)
+            if dev.lower().startswith("rocm"):
+                dev = "cuda" + dev[4:]
+            out = {name: tensor.to(dev) for name, tensor in out.items()}
         return out
 
     def filter(self, expr: Optional[str] = None, vector_filter: Optional[Union[Dict[str, Any], List[float]]] = None, **kwargs) -> 'Query':

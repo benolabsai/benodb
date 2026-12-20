@@ -82,6 +82,11 @@ candle = ["dep:candle-core"]
 # Candle's CUDA backend on top of `candle`. Requires nvcc and a CUDA toolkit at
 # build time; the default `candle` feature stays CPU only.
 candle-cuda = ["candle", "candle-core/cuda"]
+# Candle's Metal backend on top of `candle` (Apple Silicon / macOS only).
+# `candle-core/metal` pulls objc2-metal / objc2-foundation and the
+# candle-metal-kernels crates, which only build on macOS; the default `candle`
+# feature stays CPU only and `candle-cuda` covers NVIDIA.
+candle-metal = ["candle", "candle-core/metal"]
 # PyTorch (`tch` / LibTorch bindings, issue #138). Optional so the default
 # build, `--features java` and the published wheels never link LibTorch. Point
 # the build at a LibTorch 2.15 distribution with `LIBTORCH=/path/to/libtorch`.
