@@ -291,6 +291,78 @@ jobs:
         run: cargo test --features python,hudi --lib --tests -- --skip gpu_execution --nocapture
 
   #########################
+  # Optional PyTorch (tch) adapter
+  #########################
+  # `torch` is opt-in and links LibTorch 2.15 through the C++ ABI (tch 0.27 /
+  # torch-sys 0.27). The CPU archive + sha256 are published as the
+  # `libtorch-2.15.0` release asset on this repository, so the build is pinned to
+  # a fixed, checksum-verified artifact instead of downloading from
+  # download.pytorch.org at run time. The default build, `--features java` and
+  # the published wheels never link LibTorch.
+  torch:
+    name: Rust Tests (torch feature)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Maximize build space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/protoc-setup
+
+      - name: Cache Rust dependencies
+        uses: ./.github/actions/rust-cache
+
+      - name: Cache LibTorch 2.15.0 CPU archive
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/libtorch
+          key: libtorch-2.15.0-cpu-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Fetch LibTorch 2.15.0 CPU archive (release asset)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="${{ runner.temp }}/libtorch"
+          mkdir -p "$dir"
+          cd "$dir"
+          if [ ! -d libtorch ]; then
+            gh release download libtorch-2.15.0 \
+              --repo "${{ github.repository }}" \
+              --pattern 'libtorch-shared-with-deps-2.15.0+cpu.zip*' \
+              --dir "$dir" \
+              --clobber
+            sha256sum -c libtorch-shared-with-deps-2.15.0+cpu.zip.sha256
+            unzip -q -o libtorch-shared-with-deps-2.15.0+cpu.zip
+          fi
+          ls -d "$dir/libtorch"
+
+      - name: Run torch adapter tests (LibTorch 2.15)
+        timeout-minutes: 30
+        env:
+          SKIP_GPU_TESTS: "1"
+          RUST_LOG: "error"
+          LIBTORCH: ${{ runner.temp }}/libtorch/libtorch
+          LD_LIBRARY_PATH: ${{ runner.temp }}/libtorch/libtorch/lib
+        run: cargo test --features torch --lib table::torch -- --nocapture
+
+      - name: Lint the torch adapter (no-panic lints)
+        timeout-minutes: 20
+        env:
+          LIBTORCH: ${{ runner.temp }}/libtorch/libtorch
+          LD_LIBRARY_PATH: ${{ runner.temp }}/libtorch/libtorch/lib
+        run: cargo clippy --features torch --lib -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic
+
+  #########################
   # macOS / Metal correctness
   #########################
   # GitHub's macos-15 runners are Apple Silicon, so the native Metal backend is

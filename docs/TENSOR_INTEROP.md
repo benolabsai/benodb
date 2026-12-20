@@ -182,15 +182,28 @@ https://download.pytorch.org/libtorch/cpu/libtorch-shared-with-deps-2.15.0%2Bcpu
 sha256 f26d7550019005bac238fec4ae316b220b006cfcca29b40d7313c50f26875f60
 ```
 
-- `cargo check --features torch-download` lets `torch-sys` fetch and extract it
-  into `target/<profile>/build/torch-sys-*/out/libtorch` (cached by the build
-  directory — cache that path in CI).
-- For an internal mirror or an offline build, store that zip plus its
-  `.sha256` in the artifacts bucket (`s3://<artifacts-bucket>/libtorch/2.15.0/`)
-  or as a GitHub Release asset (129 MB is well under the 2 GiB limit), unpack
-  it to a stable path and set `LIBTORCH=<path>/libtorch` plus
-  `LD_LIBRARY_PATH=<path>/libtorch/lib`. Do not use the CUDA Python wheel for
-  this (1.1 GB extracted, CUDA libraries included) and do not try to publish
-  LibTorch to PyPI.
+- **Release asset (source of truth for CI and offline builds):** the archive and
+  its checksum are published on this repository as release **`libtorch-2.15.0`**:
+  `libtorch-shared-with-deps-2.15.0+cpu.zip` +
+  `libtorch-shared-with-deps-2.15.0+cpu.zip.sha256`.
+
+  ```bash
+  gh release download libtorch-2.15.0 --repo benolabsai/benodb \
+      --pattern 'libtorch-shared-with-deps-2.15.0+cpu.zip*'
+  sha256sum -c libtorch-shared-with-deps-2.15.0+cpu.zip.sha256
+  unzip -q libtorch-shared-with-deps-2.15.0+cpu.zip
+  export LIBTORCH="$PWD/libtorch" LD_LIBRARY_PATH="$PWD/libtorch/lib"
+  cargo test --features torch --lib table::torch
+  ```
+
+  The CI `torch` job downloads the same asset, verifies the checksum, caches
+  it under `$RUNNER_TEMP/libtorch` (keyed on version/os/arch) and runs
+  `cargo test --features torch --lib table::torch` plus the no-panic clippy
+  lints for the feature.
+- `cargo check --features torch-download` is the alternative that lets
+  `torch-sys` fetch/extract the upstream archive directly into
+  `target/<profile>/build/torch-sys-*/out/libtorch`.
+- Do not use the CUDA Python wheel for this (1.1 GB extracted, CUDA libraries
+  included) and do not try to publish LibTorch to PyPI.
 - Local dev box: `/home/ralbright/data/toolchains/libtorch-2.15.0/libtorch`
   (on the data HDD; `/tmp` is not persistent).
