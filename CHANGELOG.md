@@ -1,4 +1,19 @@
-## [Unreleased]
+## [0.20.0] - 2026-12-19
+
+v0.20.0 is a minor release. It adds SQL snapshot time travel (`AS OF` /
+`AT SNAPSHOT`), zero-copy registration of externally-written Parquet files,
+cross-table atomic commit groups, keyset deletes, bulk-load mode, table
+observability (`stats()` / `snapshots()` and their SQL table functions), and a
+machine-checked API parity contract across the Python, JNI and SQL connectors.
+On the Iceberg path it adds manifest-list pruning by partition summaries,
+expires snapshots/logs/metadata during `vacuum`, protects the live metadata
+from orphan removal, and fixes manifest-entry lineage. There are no on-disk
+format breaks: tables written by v0.19.x read unchanged.
+
+It also adds MPS and AMD ROCm tensor-device support (`candle-metal`,
+`Device::Mps`, ROCm LibTorch), the new `Tensor Stack` guide
+(`docs/TENSOR_STACK.md`), and the `safetensors` dependency in the `torch`
+extra; the minimum supported Python is now 3.11.
 
 ### Tensor adapters: MPS (`candle-metal`, `Device::Mps`) and AMD ROCm (#138)
 
@@ -43,19 +58,6 @@
   and registered in the docs toctree alongside `TENSOR_INTEROP.md`.
 - `benodb[torch]` now also installs `safetensors>=0.4` (the checkpoint format
   shared with Candle and tch).
-
-
-## [0.20.0] - 2026-12-19
-
-v0.20.0 is a minor release. It adds SQL snapshot time travel (`AS OF` /
-`AT SNAPSHOT`), zero-copy registration of externally-written Parquet files,
-cross-table atomic commit groups, keyset deletes, bulk-load mode, table
-observability (`stats()` / `snapshots()` and their SQL table functions), and a
-machine-checked API parity contract across the Python, JNI and SQL connectors.
-On the Iceberg path it adds manifest-list pruning by partition summaries,
-expires snapshots/logs/metadata during `vacuum`, protects the live metadata
-from orphan removal, and fixes manifest-entry lineage. There are no on-disk
-format breaks: tables written by v0.19.x read unchanged.
 
 ### BM25 query structures cached; default analyzer (#151)
 
