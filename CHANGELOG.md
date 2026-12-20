@@ -61,6 +61,43 @@ format breaks: tables written by v0.19.x read unchanged.
   first-seen time exceeds the TTL (`BenoDbSession::list_tables_in_schema`);
   policy-granted shared schemas are never collected.
 
+### Flight SQL streaming subscriptions: `DoGet` + `DoExchange` (#117)
+
+- **`benodb.Subscribe` is now a true stream**: the server holds one
+  `Table::subscribe[_filtered]` subscription and emits one `FlightData`
+  message per committed change event (the schema once, then `event_type` /
+  `rows` rows) instead of one drain built from the `subscribe_events` SQL table
+  function (which also missed events between polls).
+- `follow: true` keeps the stream open (`max_events: 0` = unbounded) until the
+  client disconnects; `follow: false` (default) is a one-shot drain bounded by
+  `max_events` / `timeout_ms`. Backpressure is the response stream itself and
+  a disconnect drops the subscription — there is no server-side buffer.
+- `DoExchange` subscription: the first request `FlightData.data_header` is a
+  prost-encoded Flight SQL `Any` (`type.googleapis.com/benodb.Subscribe`, same
+  JSON body); `DoGet` keeps working with the ticket. Unknown table ->
+  `INVALID_ARGUMENT`.
+- Tests: `server/flight_sql/tests/test_flight_subscribe.rs` (follow-mode DoGet,
+  one-shot timeout, unknown table, real gRPC `DoExchange` round trip).
+
+### Native PyTorch (`tch`) adapter and zero-copy torch ingest (#138)
+
+- **`--features torch`** links `tch` 0.27 against **LibTorch 2.15** (optional:
+  the default build, `--features java` and the published wheels never link
+  LibTorch). `src/core/table/torch.rs` mirrors the Candle adapter and uses
+  only the fallible `tch::Tensor::f_*` API: `write_tensor_async`,
+  `vector_search_tensor_async`, `to_tensors_async` (device staging via
+  `f_to_device`; copies once into torch-owned storage because `f_from_blob`
+  has no deleter hook — the zero-copy tensor boundary stays DLPack) and
+  `tensor_stream_async` (snapshot-pinned, coalesced `RecordBatch` stream).
+- **Python `Table.write(torch.Tensor)`** builds the Arrow vector column over
+  `pa.foreign_buffer` for a contiguous CPU float32 tensor — the payload is no
+  longer copied at ingest.
+- Docs: `docs/TENSOR_INTEROP.md` (LibTorch section), `docs/governance/DEPENDENCY_RISK.md`
+  (optional native runtimes).
+- No-panic cleanup: removed five `expect()`s (`time_travel.rs`, coalesce
+  stream) and two `manual_checked_div` clippy errors, so
+  `scripts/no_panic_check.sh` and the hard gate pass again.
+
 ### `repair_async` future is `Send` (fixes the `benodb-mcp` build)
 
 - `Table::repair_async` built its per-entry check futures with a closure
