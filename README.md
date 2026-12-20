@@ -502,6 +502,8 @@ pip install benodb
 pip install "benodb[torch]"
 ```
 
+Optional extras: `benodb[torch]` adds the PyTorch interop (the `torch` package), `benodb[dev]` the test suite, `benodb[src]` `maturin`. The optional Rust `tch` adapter (`--features torch`) is a source build against LibTorch 2.15 — see [Tensor Interoperability](https://github.com/benolabsai/benodb/blob/main/docs/TENSOR_INTEROP.md).
+
 **Windows Users:**
 BenoDB is optimized for Linux/POSIX. Windows users should use **WSL2**.
 

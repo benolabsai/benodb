@@ -67,10 +67,12 @@ Not part of the supported-core guarantee:
 | Flink | — | **No bespoke connector.** Integrate via the Iceberg Flink connector + Flight SQL/JDBC |
 | GPU backends (CUDA / ROCm / Metal / Intel) | feature-gated + `benodb-gpu-ann` | Batch-oriented acceleration only; not end-to-end resident GPU search ([`docs/GPU_SETUP_GUIDE.md`](GPU_SETUP_GUIDE.md)) |
 | Broker event adapters (Kafka/NATS/RabbitMQ) | planned `contrib/benodb-ingest` | Deferred — see [`docs/ROADMAP.md`](ROADMAP.md) (Theme 6) |
+| Tensor adapters (`--features candle`, `--features torch`) | cargo features (`src/core/table/candle.rs`, `src/core/table/torch.rs`) | Optional; `candle` is pure Rust, `torch` links LibTorch 2.15.0 (`libtorch-2.15.0` release asset, CI job `torch`) and is never in the wheels; Python PyTorch interop uses DLPack and only needs `pip install "benodb[torch]"` |
 | LangChain / LlamaIndex adapters | planned | Deferred |
 | Iceberg `variant` (v3), Delta/Hudi read formats, Flight streaming subscriptions | — | Deferred (see Roadmap themes 7–9) |
 
-Feature gates for the core crate: `python`, `java`, plus the GPU backends. A
+Feature gates for the core crate: `python`, `java`, the GPU backends, and the
+optional tensor adapters `candle` / `torch` (see [Tensor Interoperability](TENSOR_INTEROP.md)). A
 default build is CPU-only and Python/JVM-free.
 
 ---

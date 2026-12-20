@@ -79,6 +79,48 @@ vulkaninfo | grep vendor
 
 See [Python Vector API Documentation](PYTHON_VECTOR_API.md) for detailed GPU setup instructions.
 
+## Optional Python extras
+
+| Extra | Installs | For |
+|:---|:---|:---|
+| `torch` | `torch>=2.0,<3` | Python PyTorch interop: `Table.write(torch.Tensor)` / `Table.search(torch.Tensor)` / `Table.to_torch()` (DLPack, zero copy) and `benodb.torch.IcebergIterableDataset` |
+| `dev` | pytest, boto3, duckdb, pyiceberg, … | running the test suite |
+| `src` | `maturin` | building from source |
+
+### PyTorch
+
+```bash
+pip install "benodb[torch]"
+```
+
+The extra installs the `torch` Python package. PyPI's Linux `torch` wheel is the
+CUDA build (several GB with the `nvidia-*` dependencies); for a CPU-only
+environment install `torch` from the PyTorch CPU index first — `benodb[torch]`
+is then already satisfied:
+
+```bash
+pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+pip install "benodb[torch]"
+```
+
+The extra covers the **Python** interop only. The optional **Rust** `tch`
+adapter is a Cargo feature (`--features torch`) that links LibTorch at compile
+time: it is never part of the published wheels and a pip extra cannot switch it
+on. To build from source with it, fetch the pinned **LibTorch 2.15.0** CPU
+archive published as the `libtorch-2.15.0` release asset on `benolabsai/benodb`:
+
+```bash
+gh release download libtorch-2.15.0 --repo benolabsai/benodb \
+    --pattern 'libtorch-shared-with-deps-2.15.0+cpu.zip*'
+sha256sum -c libtorch-shared-with-deps-2.15.0+cpu.zip.sha256
+unzip -q libtorch-shared-with-deps-2.15.0+cpu.zip
+export LIBTORCH="$PWD/libtorch" LD_LIBRARY_PATH="$PWD/libtorch/lib"
+maturin develop --features torch        # or: cargo build --features torch
+```
+
+See [Tensor Interoperability](TENSOR_INTEROP.md) for the interop contract and
+`docs/governance/DEPENDENCY_RISK.md` for the optional native runtime notes.
+
 ## pgvector SQL Compatibility
 
 BenoDB provides full pgvector-compatible SQL syntax for vector operations:

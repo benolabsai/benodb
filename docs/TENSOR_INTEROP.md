@@ -1,10 +1,19 @@
 # Tensor Interoperability
 
-BenoDB speaks two tensor boundaries. The first is a zero copy DLPack bridge in
-the core crate. The second is an optional Candle adapter behind a Cargo feature,
-for Rust callers that already train or infer in Candle. Neither boundary links
-LibTorch in a default build, and the Python wheels never link a C++ tensor
-runtime.
+BenoDB has three tensor boundaries: a zero copy **DLPack** bridge in the core
+crate, an optional **Candle** adapter (`--features candle`, pure Rust), and an
+optional **PyTorch (`tch`)** adapter (`--features torch`) that links LibTorch.
+Neither the default build nor the published Python wheels link a C++ tensor
+runtime; Python reaches PyTorch through DLPack.
+
+## Which install path do I need?
+
+| Goal | Install / build | Links LibTorch? |
+|---|---|---|
+| Python: `Table.write(torch.Tensor)`, `search(torch.Tensor)`, `Table.to_torch()`, `benodb.torch.IcebergIterableDataset` | `pip install "benodb[torch]"` (the extra installs the `torch` package) | no — DLPack at runtime |
+| Rust: `Table::write_tensor_async`, `vector_search_tensor_async`, `to_tensors_async`, `tensor_stream_async` | `cargo build --features torch` + LibTorch 2.15.0 (the `libtorch-2.15.0` release asset, or `--features torch-download`) | yes — C++ ABI, opt-in |
+| Rust: Candle adapter | `cargo build --features candle` | no — pure Rust |
+| Rust: zero-copy Arrow ↔ tensor views/export | default build (`core::dlpack`) | no |
 
 ## DLPack boundary (zero copy, CPU float32, float16, int64, uint8)
 
@@ -40,7 +49,7 @@ pip install "benodb[torch]"   # pulls the `torch` Python package (the extra is
 
 PyPI's Linux `torch` wheel is the CUDA build; for a CPU-only environment install
 it from the PyTorch CPU index first (`pip install torch==2.15.0 --index-url
-https://download.pytorch.org/whl/cpu`), after which `benodb\[torch\]` is already
+https://download.pytorch.org/whl/cpu`), after which `benodb[torch]` is already
 satisfied.
 
 `Table.to_torch` requests DLPack capsules for the supported columns and wraps

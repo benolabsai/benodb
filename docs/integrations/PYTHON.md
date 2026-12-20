@@ -6,10 +6,25 @@ BenoDB provides high-performance Python bindings using [PyO3](https://github.com
 
 ```bash
 pip install benodb
-# optional: PyTorch interop (Table.write/search with torch tensors, to_torch,
-# benodb.torch.IcebergIterableDataset)
+```
+
+Optional extras:
+
+| Extra | Installs | For |
+|:---|:---|:---|
+| `torch` | `torch>=2.0,<3` | PyTorch tensor interop — `Table.write(torch.Tensor)`, `Table.search(torch.Tensor)`, `Table.to_torch()` (DLPack, zero copy), `benodb.torch.IcebergIterableDataset` |
+| `dev` | pytest, boto3, duckdb, pyiceberg, … | the test suite |
+
+```bash
 pip install "benodb[torch]"
 ```
+
+PyPI's Linux `torch` wheel is the CUDA build; for a CPU-only environment install
+`torch` from the PyTorch CPU index first (`pip install torch==2.15.0 --index-url
+https://download.pytorch.org/whl/cpu`), then `benodb[torch]` is satisfied. The
+extra is for the Python interop only — the optional Rust `tch` adapter
+(`cargo build --features torch`) is a source build that links LibTorch (see
+`docs/TENSOR_INTEROP.md`).
 
 *(Note: Ensure you have the Rust toolchain installed if building from source)*
 
