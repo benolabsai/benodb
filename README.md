@@ -498,6 +498,8 @@ The default package includes automatic high-performance hardware detection for N
 
 ```bash
 pip install benodb
+# optional PyTorch interop (torch tensor ingest/search, to_torch, DataLoader adapter)
+pip install "benodb[torch]"
 ```
 
 **Windows Users:**

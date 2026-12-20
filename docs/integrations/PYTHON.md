@@ -6,6 +6,9 @@ BenoDB provides high-performance Python bindings using [PyO3](https://github.com
 
 ```bash
 pip install benodb
+# optional: PyTorch interop (Table.write/search with torch tensors, to_torch,
+# benodb.torch.IcebergIterableDataset)
+pip install "benodb[torch]"
 ```
 
 *(Note: Ensure you have the Rust toolchain installed if building from source)*

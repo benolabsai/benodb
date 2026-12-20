@@ -97,6 +97,11 @@ format breaks: tables written by v0.19.x read unchanged.
 - The LibTorch 2.15.0 CPU archive (129 MB + sha256) is published as the
   `libtorch-2.15.0` release asset on this repo; a CI `torch` job downloads and
   verifies it, then runs the torch adapter tests and no-panic clippy lints.
+- **`pip install "benodb[torch]"`** extra: installs the `torch` Python package
+  for the Python interop (`write`/`search` with torch tensors, `to_torch`,
+  `benodb.torch.IcebergIterableDataset`). The Rust `tch` adapter stays a
+  source build (`--features torch` + LibTorch); Cargo features cannot be
+  switched on by a pip extra.
 - No-panic cleanup: removed five `expect()`s (`time_travel.rs`, coalesce
   stream) and two `manual_checked_div` clippy errors, so
   `scripts/no_panic_check.sh` and the hard gate pass again.

@@ -32,6 +32,17 @@ those devices is rejected at import rather than copied implicitly.
 
 ## Python PyTorch (`Table.to_torch`)
 
+```bash
+pip install "benodb[torch]"   # pulls the `torch` Python package (the extra is
+                              # only for this Python interop; the Rust `tch`
+                              # adapter below is a source build)
+```
+
+PyPI's Linux `torch` wheel is the CUDA build; for a CPU-only environment install
+it from the PyTorch CPU index first (`pip install torch==2.15.0 --index-url
+https://download.pytorch.org/whl/cpu`), after which `benodb\[torch\]` is already
+satisfied.
+
 `Table.to_torch` requests DLPack capsules for the supported columns and wraps
 each with `torch.utils.dlpack.from_dlpack`. The default is zero copy: the
 tensors alias the scan's Arrow buffers, which are read only, so do not mutate
