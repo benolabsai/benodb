@@ -315,7 +315,6 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_listSplits(
     }
 }
 
-/// Spark Integration: Get Splits (Legacy/Fallback)
 // -----------------------------------------------------------------------------
 // Spark Connector JNI Bridge
 // -----------------------------------------------------------------------------
@@ -1598,6 +1597,28 @@ impl QuerySession {
     }
 }
 
+/// Run an engine future on a Tokio worker thread instead of the calling thread.
+///
+/// The JVM invokes the Trino/Spark entry points from threads with a 1 MiB
+/// stack. Deep async chains (SQL planning, graph table function scans ->
+/// manifest loads) can overflow that stack in debug builds and crash the JVM
+/// with SIGSEGV. A Tokio worker thread gets a fresh 2 MiB stack, so hop to one
+/// for the whole query instead of driving it on the JNI thread.
+fn block_on_worker<F, T>(future: F) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    RUNTIME.block_on(async move {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|e| anyhow::anyhow!("no Tokio runtime for query worker: {e}"))?;
+        match handle.spawn(future).await {
+            Ok(result) => result,
+            Err(e) => Err(anyhow::anyhow!("query worker task failed: {e}")),
+        }
+    })
+}
+
 /// Trino: run a query with several tables registered under explicit aliases.
 ///
 /// `tables_json` is a JSON object of `{ "alias": "table_uri" }`. Needed by
@@ -1635,7 +1656,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_openQueryMulti(
     let tables: Vec<(String, String)> = parsed.into_iter().collect();
     let anchor_uri = tables[0].1.clone();
 
-    let res = RUNTIME.block_on(async {
+    let res = block_on_worker(async move {
         let anchor = Table::new_async(anchor_uri).await?;
         anchor.sql_multi(tables, &query).await
     });
@@ -1671,7 +1692,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_openQuery(
         tracing::warn!("FFI(Trino): openQuery called with empty uri or sql");
         return 0;
     }
-    let res = RUNTIME.block_on(async {
+    let res = block_on_worker(async move {
         let table = Table::new_async(uri).await?;
         table.sql(&query).await
     });

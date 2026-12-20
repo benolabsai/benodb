@@ -59,6 +59,19 @@ extra; the minimum supported Python is now 3.11.
 - `benodb[torch]` now also installs `safetensors>=0.4` (the checkpoint format
   shared with Candle and tch).
 
+### Graph table functions run off the JVM thread (stack-overflow fix)
+
+- **`GraphTraversalTableProvider::scan`** now resolves the graph view and runs
+  the traversal on a Tokio worker thread (2 MiB stack) via `Handle::spawn`, and
+  the Trino `openQuery` / `openQueryMulti` JNI entry points run the whole query
+  on one (`block_on_worker`). The nested async chain (graph view -> region
+  estimate -> table scan -> manifest load) exceeded a 1 MiB JVM thread stack in
+  debug builds and intermittently SIGSEGV'd the Trino connector tests (crash in
+  jemalloc `rtree_read`). Covered by the Trino `TestBenoDBQueries` suite and
+  `integration_test_sql_multi`.
+- Removed a stale doc comment in `src/core/ffi.rs` that tripped clippy
+  `empty_line_after_doc_comment` under `--features java`.
+
 ### BM25 query structures cached; default analyzer (#151)
 
 - **`BM25_AUX_CACHE`** holds the derived per-index structures: a

@@ -366,20 +366,35 @@ impl TableProvider for GraphTraversalTableProvider {
         let table = resolve_table(session_state, &self.params.table).await?;
 
         // Build the regional graph view under the requested mode (in-memory /
-        // out-of-core / cached / auto), exactly like the graph UDAFs.
+        // out-of-core / cached / auto), exactly like the graph UDAFs, then run
+        // the traversal. This call chain is ~20 nested async frames (graph view
+        // -> region estimate -> table scan -> manifest load) and in debug
+        // builds it overflows a 1 MiB JVM thread stack (the Trino connector
+        // calls this from a JVM worker thread, which crashed the JVM
+        // intermittently). Hop to a Tokio worker thread -- a fresh 2 MiB stack
+        // -- when a runtime is active; fall back to inline otherwise.
         let (seeds, hops) = self.params.view_seeds_hops(self.kind);
-        let view = table
-            .graph_view_with_columns(
-                self.params.mode,
-                &seeds,
-                hops,
-                self.params.source_col.as_deref(),
-                self.params.target_col.as_deref(),
-            )
-            .await
-            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-
-        let batch = self.kind.execute(view.as_ref(), &self.params)?;
+        let kind = self.kind;
+        let params = self.params.clone();
+        let work = async move {
+            let view = table
+                .graph_view_with_columns(
+                    params.mode,
+                    &seeds,
+                    hops,
+                    params.source_col.as_deref(),
+                    params.target_col.as_deref(),
+                )
+                .await
+                .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+            kind.execute(view.as_ref(), &params)
+        };
+        let batch = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle.spawn(work).await.map_err(|e| {
+                DataFusionError::Execution(format!("graph traversal task failed: {e}"))
+            })??,
+            Err(_) => work.await?,
+        };
 
         // Delegate the physical plan to a MemTable so projection/limit handling
         // is DataFusion's, not ours.
