@@ -90,6 +90,19 @@ extra; the minimum supported Python is now 3.11.
   `simd-avx512.yml` lane. Remaining from #147: AVX-512 FWHT and the asymmetric
   u4 scan kernels.
 
+### Incremental CSR graph indexes for edge tables (#4)
+
+- **Declaring `table_type = 'edge'` materialises the forward (source) and
+  reverse (target) CSR overlays in core**: `replace_properties_async` calls
+  `ensure_edge_indexes_async`, so Rust, Python and SQL `SET TBLPROPERTIES` all
+  get them without duplicate caller-side calls.
+- **Undirected CSR fast path finds the reverse index registered under the target
+  endpoint column** (`graph_neighborhood`), matching `shortest_path` and
+  `load_csr_pair` (previously only `{column}_rev` was checked).
+- **Appends build CSR for the new segment only** — earlier segment CSR artifacts
+  are not rebuilt — and both forward/reverse CSRs stay available across
+  continuous appends. Test: `tests/test_csr_incremental.rs`.
+
 ### Graph table functions run off the JVM thread (stack-overflow fix)
 
 - **`GraphTraversalTableProvider::scan`** now resolves the graph view and runs

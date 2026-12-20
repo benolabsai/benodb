@@ -1132,11 +1132,9 @@ async fn alter_table(
                         props.insert(k, v);
                     }
                 }
+                // Declaring `table_type = 'edge'` materialises the
+                // forward/reverse CSR overlays inside `set_properties_async`.
                 table.set_properties_async(props).await?;
-                // Declaring `table_type = 'edge'` (with `src_col`/`dst_col`)
-                // materialises the forward/reverse CSR overlays the graph fast
-                // paths need. Idempotent and a no-op for non-edge tables.
-                table.ensure_edge_indexes_async().await?;
             }
             other => bail!("unsupported ALTER TABLE operation: {:?}", other),
         }

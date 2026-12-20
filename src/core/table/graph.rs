@@ -349,11 +349,29 @@ impl Table {
         if options.allowed_relations.is_none() {
             if let Some(ref col) = options.graph_column {
                 let rev_col = format!("{col}_rev");
-                let cols_to_load: Vec<&str> = if !options.directed {
-                    vec![col.as_str(), rev_col.as_str()]
+                // A reverse CSR is registered either under `{col}_rev` or, for an
+                // edge table declared with `table_type = 'edge'`
+                // (`ensure_edge_indexes`), under the target endpoint column.
+                // Accept both so an undirected traversal actually takes the CSR
+                // fast path for edge tables (#4).
+                let endpoint_target = if options.directed {
+                    None
                 } else {
-                    vec![col.as_str()]
+                    let (_, tgt) = self
+                        .resolve_endpoint_columns(
+                            options.source_column.as_deref(),
+                            options.target_column.as_deref(),
+                        )
+                        .await;
+                    (tgt != *col).then_some(tgt)
                 };
+                let mut cols_to_load: Vec<&str> = vec![col.as_str()];
+                if !options.directed {
+                    cols_to_load.push(rev_col.as_str());
+                    if let Some(ref tgt) = endpoint_target {
+                        cols_to_load.push(tgt.as_str());
+                    }
+                }
 
                 let mut indices = self
                     .load_graph_indices(&cols_to_load)
@@ -361,7 +379,9 @@ impl Table {
                     .unwrap_or_default();
                 if let Some(forward) = indices.remove(col) {
                     let reverse = if !options.directed {
-                        indices.remove(&rev_col)
+                        indices.remove(&rev_col).or_else(|| {
+                            endpoint_target.as_ref().and_then(|tgt| indices.remove(tgt))
+                        })
                     } else {
                         None
                     };

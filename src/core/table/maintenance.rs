@@ -171,15 +171,24 @@ impl Table {
     }
 
     /// Replace the table's properties wholesale (metadata-only commit).
+    ///
+    /// Declaring `table_type = 'edge'` (with `src_col`/`dst_col`) also
+    /// materialises the forward/reverse CSR overlays the graph fast paths need
+    /// (`ensure_edge_indexes_async`, idempotent; a no-op for non-edge tables).
+    /// Done here in the core so every surface (Rust, Python, SQL) gets the same
+    /// incremental edge-index maintenance on continuous appends (#4).
     pub async fn replace_properties_async(
         &self,
         properties: std::collections::HashMap<String, String>,
     ) -> Result<()> {
-        let _maintenance_guard = self.locks.maintenance_lock.write().await;
-        self.ensure_declared_analyzer_matches_indexes(&properties)
-            .await?;
-        let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
-        manifest_manager.update_properties(properties).await?;
+        {
+            let _maintenance_guard = self.locks.maintenance_lock.write().await;
+            self.ensure_declared_analyzer_matches_indexes(&properties)
+                .await?;
+            let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+            manifest_manager.update_properties(properties).await?;
+        } // release the maintenance lock: ensure_edge_indexes -> add_index re-acquires it
+        self.ensure_edge_indexes_async().await?;
         Ok(())
     }
 

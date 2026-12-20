@@ -1964,16 +1964,11 @@ impl PyTable {
         let (k, v) = (key.to_string(), value.to_string());
         py.detach(move || {
             rt.block_on(async {
+                // `set_property_async` now materialises the forward/reverse CSR
+                // overlays for an edge-table declaration in core (#4).
                 table
                     .set_property_async(&k, &v)
                     .await
-                    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-                // Declaring an edge table materialises its forward/reverse CSR
-                // overlays (idempotent; no-op for non-edge tables).
-                table
-                    .ensure_edge_indexes_async()
-                    .await
-                    .map(|_| ())
                     .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
             })
         })
@@ -1992,11 +1987,6 @@ impl PyTable {
                 table
                     .set_properties_async(properties)
                     .await
-                    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-                table
-                    .ensure_edge_indexes_async()
-                    .await
-                    .map(|_| ())
                     .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
             })
         })

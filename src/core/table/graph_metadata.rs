@@ -327,8 +327,25 @@ mod tests {
         props.insert(PROP_DST_COL.to_string(), "target".to_string());
         table.set_properties_async(props).await.unwrap();
 
-        // Forward (source) + reverse (target) CSR indexes.
-        assert_eq!(table.ensure_edge_indexes_async().await.unwrap(), 2);
+        // Declaring the edge table materialises both CSR indexes in core
+        // (`replace_properties_async` -> `ensure_edge_indexes_async`, #4).
+        assert_eq!(table.ensure_edge_indexes_async().await.unwrap(), 0);
+        let manifest = table.manifest().await.unwrap();
+        let schema = manifest.schemas.last().expect("schema");
+        let has_csr = |col: &str| {
+            schema
+                .fields
+                .iter()
+                .find(|f| f.name == col)
+                .map(|f| {
+                    f.indexes
+                        .iter()
+                        .any(|ix| matches!(ix, IndexAlgorithm::CsrGraph { .. }))
+                })
+                .unwrap_or(false)
+        };
+        assert!(has_csr("source"), "forward CSR spec must be declared");
+        assert!(has_csr("target"), "reverse CSR spec must be declared");
         // Idempotent: re-declaring adds nothing.
         assert_eq!(table.ensure_edge_indexes_async().await.unwrap(), 0);
 
