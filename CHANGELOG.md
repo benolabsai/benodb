@@ -94,6 +94,9 @@ format breaks: tables written by v0.19.x read unchanged.
   longer copied at ingest.
 - Docs: `docs/TENSOR_INTEROP.md` (LibTorch section), `docs/governance/DEPENDENCY_RISK.md`
   (optional native runtimes).
+- The LibTorch 2.15.0 CPU archive (129 MB + sha256) is published as the
+  `libtorch-2.15.0` release asset on this repo; a CI `torch` job downloads and
+  verifies it, then runs the torch adapter tests and no-panic clippy lints.
 - No-panic cleanup: removed five `expect()`s (`time_travel.rs`, coalesce
   stream) and two `manual_checked_div` clippy errors, so
   `scripts/no_panic_check.sh` and the hard gate pass again.
