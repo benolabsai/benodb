@@ -118,8 +118,10 @@ export LIBTORCH="$PWD/libtorch" LD_LIBRARY_PATH="$PWD/libtorch/lib"
 maturin develop --features torch        # or: cargo build --features torch
 ```
 
-See [Tensor Interoperability](TENSOR_INTEROP.md) for the interop contract and
-`docs/governance/DEPENDENCY_RISK.md` for the optional native runtime notes.
+See [Tensor Interoperability](TENSOR_INTEROP.md) for the interop contract and the
+decision guide (when the Rust `tch` adapter is worth it vs. the Python extra /
+Candle / DLPack), and `docs/governance/DEPENDENCY_RISK.md` for the optional
+native runtime notes.
 
 ## pgvector SQL Compatibility
 

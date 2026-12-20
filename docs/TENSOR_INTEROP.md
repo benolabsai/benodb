@@ -15,6 +15,50 @@ runtime; Python reaches PyTorch through DLPack.
 | Rust: Candle adapter | `cargo build --features candle` | no — pure Rust |
 | Rust: zero-copy Arrow ↔ tensor views/export | default build (`core::dlpack`) | no |
 
+## When to use the Rust `tch` adapter — and when not to
+
+**Reach for `--features torch` (`write_tensor_async`, `vector_search_tensor_async`,
+`to_tensors_async`, `tensor_stream_async`) when:**
+
+- **You are writing Rust** — a model server, training/eval loop, CLI or custom
+  loader — and you already have `tch` / LibTorch in the process. The adapter
+  saves hand-building Arrow `FixedSizeListArray`s and a Python / Arrow-C-stream
+  hop: write a `tch::Tensor` straight into a vector column, run a batched tensor
+  query through `vector_search_batch_async`, read columns back as `tch::Tensor`s
+  (optionally staged on a torch device), or stream a snapshot-pinned coalesced
+  `RecordBatch` sequence for a training loop.
+- **The training loop is Rust-native** and the data engine should live in the
+  same process (no IPC, no Flight/Python boundary), including
+  `tensor_stream_async(Some(version), …)` so an epoch reads one Iceberg snapshot
+  while writers commit.
+- **You can carry LibTorch**: a 2.15.0 distribution is available (the
+  `libtorch-2.15.0` release asset, or `--features torch-download` on a build
+  host with network). The CI `torch` job is the reference setup.
+
+**Do not use it — and what to use instead — when:**
+
+- **The consumer is Python** (notebooks, PyTorch training, DataLoader):
+  `pip install "benodb[torch]"` gives `to_torch()` / `write(torch.Tensor)` /
+  `search(torch.Tensor)` / `IcebergIterableDataset` over DLPack, zero copy, no
+  LibTorch link (a pip extra cannot enable a Cargo feature anyway).
+- **You cannot ship a C++ runtime** — published wheels, slim server images,
+  air-gapped production: `torch` is opt-in exactly so the default build,
+  `--features java` and the wheels stay free of the ~490 MB LibTorch ABI.
+- **You do not already use LibTorch.** Pulling a C++ runtime pinned to
+  LibTorch 2.15 in just for tensor I/O is not worth it against the plain Arrow
+  API, `core::dlpack`, or the pure-Rust Candle adapter (`--features candle`) for
+  Rust tensor work.
+- **You need zero-copy Arrow → tensor in Rust.** `tch::Tensor::f_from_blob` has
+  no deleter hook, so the adapter copies once into torch-owned storage;
+  `core::dlpack::import_tensor` yields borrowed read-only views instead.
+- **You need device-resident or streamed GPU tensors.** `to_tensors_async`
+  copies to the CPU first and stages with `f_to_device` per call — no
+  persistent VRAM residency, no CUDA-stream batching, and ingest stages every
+  tensor to CPU.
+- **The environment's LibTorch is not 2.15.** `torch-sys` refuses other versions
+  (its generated C++ wrapper is version-specific); do not bypass the check with
+  `LIBTORCH_BYPASS_VERSION_CHECK` — an ABI mismatch fails at link or run time.
+
 ## DLPack boundary (zero copy, CPU float32, float16, int64, uint8)
 
 `benodb::core::dlpack` defines the DLPack C structs and converts them to and
