@@ -267,6 +267,12 @@ extra; the minimum supported Python is now 3.11.
 - **`write_arrow` / `write_pandas` coerce the incoming table to the target
   schema by column name**: missing columns are filled with nulls, compatible
   types are cast, and unknown/missing columns raise clear errors.
+- **Coercion never narrows nullability**: a nullable incoming column (or one
+  with nulls) stays nullable when the target column is still required, so the
+  required → nullable schema evolution keeps working (the coercion was turning
+  it back into a non-null field and Arrow rejected the batch with "declared as
+  non-nullable but contains null values"). Regression tests in
+  `tests/python/test_schema_coercion_nullability.py`.
 
 ### Observability: `stats()` and `snapshots()` (#169)
 

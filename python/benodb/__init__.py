@@ -787,10 +787,28 @@ def _coerce_arrow_to_schema(arrow_table, schema, keep_integer_types: bool = Fals
     out_fields = []
     for field in schema:
         if field.name in arrow_table.column_names:
+            src_field = arrow_table.schema.field(field.name)
             col = arrow_table.column(field.name)
+            # Never narrow nullability. The target schema is usually the
+            # table's current layout, which can still mark a column required
+            # while the incoming batch is explicitly nullable (schema
+            # evolution: required -> nullable). Coercing the field back to
+            # non-nullable would hand the Rust write path a batch whose schema
+            # declares no nulls while the array has them ("Column '...' is
+            # declared as non-nullable but contains null values").
+            out_field = field
+            if not field.nullable:
+                if src_field.nullable:
+                    out_field = field.with_nullable(True)
+                else:
+                    # `pa.Array.null_count()` is a method while
+                    # `pa.ChunkedArray.null_count` is a property.
+                    nulls = col.null_count
+                    if (nulls() if callable(nulls) else nulls) > 0:
+                        out_field = field.with_nullable(True)
             if col.type != field.type:
                 if keep_integer_types and pa.types.is_integer(col.type) and pa.types.is_integer(field.type):
-                    out_fields.append(field.with_type(col.type))
+                    out_fields.append(out_field.with_type(col.type))
                     cols.append(col)
                     continue
                 try:
@@ -800,7 +818,7 @@ def _coerce_arrow_to_schema(arrow_table, schema, keep_integer_types: bool = Fals
                         f"cannot coerce column '{field.name}' from {col.type} to {field.type}: {e}"
                     ) from e
             cols.append(col)
-            out_fields.append(field)
+            out_fields.append(out_field)
         else:
             cols.append(pa.nulls(arrow_table.num_rows, type=field.type))
             out_fields.append(field)
