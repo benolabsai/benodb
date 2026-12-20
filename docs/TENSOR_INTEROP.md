@@ -262,7 +262,10 @@ The adapter accepts any `tch::Device` the linked LibTorch exposes:
   archive (below); `to_tensors_async(…, Device::Mps)` returns tensors on MPS
   and writes/searches accept MPS tensors (staged to CPU first). The
   `torch-macos` CI job (macos-15) runs `table::torch` against it, including
-  `torch_accelerator_tensors_stage_through_cpu`.
+  `torch_accelerator_tensors_stage_through_cpu`. GitHub's `macos-15` runner is
+  a paravirtualised device without Metal 2.0, so torch's MPS probe fails and
+  the accelerator test skips there (the `metal` job's Candle Metal test does
+  run on its Metal device); on Apple Silicon hardware the MPS path executes.
 - **AMD ROCm (HIP)** — there is no Cargo feature: link a **ROCm LibTorch**
   distribution instead of the CPU archive. `torch-sys` detects
   `libtorch_hip.so` in the LibTorch `lib` directory and links `torch_hip` and

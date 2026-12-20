@@ -11,7 +11,9 @@
   `torch_accelerator_tensors_stage_through_cpu` covers MPS (and `Device::Cuda`
   on a ROCm build) and skips on a CPU-only LibTorch. New `torch-macos` CI job
   runs `table::torch` against the arm64 LibTorch 2.15.0 archive, published as
-  `libtorch-macos-arm64-2.15.0.zip` on the `libtorch-2.15.0` release.
+  `libtorch-macos-arm64-2.15.0.zip` on the `libtorch-2.15.0` release. The
+  GitHub macOS runner lacks Metal 2.0, so the MPS probe skips there; the
+  `metal` job's Candle Metal test runs on a real Metal device.
 - **AMD ROCm**: no new feature — link a ROCm LibTorch
   (`rocm10.0`, `libtorch-shared-with-deps-2.15.0+rocm10.0.zip`, or a ROCm 10.0
   PyTorch wheel with `LIBTORCH_USE_PYTORCH=1`); `torch-sys` links `torch_hip` /
