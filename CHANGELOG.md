@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Automatic table-level cluster index for large tables (BDB_AUTO_CLUSTER_INDEX)
+
+A vector-indexed table above `BDB_AUTO_CLUSTER_MIN_ROWS` rows (default
+250,000) now builds the table-level cluster artifact on commit when none
+exists: codes-only (`m=0`), auto cluster count (`k=None`), TQ8 codes (8-bit
+Blocked8 rotation + SQ — the engine default; `BDB_AUTO_CLUSTER_ALGORITHM=sq8`
+or `tq4` overrides, per BENCHMARK_REPORT.md §9/§11.1/§12) and the table's
+configured metric. Without it a 1M-row table queried the per-segment HNSW
+graph (~129k distance evaluations per query, 74.9 qps at recall 0.9846); the
+cluster artifact serves IVF probes + quantized codes + Parquet rerank. Set `BDB_AUTO_CLUSTER_INDEX=0` to disable;
+`BDB_AUTO_CLUSTER_MIN_ROWS=N` to move the threshold. Existing artifacts are
+never rebuilt.
+
 ### Query work counters for the retrieval stages
 
 `bdb.reader_stats()` now also returns the work the retrieval stages actually
