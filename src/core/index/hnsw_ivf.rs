@@ -3180,7 +3180,13 @@ impl HnswIvfIndex {
                 .get_mmap_prefetch(puffin_path)
                 .await
             {
-                Ok(mmap) => super::residency::bytes_from_mmap(mmap),
+                Ok(mmap) => {
+                    #[cfg(unix)]
+                    if super::residency::residency_probe_enabled() {
+                        super::residency::record_span_residency(&mmap[..], 0);
+                    }
+                    super::residency::bytes_from_mmap(mmap)
+                }
                 Err(_) => {
                     store
                         .get(&object_store::path::Path::from(puffin_path))
@@ -3243,7 +3249,13 @@ impl HnswIvfIndex {
                 .get_mmap_prefetch(puffin_path)
                 .await
             {
-                Ok(mmap) => super::residency::bytes_from_mmap(mmap),
+                Ok(mmap) => {
+                    #[cfg(unix)]
+                    if super::residency::residency_probe_enabled() {
+                        super::residency::record_span_residency(&mmap[..], 0);
+                    }
+                    super::residency::bytes_from_mmap(mmap)
+                }
                 Err(_) => {
                     store
                         .get(&object_store::path::Path::from(puffin_path))

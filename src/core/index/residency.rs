@@ -156,3 +156,36 @@ pub(crate) fn probe_span_residency(
         missing_runs,
     })
 }
+
+/// Whether `BDB_INDEX_RESIDENCY_PROBE` is enabled (cached per process).
+///
+/// Off by default: one `mincore` syscall per probed span. Shared so every index
+/// family gates the probe the same way the cluster index does.
+#[cfg(unix)]
+pub(crate) fn residency_probe_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("BDB_INDEX_RESIDENCY_PROBE")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Probe a mapped slice at `file_off` and add its resident / fault bytes to the
+/// process-wide residency counters (the same counters the cluster-index probe
+/// charges), recording whether the mapping is already in the page cache.
+#[cfg(unix)]
+pub(crate) fn record_span_residency(slice: &[u8], file_off: usize) {
+    if let Some(residency) = probe_span_residency(slice, file_off, false) {
+        use std::sync::atomic::Ordering;
+        crate::core::reader::stats::CLUSTER_SPAN_RESIDENT_BYTES
+            .fetch_add(residency.resident_bytes, Ordering::Relaxed);
+        crate::core::reader::stats::CLUSTER_SPAN_FAULT_BYTES
+            .fetch_add(residency.fault_bytes, Ordering::Relaxed);
+    }
+}
