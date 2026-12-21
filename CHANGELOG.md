@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### 8-bit quantizers default to a refine factor of 2
+
+`QuantizerImpl::default_refine_factor` now returns 2 for the 8-bit quantizers
+(`tq8`, `sq8`) and keeps 4 for 4-bit `tq4` — the highest-recall configuration
+per precision in `BENCHMARK_REPORT.md` §9. A search that passes no explicit
+`refine_factor` now reranks 2k candidates from Parquet: 1M SIFT TQ8 cluster
+search at default probes moves from recall 0.9778 @ 320 qps to **0.9994 @
+255 qps**; glove-100 1.18M reaches 0.9812 @ 129 qps (was ~0.908 at rf=1).
 ### Automatic table-level cluster index for large tables (BDB_AUTO_CLUSTER_INDEX)
 
 A vector-indexed table above `BDB_AUTO_CLUSTER_MIN_ROWS` rows (default

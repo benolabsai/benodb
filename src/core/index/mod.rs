@@ -102,9 +102,16 @@ impl QuantizerImpl {
     /// Default two-stage exact rescoring factor when `refine_factor` is omitted.
     /// 4-bit codes (`tq4`) cap out around ~0.77 recall@10 without rescoring, so
     /// defaulting to `4` recovers 8-bit parity while honoring explicit `refine_factor=1`.
+    /// Default Stage-2 exact rerank multiplier when the caller passes none.
+    ///
+    /// BENCHMARK_REPORT.md §9: the highest-recall configuration per precision is
+    /// `rf=4` for 4-bit `tq4` and `rf=2` for the 8-bit quantizers (`tq8`, `sq`);
+    /// anything else falls back to `1` (no rerank).
     pub fn default_refine_factor(&self) -> usize {
         match self {
             QuantizerImpl::BenoQuant(q) if q.bits == 4 => 4,
+            QuantizerImpl::BenoQuant(q) if q.bits == 8 => 2,
+            QuantizerImpl::Sq(_) => 2,
             _ => 1,
         }
     }
