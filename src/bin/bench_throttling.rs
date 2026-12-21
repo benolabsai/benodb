@@ -225,7 +225,20 @@ async fn write_batch_with_retry(
     batch: RecordBatch,
     max_retries: usize,
 ) -> Result<usize> {
-    table.write_async(vec![batch]).await?;
+    // A transient 503 can hit a WAL part upload inside write_async, not only
+    // the manifest commit. Retry the write on the same backoff ladder; a failed
+    // PUT leaves no WAL object, so the retry cannot double-append.
+    let mut write_attempts = 0;
+    loop {
+        write_attempts += 1;
+        match table.write_async(vec![batch.clone()]).await {
+            Ok(()) => break,
+            Err(_e) if write_attempts <= max_retries => {
+                tokio::time::sleep(Duration::from_millis(10 * write_attempts as u64)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let mut attempts = 0;
     loop {
         attempts += 1;
