@@ -986,6 +986,87 @@ class LanceDbAdapter(VectorAdapter):
         return _dir_size(uri)
 
 
+class InfinoAdapter(VectorAdapter):
+    """Infino embedded Parquet-native retrieval engine (IVF kNN, ``pip install infino``).
+
+    Infino stores indexes inside immutable Parquet *superfiles* and calibrates
+    probe width and rerank budget automatically at drain time; there are no
+    per-query ``ef_search`` / ``nprobe`` tuning kwargs in the Python API.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(name="infino", module="infino")
+        self.index_precision = "ivf"
+
+    def build(self, train, params, ctx):
+        import infino
+        import pyarrow as pa
+
+        uri = ctx.get("path") or tempfile.mkdtemp(prefix="infino_bench_")
+        dim = int(train.shape[1])
+        metric = {
+            "cosine": "cosine",
+            "inner_product": "negdot",
+        }.get(str(params.get("metric") or ""), "l2sq")
+
+        schema = pa.schema(
+            [
+                ("id", pa.int64()),
+                ("vector", pa.list_(pa.float32(), dim)),
+            ]
+        )
+        db = infino.connect(uri)
+        idx_spec = infino.IndexSpec().vector("vector", dim, metric)
+        t = db.create_table("bench", schema, idx_spec)
+
+        # Append in bounded Arrow batches so peak RSS stays controlled at 1M+.
+        batch_size = int(os.environ.get("INFINO_BATCH_ROWS", "100000") or 100000)
+        n = int(train.shape[0])
+        for lo in range(0, n, batch_size):
+            hi = min(lo + batch_size, n)
+            flat_f32 = np.ascontiguousarray(train[lo:hi], dtype=np.float32).reshape(-1)
+            vec_col = pa.FixedSizeListArray.from_arrays(pa.array(flat_f32), dim)
+            batch = pa.table(
+                {
+                    "id": pa.array(np.arange(lo, hi, dtype=np.int64)),
+                    "vector": vec_col,
+                }
+            )
+            t.append(batch)
+            del batch, vec_col, flat_f32
+        t.optimize()
+        return (db, t, uri)
+
+    def search(self, handle, queries, k, ef_search, metric):
+        _db, t, _uri = handle
+        out = []
+        k_i = int(k)
+        for q in queries:
+            tbl = t.vector_search("vector", q.tolist(), k_i, projection=["id"])
+            rows = tbl["id"].to_numpy()
+            if len(rows) < k_i:
+                padded = np.full(k_i, -1, dtype=np.int64)
+                padded[: len(rows)] = rows
+                rows = padded
+            out.append(rows)
+        return np.array(out)
+
+    def search_full_row(self, handle, queries, k, ef_search, metric):
+        _db, t, _uri = handle
+        out = []
+        k_i = int(k)
+        for q in queries:
+            tbl = t.vector_search(
+                "vector", q.tolist(), k_i, projection=["id", "score"]
+            )
+            out.append(tbl.to_pylist())
+        return out
+
+    def index_bytes(self, handle):
+        _db, _t, uri = handle
+        return _dir_size(uri)
+
+
 def _opensearch_client(host: str):
     """Return (client, helpers) for the OpenSearch server at `host`.
 
@@ -1573,6 +1654,7 @@ def vector_adapters() -> dict[str, VectorAdapter]:
         # LanceDB HNSW: uncompressed float32 (HnswFlat) and scalar-quantized (HnswSq)
         "lancedb": LanceDbAdapter("hnsw_flat"),
         "lancedb_sq": LanceDbAdapter("hnsw_sq"),
+        "infino": InfinoAdapter(),
         "opensearch": OpenSearchAdapter(),
         "qdrant": QdrantAdapter("flat"),
         "qdrant_sq": QdrantAdapter("hnsw_sq"),
