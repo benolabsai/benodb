@@ -31,6 +31,7 @@ pub mod staging_sweep;
 pub mod storage;
 pub mod table;
 pub mod table_format;
+pub mod testing;
 pub mod wal;
 // pub mod parquet_filter;
 pub mod auth;
