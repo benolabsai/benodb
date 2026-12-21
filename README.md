@@ -26,7 +26,7 @@ BenoDB is an embedded Rust engine with Python bindings (`pip install benodb`) th
 | Index DDL | `USING hnsw` / `USING ivfflat` | `USING hnsw` / `hnsw_tq8` / `hnsw_tq4` / `bm25` / `bitmap` |
 | Hybrid retrieval | Compose with `tsvector` queries | `table.hybrid_search()` (BM25 + vector RRF), `table.graph_rag_search()` |
 | Measured 100M scale | Not reported here | 196.2 QPS at 0.9270 Recall@10 (Native SQ8, 8 vCPU / 16 GiB cgroup); TQ4 fits 8.0-8.4 GiB at 0.9870 Recall@10 |
-| Transactions / HA | Full OLTP, replication, failover | Single-node embedded engine (Developer Preview v0.20.0) |
+| Transactions / HA | Full OLTP, replication, failover | Single-node embedded engine (Developer Preview v0.20.1) |
 
 Measured against other engines in the same benchmark session (8 vCPU / 16 GiB; see [the benchmark report](https://github.com/benolabsai/benodb/blob/main/benchmarks/results/BENCHMARK_REPORT.md)):
 

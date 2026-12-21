@@ -1,3 +1,31 @@
+## [0.20.1] - 2026-12-21
+
+v0.20.1 is a patch release with no breaking API changes. It adds an opt-in
+codes-only (no-graph) `ClusterIndex` build mode (`m=0`), auto-selected default
+cluster counts (`k=None` / `k=0`), and the `InfinoAdapter` competitor harness.
+
+### ClusterIndex: codes-only build mode and auto cluster count (#189, #190)
+
+- **Codes-only build mode (`m=0`)**: passing `m=0` to `rebuild_cluster_index`
+  (or `ClusterIndex::build_from_*`) skips per-cluster HNSW graph construction,
+  temporary dump files, and `hnsw-graph` Puffin blobs. On 1M `SIFT-128`
+  (`k=512`), build time dropped from `69.63 s` to `36.88 s` (`-47.0%`) for `SQ8`
+  and from `53.88 s` to `37.04 s` (`-31.3%`) for `TQ8`, while total on-disk
+  footprint dropped from `1,042.07 MB` to `629.98 MB` (`-39.5%`) with identical
+  `0.9896` Recall@10. Default `m=16` shards remain fully readable by v0.20.0;
+  opt-in `m=0` shards require v0.20.1+.
+- **Auto cluster count (`k=None` / `k=0`)**: adds `auto_cluster_count(row_count)`
+  using a `0.5 * sqrt(n)` heuristic clamped to `[16, 4096]` for tables with at
+  least 16 rows (`k=500` at 1M, `1,581` at 10M, `4,096` at 100M), selected from
+  a 1M `SIFT-128` ablation (`k=128..2048`). Python's
+  `Table.rebuild_cluster_index` now defaults `k=None` instead of `1024`;
+  explicit `k=...` values behave unchanged.
+
+### Benchmarks
+
+- Added `InfinoAdapter` (`--engine infino`) to
+  `benchmarks/competitors/run_competitor.py`.
+
 ## [0.20.0] - 2026-12-19
 
 v0.20.0 is a minor release. It adds SQL snapshot time travel (`AS OF` /
