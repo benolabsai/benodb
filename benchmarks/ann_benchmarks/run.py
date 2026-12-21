@@ -355,6 +355,11 @@ def main() -> None:
         table.to_arrow(vector_filter=_vector_filter(i), columns=projection)
         _index_query(i)
 
+    # Work counters for the retrieval stages: reset after the build and the
+    # warm-up so the averages recorded below describe the timed query pass only.
+    if hasattr(bdb, "reset_reader_stats"):
+        bdb.reset_reader_stats()
+
     latencies = []
     pure_latencies = []
     hits = 0.0
@@ -386,6 +391,24 @@ def main() -> None:
     pure_qps = q / sum(pure_latencies) if sum(pure_latencies) > 0 else 0.0
     pure_p50 = float(np.percentile(pure_latencies, 50) * 1000)
     pure_p99 = float(np.percentile(pure_latencies, 99) * 1000)
+
+    # Per-query work reported by the engine (docs/BENCHMARKING.md §"Query work
+    # counters"): what the retrieval stages actually did during the timed pass.
+    work = {}
+    try:
+        rs = bdb.reader_stats()
+    except Exception:  # noqa: BLE001
+        rs = {}
+    for key in (
+        "graph_nodes_visited",
+        "graph_distance_evals",
+        "codes_decoded",
+        "candidates_produced",
+        "exact_distance_evals",
+    ):
+        value = rs.get(key)
+        if value:
+            work[key] = round(float(value) / max(q, 1), 2)
 
     print(
         f"recall@{k}={recall:.4f} qps={qps:.1f} build_s={build_s:.1f} "
@@ -427,6 +450,7 @@ def main() -> None:
         "pure_index_qps": round(pure_qps, 1),
         "pure_p50_ms": round(pure_p50, 3),
         "pure_p99_ms": round(pure_p99, 3),
+        "work_per_query": work,
         "env": _env(),
     }
 
@@ -466,6 +490,8 @@ def main() -> None:
             f.write(f"| Pure Index QPS | {pure_qps:.1f} |\n")
             f.write(f"| Pure Index p50 latency | {pure_p50:.2f} ms |\n")
             f.write(f"| Pure Index p99 latency | {pure_p99:.2f} ms |\n")
+            for key, value in work.items():
+                f.write(f"| {key} / query | {value} |\n")
         print(f"wrote {json_path} and {md_path}", flush=True)
 
 
