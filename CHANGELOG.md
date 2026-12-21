@@ -1,3 +1,22 @@
+## [Unreleased]
+
+### Query work counters for the retrieval stages
+
+`bdb.reader_stats()` now also returns the work the retrieval stages actually
+did, reset with the existing `bdb.reset_reader_stats()` before a measured pass:
+
+- `graph_nodes_visited` — HNSW graph nodes expanded (popped from the candidate
+  set) during traversal;
+- `graph_distance_evals` — distance evaluations performed during graph
+  traversal;
+- `codes_decoded` — quantized codes decoded and scored by the cluster index;
+- `candidates_produced` — candidates produced by the ANN stage before the final
+  top-k truncation;
+- `exact_distance_evals` — exact float32 distance evaluations (the Parquet
+  rerank and the unquantized cluster fallback).
+
+Documented in `docs/BENCHMARKING.md` §"Query work counters".
+
 ## [0.20.1] - 2026-12-21
 
 v0.20.1 is a patch release with no breaking API changes. It adds an opt-in

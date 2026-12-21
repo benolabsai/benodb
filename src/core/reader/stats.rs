@@ -106,6 +106,27 @@ pub static CLUSTER_STREAM_RESIDENT_SKIPS: AtomicU64 = AtomicU64::new(0);
 /// Codes blobs that fell back to the mapping because the read failed.
 pub static CLUSTER_STREAM_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
+// -------------------------------------------------------------------------
+// Query work counters (graph / codes / candidates / exact rerank)
+// -------------------------------------------------------------------------
+//
+// Latency alone cannot say why a query got slower: a graph traversal that
+// visits twice as many nodes and a quantized scan that decodes twice as many
+// codes can produce the same p50 on a warm cache. These counters are the work
+// actually performed by the retrieval stages, reset with the rest of
+// `ReaderCounters` before a measured pass.
+
+/// HNSW graph nodes expanded (popped from the candidate set) during traversal.
+pub static GRAPH_NODES_VISITED: AtomicU64 = AtomicU64::new(0);
+/// Distance evaluations performed during HNSW graph traversal.
+pub static GRAPH_DISTANCE_EVALS: AtomicU64 = AtomicU64::new(0);
+/// Quantized vector codes decoded and scored by the cluster index.
+pub static CODES_DECODED: AtomicU64 = AtomicU64::new(0);
+/// Candidates produced by the ANN stage before the final top-k truncation.
+pub static CANDIDATES_PRODUCED: AtomicU64 = AtomicU64::new(0);
+/// Exact float32 distance evaluations (Parquet rerank and unquantized fallback).
+pub static EXACT_DISTANCE_EVALS: AtomicU64 = AtomicU64::new(0);
+
 /// A consistent read of every counter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReaderCounters {
@@ -129,6 +150,11 @@ pub struct ReaderCounters {
     pub cluster_stream_bytes: u64,
     pub cluster_stream_resident_skips: u64,
     pub cluster_stream_fallbacks: u64,
+    pub graph_nodes_visited: u64,
+    pub graph_distance_evals: u64,
+    pub codes_decoded: u64,
+    pub candidates_produced: u64,
+    pub exact_distance_evals: u64,
 }
 
 impl ReaderCounters {
@@ -159,6 +185,11 @@ impl ReaderCounters {
             cluster_stream_bytes: CLUSTER_STREAM_BYTES.load(Ordering::Relaxed),
             cluster_stream_resident_skips: CLUSTER_STREAM_RESIDENT_SKIPS.load(Ordering::Relaxed),
             cluster_stream_fallbacks: CLUSTER_STREAM_FALLBACKS.load(Ordering::Relaxed),
+            graph_nodes_visited: GRAPH_NODES_VISITED.load(Ordering::Relaxed),
+            graph_distance_evals: GRAPH_DISTANCE_EVALS.load(Ordering::Relaxed),
+            codes_decoded: CODES_DECODED.load(Ordering::Relaxed),
+            candidates_produced: CANDIDATES_PRODUCED.load(Ordering::Relaxed),
+            exact_distance_evals: EXACT_DISTANCE_EVALS.load(Ordering::Relaxed),
         }
     }
 
@@ -185,6 +216,11 @@ impl ReaderCounters {
             &CLUSTER_STREAM_BYTES,
             &CLUSTER_STREAM_RESIDENT_SKIPS,
             &CLUSTER_STREAM_FALLBACKS,
+            &GRAPH_NODES_VISITED,
+            &GRAPH_DISTANCE_EVALS,
+            &CODES_DECODED,
+            &CANDIDATES_PRODUCED,
+            &EXACT_DISTANCE_EVALS,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -238,5 +274,25 @@ mod tests {
         ReaderCounters::reset();
         assert_eq!(ReaderCounters::load(), ReaderCounters::default());
         assert_eq!(ReaderCounters::default().decoded_fraction(), None);
+    }
+
+    #[test]
+    fn query_work_counters_roundtrip() {
+        ReaderCounters::reset();
+        GRAPH_NODES_VISITED.fetch_add(7, Ordering::Relaxed);
+        GRAPH_DISTANCE_EVALS.fetch_add(21, Ordering::Relaxed);
+        CODES_DECODED.fetch_add(100, Ordering::Relaxed);
+        CANDIDATES_PRODUCED.fetch_add(40, Ordering::Relaxed);
+        EXACT_DISTANCE_EVALS.fetch_add(40, Ordering::Relaxed);
+
+        let snapshot = ReaderCounters::load();
+        assert_eq!(snapshot.graph_nodes_visited, 7);
+        assert_eq!(snapshot.graph_distance_evals, 21);
+        assert_eq!(snapshot.codes_decoded, 100);
+        assert_eq!(snapshot.candidates_produced, 40);
+        assert_eq!(snapshot.exact_distance_evals, 40);
+
+        ReaderCounters::reset();
+        assert_eq!(ReaderCounters::load(), ReaderCounters::default());
     }
 }

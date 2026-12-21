@@ -79,6 +79,9 @@ impl HnswProfile {
     #[inline]
     pub(crate) fn record_distance_eval(&self) {
         self.distance_evals.fetch_add(1, AtomicOrdering::Relaxed);
+        // Process-wide query-work counter: a query pass can compare elapsed
+        // time and graph work side by side (`bdb.reset_reader_stats()`).
+        crate::core::reader::stats::GRAPH_DISTANCE_EVALS.fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     /// Take a snapshot of the current counter values.
@@ -1045,6 +1048,7 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
         while !candidate_points.is_empty() {
             // get nearest point in candidate_points
             let c = candidate_points.pop().unwrap();
+            crate::core::reader::stats::GRAPH_NODES_VISITED.fetch_add(1, AtomicOrdering::Relaxed);
             // f farthest point to
             let f = return_points.peek();
             if let Some(f_pt) = f {

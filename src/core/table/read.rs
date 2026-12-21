@@ -1817,6 +1817,8 @@ impl Table {
     ) -> Result<Vec<ScoredResult>> {
         let mut by_segment: HashMap<String, Vec<(usize, f32)>> = HashMap::new();
         for c in candidates {
+            crate::core::reader::stats::EXACT_DISTANCE_EVALS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             by_segment
                 .entry(c.segment_id)
                 .or_default()
