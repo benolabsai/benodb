@@ -24,7 +24,7 @@ General PyTorch tutorials commonly start with `FashionMNIST`, `MNIST`, or `CIFAR
 
 For text classification and embedding pipelines, **AG News** is the established PyTorch standard. It holds 120,000 training and 7,600 test news articles across four balanced categories (`World`, `Sports`, `Business`, `Sci/Tech`) and served as the canonical `torchtext.datasets.AG_NEWS` tutorial corpus. Because `torchtext` has been deprecated and archived, this walkthrough loads the same corpus through Hugging Face `datasets` (`SetFit/ag_news`), which adds string labels (`label_text`) alongside integer class IDs (`0` to `3`).
 
-Earlier BenoDB guides ([Graph RAG How-To](https://www.benolabsai.com/blog/rag-graph-howto/) and [Bring Your Own Iceberg](https://www.benolabsai.com/blog/bring-your-own-iceberg/)) use BEIR/SciFact to evaluate retrieval quality (nDCG and Recall@k). AG News serves a different purpose here: it is familiar to PyTorch practitioners, downloads quickly, and exercises zero-copy vector ingest, SQL-filtered search, batched query execution, snapshot-pinned `DataLoader` training, and checkpoint export in one script.
+Earlier BenoDB guides ([Graph RAG How-To](https://www.benolabsai.com/blog/rag-graph-howto/) and [Bring Your Own Iceberg](https://benolabsai.com/blog/bring-your-own-iceberg-zero-etl-lakehouse-search-over-existing-tables/)) use BEIR/SciFact to evaluate retrieval quality (nDCG and Recall@k). AG News serves a different purpose here: it is familiar to PyTorch practitioners, downloads quickly, and exercises zero-copy vector ingest, SQL-filtered search, batched query execution, snapshot-pinned `DataLoader` training, and checkpoint export in one script.
 
 ---
 
