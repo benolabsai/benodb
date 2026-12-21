@@ -518,19 +518,6 @@ impl HnswGraph {
     }
 }
 
-/// Owns a memory map so `bytes::Bytes` can alias it without copying.
-///
-/// `Bytes::from_owner` needs `AsRef<[u8]>`, which `Arc<Mmap>` does not
-/// implement; this newtype supplies it and keeps the mapping alive as long as
-/// any slice derived from it is held.
-struct MmapOwner(Arc<memmap2::Mmap>);
-
-impl AsRef<[u8]> for MmapOwner {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_ref().as_ref()
-    }
-}
-
 /// Lazy loader for per-cluster HNSW graphs and mappings packed inside a Puffin container.
 ///
 /// Holds the memory-mapped or owned byte buffer of the `.puffin` container and the byte
@@ -3084,7 +3071,7 @@ impl HnswIvfIndex {
                         let cb = cb_res?;
                         let cluster_id = cb.cluster_id;
                         let graph_bytes = match cb.graph {
-                            GraphData::Mmap(m) => bytes::Bytes::from_owner(MmapOwner(m)),
+                            GraphData::Mmap(m) => super::residency::bytes_from_mmap(m),
                             GraphData::Bytes(b) => b,
                         };
                         let (hnsw, row_id_mapping) = Self::deserialize_single_cluster(
@@ -3193,7 +3180,7 @@ impl HnswIvfIndex {
                 .get_mmap_prefetch(puffin_path)
                 .await
             {
-                Ok(mmap) => bytes::Bytes::from_owner(MmapOwner(mmap)),
+                Ok(mmap) => super::residency::bytes_from_mmap(mmap),
                 Err(_) => {
                     store
                         .get(&object_store::path::Path::from(puffin_path))
@@ -3256,7 +3243,7 @@ impl HnswIvfIndex {
                 .get_mmap_prefetch(puffin_path)
                 .await
             {
-                Ok(mmap) => bytes::Bytes::from_owner(MmapOwner(mmap)),
+                Ok(mmap) => super::residency::bytes_from_mmap(mmap),
                 Err(_) => {
                     store
                         .get(&object_store::path::Path::from(puffin_path))

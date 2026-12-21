@@ -465,8 +465,6 @@ pub struct ClusterShard {
     pub cluster_slices: HashMap<usize, ClusterSlices>,
 }
 
-struct MmapOwner(Arc<memmap2::Mmap>);
-
 /// Open one Puffin shard as a byte view the kernel can reclaim.
 ///
 /// `load_sharded` used to read every shard into owned `Bytes`, so a 40 GB
@@ -1069,11 +1067,7 @@ async fn read_remote_footer(
     Ok((footer, size))
 }
 
-impl AsRef<[u8]> for MmapOwner {
-    fn as_ref(&self) -> &[u8] {
-        self.0.as_ref()
-    }
-}
+use super::residency::MmapOwner;
 
 /// A table-level, cluster-keyed vector index.
 ///
