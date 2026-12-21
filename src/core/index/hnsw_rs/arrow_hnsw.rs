@@ -56,6 +56,32 @@ pub struct ArrowHnsw<T: ArrowType, D: Distance<T>> {
     _marker: std::marker::PhantomData<T>,
 }
 
+/// Per-search work counters.
+///
+/// Incremented as plain integers in the hot loop and flushed to the
+/// process-wide `reader::stats` atomics once per search, so a query pays two
+/// atomics per search instead of one locked instruction per distance
+/// evaluation.
+#[derive(Default)]
+pub(crate) struct SearchWork {
+    pub(crate) nodes: u64,
+    pub(crate) evals: u64,
+}
+
+impl SearchWork {
+    pub(crate) fn flush(&self) {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+        if self.nodes > 0 {
+            crate::core::reader::stats::GRAPH_NODES_VISITED
+                .fetch_add(self.nodes, AtomicOrdering::Relaxed);
+        }
+        if self.evals > 0 {
+            crate::core::reader::stats::GRAPH_DISTANCE_EVALS
+                .fetch_add(self.evals, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
 impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
     /// Bytes the graph occupies.
     ///
@@ -344,6 +370,7 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         layer: usize,
         filter: Option<&roaring::RoaringBitmap>,
         score_fn: &F,
+        work: &mut SearchWork,
     ) -> std::collections::BinaryHeap<Candidate> {
         let mut return_points = std::collections::BinaryHeap::with_capacity(ef);
         if self.neighbors_array.len() == 0 {
@@ -354,8 +381,7 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         // per pop was pure churn.
         let mut scratch = Vec::new();
         let dist_to_entry = score_fn(self.get_vector_slice(entry_point, &mut scratch));
-        crate::core::reader::stats::GRAPH_DISTANCE_EVALS
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        work.evals += 1;
 
         // Visited tracking: a version array indexed by point id. A hash set
         // hashes every neighbour id and reallocates as it grows; a flat array is
@@ -389,8 +415,7 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         }
 
         while let Some(c) = candidate_points.pop() {
-            crate::core::reader::stats::GRAPH_NODES_VISITED
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            work.nodes += 1;
             if let Some(f) = return_points.peek() {
                 if return_points.len() >= ef && -(c.dist) > f.dist {
                     break;
@@ -404,8 +429,7 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
                         visited[e_idx] = visit_mark;
                         let v_slice = self.get_vector_slice(e_idx, &mut scratch);
                         let e_dist = score_fn(v_slice);
-                        crate::core::reader::stats::GRAPH_DISTANCE_EVALS
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        work.evals += 1;
 
                         let is_promising = if return_points.len() < ef {
                             true
@@ -459,10 +483,10 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
 
         let mut pivot = self.entry_point;
         let mut scratch = Vec::new();
+        let mut work = SearchWork::default();
         let v_slice = self.get_vector_slice(pivot, &mut scratch);
         let mut dist_to_entry = score_fn(v_slice);
-        crate::core::reader::stats::GRAPH_DISTANCE_EVALS
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        work.evals += 1;
 
         for layer in (1..=self.max_layer as usize).rev() {
             loop {
@@ -472,8 +496,7 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
                         let n_idx = n_idx as usize;
                         let tmp_slice = self.get_vector_slice(n_idx, &mut scratch);
                         let tmp_dist = score_fn(tmp_slice);
-                        crate::core::reader::stats::GRAPH_DISTANCE_EVALS
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        work.evals += 1;
                         if tmp_dist < dist_to_entry {
                             new_pivot = Some(n_idx);
                             dist_to_entry = tmp_dist;
@@ -489,7 +512,9 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         }
 
         let ef = ef_s.max(knbn);
-        let neighbours_heap = self.search_layer_with_scorer(pivot, ef, 0, filter, &score_fn);
+        let neighbours_heap =
+            self.search_layer_with_scorer(pivot, ef, 0, filter, &score_fn, &mut work);
+        work.flush();
 
         let neighbours = neighbours_heap.into_sorted_vec();
 
