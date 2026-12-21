@@ -685,3 +685,29 @@ and `graph_distance_evals` rising with the recall, while a quantizer change
 moves `codes_decoded` and `exact_distance_evals` without moving the graph
 counters. Counters are process-wide atomics: reset after the index is built,
 before the timed query pass.
+
+### Cluster-index harness (`run_cluster.py`)
+
+`benchmarks/ann_benchmarks/run_cluster.py` measures the table-level cluster
+(Voronoi/IVF) artifact that `Table.rebuild_cluster_index` builds: probe the
+nearest clusters, scan their quantized codes, then rerank from Parquet. It
+mirrors `run.py`'s dataset loading, exact ground truth, record schema and
+`work_per_query` counters, so the numbers compare directly with the
+segment-level `hnsw` records.
+
+```bash
+python benchmarks/ann_benchmarks/run_cluster.py \
+  --dataset sift-128-euclidean --limit 1000000 --queries 500 --k 10 \
+  --algorithm tq8 --m 0 --probes 32 --refine-factor 2 --out /tmp/cluster_1m.json
+```
+
+- `--algorithm tq8|sq8|tq4|pq` selects the quantizer; `--m 0` builds codes only
+  (no per-cluster HNSW graph, the fastest build); `--probes`/`--refine-factor`
+  sweep the recall/QPS curve; `--k-clusters 0` lets the engine choose the
+  cluster count.
+- The record's `work_per_query` shows what the query did: `codes_decoded`,
+  `candidates_produced` and `exact_distance_evals` for the cluster path (vs
+  `graph_nodes_visited` / `graph_distance_evals` for the segment HNSW).
+- Tables above `BDB_AUTO_CLUSTER_MIN_ROWS` (default 250,000) build the cluster
+  artifact automatically on commit when a vector index is declared, so a plain
+  `run.py --index hnsw --limit 1000000` now exercises this path too.
