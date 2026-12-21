@@ -24,6 +24,7 @@ pub mod memory;
 ))]
 pub mod nvrtc;
 pub mod pq;
+pub mod residency;
 pub mod sq;
 pub mod tokenizer;
 pub mod turboquant;
