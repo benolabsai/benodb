@@ -211,6 +211,50 @@ pub(crate) fn ingest_backpressure_grace_secs() -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// BDB_AUTO_CLUSTER_INDEX / BDB_AUTO_CLUSTER_MIN_ROWS  (consumed by core::table)
+// ---------------------------------------------------------------------------
+
+/// Pure parser for the `BDB_AUTO_CLUSTER_INDEX` off switch: "0"/"off"/"false"/"no"
+/// disables the automatic table-level cluster index build.
+fn parse_auto_cluster_disabled(raw: Option<&str>) -> bool {
+    raw.map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// Whether a vector-indexed table above the row threshold builds the
+/// table-level cluster index automatically on commit
+/// (docs/ARCHITECTURE.md, "Table-Level Cluster Indexing"). Default on;
+/// `BDB_AUTO_CLUSTER_INDEX=0` disables it. Resolved once per process.
+pub(crate) fn auto_cluster_index_enabled() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        !parse_auto_cluster_disabled(std::env::var("BDB_AUTO_CLUSTER_INDEX").ok().as_deref())
+    })
+}
+
+/// Pure parser for `BDB_AUTO_CLUSTER_MIN_ROWS` (default 250_000). A missing,
+/// non-numeric, or zero value falls back to the default.
+pub(crate) fn auto_cluster_min_rows(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(250_000)
+}
+
+/// Row threshold at which the automatic cluster index build kicks in. Resolved
+/// once per process.
+pub(crate) fn auto_cluster_index_min_rows() -> u64 {
+    static CACHED: OnceLock<u64> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        auto_cluster_min_rows(std::env::var("BDB_AUTO_CLUSTER_MIN_ROWS").ok().as_deref())
+    })
+}
+
+// ---------------------------------------------------------------------------
 // BDB_INGEST_MEMORY_BUDGET_GB  (consumed by core::memory)
 // ---------------------------------------------------------------------------
 
@@ -311,5 +355,18 @@ mod tests {
         assert_eq!(parse_ingest_memory_budget_gb(Some("-1")), None);
         assert_eq!(parse_ingest_memory_budget_gb(Some("bad")), None);
         assert_eq!(parse_ingest_memory_budget_gb(None), None);
+    }
+
+    #[test]
+    fn auto_cluster_index_switches() {
+        assert!(!parse_auto_cluster_disabled(None));
+        assert!(!parse_auto_cluster_disabled(Some("1")));
+        assert!(parse_auto_cluster_disabled(Some("0")));
+        assert!(parse_auto_cluster_disabled(Some("off")));
+        assert!(parse_auto_cluster_disabled(Some(" FALSE ")));
+        assert_eq!(auto_cluster_min_rows(None), 250_000);
+        assert_eq!(auto_cluster_min_rows(Some("1000")), 1000);
+        assert_eq!(auto_cluster_min_rows(Some("0")), 250_000);
+        assert_eq!(auto_cluster_min_rows(Some("bad")), 250_000);
     }
 }
