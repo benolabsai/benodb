@@ -4470,13 +4470,17 @@ class Table:
     def rebuild_cluster_index(
         self,
         column: str = "embedding",
-        k: int = 1024,
+        k: Optional[int] = None,
         m: int = 16,
         ef_construction: int = 200,
         target_shard_bytes: Optional[int] = None,
         algorithm: Optional[Any] = None,
     ):
-        """Build table-level cluster-keyed Puffin artifact across Voronoi shards."""
+        """Build table-level cluster-keyed Puffin artifact across Voronoi shards.
+
+        Pass ``k=None`` (or ``0``) to auto-select a bounded cluster count from
+        the table row count. Pass ``m=0`` for a codes-only (no HNSW graph) build.
+        """
         return self._inner.rebuild_cluster_index(
             column,
             k=k,

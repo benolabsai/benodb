@@ -80,6 +80,18 @@ use parquet::file::reader::FileReader;
 /// Default number of global clusters when the caller does not choose one.
 pub const DEFAULT_CLUSTER_COUNT: usize = 1024;
 
+/// Choose a bounded Voronoi cluster count automatically from corpus row count.
+///
+/// Uses a `sqrt(n)` heuristic clamped to `[16, 4096]` for tables with at least
+/// 16 rows (and `n.max(1)` for smaller tables).
+pub fn auto_cluster_count(row_count: u64) -> usize {
+    if row_count <= 16 {
+        return row_count.max(1) as usize;
+    }
+    let root = (row_count as f64).sqrt().round() as usize;
+    root.clamp(16, 4096)
+}
+
 /// Default HNSW graph degree.
 pub const DEFAULT_CLUSTER_M: usize = 16;
 
@@ -1537,6 +1549,9 @@ impl ClusterIndex {
                         || format!("opening graph staging file {}", shard.graph_path.display()),
                     )?);
                 for &(cluster_id, _, _, graph_blob_type, graph_len) in &shard.entries {
+                    if graph_len == 0 {
+                        continue;
+                    }
                     let props = HashMap::from([
                         ("cluster_id".to_string(), cluster_id.to_string()),
                         (
@@ -3435,6 +3450,9 @@ impl ClusterIndex {
             let mut spans = Vec::with_capacity(claimed_ids.len() * 2);
             for &cluster_id in &claimed_ids {
                 if let Some(cs) = slices.get(&cluster_id) {
+                    if cs.graph.1 == 0 {
+                        continue;
+                    }
                     spans.push(cs.graph);
                     spans.push(cs.node_meta);
                 }
@@ -3461,7 +3479,8 @@ impl ClusterIndex {
                     let Some(cs) = slices.get(&cluster_id) else {
                         continue;
                     };
-                    if !span_covers(offset, len, cs.graph)
+                    if cs.graph.1 == 0
+                        || !span_covers(offset, len, cs.graph)
                         || !span_covers(offset, len, cs.node_meta)
                     {
                         continue;
@@ -3483,6 +3502,9 @@ impl ClusterIndex {
                 let Some(cs) = slices.get(&cluster_id) else {
                     continue;
                 };
+                if cs.graph.1 == 0 {
+                    continue;
+                }
                 let fetch = |range: (usize, usize)| {
                     store.get_range(&object, range.0 as u64..(range.0 + range.1) as u64)
                 };
@@ -4003,6 +4025,9 @@ impl ClusterIndex {
                 return None;
             }
             let slices = shard.cluster_slices.get(&cluster_id)?;
+            if slices.graph.1 == 0 {
+                return None;
+            }
             let graph_bytes = shard
                 .container
                 .slice(slices.graph.0..slices.graph.0 + slices.graph.1);
@@ -4202,30 +4227,52 @@ fn build_cluster_blobs(
     order.sort_unstable_by_key(|&i| (members[i].1, members[i].0));
 
     let vectors: Vec<Vec<f32>> = order.iter().map(|&i| members[i].2.clone()).collect();
-    let (codes_bytes, graph) = if let Some(q) = quantizer {
+    let (codes_bytes, graph_bytes) = if let Some(q) = quantizer {
         let encoded: Vec<Vec<u8>> = vectors.iter().map(|v| q.encode(v)).collect();
         let codes_bytes = encode_codes_blob(&encoded)?;
-        let graph = build_graph_from_encoded(&encoded, q, m, ef_construction);
-        (codes_bytes, graph)
+        let graph_bytes = if m == 0 {
+            Vec::new()
+        } else {
+            let graph = build_graph_from_encoded(&encoded, q, m, ef_construction);
+            let tmp_base = std::env::temp_dir().join(format!(
+                "bdb-cluster-graph-{}-{}",
+                uuid::Uuid::new_v4(),
+                cluster_id
+            ));
+            let tmp_str = tmp_base.to_string_lossy().to_string();
+            graph
+                .file_dump(&tmp_str)
+                .map_err(|e| anyhow::anyhow!("cluster {cluster_id}: HNSW dump failed: {e}"))?;
+            let graph_path = format!("{tmp_str}.hnsw.graph");
+            let bytes = std::fs::read(&graph_path)
+                .with_context(|| format!("reading dumped graph {graph_path}"))?;
+            let _ = std::fs::remove_file(&graph_path);
+            bytes
+        };
+        (codes_bytes, graph_bytes)
     } else {
         let codes_bytes = encode_f32_codes_blob(&vectors)?;
-        let graph = build_graph(&vectors, None, metric, m, ef_construction);
-        (codes_bytes, graph)
+        let graph_bytes = if m == 0 {
+            Vec::new()
+        } else {
+            let graph = build_graph(&vectors, None, metric, m, ef_construction);
+            let tmp_base = std::env::temp_dir().join(format!(
+                "bdb-cluster-graph-{}-{}",
+                uuid::Uuid::new_v4(),
+                cluster_id
+            ));
+            let tmp_str = tmp_base.to_string_lossy().to_string();
+            graph
+                .file_dump(&tmp_str)
+                .map_err(|e| anyhow::anyhow!("cluster {cluster_id}: HNSW dump failed: {e}"))?;
+            let graph_path = format!("{tmp_str}.hnsw.graph");
+            let bytes = std::fs::read(&graph_path)
+                .with_context(|| format!("reading dumped graph {graph_path}"))?;
+            let _ = std::fs::remove_file(&graph_path);
+            bytes
+        };
+        (codes_bytes, graph_bytes)
     };
-
-    let tmp_base = std::env::temp_dir().join(format!(
-        "bdb-cluster-graph-{}-{}",
-        uuid::Uuid::new_v4(),
-        cluster_id
-    ));
-    let tmp_str = tmp_base.to_string_lossy().to_string();
-    graph
-        .file_dump(&tmp_str)
-        .map_err(|e| anyhow::anyhow!("cluster {cluster_id}: HNSW dump failed: {e}"))?;
-    let graph_path = format!("{tmp_str}.hnsw.graph");
-    let graph_bytes =
-        std::fs::read(&graph_path).with_context(|| format!("reading dumped graph {graph_path}"))?;
-    let _ = std::fs::remove_file(&graph_path);
 
     let node_meta: Vec<NodeMeta> = order
         .iter()
@@ -4286,6 +4333,9 @@ fn write_shard_blobs_codes_first<W: std::io::Write + std::io::Seek>(
         )?;
     }
     for blobs in clusters {
+        if blobs.graph_bytes.is_empty() {
+            continue;
+        }
         let cluster_props = HashMap::from([
             ("cluster_id".to_string(), blobs.cluster_id.to_string()),
             (
@@ -4983,14 +5033,17 @@ fn cluster_slices_from_footer(
     }
 
     let mut out = HashMap::new();
-    for (cluster_id, graph) in graphs {
-        if let Some(node_meta) = metas.get(&cluster_id) {
+    for (cluster_id, node_meta) in metas {
+        let graph = graphs.get(&cluster_id).copied();
+        let code = codes.get(&cluster_id).copied();
+        // Accept both legacy graph-only clusters and codes-only clusters (no HNSW graph blob).
+        if graph.is_some() || code.is_some() {
             out.insert(
                 cluster_id,
                 ClusterSlices {
-                    graph,
-                    node_meta: *node_meta,
-                    codes: codes.get(&cluster_id).copied(),
+                    graph: graph.unwrap_or((0, 0)),
+                    node_meta,
+                    codes: code,
                 },
             );
         }
@@ -6040,6 +6093,66 @@ mod tests {
             .search_with_options(&query, 5, 6, Some(64), ClusterSearchMode::Codes, true)
             .unwrap();
         assert_eq!(hits.len(), 5);
+    }
+
+    #[test]
+    fn auto_cluster_count_scales_and_bounds() {
+        assert_eq!(auto_cluster_count(0), 1);
+        assert_eq!(auto_cluster_count(1), 1);
+        assert_eq!(auto_cluster_count(10), 10);
+        assert_eq!(auto_cluster_count(16), 16);
+        assert_eq!(auto_cluster_count(1_000), 32);
+        assert_eq!(auto_cluster_count(20_000), 141);
+        assert_eq!(auto_cluster_count(1_000_000), 1_000);
+        assert_eq!(auto_cluster_count(10_000_000), 3_162);
+        assert_eq!(auto_cluster_count(100_000_000), 4_096);
+    }
+
+    #[test]
+    fn codes_only_cluster_index_omits_graphs_and_searches() {
+        let dim = 16usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..120u32)
+            .map(|i| (0u32, i, vec![i as f32 / 120.0; dim]))
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            4,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let reader = PuffinReader::new(Cursor::new(idx.shards[0].container.as_ref())).unwrap();
+        let graph_blobs = reader
+            .footer()
+            .blobs
+            .iter()
+            .filter(|b| b.r#type == PUFFIN_BLOB_VECTOR_HNSW_GRAPH)
+            .count();
+        assert_eq!(graph_blobs, 0, "m=0 must omit all HNSW graph blobs");
+        assert!(!idx.shards[0].cluster_slices.is_empty());
+        assert!(idx.shards[0]
+            .cluster_slices
+            .values()
+            .all(|cs| cs.graph == (0, 0) && cs.codes.is_some()));
+
+        let hits = idx
+            .search_with_options(
+                &vec![0.5f32; dim],
+                5,
+                4,
+                None,
+                ClusterSearchMode::Auto,
+                true,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 5);
+        assert!(idx
+            .get_cluster(hits[0].segment_id.parse().unwrap_or(0))
+            .is_none());
     }
 
     /// Wrap a single blob in a minimal Puffin container for reader tests.

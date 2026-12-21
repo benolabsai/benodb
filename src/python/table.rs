@@ -612,22 +612,23 @@ impl PyTable {
     ///
     /// Args:
     ///     column: vector column to index
-    ///     k: number of global clusters (default 1024)
-    ///     m: HNSW graph degree (default 16)
+    ///     k: number of global clusters (`None` or `0` auto-selects from row count)
+    ///     m: HNSW graph degree (default 16; pass `0` for codes-only / no-graph fast build)
     ///     ef_construction: HNSW construction beam (default 200)
     ///     target_shard_bytes: optional target size per sequential Puffin shard (default: 512 MiB)
     ///     algorithm: optional index algorithm override (e.g. "tq4", "sq8", "tq8", or dict)
-    #[pyo3(signature = (column, k=1024, m=16, ef_construction=200, target_shard_bytes=None, algorithm=None))]
+    #[pyo3(signature = (column, k=None, m=16, ef_construction=200, target_shard_bytes=None, algorithm=None))]
     fn rebuild_cluster_index(
         &mut self,
         py: Python<'_>,
         column: String,
-        k: usize,
+        k: Option<usize>,
         m: usize,
         ef_construction: usize,
         target_shard_bytes: Option<usize>,
         algorithm: Option<Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let k = k.unwrap_or(0);
         let (rust_alg, override_metric) = if let Some(algo_obj) = algorithm {
             let has_explicit_metric = algo_obj
                 .cast::<PyDict>()

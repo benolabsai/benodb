@@ -1839,6 +1839,13 @@ impl Table {
             set_vector_algorithm_metric(&mut algo, metric.as_str());
         }
 
+        let k = if k == 0 {
+            let total_rows: u64 = entries.iter().map(|e| e.record_count.max(0) as u64).sum();
+            crate::core::index::cluster_index::auto_cluster_count(total_rows)
+        } else {
+            k
+        };
+
         tracing::info!(
             column = %column,
             algorithm = %algo.name(),
