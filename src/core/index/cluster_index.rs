@@ -2873,6 +2873,16 @@ impl ClusterIndex {
         }
         let data = codes.data();
 
+        // Work counters for the two scoring modes: the quantized path decodes
+        // every code in the cluster, the unquantized fallback evaluates the
+        // exact float32 distance for every vector.
+        if prepared_query.is_some() {
+            stats::CODES_DECODED.fetch_add(codes.num_vectors as u64, AtomicOrdering::Relaxed);
+        } else {
+            stats::EXACT_DISTANCE_EVALS
+                .fetch_add(codes.num_vectors as u64, AtomicOrdering::Relaxed);
+        }
+
         match prepared_query {
             Some(pq) => {
                 let initial_thresh = heap_threshold(heap, k);
@@ -3028,6 +3038,10 @@ impl ClusterIndex {
     ) -> Vec<ScoredResult> {
         candidates.sort_by(|a, b| a.score.total_cmp(&b.score));
         candidates.dedup_by(|a, b| a.segment_id == b.segment_id && a.row_id == b.row_id);
+        crate::core::reader::stats::CANDIDATES_PRODUCED.fetch_add(
+            candidates.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         candidates.truncate(k);
 
         // The table level tier builds no `RowSelection`: it resolves candidates

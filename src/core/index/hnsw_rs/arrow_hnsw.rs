@@ -354,6 +354,8 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         // per pop was pure churn.
         let mut scratch = Vec::new();
         let dist_to_entry = score_fn(self.get_vector_slice(entry_point, &mut scratch));
+        crate::core::reader::stats::GRAPH_DISTANCE_EVALS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         // Visited tracking: a version array indexed by point id. A hash set
         // hashes every neighbour id and reallocates as it grows; a flat array is
@@ -387,6 +389,8 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         }
 
         while let Some(c) = candidate_points.pop() {
+            crate::core::reader::stats::GRAPH_NODES_VISITED
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(f) = return_points.peek() {
                 if return_points.len() >= ef && -(c.dist) > f.dist {
                     break;
@@ -400,6 +404,8 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
                         visited[e_idx] = visit_mark;
                         let v_slice = self.get_vector_slice(e_idx, &mut scratch);
                         let e_dist = score_fn(v_slice);
+                        crate::core::reader::stats::GRAPH_DISTANCE_EVALS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                         let is_promising = if return_points.len() < ef {
                             true
@@ -455,6 +461,8 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         let mut scratch = Vec::new();
         let v_slice = self.get_vector_slice(pivot, &mut scratch);
         let mut dist_to_entry = score_fn(v_slice);
+        crate::core::reader::stats::GRAPH_DISTANCE_EVALS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         for layer in (1..=self.max_layer as usize).rev() {
             loop {
@@ -464,6 +472,8 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
                         let n_idx = n_idx as usize;
                         let tmp_slice = self.get_vector_slice(n_idx, &mut scratch);
                         let tmp_dist = score_fn(tmp_slice);
+                        crate::core::reader::stats::GRAPH_DISTANCE_EVALS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if tmp_dist < dist_to_entry {
                             new_pivot = Some(n_idx);
                             dist_to_entry = tmp_dist;
