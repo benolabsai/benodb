@@ -103,12 +103,15 @@ def main() -> None:
         table.write(batch)
     table.commit()
     table.wait_for_background_tasks()
+    # The cluster build defaults to L2 when no vector index spec exists and the
+    # algorithm arg names no metric; pass the dataset metric explicitly.
+    algo = {"type": args.algorithm, "metric": metric}
     table.rebuild_cluster_index(
         "embedding",
         k=(args.k_clusters or None),
         m=args.m,
         ef_construction=args.ef_construction,
-        algorithm=args.algorithm,
+        algorithm=algo,
     )
     table.wait_for_background_tasks()
     build_s = time.time() - t0
