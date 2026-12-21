@@ -3,7 +3,7 @@
 //! Shared residency helpers for memory-mapped index containers.
 //!
 //! `bytes::Bytes::from_owner` needs `AsRef<[u8]>`, which `Arc<memmap2::Mmap>`
-//! does not implement. [`MmapOwner`] supplies it and keeps the mapping alive as
+//! does not implement. `MmapOwner` supplies it and keeps the mapping alive as
 //! long as any slice derived from it is held, so a mapped index stays
 //! zero-copy and evictable instead of being copied into anonymous memory.
 //! Both the table-level [`super::cluster_index`] and the per-segment
