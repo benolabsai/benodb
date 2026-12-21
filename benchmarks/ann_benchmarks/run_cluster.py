@@ -21,7 +21,7 @@ import sys
 import time
 
 import numpy as np
-import pandas as pd
+import pyarrow as pa
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run as ann  # noqa: E402  (dataset helpers, CACHE_DIR, DATASET_METRIC)
@@ -88,13 +88,19 @@ def main() -> None:
     chunk = 100_000
     for start in range(0, n, chunk):
         end = min(start + chunk, n)
-        df = pd.DataFrame(
+        # Write float32: a pandas frame of Python floats becomes float64, which
+        # doubles the stored vectors (no declared vector index to coerce it).
+        vec = pa.FixedSizeListArray.from_arrays(
+            pa.array(np.ascontiguousarray(train[start:end], dtype=np.float32).reshape(-1)),
+            int(dim),
+        )
+        batch = pa.table(
             {
-                "id": np.arange(start, end, dtype=np.int64),
-                "embedding": [row.tolist() for row in train[start:end]],
+                "id": pa.array(np.arange(start, end, dtype=np.int64)),
+                "embedding": vec,
             }
         )
-        table.write(df)
+        table.write(batch)
     table.commit()
     table.wait_for_background_tasks()
     table.rebuild_cluster_index(
