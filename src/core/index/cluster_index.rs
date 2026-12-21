@@ -82,13 +82,15 @@ pub const DEFAULT_CLUSTER_COUNT: usize = 1024;
 
 /// Choose a bounded Voronoi cluster count automatically from corpus row count.
 ///
-/// Uses a `sqrt(n)` heuristic clamped to `[16, 4096]` for tables with at least
-/// 16 rows (and `n.max(1)` for smaller tables).
+/// Uses a `0.5 * sqrt(n)` heuristic clamped to `[16, 4096]` for tables with at
+/// least 16 rows (and `n.max(1)` for smaller tables). On 1M SIFT-128 (`m=0`),
+/// `k=500` stays near the Pareto knee between build time (~34s) and high-recall
+/// QPS (407 QPS at 0.99 R@10).
 pub fn auto_cluster_count(row_count: u64) -> usize {
     if row_count <= 16 {
         return row_count.max(1) as usize;
     }
-    let root = (row_count as f64).sqrt().round() as usize;
+    let root = (0.5 * (row_count as f64).sqrt()).round() as usize;
     root.clamp(16, 4096)
 }
 
@@ -6101,10 +6103,10 @@ mod tests {
         assert_eq!(auto_cluster_count(1), 1);
         assert_eq!(auto_cluster_count(10), 10);
         assert_eq!(auto_cluster_count(16), 16);
-        assert_eq!(auto_cluster_count(1_000), 32);
-        assert_eq!(auto_cluster_count(20_000), 141);
-        assert_eq!(auto_cluster_count(1_000_000), 1_000);
-        assert_eq!(auto_cluster_count(10_000_000), 3_162);
+        assert_eq!(auto_cluster_count(1_000), 16);
+        assert_eq!(auto_cluster_count(20_000), 71);
+        assert_eq!(auto_cluster_count(1_000_000), 500);
+        assert_eq!(auto_cluster_count(10_000_000), 1_581);
         assert_eq!(auto_cluster_count(100_000_000), 4_096);
     }
 
