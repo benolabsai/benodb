@@ -355,13 +355,8 @@ fn configured_selective_meta_enabled() -> bool {
 /// bytes is what decides whether streaming can pay at a given memory limit.
 #[cfg(unix)]
 fn configured_residency_probe_enabled() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_bool_flag(
-            std::env::var("BDB_INDEX_RESIDENCY_PROBE").ok().as_deref(),
-            false,
-        )
-    })
+    // One gate for every index family: see core::index::residency.
+    super::residency::residency_probe_enabled()
 }
 
 /// Whether to warm non-resident local shard spans with coalesced sequential
