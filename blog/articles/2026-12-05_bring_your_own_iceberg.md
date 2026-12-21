@@ -5,7 +5,7 @@
 S3-compatible RustFS bucket, mount it strictly read-only with
 `Table.mount_external_iceberg`, and layer HNSW and BM25 index sidecars into an isolated overlay prefix. We then walk through the full lifecycle: **partial ingestion → indexing → upstream appends → upstream updates/deletes → upstream compaction → incremental index maintenance**. At every step, we verify that the upstream table remains byte-for-byte untouched.
 
-![BenoDB Detached Overlay Architecture Flow](bring_your_own_iceberg_overlay_flow.svg)
+![BenoDB Detached Overlay Architecture Flow](2026-12-05_bring_your_own_iceberg_overlay_flow.svg)
 
 <details>
 <summary>View Mermaid Flowchart Source</summary>

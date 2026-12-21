@@ -20,7 +20,7 @@ In this walkthrough, I take **5,183 research abstracts from the Allen Institute 
 >
 > **One Canonical Data Store:** Primary records and embeddings reside in standard Parquet files governed by Iceberg. Secondary indexes accelerate retrieval without requiring separate primary-data stores.
 >
-> **Interactive Notebook:** [Download .ipynb](https://raw.githubusercontent.com/benolabsai/benodb/main/notebooks/graph_rag_howto.ipynb) · [View on GitHub](https://github.com/benolabsai/benodb/blob/main/notebooks/graph_rag_howto.ipynb)
+> **Interactive Notebook:** [Download .ipynb](https://raw.githubusercontent.com/benolabsai/benodb/main/notebooks/2026-11-21_graph_rag_howto.ipynb) · [View on GitHub](https://github.com/benolabsai/benodb/blob/main/notebooks/2026-11-21_graph_rag_howto.ipynb)
 
 
 ## Step 1: Ingesting 5,183 Paper Abstracts (And Why Naive Chunking Destroys RAG)
@@ -1202,7 +1202,7 @@ Benchmarks published in the project repository ([`benchmarks/results/BENCHMARK_R
 
 ## Architecture Flow
 
-![BenoDB Graph RAG Architecture Flow](graph_rag_howto_architecture_flow.svg)
+![BenoDB Graph RAG Architecture Flow](2026-11-21_graph_rag_howto_architecture_flow.svg)
 
 <details>
 <summary>View Mermaid Flowchart Source</summary>
@@ -1288,7 +1288,7 @@ Clone the repository and run this tutorial notebook end-to-end:
 ```bash
 git clone https://github.com/benolabsai/benodb.git
 cd benodb/notebooks
-jupyter notebook graph_rag_howto.ipynb
+jupyter notebook 2026-11-21_graph_rag_howto.ipynb
 ```
 
 #### 3. Bring Your Own Corpus

@@ -10,7 +10,7 @@ Each extra engine adds a storage footprint, a synchronization contract, and a ne
 
 Many production stacks pair one search service with one graph database; some carry three engines. Section 3 models both two-system and three-system topologies. Every topology duplicates storage, schedules synchronization, and stitches results across network boundaries:
 
-![The Multi-Service Retrieval Stack](one_database_not_three_retrieval_stack.svg)
+![The Multi-Service Retrieval Stack](2026-12-16_one_database_not_three_retrieval_stack.svg)
 
 <details>
 <summary>View Mermaid Flowchart Source</summary>
@@ -51,7 +51,7 @@ An in-process engine does not remove that algorithmic work. It removes network b
 
 Retrieval workloads fit an analytical pattern. Documents are immutable or append-mostly, queries need point-in-time snapshots, and source data already resides in lakehouse tables. When indexes derive from committed canonical data, they can live as sidecar artifacts tied to the table lifecycle instead of separate database replicas.
 
-![The Indexed Lakehouse Architecture](one_database_not_three_indexed_lakehouse.svg)
+![The Indexed Lakehouse Architecture](2026-12-16_one_database_not_three_indexed_lakehouse.svg)
 
 <details>
 <summary>View Mermaid Flowchart Source</summary>
