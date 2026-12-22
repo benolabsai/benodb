@@ -884,36 +884,38 @@ unsafe fn l2_sq_f32_u8_scaled_avx2(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn l2_sq_f32_u8_neon(q_scaled: &[f32], code: &[u8]) -> f32 {
-    use std::arch::aarch64::*;
-    let len = q_scaled.len().min(code.len());
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = q_scaled.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let len = q_scaled.len().min(code.len());
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = q_scaled.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= len {
-        let c8 = vld1_u8(c_ptr.add(i));
-        let c16 = vmovl_u8(c8);
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+        while i + 8 <= len {
+            let c8 = vld1_u8(c_ptr.add(i));
+            let c16 = vmovl_u8(c8);
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
 
-        let d0 = vsubq_f32(vld1q_f32(q_ptr.add(i)), c0);
-        sum0 = vfmaq_f32(sum0, d0, d0);
+            let d0 = vsubq_f32(vld1q_f32(q_ptr.add(i)), c0);
+            sum0 = vfmaq_f32(sum0, d0, d0);
 
-        let d1 = vsubq_f32(vld1q_f32(q_ptr.add(i + 4)), c1);
-        sum1 = vfmaq_f32(sum1, d1, d1);
+            let d1 = vsubq_f32(vld1q_f32(q_ptr.add(i + 4)), c1);
+            sum1 = vfmaq_f32(sum1, d1, d1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
+        while i < len {
+            let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32);
+            total += d * d;
+            i += 1;
+        }
+        total
     }
-
-    let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
-    while i < len {
-        let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32);
-        total += d * d;
-        i += 1;
-    }
-    total
 }
 
 /// ARM64 NEON variant of [`l2_sq_f32_u8_scaled_scalar`]: 8-bit codes decoded
@@ -926,39 +928,41 @@ unsafe fn l2_sq_f32_u8_scaled_neon(
     step: f32,
     base: f32,
 ) -> f32 {
-    use std::arch::aarch64::*;
-    let len = rotated_query.len().min(code.len());
-    let step_v = vdupq_n_f32(step);
-    let base_v = vdupq_n_f32(base);
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let len = rotated_query.len().min(code.len());
+        let step_v = vdupq_n_f32(step);
+        let base_v = vdupq_n_f32(base);
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= len {
-        let c8 = vld1_u8(c_ptr.add(i));
-        let c16 = vmovl_u8(c8);
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let dec0 = vfmaq_f32(base_v, c0, step_v);
-        let d0 = vsubq_f32(vld1q_f32(q_ptr.add(i)), dec0);
-        sum0 = vfmaq_f32(sum0, d0, d0);
+        while i + 8 <= len {
+            let c8 = vld1_u8(c_ptr.add(i));
+            let c16 = vmovl_u8(c8);
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let dec0 = vfmaq_f32(base_v, c0, step_v);
+            let d0 = vsubq_f32(vld1q_f32(q_ptr.add(i)), dec0);
+            sum0 = vfmaq_f32(sum0, d0, d0);
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let dec1 = vfmaq_f32(base_v, c1, step_v);
-        let d1 = vsubq_f32(vld1q_f32(q_ptr.add(i + 4)), dec1);
-        sum1 = vfmaq_f32(sum1, d1, d1);
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let dec1 = vfmaq_f32(base_v, c1, step_v);
+            let d1 = vsubq_f32(vld1q_f32(q_ptr.add(i + 4)), dec1);
+            sum1 = vfmaq_f32(sum1, d1, d1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
+        while i < len {
+            let d = *q_ptr.add(i) - ((*c_ptr.add(i) as f32) * step + base);
+            total += d * d;
+            i += 1;
+        }
+        total
     }
-
-    let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
-    while i < len {
-        let d = *q_ptr.add(i) - ((*c_ptr.add(i) as f32) * step + base);
-        total += d * d;
-        i += 1;
-    }
-    total
 }
 
 /// ARM64 NEON dot product and decoded squared norm for 8-bit BenoQuant codes.
@@ -970,45 +974,47 @@ unsafe fn dot_norm_f32_u8_neon(
     inv_scale: f32,
     offset: f32,
 ) -> (f32, f32) {
-    use std::arch::aarch64::*;
-    let len = rotated_query.len().min(code.len());
-    let inv_scale_v = vdupq_n_f32(inv_scale);
-    let offset_v = vdupq_n_f32(offset);
-    let mut dot0 = vdupq_n_f32(0.0);
-    let mut dot1 = vdupq_n_f32(0.0);
-    let mut norm0 = vdupq_n_f32(0.0);
-    let mut norm1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let len = rotated_query.len().min(code.len());
+        let inv_scale_v = vdupq_n_f32(inv_scale);
+        let offset_v = vdupq_n_f32(offset);
+        let mut dot0 = vdupq_n_f32(0.0);
+        let mut dot1 = vdupq_n_f32(0.0);
+        let mut norm0 = vdupq_n_f32(0.0);
+        let mut norm1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= len {
-        let c8 = vld1_u8(c_ptr.add(i));
-        let c16 = vmovl_u8(c8);
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let dec0 = vfmaq_f32(offset_v, c0, inv_scale_v);
-        let q0 = vld1q_f32(q_ptr.add(i));
-        dot0 = vfmaq_f32(dot0, q0, dec0);
-        norm0 = vfmaq_f32(norm0, dec0, dec0);
+        while i + 8 <= len {
+            let c8 = vld1_u8(c_ptr.add(i));
+            let c16 = vmovl_u8(c8);
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let dec0 = vfmaq_f32(offset_v, c0, inv_scale_v);
+            let q0 = vld1q_f32(q_ptr.add(i));
+            dot0 = vfmaq_f32(dot0, q0, dec0);
+            norm0 = vfmaq_f32(norm0, dec0, dec0);
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let dec1 = vfmaq_f32(offset_v, c1, inv_scale_v);
-        let q1 = vld1q_f32(q_ptr.add(i + 4));
-        dot1 = vfmaq_f32(dot1, q1, dec1);
-        norm1 = vfmaq_f32(norm1, dec1, dec1);
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let dec1 = vfmaq_f32(offset_v, c1, inv_scale_v);
+            let q1 = vld1q_f32(q_ptr.add(i + 4));
+            dot1 = vfmaq_f32(dot1, q1, dec1);
+            norm1 = vfmaq_f32(norm1, dec1, dec1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
+        let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
+        while i < len {
+            let dec = (*c_ptr.add(i) as f32) * inv_scale + offset;
+            dot += *q_ptr.add(i) * dec;
+            v_norm_sq += dec * dec;
+            i += 1;
+        }
+        (dot, v_norm_sq)
     }
-
-    let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
-    let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
-    while i < len {
-        let dec = (*c_ptr.add(i) as f32) * inv_scale + offset;
-        dot += *q_ptr.add(i) * dec;
-        v_norm_sq += dec * dec;
-        i += 1;
-    }
-    (dot, v_norm_sq)
 }
 
 /// ARM64 NEON squared L2 distance in rotated space for 4-bit nibble-packed
@@ -1022,72 +1028,74 @@ unsafe fn l2_sq_f32_u4_neon(
     step: f32,
     base: f32,
 ) -> f32 {
-    use std::arch::aarch64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let step_v = vdupq_n_f32(step);
-    let base_v = vdupq_n_f32(base);
-    let mask_0f = vdup_n_u8(0x0F);
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut sum2 = vdupq_n_f32(0.0);
-    let mut sum3 = vdupq_n_f32(0.0);
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let step_v = vdupq_n_f32(step);
+        let base_v = vdupq_n_f32(base);
+        let mask_0f = vdup_n_u8(0x0F);
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut sum2 = vdupq_n_f32(0.0);
+        let mut sum3 = vdupq_n_f32(0.0);
 
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = vld1_u8(c_ptr.add(byte_i));
-        let lo = vand_u8(packed, mask_0f);
-        let hi = vshr_n_u8::<4>(packed);
-        let first8 = vzip1_u8(lo, hi);
-        let next8 = vzip2_u8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = vld1_u8(c_ptr.add(byte_i));
+            let lo = vand_u8(packed, mask_0f);
+            let hi = vshr_n_u8::<4>(packed);
+            let first8 = vzip1_u8(lo, hi);
+            let next8 = vzip2_u8(lo, hi);
 
-        let f16 = vmovl_u8(first8);
-        let v0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16)));
-        let dec0 = vfmaq_f32(base_v, v0, step_v);
-        let d0 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i)), dec0);
-        sum0 = vfmaq_f32(sum0, d0, d0);
+            let f16 = vmovl_u8(first8);
+            let v0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16)));
+            let dec0 = vfmaq_f32(base_v, v0, step_v);
+            let d0 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i)), dec0);
+            sum0 = vfmaq_f32(sum0, d0, d0);
 
-        let v1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16)));
-        let dec1 = vfmaq_f32(base_v, v1, step_v);
-        let d1 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 4)), dec1);
-        sum1 = vfmaq_f32(sum1, d1, d1);
+            let v1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16)));
+            let dec1 = vfmaq_f32(base_v, v1, step_v);
+            let d1 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 4)), dec1);
+            sum1 = vfmaq_f32(sum1, d1, d1);
 
-        let n16 = vmovl_u8(next8);
-        let v2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16)));
-        let dec2 = vfmaq_f32(base_v, v2, step_v);
-        let d2 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 8)), dec2);
-        sum2 = vfmaq_f32(sum2, d2, d2);
+            let n16 = vmovl_u8(next8);
+            let v2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16)));
+            let dec2 = vfmaq_f32(base_v, v2, step_v);
+            let d2 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 8)), dec2);
+            sum2 = vfmaq_f32(sum2, d2, d2);
 
-        let v3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16)));
-        let dec3 = vfmaq_f32(base_v, v3, step_v);
-        let d3 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 12)), dec3);
-        sum3 = vfmaq_f32(sum3, d3, d3);
+            let v3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16)));
+            let dec3 = vfmaq_f32(base_v, v3, step_v);
+            let d3 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 12)), dec3);
+            sum3 = vfmaq_f32(sum3, d3, d3);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut total = vaddvq_f32(vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3)));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = ((b & 0x0F) as f32) * step + base;
-        let diff_low = *q_ptr.add(dim_i) - dec_low;
-        total += diff_low * diff_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
-            let diff_high = *q_ptr.add(dim_i) - dec_high;
-            total += diff_high * diff_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut total = vaddvq_f32(vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3)));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = ((b & 0x0F) as f32) * step + base;
+            let diff_low = *q_ptr.add(dim_i) - dec_low;
+            total += diff_low * diff_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
+                let diff_high = *q_ptr.add(dim_i) - dec_high;
+                total += diff_high * diff_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        total
     }
-    total
 }
 
 /// ARM64 NEON dot product and decoded squared norm for 4-bit nibble-packed
@@ -1100,69 +1108,71 @@ unsafe fn dot_norm_f32_u4_neon(
     step: f32,
     base: f32,
 ) -> (f32, f32) {
-    use std::arch::aarch64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let step_v = vdupq_n_f32(step);
-    let base_v = vdupq_n_f32(base);
-    let mask_0f = vdup_n_u8(0x0F);
-    let mut dot0 = vdupq_n_f32(0.0);
-    let mut dot1 = vdupq_n_f32(0.0);
-    let mut norm0 = vdupq_n_f32(0.0);
-    let mut norm1 = vdupq_n_f32(0.0);
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let step_v = vdupq_n_f32(step);
+        let base_v = vdupq_n_f32(base);
+        let mask_0f = vdup_n_u8(0x0F);
+        let mut dot0 = vdupq_n_f32(0.0);
+        let mut dot1 = vdupq_n_f32(0.0);
+        let mut norm0 = vdupq_n_f32(0.0);
+        let mut norm1 = vdupq_n_f32(0.0);
 
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = vld1_u8(c_ptr.add(byte_i));
-        let lo = vand_u8(packed, mask_0f);
-        let hi = vshr_n_u8::<4>(packed);
-        let first8 = vzip1_u8(lo, hi);
-        let next8 = vzip2_u8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = vld1_u8(c_ptr.add(byte_i));
+            let lo = vand_u8(packed, mask_0f);
+            let hi = vshr_n_u8::<4>(packed);
+            let first8 = vzip1_u8(lo, hi);
+            let next8 = vzip2_u8(lo, hi);
 
-        let f16 = vmovl_u8(first8);
-        let dec0 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16))), step_v);
-        dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(dim_i)), dec0);
-        norm0 = vfmaq_f32(norm0, dec0, dec0);
+            let f16 = vmovl_u8(first8);
+            let dec0 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16))), step_v);
+            dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(dim_i)), dec0);
+            norm0 = vfmaq_f32(norm0, dec0, dec0);
 
-        let dec1 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16))), step_v);
-        dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(dim_i + 4)), dec1);
-        norm1 = vfmaq_f32(norm1, dec1, dec1);
+            let dec1 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16))), step_v);
+            dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(dim_i + 4)), dec1);
+            norm1 = vfmaq_f32(norm1, dec1, dec1);
 
-        let n16 = vmovl_u8(next8);
-        let dec2 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16))), step_v);
-        dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(dim_i + 8)), dec2);
-        norm0 = vfmaq_f32(norm0, dec2, dec2);
+            let n16 = vmovl_u8(next8);
+            let dec2 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16))), step_v);
+            dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(dim_i + 8)), dec2);
+            norm0 = vfmaq_f32(norm0, dec2, dec2);
 
-        let dec3 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16))), step_v);
-        dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(dim_i + 12)), dec3);
-        norm1 = vfmaq_f32(norm1, dec3, dec3);
+            let dec3 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16))), step_v);
+            dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(dim_i + 12)), dec3);
+            norm1 = vfmaq_f32(norm1, dec3, dec3);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
-    let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = ((b & 0x0F) as f32) * step + base;
-        dot += *q_ptr.add(dim_i) * dec_low;
-        v_norm_sq += dec_low * dec_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
-            dot += *q_ptr.add(dim_i) * dec_high;
-            v_norm_sq += dec_high * dec_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
+        let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = ((b & 0x0F) as f32) * step + base;
+            dot += *q_ptr.add(dim_i) * dec_low;
+            v_norm_sq += dec_low * dec_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
+                dot += *q_ptr.add(dim_i) * dec_high;
+                v_norm_sq += dec_high * dec_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        (dot, v_norm_sq)
     }
-    (dot, v_norm_sq)
 }
 
 /// AVX2+FMA horizontal sum of an 8-lane `f32` register.

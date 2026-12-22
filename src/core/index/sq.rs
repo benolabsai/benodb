@@ -341,35 +341,37 @@ unsafe fn sq8_l1_avx2(q_shifted: &[f32], inv_scales: &[f32], code: &[u8]) -> f32
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn sq8_l2_sq_neon(q_shifted: &[f32], inv_scales: &[f32], code: &[u8]) -> f32 {
-    use std::arch::aarch64::*;
-    let n = q_shifted.len().min(inv_scales.len()).min(code.len());
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = q_shifted.as_ptr();
-    let s_ptr = inv_scales.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = q_shifted.len().min(inv_scales.len()).min(code.len());
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= n {
-        let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let d0 = vfmsq_f32(vld1q_f32(q_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
-        sum0 = vfmaq_f32(sum0, d0, d0);
+        while i + 8 <= n {
+            let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let d0 = vfmsq_f32(vld1q_f32(q_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
+            sum0 = vfmaq_f32(sum0, d0, d0);
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let d1 = vfmsq_f32(vld1q_f32(q_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
-        sum1 = vfmaq_f32(sum1, d1, d1);
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let d1 = vfmsq_f32(vld1q_f32(q_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
+            sum1 = vfmaq_f32(sum1, d1, d1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
+        while i < n {
+            let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i);
+            total += d * d;
+            i += 1;
+        }
+        total
     }
-
-    let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
-    while i < n {
-        let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i);
-        total += d * d;
-        i += 1;
-    }
-    total
 }
 
 /// ARM64 NEON dot product and decoded squared norm over per-dimension SQ8 codes.
@@ -381,80 +383,84 @@ unsafe fn sq8_dot_norm_neon(
     offsets: &[f32],
     code: &[u8],
 ) -> (f32, f32) {
-    use std::arch::aarch64::*;
-    let n = query
-        .len()
-        .min(inv_scales.len())
-        .min(offsets.len())
-        .min(code.len());
-    let mut dot0 = vdupq_n_f32(0.0);
-    let mut dot1 = vdupq_n_f32(0.0);
-    let mut norm0 = vdupq_n_f32(0.0);
-    let mut norm1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = query.as_ptr();
-    let s_ptr = inv_scales.as_ptr();
-    let o_ptr = offsets.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = query
+            .len()
+            .min(inv_scales.len())
+            .min(offsets.len())
+            .min(code.len());
+        let mut dot0 = vdupq_n_f32(0.0);
+        let mut dot1 = vdupq_n_f32(0.0);
+        let mut norm0 = vdupq_n_f32(0.0);
+        let mut norm1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = query.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let o_ptr = offsets.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= n {
-        let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let dec0 = vfmaq_f32(vld1q_f32(o_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
-        dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(i)), dec0);
-        norm0 = vfmaq_f32(norm0, dec0, dec0);
+        while i + 8 <= n {
+            let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let dec0 = vfmaq_f32(vld1q_f32(o_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
+            dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(i)), dec0);
+            norm0 = vfmaq_f32(norm0, dec0, dec0);
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let dec1 = vfmaq_f32(vld1q_f32(o_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
-        dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(i + 4)), dec1);
-        norm1 = vfmaq_f32(norm1, dec1, dec1);
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let dec1 = vfmaq_f32(vld1q_f32(o_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
+            dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(i + 4)), dec1);
+            norm1 = vfmaq_f32(norm1, dec1, dec1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
+        let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
+        while i < n {
+            let dec = (*c_ptr.add(i) as f32) * *s_ptr.add(i) + *o_ptr.add(i);
+            dot += *q_ptr.add(i) * dec;
+            v_norm_sq += dec * dec;
+            i += 1;
+        }
+        (dot, v_norm_sq)
     }
-
-    let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
-    let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
-    while i < n {
-        let dec = (*c_ptr.add(i) as f32) * *s_ptr.add(i) + *o_ptr.add(i);
-        dot += *q_ptr.add(i) * dec;
-        v_norm_sq += dec * dec;
-        i += 1;
-    }
-    (dot, v_norm_sq)
 }
 
 /// ARM64 NEON L1 distance over per-dimension SQ8 codes using precomputed `q_shifted`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn sq8_l1_neon(q_shifted: &[f32], inv_scales: &[f32], code: &[u8]) -> f32 {
-    use std::arch::aarch64::*;
-    let n = q_shifted.len().min(inv_scales.len()).min(code.len());
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = q_shifted.as_ptr();
-    let s_ptr = inv_scales.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = q_shifted.len().min(inv_scales.len()).min(code.len());
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= n {
-        let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let d0 = vfmsq_f32(vld1q_f32(q_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
-        sum0 = vaddq_f32(sum0, vabsq_f32(d0));
+        while i + 8 <= n {
+            let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let d0 = vfmsq_f32(vld1q_f32(q_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
+            sum0 = vaddq_f32(sum0, vabsq_f32(d0));
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let d1 = vfmsq_f32(vld1q_f32(q_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
-        sum1 = vaddq_f32(sum1, vabsq_f32(d1));
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let d1 = vfmsq_f32(vld1q_f32(q_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
+            sum1 = vaddq_f32(sum1, vabsq_f32(d1));
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
+        while i < n {
+            total += (*q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i)).abs();
+            i += 1;
+        }
+        total
     }
-
-    let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
-    while i < n {
-        total += (*q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i)).abs();
-        i += 1;
-    }
-    total
 }
 
 impl<'a> PreparedSqQuery<'a> {

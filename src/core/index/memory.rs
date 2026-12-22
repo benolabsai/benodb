@@ -54,28 +54,30 @@ unsafe fn l2_distance_avx2(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn l2_distance_neon(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len();
-    let mut i = 0;
-    let mut sum_vec = vdupq_n_f32(0.0);
+    unsafe {
+        let n = a.len();
+        let mut i = 0;
+        let mut sum_vec = vdupq_n_f32(0.0);
 
-    while i + 4 <= n {
-        let va = vld1q_f32(a.as_ptr().add(i));
-        let vb = vld1q_f32(b.as_ptr().add(i));
-        let diff = vsubq_f32(va, vb);
-        sum_vec = vfmaq_f32(sum_vec, diff, diff);
-        i += 4;
+        while i + 4 <= n {
+            let va = vld1q_f32(a.as_ptr().add(i));
+            let vb = vld1q_f32(b.as_ptr().add(i));
+            let diff = vsubq_f32(va, vb);
+            sum_vec = vfmaq_f32(sum_vec, diff, diff);
+            i += 4;
+        }
+
+        let total = vaddvq_f32(sum_vec);
+
+        // Tail
+        let mut tail_sum = 0.0;
+        while i < n {
+            let diff = a[i] - b[i];
+            tail_sum += diff * diff;
+            i += 1;
+        }
+        total + tail_sum
     }
-
-    let total = vaddvq_f32(sum_vec);
-
-    // Tail
-    let mut tail_sum = 0.0;
-    while i < n {
-        let diff = a[i] - b[i];
-        tail_sum += diff * diff;
-        i += 1;
-    }
-    total + tail_sum
 }
 
 fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
