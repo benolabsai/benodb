@@ -20,6 +20,12 @@ use benodb::Table;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// `repeated_open_close_cycles_are_leak_free` snapshots process-global staging
+/// roots under `std::env::temp_dir()`. Hold a read guard in sibling tests that
+/// create staging directories and a write guard in the leak check so in-flight
+/// sibling compactions cannot cause false positives.
+static STAGING_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Compile-time assertion: a `Table` handle may be shared across host threads.
 #[test]
 fn table_handle_is_send_and_sync() {
@@ -63,6 +69,7 @@ async fn seed(uri: &str, segments: i32, rows_per_segment: i32) -> Result<Table> 
 /// Queries stay bounded while compaction holds the maintenance write lock.
 #[tokio::test]
 async fn queries_proceed_with_bounded_latency_during_compaction() -> Result<()> {
+    let _staging_guard = STAGING_GATE.read().await;
     let dir = tempfile::tempdir()?;
     let uri = format!("file://{}", dir.path().display());
     let segments = 12;
@@ -111,6 +118,7 @@ async fn queries_proceed_with_bounded_latency_during_compaction() -> Result<()> 
 /// completes; it must never deadlock or lose the batch.
 #[tokio::test]
 async fn write_during_compaction_completes_after_it() -> Result<()> {
+    let _staging_guard = STAGING_GATE.read().await;
     let dir = tempfile::tempdir()?;
     let uri = format!("file://{}", dir.path().display());
     let segments = 8;
@@ -158,6 +166,7 @@ async fn write_during_compaction_completes_after_it() -> Result<()> {
 /// duplicated rows. Staging directories from the cycles must be gone.
 #[tokio::test]
 async fn repeated_open_close_cycles_are_leak_free() -> Result<()> {
+    let _staging_guard = STAGING_GATE.write().await;
     let dir = tempfile::tempdir()?;
     let uri = format!("file://{}", dir.path().display());
     let cycles = 6u32;
