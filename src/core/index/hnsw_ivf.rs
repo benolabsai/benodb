@@ -30,7 +30,6 @@ use arrow::array::{Array, ArrayRef};
 use arrow::record_batch::RecordBatch;
 use futures::{StreamExt, TryStreamExt};
 use object_store::ObjectStore;
-use object_store::ObjectStoreExt as _;
 use parquet::file::reader::FileReader;
 use rayon::prelude::*;
 
@@ -518,13 +517,28 @@ impl HnswGraph {
     }
 }
 
+/// Backing byte source for [`LazyPuffinBlobs`].
+enum PuffinBlobSource {
+    /// Local memory-mapped or owned contiguous buffer (zero-copy slices).
+    Contiguous(bytes::Bytes),
+    /// Remote object store: fetch individual cluster blobs by ranged GET.
+    Remote {
+        store: Arc<dyn ObjectStore>,
+        puffin_path: String,
+        /// Per-cluster compression codecs `(graph_codec, mapping_codec)`.
+        cluster_codecs: HashMap<usize, (Option<String>, Option<String>)>,
+    },
+}
+
 /// Lazy loader for per-cluster HNSW graphs and mappings packed inside a Puffin container.
 ///
-/// Holds the memory-mapped or owned byte buffer of the `.puffin` container and the byte
-/// slices `(offset, length)` of all cluster graphs and mappings. Slices are deserialized
-/// strictly on demand when an IVF coarse query probes that specific cluster list.
+/// For local memory-mapped containers, slices are deserialized strictly on
+/// demand when an IVF coarse query probes that cluster list. For remote object
+/// stores, only the footer and centroids blob are fetched at load time; callers
+/// pre-fetch probed clusters with [`HnswIvfIndex::hydrate_clusters`], which
+/// issues ranged GETs for only those clusters' graph and mapping blobs.
 pub struct LazyPuffinBlobs {
-    container: bytes::Bytes,
+    source: PuffinBlobSource,
     cluster_slices: HashMap<usize, ((usize, usize), (usize, usize))>,
     quantizer: Option<QuantizerImpl>,
     metric: VectorMetric,
@@ -532,18 +546,76 @@ pub struct LazyPuffinBlobs {
 }
 
 impl LazyPuffinBlobs {
+    pub fn is_remote(&self) -> bool {
+        matches!(self.source, PuffinBlobSource::Remote { .. })
+    }
+
     pub fn load_cluster(&self, cluster_id: usize) -> Result<(HnswGraph, Vec<usize>)> {
         let (graph_slice, mapping_slice) =
             self.cluster_slices.get(&cluster_id).ok_or_else(|| {
                 anyhow::anyhow!("Cluster {} not found in puffin container", cluster_id)
             })?;
 
-        let graph_bytes = self
-            .container
-            .slice(graph_slice.0..graph_slice.0 + graph_slice.1);
-        let mapping_bytes = self
-            .container
-            .slice(mapping_slice.0..mapping_slice.0 + mapping_slice.1);
+        let container = match &self.source {
+            PuffinBlobSource::Contiguous(buf) => buf,
+            PuffinBlobSource::Remote { puffin_path, .. } => {
+                anyhow::bail!(
+                    "Cluster {cluster_id} in remote Puffin container '{puffin_path}' \
+                     is not hydrated; call hydrate_clusters before searching"
+                );
+            }
+        };
+
+        let graph_bytes = container.slice(graph_slice.0..graph_slice.0 + graph_slice.1);
+        let mapping_bytes = container.slice(mapping_slice.0..mapping_slice.0 + mapping_slice.1);
+
+        HnswIvfIndex::deserialize_single_cluster(
+            cluster_id,
+            graph_bytes,
+            mapping_bytes,
+            self.quantizer.as_ref(),
+            self.metric,
+            self.augment_m,
+        )
+    }
+
+    pub async fn load_cluster_async(&self, cluster_id: usize) -> Result<(HnswGraph, Vec<usize>)> {
+        let (graph_slice, mapping_slice) =
+            self.cluster_slices.get(&cluster_id).ok_or_else(|| {
+                anyhow::anyhow!("Cluster {} not found in puffin container", cluster_id)
+            })?;
+
+        let (graph_bytes, mapping_bytes) = match &self.source {
+            PuffinBlobSource::Contiguous(buf) => (
+                buf.slice(graph_slice.0..graph_slice.0 + graph_slice.1),
+                buf.slice(mapping_slice.0..mapping_slice.0 + mapping_slice.1),
+            ),
+            PuffinBlobSource::Remote {
+                store,
+                puffin_path,
+                cluster_codecs,
+            } => {
+                let (g_codec, m_codec) = cluster_codecs
+                    .get(&cluster_id)
+                    .map(|(g, m)| (g.as_deref(), m.as_deref()))
+                    .unwrap_or((None, None));
+                let g_fut = crate::core::puffin::read_puffin_blob_range(
+                    store.as_ref(),
+                    puffin_path,
+                    graph_slice.0 as u64,
+                    graph_slice.1 as u64,
+                    g_codec,
+                );
+                let m_fut = crate::core::puffin::read_puffin_blob_range(
+                    store.as_ref(),
+                    puffin_path,
+                    mapping_slice.0 as u64,
+                    mapping_slice.1 as u64,
+                    m_codec,
+                );
+                tokio::try_join!(g_fut, m_fut)?
+            }
+        };
 
         HnswIvfIndex::deserialize_single_cluster(
             cluster_id,
@@ -2043,6 +2115,46 @@ impl HnswIvfIndex {
         self.lazy_blobs.is_some()
     }
 
+    /// True when this index is lazily backed by ranged GETs over a remote object store.
+    pub fn is_remote_lazy(&self) -> bool {
+        self.lazy_blobs.as_ref().is_some_and(|l| l.is_remote())
+    }
+
+    /// Pre-fetch the requested cluster blobs into `cluster_cache` using ranged
+    /// GETs when this index is remote-lazy. Clusters already present in
+    /// `cluster_graphs` or `cluster_cache` issue no I/O. No-op for eager or
+    /// local mmap-backed indices.
+    pub async fn hydrate_clusters(&self, cluster_ids: &[usize]) -> Result<()> {
+        let Some(ref lazy) = self.lazy_blobs else {
+            return Ok(());
+        };
+        if !lazy.is_remote() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        for &cid in cluster_ids {
+            if !self.cluster_graphs.contains_key(&cid)
+                && !self.cluster_cache.contains_key(&cid)
+                && lazy.cluster_slices.contains_key(&cid)
+                && !missing.contains(&cid)
+            {
+                missing.push(cid);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let futs = missing.into_iter().map(|cid| async move {
+            let data = lazy.load_cluster_async(cid).await?;
+            Ok::<_, anyhow::Error>((cid, data))
+        });
+        let loaded = futures::future::try_join_all(futs).await?;
+        for (cid, data) in loaded {
+            self.cluster_cache.insert(cid, Arc::new(data));
+        }
+        Ok(())
+    }
+
     pub fn cluster_cache_count(&self) -> usize {
         self.cluster_cache.run_pending_tasks();
         self.cluster_cache.entry_count() as usize
@@ -2200,45 +2312,13 @@ impl HnswIvfIndex {
         })
     }
 
-    fn load_lazy_from_container_inner(
-        container: bytes::Bytes,
+    fn find_centroids_entry(
+        entries: &[(String, usize, usize)],
         puffin_path: &str,
         column_name: &str,
-        use_mmap: bool,
-    ) -> Result<Self> {
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-
-        let entries: Vec<(String, usize, usize)> = {
-            let reader =
-                crate::core::puffin::PuffinReader::new(std::io::Cursor::new(container.as_ref()))?;
-            let mut list = Vec::new();
-            for (i, b) in reader.footer().blobs.iter().enumerate() {
-                let name = b
-                    .properties
-                    .get("filename")
-                    .cloned()
-                    .unwrap_or_else(|| format!("blob_{i}"));
-                let offset = usize::try_from(b.offset)
-                    .map_err(|_| anyhow::anyhow!("negative blob offset in {}", puffin_path))?;
-                let length = usize::try_from(b.length)
-                    .map_err(|_| anyhow::anyhow!("negative blob length in {}", puffin_path))?;
-                if offset
-                    .checked_add(length)
-                    .is_none_or(|end| end > container.len())
-                {
-                    anyhow::bail!(
-                        "blob '{}' [{offset}..{offset}+{length}] exceeds container size {}",
-                        name,
-                        container.len()
-                    );
-                }
-                list.push((name, offset, length));
-            }
-            list
-        };
-
+    ) -> Result<(String, usize, usize)> {
         let marker = format!(".{column_name}.");
-        let (base_path, centroids_offset, centroids_length) = entries
+        entries
             .iter()
             .find_map(|(name, offset, length)| {
                 if name.contains(&marker) && name.ends_with(".centroids.parquet") {
@@ -2264,10 +2344,20 @@ impl HnswIvfIndex {
                     puffin_path,
                     column_name
                 )
-            })?;
+            })
+    }
 
-        let centroids_bytes =
-            container.slice(centroids_offset..centroids_offset + centroids_length);
+    fn parse_centroids_and_metadata(
+        centroids_bytes: bytes::Bytes,
+    ) -> Result<(
+        Vec<Vec<f32>>,
+        usize,
+        VectorMetric,
+        Option<QuantizerImpl>,
+        f32,
+    )> {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
         let builder = ParquetRecordBatchReaderBuilder::try_new(centroids_bytes.clone())?;
         let reader = builder.build()?;
         let batches: Vec<RecordBatch> = reader
@@ -2281,7 +2371,6 @@ impl HnswIvfIndex {
         if centroids.is_empty() {
             anyhow::bail!("No centroids extracted from centroids file");
         }
-        let n_lists = centroids.len();
         let dim = centroids[0].len();
 
         let parquet_reader = parquet::file::reader::SerializedFileReader::new(centroids_bytes)?;
@@ -2312,11 +2401,18 @@ impl HnswIvfIndex {
             }
         }
 
+        Ok((centroids, dim, metric, quantizer, augment_m))
+    }
+
+    fn collect_cluster_slices(
+        entries: &[(String, usize, usize)],
+        base_path: &str,
+    ) -> HashMap<usize, ((usize, usize), (usize, usize))> {
         let mut graph_slices: HashMap<usize, (usize, usize)> = HashMap::new();
         let mut mapping_slices: HashMap<usize, (usize, usize)> = HashMap::new();
 
-        for (name, offset, length) in &entries {
-            if !name.starts_with(&base_path) {
+        for (name, offset, length) in entries {
+            if !name.starts_with(base_path) {
                 continue;
             }
             if name.ends_with(".hnsw.graph") {
@@ -2348,9 +2444,55 @@ impl HnswIvfIndex {
                 cluster_slices.insert(cid, (g_slice, *m_slice));
             }
         }
+        cluster_slices
+    }
+
+    fn load_lazy_from_container_inner(
+        container: bytes::Bytes,
+        puffin_path: &str,
+        column_name: &str,
+        use_mmap: bool,
+    ) -> Result<Self> {
+        let entries: Vec<(String, usize, usize)> = {
+            let reader =
+                crate::core::puffin::PuffinReader::new(std::io::Cursor::new(container.as_ref()))?;
+            let mut list = Vec::new();
+            for (i, b) in reader.footer().blobs.iter().enumerate() {
+                let name = b
+                    .properties
+                    .get("filename")
+                    .cloned()
+                    .unwrap_or_else(|| format!("blob_{i}"));
+                let offset = usize::try_from(b.offset)
+                    .map_err(|_| anyhow::anyhow!("negative blob offset in {}", puffin_path))?;
+                let length = usize::try_from(b.length)
+                    .map_err(|_| anyhow::anyhow!("negative blob length in {}", puffin_path))?;
+                if offset
+                    .checked_add(length)
+                    .is_none_or(|end| end > container.len())
+                {
+                    anyhow::bail!(
+                        "blob '{}' [{offset}..{offset}+{length}] exceeds container size {}",
+                        name,
+                        container.len()
+                    );
+                }
+                list.push((name, offset, length));
+            }
+            list
+        };
+
+        let (base_path, centroids_offset, centroids_length) =
+            Self::find_centroids_entry(&entries, puffin_path, column_name)?;
+        let centroids_bytes =
+            container.slice(centroids_offset..centroids_offset + centroids_length);
+        let (centroids, dim, metric, quantizer, augment_m) =
+            Self::parse_centroids_and_metadata(centroids_bytes)?;
+        let n_lists = centroids.len();
+        let cluster_slices = Self::collect_cluster_slices(&entries, &base_path);
 
         let lazy_blobs = Arc::new(LazyPuffinBlobs {
-            container,
+            source: PuffinBlobSource::Contiguous(container),
             cluster_slices,
             quantizer: quantizer.clone(),
             metric,
@@ -2366,6 +2508,98 @@ impl HnswIvfIndex {
             cluster_cache,
             lazy_blobs: Some(lazy_blobs),
             mmap_backed: use_mmap,
+            _n_lists: n_lists,
+            dim,
+            quantizer,
+            rescore_oversample: 4,
+            augment_m,
+            _compute_context: crate::core::index::gpu::ComputeContext::auto_detect(),
+        })
+    }
+
+    /// Load a lazy range-backed index from a remote object store using ranged
+    /// GETs for only the footer trailer, footer payload, and centroids blob.
+    /// Per-cluster graph and mapping blobs are fetched on demand via
+    /// [`Self::hydrate_clusters`].
+    async fn load_lazy_from_store(
+        store: Arc<dyn ObjectStore>,
+        puffin_path: &str,
+        column_name: &str,
+    ) -> Result<Self> {
+        let footer =
+            crate::core::puffin::read_puffin_footer_ranged(store.as_ref(), puffin_path).await?;
+
+        let mut entries: Vec<(String, usize, usize)> = Vec::with_capacity(footer.blobs.len());
+        let mut codecs_by_name: HashMap<String, Option<String>> =
+            HashMap::with_capacity(footer.blobs.len());
+        for (i, b) in footer.blobs.iter().enumerate() {
+            let name = b
+                .properties
+                .get("filename")
+                .cloned()
+                .unwrap_or_else(|| format!("blob_{i}"));
+            let offset = usize::try_from(b.offset)
+                .map_err(|_| anyhow::anyhow!("negative blob offset in {}", puffin_path))?;
+            let length = usize::try_from(b.length)
+                .map_err(|_| anyhow::anyhow!("negative blob length in {}", puffin_path))?;
+            codecs_by_name.insert(name.clone(), b.compression_codec.clone());
+            entries.push((name, offset, length));
+        }
+
+        let (base_path, centroids_offset, centroids_length) =
+            Self::find_centroids_entry(&entries, puffin_path, column_name)?;
+        let centroids_codec = codecs_by_name
+            .get(&format!("{base_path}.centroids.parquet"))
+            .and_then(|c| c.as_deref());
+        let centroids_bytes = crate::core::puffin::read_puffin_blob_range(
+            store.as_ref(),
+            puffin_path,
+            centroids_offset as u64,
+            centroids_length as u64,
+            centroids_codec,
+        )
+        .await?;
+
+        let (centroids, dim, metric, quantizer, augment_m) =
+            Self::parse_centroids_and_metadata(centroids_bytes)?;
+        let n_lists = centroids.len();
+        let cluster_slices = Self::collect_cluster_slices(&entries, &base_path);
+
+        let mut cluster_codecs: HashMap<usize, (Option<String>, Option<String>)> =
+            HashMap::with_capacity(cluster_slices.len());
+        for &cid in cluster_slices.keys() {
+            let g_codec = codecs_by_name
+                .get(&format!("{base_path}.cluster_{cid}.hnsw.graph"))
+                .cloned()
+                .flatten();
+            let m_codec = codecs_by_name
+                .get(&format!("{base_path}.cluster_{cid}.mapping.parquet"))
+                .cloned()
+                .flatten();
+            cluster_codecs.insert(cid, (g_codec, m_codec));
+        }
+
+        let lazy_blobs = Arc::new(LazyPuffinBlobs {
+            source: PuffinBlobSource::Remote {
+                store,
+                puffin_path: puffin_path.to_string(),
+                cluster_codecs,
+            },
+            cluster_slices,
+            quantizer: quantizer.clone(),
+            metric,
+            augment_m,
+        });
+
+        let cluster_cache = moka::sync::Cache::builder().max_capacity(64).build();
+
+        Ok(HnswIvfIndex {
+            centroids,
+            metric,
+            cluster_graphs: HashMap::new(),
+            cluster_cache,
+            lazy_blobs: Some(lazy_blobs),
+            mmap_backed: false,
             _n_lists: n_lists,
             dim,
             quantizer,
@@ -2433,31 +2667,9 @@ impl HnswIvfIndex {
         )
     }
 
-    /// Search for k nearest neighbors
-    pub fn search(
-        &self,
-        query: &VectorValue,
-        k: usize,
-        n_probe: usize,
-        filter: Option<&roaring::RoaringBitmap>,
-        ef_search: Option<usize>,
-    ) -> Result<Vec<(usize, f32)>> {
-        let t_start = std::time::Instant::now();
-        let query_f32 = match query {
-            VectorValue::Float32(v) => v,
-            VectorValue::Float16(v) => v,
-            VectorValue::Binary(_) => return Ok(vec![]),
-            VectorValue::Sparse(_) => return Ok(vec![]),
-            VectorValue::Keyword(_) => return Ok(vec![]),
-        };
-
-        let prepared_query = self
-            .quantizer
-            .as_ref()
-            .map(|q| q.prepare_query(query_f32, self.metric));
-
-        // Step 1: Find n_probe nearest clusters (coarse search)
-        // (Centroids are always f32 for stability)
+    /// Find the `n_probe` nearest cluster IDs for `query_f32` using only the
+    /// in-memory centroids matrix (coarse search).
+    pub fn coarse_search_clusters(&self, query_f32: &[f32], n_probe: usize) -> Vec<usize> {
         let all_centroids_flat: Vec<f32> = self.centroids.iter().flatten().cloned().collect();
 
         let distances = crate::core::index::gpu::compute_distance(
@@ -2511,6 +2723,34 @@ impl HnswIvfIndex {
             .collect();
         tracing::debug!("Sorted cluster distances: {:?}", cluster_distances);
         tracing::debug!("Clusters to search: {:?}", clusters_to_search);
+        clusters_to_search
+    }
+
+    /// Search for k nearest neighbors
+    pub fn search(
+        &self,
+        query: &VectorValue,
+        k: usize,
+        n_probe: usize,
+        filter: Option<&roaring::RoaringBitmap>,
+        ef_search: Option<usize>,
+    ) -> Result<Vec<(usize, f32)>> {
+        let t_start = std::time::Instant::now();
+        let query_f32 = match query {
+            VectorValue::Float32(v) => v,
+            VectorValue::Float16(v) => v,
+            VectorValue::Binary(_) => return Ok(vec![]),
+            VectorValue::Sparse(_) => return Ok(vec![]),
+            VectorValue::Keyword(_) => return Ok(vec![]),
+        };
+
+        let prepared_query = self
+            .quantizer
+            .as_ref()
+            .map(|q| q.prepare_query(query_f32, self.metric));
+
+        // Step 1: Find n_probe nearest clusters (coarse search)
+        let clusters_to_search = self.coarse_search_clusters(query_f32, n_probe);
 
         self.search_clusters_internal(
             query_f32,
@@ -3173,39 +3413,31 @@ impl HnswIvfIndex {
             return Ok(cached);
         }
 
-        // One read of the container: mmap it when the store is local (the page
-        // cache then serves the blobs actually touched), else fetch the bytes.
-        let container: bytes::Bytes = if use_mmap {
-            match DiskCache::new(store.clone())
+        // Local store: mmap the container (the page cache serves the blobs
+        // actually touched). Remote store: read only the footer and centroids
+        // blob via ranged GETs; probed cluster blobs are hydrated on demand.
+        let mmap = if use_mmap {
+            DiskCache::new(store.clone())
                 .get_mmap_prefetch(puffin_path)
                 .await
-            {
-                Ok(mmap) => {
-                    #[cfg(unix)]
-                    if super::residency::residency_probe_enabled() {
-                        super::residency::record_span_residency(&mmap[..], 0);
-                    }
-                    super::residency::bytes_from_mmap(mmap)
-                }
-                Err(_) => {
-                    store
-                        .get(&object_store::path::Path::from(puffin_path))
-                        .await?
-                        .bytes()
-                        .await?
-                }
-            }
+                .ok()
         } else {
-            store
-                .get(&object_store::path::Path::from(puffin_path))
-                .await?
-                .bytes()
-                .await?
+            None
         };
 
-        // Zero-copy lazy loading directly from the container; falls back to the
-        // temp-dir materialization if the container has no usable properties.
-        match Self::load_lazy_from_container(container, puffin_path, column_name, use_mmap) {
+        let load_result = match mmap {
+            Some(mmap) => {
+                #[cfg(unix)]
+                if super::residency::residency_probe_enabled() {
+                    super::residency::record_span_residency(&mmap[..], 0);
+                }
+                let container = super::residency::bytes_from_mmap(mmap);
+                Self::load_lazy_from_container(container, puffin_path, column_name, true)
+            }
+            None => Self::load_lazy_from_store(store.clone(), puffin_path, column_name).await,
+        };
+
+        match load_result {
             Ok(index) => {
                 let arc_index = Arc::new(index);
                 HNSW_IVF_CACHE
@@ -3242,48 +3474,50 @@ impl HnswIvfIndex {
         use crate::core::puffin::{PuffinIndexReader, PUFFIN_BLOB_HNSW_IVF_CENTROIDS};
         use std::io::Cursor;
 
-        // One read of the container: mmap it when the store is local (the page
-        // cache then serves only the blob actually touched), else fetch bytes.
-        let container: bytes::Bytes = if use_mmap {
-            match DiskCache::new(store.clone())
+        // Local store: mmap the container (the page cache serves only the blob
+        // touched). Remote store: read the footer + the centroids blob with
+        // ranged GETs — a routing call needs none of the graph/vector blobs.
+        let mmap = if use_mmap {
+            DiskCache::new(store.clone())
                 .get_mmap_prefetch(puffin_path)
                 .await
-            {
-                Ok(mmap) => {
-                    #[cfg(unix)]
-                    if super::residency::residency_probe_enabled() {
-                        super::residency::record_span_residency(&mmap[..], 0);
-                    }
-                    super::residency::bytes_from_mmap(mmap)
-                }
-                Err(_) => {
-                    store
-                        .get(&object_store::path::Path::from(puffin_path))
-                        .await?
-                        .bytes()
-                        .await?
-                }
-            }
+                .ok()
         } else {
-            store
-                .get(&object_store::path::Path::from(puffin_path))
-                .await?
-                .bytes()
-                .await?
+            None
         };
-
-        let mut reader = PuffinIndexReader::new(Cursor::new(container))?;
-        // Scope by column: a multi-vector table carries one centroids blob per
-        // indexed column under the same blob type.
-        let blob = reader
-            .read_blob_by_type_for_column(PUFFIN_BLOB_HNSW_IVF_CENTROIDS, column)?
+        let blob: Vec<u8> = match mmap {
+            Some(mmap) => {
+                #[cfg(unix)]
+                if super::residency::residency_probe_enabled() {
+                    super::residency::record_span_residency(&mmap[..], 0);
+                }
+                let container = super::residency::bytes_from_mmap(mmap);
+                let mut reader = PuffinIndexReader::new(Cursor::new(container))?;
+                reader
+                    .read_blob_by_type_for_column(PUFFIN_BLOB_HNSW_IVF_CENTROIDS, column)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Puffin bundle '{}' has no centroids blob for column {:?}",
+                            puffin_path,
+                            column
+                        )
+                    })?
+            }
+            None => crate::core::puffin::read_puffin_blob_by_type_ranged(
+                store.as_ref(),
+                puffin_path,
+                PUFFIN_BLOB_HNSW_IVF_CENTROIDS,
+                column,
+            )
+            .await?
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "Puffin bundle '{}' has no centroids blob for column {:?}",
                     puffin_path,
                     column
                 )
-            })?;
+            })?,
+        };
 
         let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
             bytes::Bytes::from(blob),

@@ -11,7 +11,7 @@
 pub use benodb_iceberg::puffin::*;
 
 use crate::core::manifest::types::IndexFile;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use object_store::ObjectStore;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -301,6 +301,125 @@ impl<R: Read + Seek> PuffinIndexReader<R> {
             None => Ok(None),
         }
     }
+}
+
+/// Read the Puffin footer (metadata and blob directory) from an object store
+/// using two ranged GETs: the 12-byte trailer and the footer payload.
+///
+/// Every ranged GET is charged to `CLUSTER_RANGE_GETS` / `CLUSTER_RANGE_BYTES`.
+pub async fn read_puffin_footer_ranged(
+    store: &dyn ObjectStore,
+    container_path: &str,
+) -> Result<PuffinFooter> {
+    use object_store::ObjectStoreExt as _;
+    use std::sync::atomic::Ordering;
+
+    let path = object_store::path::Path::from(container_path);
+    let len = store.head(&path).await?.size;
+    if len < 12 {
+        anyhow::bail!(
+            "Puffin container '{}' is too small ({len} bytes)",
+            container_path
+        );
+    }
+
+    let tail = store.get_range(&path, (len - 12)..len).await?;
+    crate::core::reader::stats::CLUSTER_RANGE_GETS.fetch_add(1, Ordering::Relaxed);
+    crate::core::reader::stats::CLUSTER_RANGE_BYTES.fetch_add(tail.len() as u64, Ordering::Relaxed);
+    let (footer_size, flags) = parse_footer_trailer(&tail)?;
+
+    let payload_start = len.checked_sub(12 + footer_size as u64).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Puffin footer size {footer_size} exceeds container '{}' ({len} bytes)",
+            container_path
+        )
+    })?;
+    let payload = store.get_range(&path, payload_start..(len - 12)).await?;
+    crate::core::reader::stats::CLUSTER_RANGE_GETS.fetch_add(1, Ordering::Relaxed);
+    crate::core::reader::stats::CLUSTER_RANGE_BYTES
+        .fetch_add(payload.len() as u64, Ordering::Relaxed);
+    parse_footer_payload(&payload, flags)
+}
+
+/// Read a single Puffin blob byte range from an object store using one ranged
+/// GET (charged to `CLUSTER_RANGE_GETS` / `CLUSTER_RANGE_BYTES`) and decode
+/// zstd when `compression_codec == Some("zstd")`.
+pub async fn read_puffin_blob_range(
+    store: &dyn ObjectStore,
+    container_path: &str,
+    offset: u64,
+    length: u64,
+    compression_codec: Option<&str>,
+) -> Result<bytes::Bytes> {
+    use object_store::ObjectStoreExt as _;
+    use std::sync::atomic::Ordering;
+
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| anyhow::anyhow!("blob range overflow in '{container_path}'"))?;
+    let path = object_store::path::Path::from(container_path);
+    let data = store.get_range(&path, offset..end).await?;
+    crate::core::reader::stats::CLUSTER_RANGE_GETS.fetch_add(1, Ordering::Relaxed);
+    crate::core::reader::stats::CLUSTER_RANGE_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed);
+    match compression_codec {
+        None => Ok(data),
+        Some("zstd") => {
+            let decoded = zstd::decode_all(&data[..])
+                .context("Failed to decompress Puffin blob with Zstd")?;
+            Ok(bytes::Bytes::from(decoded))
+        }
+        Some(codec) => anyhow::bail!("Blob uses unsupported compression codec '{codec}'"),
+    }
+}
+
+/// Read one Puffin blob by type from an object store using ranged GETs only:
+/// the 12-byte footer trailer, the footer payload, and the blob itself.
+///
+/// On a remote store this replaces fetching the whole container when a caller
+/// needs a single blob (e.g. the centroids blob for routing). Every ranged GET
+/// is charged to `CLUSTER_RANGE_GETS` / `CLUSTER_RANGE_BYTES`.
+pub async fn read_puffin_blob_by_type_ranged(
+    store: &dyn ObjectStore,
+    container_path: &str,
+    blob_type: &str,
+    column: Option<&str>,
+) -> Result<Option<Vec<u8>>> {
+    let footer = read_puffin_footer_ranged(store, container_path).await?;
+
+    // Same column scoping as `PuffinIndexReader::read_blob_by_type_for_column`.
+    let idx = match column {
+        Some(column) => footer
+            .blobs
+            .iter()
+            .position(|b| {
+                b.r#type == blob_type
+                    && b.properties.get("column").map(String::as_str) == Some(column)
+            })
+            .or_else(|| {
+                footer
+                    .blobs
+                    .iter()
+                    .position(|b| b.r#type == blob_type && !b.properties.contains_key("column"))
+            }),
+        None => footer.blobs.iter().position(|b| b.r#type == blob_type),
+    };
+    let Some(idx) = idx else {
+        return Ok(None);
+    };
+    let meta = &footer.blobs[idx];
+    let start = u64::try_from(meta.offset)
+        .map_err(|_| anyhow::anyhow!("negative blob offset in '{container_path}'"))?;
+    let length = u64::try_from(meta.length)
+        .map_err(|_| anyhow::anyhow!("negative blob length in '{container_path}'"))?;
+    let data = read_puffin_blob_range(
+        store,
+        container_path,
+        start,
+        length,
+        meta.compression_codec.as_deref(),
+    )
+    .await?;
+    Ok(Some(data.to_vec()))
 }
 
 #[cfg(test)]

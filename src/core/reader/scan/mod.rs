@@ -2997,6 +2997,20 @@ impl HybridReader {
         );
 
         let target_clusters_owned = target_clusters.map(|tc| tc.to_vec());
+        if hnsw_ivf.is_remote_lazy() {
+            let ids_to_hydrate: Vec<usize> = if let Some(ref tc) = target_clusters_owned {
+                tc.clone()
+            } else {
+                match &query {
+                    crate::core::index::VectorValue::Float32(v)
+                    | crate::core::index::VectorValue::Float16(v) => {
+                        hnsw_ivf.coarse_search_clusters(v, n_probe)
+                    }
+                    _ => Vec::new(),
+                }
+            };
+            hnsw_ivf.hydrate_clusters(&ids_to_hydrate).await?;
+        }
         let matches = tokio::task::spawn_blocking(move || {
             if let Some(ref tc) = target_clusters_owned {
                 hnsw_ivf_clone.search_targeted_clusters(
