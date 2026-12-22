@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use super::table::PyTable;
-use crate::core::catalog::{resolve_aws_region_from_config, CatalogConfig, CatalogType};
+use crate::core::catalog::{CatalogConfig, CatalogType, resolve_aws_region_from_config};
 
 /// Wrap a catalog-loaded `PyTable` in the package-level Python `Table` adapter.
 ///

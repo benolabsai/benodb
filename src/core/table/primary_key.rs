@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
+use crate::SegmentConfig;
 use crate::core::manifest::{ManifestEntry, ManifestManager, Schema};
 use crate::core::planner::{FilterExpr, QueryFilter, QueryPlanner};
 use crate::core::reader::HybridReader;
-use crate::SegmentConfig;
 /// Primary key management: setting, syncing, adding, dropping, and validation.
 ///
 /// Contains methods on `Table` for:
@@ -356,7 +356,10 @@ impl Table {
 
             for row in rows.iter() {
                 if !seen.insert(row.as_ref().to_vec()) {
-                    return Err(anyhow::anyhow!("Primary key violation detected for columns {:?}: Duplicate row values found.", col_names));
+                    return Err(anyhow::anyhow!(
+                        "Primary key violation detected for columns {:?}: Duplicate row values found.",
+                        col_names
+                    ));
                 }
             }
         }

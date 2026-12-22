@@ -9,6 +9,8 @@
 //! GPU runners.
 
 use anyhow::Result;
+use benodb::core::index::Quantizer;
+use benodb::core::index::VectorMetric;
 use benodb::core::index::benoquant::BenoQuantEncoder;
 use benodb::core::index::distance;
 use benodb::core::index::gpu::{
@@ -16,8 +18,6 @@ use benodb::core::index::gpu::{
 };
 use benodb::core::index::pq::{PqConfig, PqEncoder};
 use benodb::core::index::sq::SqEncoder;
-use benodb::core::index::Quantizer;
-use benodb::core::index::VectorMetric;
 
 fn dataset(n_queries: usize, n_vectors: usize, dim: usize) -> (Vec<f32>, Vec<f32>) {
     let mut queries = Vec::with_capacity(n_queries * dim);
@@ -194,11 +194,7 @@ fn kmeans_assignments_match_scalar_oracle() -> Result<()> {
         let v = &vectors[i * dim..(i + 1) * dim];
         let (best, best_d) = (0..k).fold((0usize, f32::INFINITY), |(bi, bd), c| {
             let d = distance::l2_distance(v, &centroids[c * dim..(c + 1) * dim]);
-            if d < bd {
-                (c, d)
-            } else {
-                (bi, bd)
-            }
+            if d < bd { (c, d) } else { (bi, bd) }
         });
         let a = assigned as usize;
         let assigned_d = distance::l2_distance(v, &centroids[a * dim..(a + 1) * dim]);
@@ -287,11 +283,7 @@ fn quantizers_rank_their_own_vector_first() -> Result<()> {
                 dist.iter()
                     .enumerate()
                     .fold((0usize, f32::INFINITY), |(bi, bd), (i, &d)| {
-                        if d < bd {
-                            (i, d)
-                        } else {
-                            (bi, bd)
-                        }
+                        if d < bd { (i, d) } else { (bi, bd) }
                     });
             assert_eq!(
                 argmin, target,

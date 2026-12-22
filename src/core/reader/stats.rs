@@ -14,8 +14,8 @@
 //! The counters are process wide atomics, reset by the benchmark harness before
 //! each pass through `bdb.reset_reader_stats()`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Segment reads that reached the candidate read path.
 pub static READS: AtomicU64 = AtomicU64::new(0);

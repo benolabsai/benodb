@@ -4,9 +4,9 @@ use crate::core::manifest::ManifestManager;
 use crate::core::storage::create_object_store;
 use anyhow::Result;
 use futures::StreamExt;
-use object_store::path::Path;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
+use object_store::path::Path;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -111,16 +111,19 @@ impl Maintenance {
             let p = Path::from(path_str.as_str());
             // Ensure it's not root matching something weird
             // Ignore errors (file might be already gone)
-            if let Err(e) = self.store.delete(&p).await {
-                tracing::warn!("Failed to delete expired file {}: {}", path_str, e);
-            } else {
-                crate::core::cache::invalidate_file_caches(
-                    self.manifest_manager.root_uri(),
-                    &path_str,
-                )
-                .await;
-                deletions += 1;
-                tracing::debug!("Deleted: {}", path_str);
+            match self.store.delete(&p).await {
+                Err(e) => {
+                    tracing::warn!("Failed to delete expired file {}: {}", path_str, e);
+                }
+                _ => {
+                    crate::core::cache::invalidate_file_caches(
+                        self.manifest_manager.root_uri(),
+                        &path_str,
+                    )
+                    .await;
+                    deletions += 1;
+                    tracing::debug!("Deleted: {}", path_str);
+                }
             }
         }
 
@@ -131,11 +134,14 @@ impl Maintenance {
         for m in expired {
             let filename = format!("v{}.json", m.version);
             let manifest_path = self.manifest_manager.manifest_path(&filename);
-            if let Err(e) = self.store.delete(&manifest_path).await {
-                tracing::warn!("Failed to delete expired manifest v{}: {}", m.version, e);
-            } else {
-                manifest_deletions += 1;
-                tracing::debug!("Deleted expired manifest: v{}.json", m.version);
+            match self.store.delete(&manifest_path).await {
+                Err(e) => {
+                    tracing::warn!("Failed to delete expired manifest v{}: {}", m.version, e);
+                }
+                _ => {
+                    manifest_deletions += 1;
+                    tracing::debug!("Deleted expired manifest: v{}.json", m.version);
+                }
             }
         }
         if manifest_deletions > 0 {
@@ -203,10 +209,13 @@ impl Maintenance {
                 let age = now - meta.last_modified.timestamp_millis();
                 if age > older_than_ms {
                     tracing::info!("Found Orphan: {} (Age: {}ms)", path_str, age);
-                    if let Err(e) = self.store.delete(&meta.location).await {
-                        tracing::warn!("Failed to delete orphan file {}: {}", path_str, e);
-                    } else {
-                        deletions += 1;
+                    match self.store.delete(&meta.location).await {
+                        Err(e) => {
+                            tracing::warn!("Failed to delete orphan file {}: {}", path_str, e);
+                        }
+                        _ => {
+                            deletions += 1;
+                        }
                     }
                 }
             }
@@ -220,9 +229,9 @@ impl Maintenance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SegmentConfig;
     use crate::core::manifest::ManifestEntry;
     use crate::core::segment::HybridSegmentWriter;
-    use crate::SegmentConfig;
 
     // Helper to create a dummy segment
     async fn create_dummy_segment(path: &str, id: &str) -> Result<ManifestEntry> {

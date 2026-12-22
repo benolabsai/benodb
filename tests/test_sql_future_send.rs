@@ -4,8 +4,8 @@
 //! connectors (MCP SSE handler, Flight SQL) await them inside tasks that must
 //! be `Send`.
 
-use benodb::core::sql::session::BenoDbSession;
 use benodb::Table;
+use benodb::core::sql::session::BenoDbSession;
 
 fn assert_send<T: Send>(_: T) {}
 

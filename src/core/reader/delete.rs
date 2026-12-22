@@ -420,16 +420,15 @@ impl HybridReader {
         // is called on every segment read; without the cache it re-reads and
         // re-parses every equality delete file each time.
         let cache_key_opt = self.merged_deletes_cache_key();
-        if let Some(cache_key) = &cache_key_opt {
-            if let Some(cached) = crate::core::cache::EQUALITY_DELETE_CACHE
+        if let Some(cache_key) = &cache_key_opt
+            && let Some(cached) = crate::core::cache::EQUALITY_DELETE_CACHE
                 .get(cache_key)
                 .await
-            {
-                crate::telemetry::metrics::MERGED_DELETES_PHASE_SECONDS
-                    .with_label_values(&["equality"])
-                    .observe(t_eq.elapsed().as_secs_f64());
-                return Ok(cached.as_ref().clone());
-            }
+        {
+            crate::telemetry::metrics::MERGED_DELETES_PHASE_SECONDS
+                .with_label_values(&["equality"])
+                .observe(t_eq.elapsed().as_secs_f64());
+            return Ok(cached.as_ref().clone());
         }
 
         let mut results = Vec::new();
@@ -448,7 +447,9 @@ impl HybridReader {
                 let schema = if let Some(s) = &self.iceberg_schema {
                     s.clone()
                 } else {
-                    return Err(anyhow::anyhow!("Cannot apply equality deletes (ID based) without table schema in HybridReader"));
+                    return Err(anyhow::anyhow!(
+                        "Cannot apply equality deletes (ID based) without table schema in HybridReader"
+                    ));
                 };
 
                 let iceberg_reader =

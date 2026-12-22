@@ -23,11 +23,11 @@
 //!   sidecar store; without one, registration errors instead of dropping the
 //!   deletes.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use arrow::array::Array;
 use async_trait::async_trait;
 use base64::Engine;
-use object_store::{path::Path, ObjectStore};
+use object_store::{ObjectStore, path::Path};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -139,12 +139,12 @@ impl DeltaState {
                 },
             );
         }
-        if let Some(remove) = action.get("remove") {
-            if let Some(raw_path) = remove.get("path").and_then(|p| p.as_str()) {
-                let decoded = percent_decode_path(raw_path);
-                self.adds.remove(&decoded);
-                self.removed.push(decoded);
-            }
+        if let Some(remove) = action.get("remove")
+            && let Some(raw_path) = remove.get("path").and_then(|p| p.as_str())
+        {
+            let decoded = percent_decode_path(raw_path);
+            self.adds.remove(&decoded);
+            self.removed.push(decoded);
         }
         if let Some(md) = action.get("metaData") {
             let mut metadata = self.metadata.take().unwrap_or_default();
@@ -172,10 +172,10 @@ impl DeltaState {
 /// parsing so `%20`-style escapes resolve; paths without escapes pass
 /// through unchanged.
 fn percent_decode_path(p: &str) -> String {
-    if p.contains('%') {
-        if let Ok(url) = url::Url::parse(&format!("file:///{}", p)) {
-            return url.path().trim_start_matches('/').to_string();
-        }
+    if p.contains('%')
+        && let Ok(url) = url::Url::parse(&format!("file:///{}", p))
+    {
+        return url.path().trim_start_matches('/').to_string();
     }
     p.to_string()
 }
@@ -223,10 +223,11 @@ impl DeltaFormat {
             let Some(stem) = name.strip_suffix(".json") else {
                 continue;
             };
-            if stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(v) = stem.parse::<u64>() {
-                    versions.push(v);
-                }
+            if stem.len() == 20
+                && stem.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(v) = stem.parse::<u64>()
+            {
+                versions.push(v);
             }
         }
         versions.sort_unstable();
@@ -252,17 +253,19 @@ impl DeltaFormat {
                     continue;
                 };
                 let stem = &rest[..idx];
-                if stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(v) = stem.parse::<u64>() {
-                        versions.push(v);
-                    }
+                if stem.len() == 20
+                    && stem.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(v) = stem.parse::<u64>()
+                {
+                    versions.push(v);
                 }
                 continue;
             };
-            if stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_digit()) {
-                if let Ok(v) = stem.parse::<u64>() {
-                    versions.push(v);
-                }
+            if stem.len() == 20
+                && stem.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(v) = stem.parse::<u64>()
+            {
+                versions.push(v);
             }
         }
         versions.sort_unstable();
@@ -371,16 +374,16 @@ impl DeltaFormat {
             checkpoint_version = available.into_iter().rev().find(|v| *v <= target);
         }
         let mut checkpoint_error = None;
-        if let Some(vc) = checkpoint_version {
-            if let Err(e) = self.load_checkpoint(store, vc, &mut state).await {
-                tracing::warn!(
-                    "Delta checkpoint at version {} unusable ({}); replaying the full log",
-                    vc,
-                    e
-                );
-                checkpoint_error = Some(e);
-                state = DeltaState::default();
-            }
+        if let Some(vc) = checkpoint_version
+            && let Err(e) = self.load_checkpoint(store, vc, &mut state).await
+        {
+            tracing::warn!(
+                "Delta checkpoint at version {} unusable ({}); replaying the full log",
+                vc,
+                e
+            );
+            checkpoint_error = Some(e);
+            state = DeltaState::default();
         }
 
         let commits = self.list_commit_versions(store).await?;
@@ -753,20 +756,18 @@ fn apply_checkpoint_batch(
                         schema_string: struct_string(structs, row, "schemaString"),
                         ..Default::default()
                     };
-                    if let Some(cols) = structs.column_by_name("partitionColumns") {
-                        if let Some(list) = cols.as_any().downcast_ref::<arrow::array::ListArray>()
+                    if let Some(cols) = structs.column_by_name("partitionColumns")
+                        && let Some(list) = cols.as_any().downcast_ref::<arrow::array::ListArray>()
+                        && list.is_valid(row)
+                    {
+                        let values = list.value(row);
+                        if let Some(arr) =
+                            values.as_any().downcast_ref::<arrow::array::StringArray>()
                         {
-                            if list.is_valid(row) {
-                                let values = list.value(row);
-                                if let Some(arr) =
-                                    values.as_any().downcast_ref::<arrow::array::StringArray>()
-                                {
-                                    metadata.partition_columns = (0..arr.len())
-                                        .filter(|j| arr.is_valid(*j))
-                                        .map(|j| arr.value(j).to_string())
-                                        .collect();
-                                }
-                            }
+                            metadata.partition_columns = (0..arr.len())
+                                .filter(|j| arr.is_valid(*j))
+                                .map(|j| arr.value(j).to_string())
+                                .collect();
                         }
                     }
                     state.metadata = Some(metadata);

@@ -111,50 +111,52 @@ impl PqEncoder {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn encode_avx2(&self, vector: &[f32]) -> Vec<u8> {
-        use std::arch::x86_64::*;
-        let mut encoded = Vec::with_capacity(self.config.m);
-        let sub_dim = self.config.dim / self.config.m;
+        unsafe {
+            use std::arch::x86_64::*;
+            let mut encoded = Vec::with_capacity(self.config.m);
+            let sub_dim = self.config.dim / self.config.m;
 
-        for i in 0..self.config.m {
-            let sub_vec = &vector[i * sub_dim..(i + 1) * sub_dim];
+            for i in 0..self.config.m {
+                let sub_vec = &vector[i * sub_dim..(i + 1) * sub_dim];
 
-            let mut min_dist = f32::MAX;
-            let mut best_idx = 0;
+                let mut min_dist = f32::MAX;
+                let mut best_idx = 0;
 
-            // If sub_dim is a multiple of 8, we can use 256-bit AVX registers
-            if sub_dim.is_multiple_of(8) {
-                for (j, centroid) in self.codebooks[i].iter().enumerate() {
-                    let mut sum = _mm256_setzero_ps();
-                    let mut k_idx = 0;
-                    while k_idx < sub_dim {
-                        let a_val = _mm256_loadu_ps(sub_vec.as_ptr().add(k_idx));
-                        let b_val = _mm256_loadu_ps(centroid.as_ptr().add(k_idx));
-                        let diff = _mm256_sub_ps(a_val, b_val);
-                        let sq = _mm256_mul_ps(diff, diff);
-                        sum = _mm256_add_ps(sum, sq);
-                        k_idx += 8;
+                // If sub_dim is a multiple of 8, we can use 256-bit AVX registers
+                if sub_dim.is_multiple_of(8) {
+                    for (j, centroid) in self.codebooks[i].iter().enumerate() {
+                        let mut sum = _mm256_setzero_ps();
+                        let mut k_idx = 0;
+                        while k_idx < sub_dim {
+                            let a_val = _mm256_loadu_ps(sub_vec.as_ptr().add(k_idx));
+                            let b_val = _mm256_loadu_ps(centroid.as_ptr().add(k_idx));
+                            let diff = _mm256_sub_ps(a_val, b_val);
+                            let sq = _mm256_mul_ps(diff, diff);
+                            sum = _mm256_add_ps(sum, sq);
+                            k_idx += 8;
+                        }
+                        let mut res = [0.0f32; 8];
+                        _mm256_storeu_ps(res.as_mut_ptr(), sum);
+                        let dist: f32 = res.iter().sum();
+
+                        if dist < min_dist {
+                            min_dist = dist;
+                            best_idx = j as u8;
+                        }
                     }
-                    let mut res = [0.0f32; 8];
-                    _mm256_storeu_ps(res.as_mut_ptr(), sum);
-                    let dist: f32 = res.iter().sum();
-
-                    if dist < min_dist {
-                        min_dist = dist;
-                        best_idx = j as u8;
+                } else {
+                    for (j, centroid) in self.codebooks[i].iter().enumerate() {
+                        let dist = l2_distance_squared(sub_vec, centroid);
+                        if dist < min_dist {
+                            min_dist = dist;
+                            best_idx = j as u8;
+                        }
                     }
                 }
-            } else {
-                for (j, centroid) in self.codebooks[i].iter().enumerate() {
-                    let dist = l2_distance_squared(sub_vec, centroid);
-                    if dist < min_dist {
-                        min_dist = dist;
-                        best_idx = j as u8;
-                    }
-                }
+                encoded.push(best_idx);
             }
-            encoded.push(best_idx);
+            encoded
         }
-        encoded
     }
 
     pub fn encode(&self, vector: &[f32]) -> Vec<u8> {
@@ -686,11 +688,7 @@ impl crate::core::index::Quantizer for PqEncoder {
             }
         }
         let dist = dist_sq.max(0.0).sqrt();
-        if dist.is_finite() {
-            dist
-        } else {
-            f32::MAX
-        }
+        if dist.is_finite() { dist } else { f32::MAX }
     }
 
     fn name(&self) -> String {
@@ -737,57 +735,59 @@ impl Distance<u8> for DistPqSdc {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn pq_sdc_avx2(a: &[u8], b: &[u8], lut: &[f32], m: usize) -> f32 {
-    use std::arch::x86_64::*;
-    let mut sum = _mm256_setzero_ps();
+    unsafe {
+        use std::arch::x86_64::*;
+        let mut sum = _mm256_setzero_ps();
 
-    // Base offsets for 8 dimensions: [0*65536, 1*65536, 2*65536, ..., 7*65536]
-    let base_offsets = _mm256_set_epi32(
-        7 * 65536,
-        6 * 65536,
-        5 * 65536,
-        4 * 65536,
-        3 * 65536,
-        2 * 65536,
-        65536,
-        0,
-    );
+        // Base offsets for 8 dimensions: [0*65536, 1*65536, 2*65536, ..., 7*65536]
+        let base_offsets = _mm256_set_epi32(
+            7 * 65536,
+            6 * 65536,
+            5 * 65536,
+            4 * 65536,
+            3 * 65536,
+            2 * 65536,
+            65536,
+            0,
+        );
 
-    let mut i = 0;
-    while i + 8 <= m {
-        let a_ptr = a.as_ptr().add(i) as *const i64;
-        let b_ptr = b.as_ptr().add(i) as *const i64;
+        let mut i = 0;
+        while i + 8 <= m {
+            let a_ptr = a.as_ptr().add(i) as *const i64;
+            let b_ptr = b.as_ptr().add(i) as *const i64;
 
-        let a_8 = _mm_loadl_epi64(a_ptr as *const __m128i);
-        let b_8 = _mm_loadl_epi64(b_ptr as *const __m128i);
+            let a_8 = _mm_loadl_epi64(a_ptr as *const __m128i);
+            let b_8 = _mm_loadl_epi64(b_ptr as *const __m128i);
 
-        let a_32 = _mm256_cvtepu8_epi32(a_8);
-        let b_32 = _mm256_cvtepu8_epi32(b_8);
+            let a_32 = _mm256_cvtepu8_epi32(a_8);
+            let b_32 = _mm256_cvtepu8_epi32(b_8);
 
-        let a_shifted = _mm256_slli_epi32(a_32, 8);
-        let combined = _mm256_or_si256(a_shifted, b_32);
+            let a_shifted = _mm256_slli_epi32(a_32, 8);
+            let combined = _mm256_or_si256(a_shifted, b_32);
 
-        let final_offsets = _mm256_add_epi32(combined, base_offsets);
+            let final_offsets = _mm256_add_epi32(combined, base_offsets);
 
-        // Advance the LUT pointer by 8 dimensions * 65536 entries
-        let current_lut = lut.as_ptr().add(i * 65536);
-        let vals = _mm256_i32gather_ps::<4>(current_lut, final_offsets);
-        sum = _mm256_add_ps(sum, vals);
+            // Advance the LUT pointer by 8 dimensions * 65536 entries
+            let current_lut = lut.as_ptr().add(i * 65536);
+            let vals = _mm256_i32gather_ps::<4>(current_lut, final_offsets);
+            sum = _mm256_add_ps(sum, vals);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut res = [0.0f32; 8];
+        _mm256_storeu_ps(res.as_mut_ptr(), sum);
+
+        // Add remaining dimensions if m is not a multiple of 8
+        let mut total = res.iter().sum::<f32>();
+        while i < m {
+            let offset = i * 65536 + (a[i] as usize) * 256 + (b[i] as usize);
+            total += lut[offset];
+            i += 1;
+        }
+
+        total
     }
-
-    let mut res = [0.0f32; 8];
-    _mm256_storeu_ps(res.as_mut_ptr(), sum);
-
-    // Add remaining dimensions if m is not a multiple of 8
-    let mut total = res.iter().sum::<f32>();
-    while i < m {
-        let offset = i * 65536 + (a[i] as usize) * 256 + (b[i] as usize);
-        total += lut[offset];
-        i += 1;
-    }
-
-    total
 }
 
 #[cfg(test)]

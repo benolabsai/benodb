@@ -106,7 +106,7 @@ fn local_warehouse_path(storage_root: &str) -> Option<String> {
 /// writes otherwise require a policy grant).
 #[cfg(test)]
 pub fn test_state(root: String) -> AppState {
-    use benodb::core::catalog::{set_catalog_policy, CatalogPolicy};
+    use benodb::core::catalog::{CatalogPolicy, set_catalog_policy};
     if let Some(path) = local_warehouse_path(&root) {
         let mut policy = CatalogPolicy::new();
         policy.readwrite_schemas = Some(vec!["*".to_string()]);
@@ -230,13 +230,12 @@ impl AppState {
 
     /// Resolve an index alias synchronously if lock is uncontended.
     pub fn resolve_alias_sync(&self, name: &str) -> String {
-        if let Ok(aliases) = self.aliases.try_read() {
-            aliases
+        match self.aliases.try_read() {
+            Ok(aliases) => aliases
                 .get(name)
                 .cloned()
-                .unwrap_or_else(|| name.to_string())
-        } else {
-            name.to_string()
+                .unwrap_or_else(|| name.to_string()),
+            _ => name.to_string(),
         }
     }
 
@@ -326,12 +325,11 @@ impl AppState {
     /// Otherwise returns `{storage_root}/{resolved_index}`.
     pub async fn resolve_table_uri(&self, index: &str) -> String {
         let resolved = self.resolve_alias(index).await;
-        if let Some(catalog) = &self.catalog {
-            if let Ok(meta) = catalog.load_table(&self.catalog_namespace, &resolved).await {
-                if !meta.location.is_empty() {
-                    return meta.location;
-                }
-            }
+        if let Some(catalog) = &self.catalog
+            && let Ok(meta) = catalog.load_table(&self.catalog_namespace, &resolved).await
+            && !meta.location.is_empty()
+        {
+            return meta.location;
         }
         self.index_uri(&resolved)
     }
@@ -348,14 +346,13 @@ impl AppState {
         if table_exists(&self.index_uri(&resolved)).await {
             return true;
         }
-        if let Some(catalog) = &self.catalog {
-            if catalog
+        if let Some(catalog) = &self.catalog
+            && catalog
                 .table_exists(&self.catalog_namespace, &resolved)
                 .await
                 .unwrap_or(false)
-            {
-                return true;
-            }
+        {
+            return true;
         }
         false
     }
@@ -451,7 +448,7 @@ impl AppState {
                 Err(e) => {
                     return Err(BenoDbError::internal(format!(
                         "failed to create index '{index}': {e}"
-                    )))
+                    )));
                 }
             }
 
@@ -459,22 +456,25 @@ impl AppState {
             if let Some(catalog) = &self.catalog {
                 match catalog.table_exists(&self.catalog_namespace, index).await {
                     Ok(false) => {
-                        if let Err(e) = catalog
+                        match catalog
                             .create_table(&self.catalog_namespace, index, schema, Some(&uri))
                             .await
                         {
-                            tracing::warn!(
-                                index = %index,
-                                namespace = %self.catalog_namespace,
-                                error = %e,
-                                "Failed to register new table in external catalog; storage table created"
-                            );
-                        } else {
-                            tracing::info!(
-                                index = %index,
-                                namespace = %self.catalog_namespace,
-                                "Registered new search index table in external Iceberg catalog"
-                            );
+                            Err(e) => {
+                                tracing::warn!(
+                                    index = %index,
+                                    namespace = %self.catalog_namespace,
+                                    error = %e,
+                                    "Failed to register new table in external catalog; storage table created"
+                                );
+                            }
+                            _ => {
+                                tracing::info!(
+                                    index = %index,
+                                    namespace = %self.catalog_namespace,
+                                    "Registered new search index table in external Iceberg catalog"
+                                );
+                            }
                         }
                     }
                     Ok(true) => {}
@@ -570,11 +570,11 @@ impl AppState {
         }
 
         // Enumerate tables from external Iceberg catalog if configured
-        if let Some(catalog) = &self.catalog {
-            if let Ok(cat_tables) = catalog.list_tables(&self.catalog_namespace).await {
-                for tbl in cat_tables {
-                    names.insert(tbl);
-                }
+        if let Some(catalog) = &self.catalog
+            && let Ok(cat_tables) = catalog.list_tables(&self.catalog_namespace).await
+        {
+            for tbl in cat_tables {
+                names.insert(tbl);
             }
         }
 
@@ -611,19 +611,22 @@ impl AppState {
 
         // Drop from external catalog if configured
         if let Some(catalog) = &self.catalog {
-            if let Err(e) = catalog.drop_table(&self.catalog_namespace, index).await {
-                tracing::warn!(
-                    index = %index,
-                    namespace = %self.catalog_namespace,
-                    error = %e,
-                    "Failed to drop table from external catalog on delete"
-                );
-            } else {
-                tracing::info!(
-                    index = %index,
-                    namespace = %self.catalog_namespace,
-                    "Dropped table from external Iceberg catalog"
-                );
+            match catalog.drop_table(&self.catalog_namespace, index).await {
+                Err(e) => {
+                    tracing::warn!(
+                        index = %index,
+                        namespace = %self.catalog_namespace,
+                        error = %e,
+                        "Failed to drop table from external catalog on delete"
+                    );
+                }
+                _ => {
+                    tracing::info!(
+                        index = %index,
+                        namespace = %self.catalog_namespace,
+                        "Dropped table from external Iceberg catalog"
+                    );
+                }
             }
         }
 
@@ -924,7 +927,7 @@ fn resolve_wal_durability() -> WalDurability {
 ///
 /// Returns `Some((Arc<dyn Catalog>, namespace))` if configured, or `None` for path-based Iceberg mode.
 pub async fn resolve_catalog() -> Option<(Arc<dyn benodb::core::catalog::Catalog>, String)> {
-    use benodb::core::catalog::{create_catalog_async, CatalogConfig, CatalogType};
+    use benodb::core::catalog::{CatalogConfig, CatalogType, create_catalog_async};
     use std::str::FromStr;
 
     // 1. Check environment variables
@@ -1075,7 +1078,7 @@ mod tests {
 
     #[test]
     fn is_read_only_tracks_policy() {
-        use benodb::core::catalog::{set_catalog_policy, CatalogPolicy};
+        use benodb::core::catalog::{CatalogPolicy, set_catalog_policy};
         let tmp = tempfile::tempdir().unwrap();
         let root = format!("file://{}", tmp.path().display());
 
@@ -1093,7 +1096,7 @@ mod tests {
 
     #[test]
     fn no_access_schema_is_denied_for_reads_and_writes() {
-        use benodb::core::catalog::{set_catalog_policy, CatalogPolicy};
+        use benodb::core::catalog::{CatalogPolicy, set_catalog_policy};
         let tmp = tempfile::tempdir().unwrap();
         let root = format!("file://{}", tmp.path().display());
         let mut policy = CatalogPolicy::new();
@@ -1113,7 +1116,7 @@ mod tests {
     /// not only a local filesystem path.
     #[test]
     fn remote_object_store_policy_is_adopted() {
-        use benodb::core::catalog::{set_catalog_policy, CatalogPolicy};
+        use benodb::core::catalog::{CatalogPolicy, set_catalog_policy};
 
         let root = format!("memory://search-policy-{}", std::process::id());
         let mut policy = CatalogPolicy::new();
@@ -1146,10 +1149,12 @@ mod tests {
 
     #[test]
     fn resolve_storage_uri_expands_tilde() {
-        std::env::set_var("BDB_SEARCH_STORAGE_URI", "~/searches");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("BDB_SEARCH_STORAGE_URI", "~/searches") };
         let home = std::env::var("HOME").unwrap_or_default();
         assert_eq!(resolve_storage_uri(), format!("{home}/searches"));
-        std::env::remove_var("BDB_SEARCH_STORAGE_URI");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::remove_var("BDB_SEARCH_STORAGE_URI") };
     }
 
     #[tokio::test]
@@ -1171,26 +1176,36 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_catalog_lifecycle() {
         // 1. Unset -> None
-        std::env::remove_var("BDB_SEARCH_CATALOG_TYPE");
-        std::env::remove_var("BDB_CATALOG_TYPE");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::remove_var("BDB_SEARCH_CATALOG_TYPE") };
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::remove_var("BDB_CATALOG_TYPE") };
         assert!(resolve_catalog().await.is_none());
 
         // 2. Set REST catalog -> Some (use a non-loopback host; SSRF guard rejects 'localhost')
-        std::env::set_var("BDB_SEARCH_CATALOG_TYPE", "rest");
-        std::env::set_var(
-            "BDB_SEARCH_CATALOG_URL",
-            "https://catalog.example.com:8181/api/catalog/v1",
-        );
-        std::env::set_var("BDB_SEARCH_CATALOG_NAMESPACE", "analytics");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("BDB_SEARCH_CATALOG_TYPE", "rest") };
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe {
+            std::env::set_var(
+                "BDB_SEARCH_CATALOG_URL",
+                "https://catalog.example.com:8181/api/catalog/v1",
+            )
+        };
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("BDB_SEARCH_CATALOG_NAMESPACE", "analytics") };
 
         let resolved = resolve_catalog().await;
         assert!(resolved.is_some());
         let (_, ns) = resolved.unwrap();
         assert_eq!(ns, "analytics");
 
-        std::env::remove_var("BDB_SEARCH_CATALOG_TYPE");
-        std::env::remove_var("BDB_SEARCH_CATALOG_URL");
-        std::env::remove_var("BDB_SEARCH_CATALOG_NAMESPACE");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::remove_var("BDB_SEARCH_CATALOG_TYPE") };
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::remove_var("BDB_SEARCH_CATALOG_URL") };
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::remove_var("BDB_SEARCH_CATALOG_NAMESPACE") };
     }
 
     #[test]
@@ -1231,7 +1246,7 @@ mod tests {
 
         // With a policy the read lists are an allowlist: named schemas are
         // readable, an unlisted schema is not.
-        use benodb::core::catalog::{set_catalog_policy, CatalogPolicy};
+        use benodb::core::catalog::{CatalogPolicy, set_catalog_policy};
         let mut policy = CatalogPolicy::new();
         policy.readwrite_schemas = Some(vec!["scratch".to_string()]);
         policy.readonly_schemas = Some(vec!["reporting".to_string()]);

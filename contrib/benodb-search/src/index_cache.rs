@@ -387,7 +387,8 @@ mod tests {
     #[test]
     fn from_env_uses_default_when_unset() {
         // Remove the var so the default (1 GiB) applies.
-        std::env::remove_var("BDB_SEARCH_INDEX_CACHE_GB");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::remove_var("BDB_SEARCH_INDEX_CACHE_GB") };
         let cache = IndexFileCache::from_env();
         assert_eq!(cache.max_size(), 1024 * 1024 * 1024);
     }

@@ -58,13 +58,13 @@ pub fn parse_binary_vector(input: &str, expected_bits: Option<usize>) -> Result<
         let bit_count = binary_str.len();
 
         // Validate bit count if expected_bits is provided
-        if let Some(expected) = expected_bits {
-            if bit_count != expected {
-                return Err(DataFusionError::Plan(format!(
-                    "Binary literal bit count mismatch: expected {} bits, got {}",
-                    expected, bit_count
-                )));
-            }
+        if let Some(expected) = expected_bits
+            && bit_count != expected
+        {
+            return Err(DataFusionError::Plan(format!(
+                "Binary literal bit count mismatch: expected {} bits, got {}",
+                expected, bit_count
+            )));
         }
 
         // Convert binary string to bytes

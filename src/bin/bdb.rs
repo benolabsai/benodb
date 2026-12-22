@@ -10,8 +10,8 @@ use arrow::util::pretty::print_batches;
 use benodb::core::sql::session::BenoDbSession;
 use benodb::core::table::Table;
 use clap::{Parser, Subcommand};
-use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
+use rustyline::error::ReadlineError;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -391,13 +391,14 @@ async fn run_repl(session: BenoDbSession) -> Result<(), Box<dyn std::error::Erro
                         let name = parts[1];
                         let uri = parts[2];
                         match Table::new_async(uri.to_string()).await {
-                            Ok(table) => {
-                                if let Err(e) = session.register_table(name, Arc::new(table)) {
+                            Ok(table) => match session.register_table(name, Arc::new(table)) {
+                                Err(e) => {
                                     println!("Error registering table: {}", e);
-                                } else {
+                                }
+                                _ => {
                                     println!("Table '{}' registered.", name);
                                 }
-                            }
+                            },
                             Err(e) => println!("Error creating table: {}", e),
                         }
                         continue;
@@ -469,7 +470,7 @@ fn union_list(existing: Option<Vec<String>>, add: Vec<String>) -> Option<Vec<Str
 /// `bdb policy show`: print the authoritative policy, or the untrusted-connector
 /// floor when no policy file exists (#114).
 fn policy_show(warehouse: &str) -> Result<(), Box<dyn std::error::Error>> {
-    use benodb::core::catalog::{get_catalog_policy, SchemaPermissions, CATALOG_POLICY_FILE};
+    use benodb::core::catalog::{CATALOG_POLICY_FILE, SchemaPermissions, get_catalog_policy};
     match get_catalog_policy(warehouse)? {
         Some(policy) => println!("{}", serde_json::to_string_pretty(&policy)?),
         None => {
@@ -497,7 +498,7 @@ fn policy_set(
     description: Option<&str>,
     lock_all_read_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use benodb::core::catalog::{get_catalog_policy, set_catalog_policy, CatalogPolicy};
+    use benodb::core::catalog::{CatalogPolicy, get_catalog_policy, set_catalog_policy};
     let mut policy = match get_catalog_policy(warehouse)? {
         Some(p) => p,
         None => CatalogPolicy::new(),

@@ -19,9 +19,9 @@ use benodb::core::manifest::{
 };
 use benodb::core::planner::FilterExpr;
 use benodb::core::puffin::{
-    PuffinReader, PUFFIN_BLOB_GRAPH_CSR_DICT, PUFFIN_BLOB_GRAPH_CSR_EDGES,
-    PUFFIN_BLOB_GRAPH_CSR_OFFSETS, PUFFIN_BLOB_HNSW_IVF_CENTROIDS, PUFFIN_BLOB_JSON_PATH,
-    PUFFIN_BLOB_LEXICAL_BM25, PUFFIN_BLOB_LEXICAL_DOCLEN, PUFFIN_BLOB_VECTOR_HNSW_GRAPH,
+    PUFFIN_BLOB_GRAPH_CSR_DICT, PUFFIN_BLOB_GRAPH_CSR_EDGES, PUFFIN_BLOB_GRAPH_CSR_OFFSETS,
+    PUFFIN_BLOB_HNSW_IVF_CENTROIDS, PUFFIN_BLOB_JSON_PATH, PUFFIN_BLOB_LEXICAL_BM25,
+    PUFFIN_BLOB_LEXICAL_DOCLEN, PUFFIN_BLOB_VECTOR_HNSW_GRAPH, PuffinReader,
 };
 use benodb::core::search::KeywordSearchParams;
 use benodb::core::sql::session::BenoDbSession;
@@ -88,12 +88,12 @@ fn ids_from_batches(batches: &[RecordBatch]) -> HashSet<i32> {
 fn ordered_ids_from_batches(batches: &[RecordBatch]) -> Vec<i32> {
     let mut out = Vec::new();
     for b in batches {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                for i in 0..arr.len() {
-                    if !arr.is_null(i) {
-                        out.push(arr.value(i));
-                    }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            for i in 0..arr.len() {
+                if !arr.is_null(i) {
+                    out.push(arr.value(i));
                 }
             }
         }
@@ -547,14 +547,18 @@ async fn partitioned_backfill_reindex_and_preload_preserve_hive_layout() -> Resu
             .map(|(p, _)| p)
             .expect("hive directory prefix");
         assert!(dir_prefix == "category=A" || dir_prefix == "category=B");
-        assert!(entry
-            .index_files
-            .iter()
-            .any(|f| f.is_lexical() && f.file_path.starts_with(dir_prefix)));
-        assert!(entry
-            .index_files
-            .iter()
-            .any(|f| f.index_category == "vector" && f.file_path.starts_with(dir_prefix)));
+        assert!(
+            entry
+                .index_files
+                .iter()
+                .any(|f| f.is_lexical() && f.file_path.starts_with(dir_prefix))
+        );
+        assert!(
+            entry
+                .index_files
+                .iter()
+                .any(|f| f.index_category == "vector" && f.file_path.starts_with(dir_prefix))
+        );
     }
 
     // Reindex only the inverted column on the partitioned table; vector blobs & Hive paths must remain intact.
@@ -1372,7 +1376,8 @@ async fn partitioned_merge_compaction_vacuum_schema_evolution_and_memory_uri() -
     // ── Subtest B: Partitioned Compaction + Vacuum Preserving Live Hive Indexes ──
     {
         let prev_vacuum_age = std::env::var("BDB_VACUUM_MIN_FILE_AGE_SECS").ok();
-        std::env::set_var("BDB_VACUUM_MIN_FILE_AGE_SECS", "0");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("BDB_VACUUM_MIN_FILE_AGE_SECS", "0") };
 
         let res: Result<()> = async {
             let dir = tempdir()?;
@@ -1476,8 +1481,10 @@ async fn partitioned_merge_compaction_vacuum_schema_evolution_and_memory_uri() -
         .await;
 
         match prev_vacuum_age {
-            Some(v) => std::env::set_var("BDB_VACUUM_MIN_FILE_AGE_SECS", v),
-            None => std::env::remove_var("BDB_VACUUM_MIN_FILE_AGE_SECS"),
+            // FIXME: Audit that the environment access only happens in single-threaded code.
+            Some(v) => unsafe { std::env::set_var("BDB_VACUUM_MIN_FILE_AGE_SECS", v) },
+            // FIXME: Audit that the environment access only happens in single-threaded code.
+            None => unsafe { std::env::remove_var("BDB_VACUUM_MIN_FILE_AGE_SECS") },
         }
         res?;
     }

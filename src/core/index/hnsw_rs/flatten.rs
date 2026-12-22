@@ -97,11 +97,9 @@ impl FlatNeighborhood {
     /// get neighbour of a point given its id.  
     /// The neighbours are sorted in increasing distance from data_id.
     pub fn get_neighbours(&self, p_id: DataId) -> Option<Vec<Neighbour>> {
-        let res = self
-            .hash_t
+        self.hash_t
             .get(&p_id)
-            .map(|point| point.get_neighbours().clone());
-        res
+            .map(|point| point.get_neighbours().clone())
     }
 } // end impl block for FlatNeighborhood
 
@@ -113,15 +111,18 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> From<&Hnsw<T, D>> for
         let mut ptiter = hnsw.get_point_indexation().into_iter();
         //
         loop {
-            if let Some(point) = ptiter.next() {
-                //    println!("point : {:?}", _point.p_id);
-                let res_insert = hash_t.insert(point.get_origin_id(), flatten_point(&point));
-                if let Some(old_point) = res_insert {
-                    println!("2 points with same origin id {:?}", old_point.origin_id);
-                    log::error!("2 points with same origin id {:?}", old_point.origin_id);
-                } // end match
-            } else {
-                break;
+            match ptiter.next() {
+                Some(point) => {
+                    //    println!("point : {:?}", _point.p_id);
+                    let res_insert = hash_t.insert(point.get_origin_id(), flatten_point(&point));
+                    if let Some(old_point) = res_insert {
+                        println!("2 points with same origin id {:?}", old_point.origin_id);
+                        log::error!("2 points with same origin id {:?}", old_point.origin_id);
+                    } // end match
+                }
+                _ => {
+                    break;
+                }
             }
         } // end while
         FlatNeighborhood { hash_t }

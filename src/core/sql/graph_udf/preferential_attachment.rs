@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use crate::core::sql::graph_udf::graph_view::{extract_scalar_u64, GraphAccumulatorBase};
+use crate::core::sql::graph_udf::graph_view::{GraphAccumulatorBase, extract_scalar_u64};
 use arrow::array::{Array, ArrayRef};
 use arrow::datatypes::{DataType, Field};
 use datafusion::error::{DataFusionError, Result};

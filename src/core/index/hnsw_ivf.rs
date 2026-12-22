@@ -1379,7 +1379,7 @@ impl HnswIvfIndex {
             };
 
             for (k, &c) in assignments.iter().enumerate() {
-                if let Some((_, ref mut f)) = cluster_files.get_mut(&(c as usize)) {
+                if let Some((_, f)) = cluster_files.get_mut(&(c as usize)) {
                     f.write_all(&ids[k].to_le_bytes())?;
                     f.write_all(bytemuck::cast_slice(&vecs[k * dim..(k + 1) * dim]))?;
                 }
@@ -1623,7 +1623,7 @@ impl HnswIvfIndex {
             };
 
             for (k, &c) in assignments.iter().enumerate() {
-                if let Some((_, ref mut f)) = cluster_files.get_mut(&(c as usize)) {
+                if let Some((_, f)) = cluster_files.get_mut(&(c as usize)) {
                     f.write_all(&ids[k].to_le_bytes())?;
                     f.write_all(bytemuck::cast_slice(&vecs[k * dim..(k + 1) * dim]))?;
                 }
@@ -2385,18 +2385,18 @@ impl HnswIvfIndex {
                         metric = val.parse::<VectorMetric>().unwrap_or(VectorMetric::L2);
                     }
                 } else if kv.key == "quantizer_config" {
-                    if let Some(ref val) = kv.value {
-                        if let Ok(mut q) = serde_json::from_str::<QuantizerImpl>(val) {
-                            if let QuantizerImpl::Pq(ref mut pq) = q {
-                                pq.init_lut();
-                            }
-                            quantizer = Some(q);
+                    if let Some(ref val) = kv.value
+                        && let Ok(mut q) = serde_json::from_str::<QuantizerImpl>(val)
+                    {
+                        if let QuantizerImpl::Pq(ref mut pq) = q {
+                            pq.init_lut();
                         }
+                        quantizer = Some(q);
                     }
-                } else if kv.key == "augment_m" {
-                    if let Some(ref val) = kv.value {
-                        augment_m = val.parse::<f32>().unwrap_or(0.0);
-                    }
+                } else if kv.key == "augment_m"
+                    && let Some(ref val) = kv.value
+                {
+                    augment_m = val.parse::<f32>().unwrap_or(0.0);
                 }
             }
         }
@@ -2416,25 +2416,20 @@ impl HnswIvfIndex {
                 continue;
             }
             if name.ends_with(".hnsw.graph") {
-                if let Some(start) = name.rfind(".cluster_") {
-                    if let Some(end) = name.rfind(".hnsw.graph") {
-                        if start + 9 < end {
-                            if let Ok(cid) = name[start + 9..end].parse::<usize>() {
-                                graph_slices.insert(cid, (*offset, *length));
-                            }
-                        }
-                    }
+                if let Some(start) = name.rfind(".cluster_")
+                    && let Some(end) = name.rfind(".hnsw.graph")
+                    && start + 9 < end
+                    && let Ok(cid) = name[start + 9..end].parse::<usize>()
+                {
+                    graph_slices.insert(cid, (*offset, *length));
                 }
-            } else if name.ends_with(".mapping.parquet") {
-                if let Some(start) = name.rfind(".cluster_") {
-                    if let Some(end) = name.rfind(".mapping.parquet") {
-                        if start + 9 < end {
-                            if let Ok(cid) = name[start + 9..end].parse::<usize>() {
-                                mapping_slices.insert(cid, (*offset, *length));
-                            }
-                        }
-                    }
-                }
+            } else if name.ends_with(".mapping.parquet")
+                && let Some(start) = name.rfind(".cluster_")
+                && let Some(end) = name.rfind(".mapping.parquet")
+                && start + 9 < end
+                && let Ok(cid) = name[start + 9..end].parse::<usize>()
+            {
+                mapping_slices.insert(cid, (*offset, *length));
             }
         }
 
@@ -2792,56 +2787,59 @@ impl HnswIvfIndex {
         let candidates: Vec<(usize, f32, Option<Vec<f32>>)> = clusters_to_search
             .into_par_iter()
             .flat_map_iter(|&cluster_id| {
-                if let Some(cluster_data) = self.get_cluster(cluster_id) {
-                    let (hnsw, row_id_mapping) = cluster_data.as_ref();
-                    let mut local_filter_opt: Option<roaring::RoaringBitmap> = None;
-                    if let Some(f) = filter {
-                        let mut bm = roaring::RoaringBitmap::new();
-                        for (local_id, &global_id) in row_id_mapping.iter().enumerate() {
-                            if f.contains(global_id as u32) {
-                                bm.insert(local_id as u32);
-                            }
-                        }
-                        local_filter_opt = Some(bm);
-                    }
-
-                    // For smaller clusters, scale ef proportionally to avoid excess priority queue churn
-                    let cluster_ef = ef.min((row_id_mapping.len() * 3) / 4).max(cluster_k);
-
-                    let results = hnsw.search_with_quantizer(
-                        query_fallback,
-                        prepared_query,
-                        cluster_k,
-                        cluster_ef,
-                        local_filter_opt.as_ref(),
-                    );
-
-                    // Map local indices back to global row IDs and apply filter.
-                    // For InnerProduct, also fetch the stored vector so the
-                    // candidate can be re-ranked by exact raw `-dot`.
-                    results
-                        .into_iter()
-                        .filter_map(|neighbor| {
-                            let local_id = neighbor.d_id;
-                            if local_id >= row_id_mapping.len() {
-                                return None;
-                            }
-                            let global_id = row_id_mapping[local_id];
-                            if let Some(f) = filter {
-                                if !f.contains(global_id as u32) {
-                                    return None;
+                match self.get_cluster(cluster_id) {
+                    Some(cluster_data) => {
+                        let (hnsw, row_id_mapping) = cluster_data.as_ref();
+                        let mut local_filter_opt: Option<roaring::RoaringBitmap> = None;
+                        if let Some(f) = filter {
+                            let mut bm = roaring::RoaringBitmap::new();
+                            for (local_id, &global_id) in row_id_mapping.iter().enumerate() {
+                                if f.contains(global_id as u32) {
+                                    bm.insert(local_id as u32);
                                 }
                             }
-                            let raw = if rescore {
-                                hnsw.get_vector_for_rescore(&neighbor, self.quantizer.as_ref())
-                            } else {
-                                None
-                            };
-                            Some((global_id, neighbor.distance, raw))
-                        })
-                        .collect::<Vec<_>>()
-                } else {
-                    vec![]
+                            local_filter_opt = Some(bm);
+                        }
+
+                        // For smaller clusters, scale ef proportionally to avoid excess priority queue churn
+                        let cluster_ef = ef.min((row_id_mapping.len() * 3) / 4).max(cluster_k);
+
+                        let results = hnsw.search_with_quantizer(
+                            query_fallback,
+                            prepared_query,
+                            cluster_k,
+                            cluster_ef,
+                            local_filter_opt.as_ref(),
+                        );
+
+                        // Map local indices back to global row IDs and apply filter.
+                        // For InnerProduct, also fetch the stored vector so the
+                        // candidate can be re-ranked by exact raw `-dot`.
+                        results
+                            .into_iter()
+                            .filter_map(|neighbor| {
+                                let local_id = neighbor.d_id;
+                                if local_id >= row_id_mapping.len() {
+                                    return None;
+                                }
+                                let global_id = row_id_mapping[local_id];
+                                if let Some(f) = filter
+                                    && !f.contains(global_id as u32)
+                                {
+                                    return None;
+                                }
+                                let raw = if rescore {
+                                    hnsw.get_vector_for_rescore(&neighbor, self.quantizer.as_ref())
+                                } else {
+                                    None
+                                };
+                                Some((global_id, neighbor.distance, raw))
+                            })
+                            .collect::<Vec<_>>()
+                    }
+                    _ => {
+                        vec![]
+                    }
                 }
             })
             .collect();
@@ -3201,18 +3199,18 @@ impl HnswIvfIndex {
                             loaded_metric = val.parse::<VectorMetric>().unwrap_or(VectorMetric::L2);
                         }
                     } else if kv.key == "quantizer_config" {
-                        if let Some(ref val) = kv.value {
-                            if let Ok(mut q) = serde_json::from_str::<QuantizerImpl>(val) {
-                                if let QuantizerImpl::Pq(ref mut pq) = q {
-                                    pq.init_lut();
-                                }
-                                loaded_quantizer = Some(q);
+                        if let Some(ref val) = kv.value
+                            && let Ok(mut q) = serde_json::from_str::<QuantizerImpl>(val)
+                        {
+                            if let QuantizerImpl::Pq(ref mut pq) = q {
+                                pq.init_lut();
                             }
+                            loaded_quantizer = Some(q);
                         }
-                    } else if kv.key == "augment_m" {
-                        if let Some(ref val) = kv.value {
-                            loaded_augment_m = val.parse::<f32>().unwrap_or(0.0);
-                        }
+                    } else if kv.key == "augment_m"
+                        && let Some(ref val) = kv.value
+                    {
+                        loaded_augment_m = val.parse::<f32>().unwrap_or(0.0);
                     }
                 }
             }
@@ -3229,14 +3227,12 @@ impl HnswIvfIndex {
             if !path_str.starts_with(&prefix_str) {
                 continue;
             }
-            if path_str.ends_with(".hnsw.graph") {
-                if let Some(start) = path_str.rfind(".cluster_") {
-                    if let Some(end) = path_str.rfind(".hnsw.graph") {
-                        if let Ok(id) = path_str[start + 9..end].parse::<usize>() {
-                            cluster_ids.push(id);
-                        }
-                    }
-                }
+            if path_str.ends_with(".hnsw.graph")
+                && let Some(start) = path_str.rfind(".cluster_")
+                && let Some(end) = path_str.rfind(".hnsw.graph")
+                && let Ok(id) = path_str[start + 9..end].parse::<usize>()
+            {
+                cluster_ids.push(id);
             }
         }
 
@@ -3465,7 +3461,7 @@ impl HnswIvfIndex {
         use_mmap: bool,
     ) -> Result<(Vec<Vec<f32>>, VectorMetric)> {
         use crate::core::cache::DiskCache;
-        use crate::core::puffin::{PuffinIndexReader, PUFFIN_BLOB_HNSW_IVF_CENTROIDS};
+        use crate::core::puffin::{PUFFIN_BLOB_HNSW_IVF_CENTROIDS, PuffinIndexReader};
         use std::io::Cursor;
 
         // Local store: mmap the container (the page cache serves only the blob
@@ -3521,10 +3517,10 @@ impl HnswIvfIndex {
             let mut loaded = VectorMetric::L2;
             if let Some(kv) = builder.metadata().file_metadata().key_value_metadata() {
                 for entry in kv {
-                    if entry.key == "vector_metric" {
-                        if let Some(val) = &entry.value {
-                            loaded = val.parse::<VectorMetric>().unwrap_or(VectorMetric::L2);
-                        }
+                    if entry.key == "vector_metric"
+                        && let Some(val) = &entry.value
+                    {
+                        loaded = val.parse::<VectorMetric>().unwrap_or(VectorMetric::L2);
                     }
                 }
             }
@@ -3629,10 +3625,10 @@ impl HnswIvfIndex {
                         if let Some(ref val) = kv.value {
                             loaded_metric = val.parse::<VectorMetric>().unwrap_or(VectorMetric::L2);
                         }
-                    } else if kv.key == "augment_m" {
-                        if let Some(ref val) = kv.value {
-                            loaded_augment_m = val.parse::<f32>().unwrap_or(0.0);
-                        }
+                    } else if kv.key == "augment_m"
+                        && let Some(ref val) = kv.value
+                    {
+                        loaded_augment_m = val.parse::<f32>().unwrap_or(0.0);
                     }
                 }
             }

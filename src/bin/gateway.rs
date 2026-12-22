@@ -7,10 +7,10 @@
 )]
 
 use axum::{
+    Json, Router,
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
 };
 use benodb::SegmentConfig;
 use serde::{Deserialize, Serialize};
@@ -108,7 +108,7 @@ async fn health_check(state: axum::extract::State<StartState>) -> impl IntoRespo
 }
 
 async fn metrics_handler() -> impl IntoResponse {
-    use prometheus::{gather, TextEncoder};
+    use prometheus::{TextEncoder, gather};
     let encoder = TextEncoder::new();
     let metric_families = gather();
     let mut result = String::new();

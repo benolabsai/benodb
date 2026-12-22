@@ -16,8 +16,8 @@ use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::bloom_filter::Sbbf;
 use roaring::RoaringBitmap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 #[async_trait::async_trait]
@@ -32,16 +32,19 @@ where
     V: Clone + Send + Sync + 'static,
 {
     async fn get_with_metrics(&self, key: &K, cache_name: &str) -> Option<V> {
-        if let Some(val) = self.get(key).await {
-            crate::telemetry::metrics::CACHE_HITS_TOTAL
-                .with_label_values(&[cache_name])
-                .inc();
-            Some(val)
-        } else {
-            crate::telemetry::metrics::CACHE_MISSES_TOTAL
-                .with_label_values(&[cache_name])
-                .inc();
-            None
+        match self.get(key).await {
+            Some(val) => {
+                crate::telemetry::metrics::CACHE_HITS_TOTAL
+                    .with_label_values(&[cache_name])
+                    .inc();
+                Some(val)
+            }
+            _ => {
+                crate::telemetry::metrics::CACHE_MISSES_TOTAL
+                    .with_label_values(&[cache_name])
+                    .inc();
+                None
+            }
         }
     }
 }
@@ -980,7 +983,7 @@ pub async fn invalidate_table_caches(uri: &str) {
     let uri_prefix = format!("{uri}/");
     let bare_prefix = format!("{bare}/");
     macro_rules! invalidate_scoped {
-        ($cache:expr) => {{
+        ($cache:expr_2021) => {{
             let u = uri.clone();
             let b = bare.clone();
             let up = uri_prefix.clone();

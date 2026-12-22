@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 // Licensed under MIT OR Apache-2.0.
 
-use benodb_gpu_ann::backend::cpu::CpuBackend;
 use benodb_gpu_ann::backend::GpuBackend;
+use benodb_gpu_ann::backend::cpu::CpuBackend;
 use benodb_gpu_ann::{Algorithm, ComputeContext, IndexBuilder, Metric, VectorIndex};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -48,7 +48,7 @@ fn test_cagra_filter() {
 
     let mut vectors = vec![0.0f32; n_vectors * dim];
     for v in vectors.iter_mut() {
-        *v = rng.gen();
+        *v = rng.r#gen();
     }
 
     let cagra = IndexBuilder::new(dim, Metric::L2)

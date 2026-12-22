@@ -69,19 +69,16 @@ fn count_vector_index_files(dir: &std::path::Path) -> usize {
                 walk(&path, n);
             } else if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
                 if name.ends_with(".puffin") {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        if let Ok(reader) =
+                    if let Ok(bytes) = std::fs::read(&path)
+                        && let Ok(reader) =
                             benodb::core::puffin::PuffinReader::new(std::io::Cursor::new(bytes))
-                        {
-                            if reader
-                                .footer()
-                                .blobs
-                                .iter()
-                                .any(|b| b.r#type.starts_with("org.apache.iceberg.vector"))
-                            {
-                                *n += 1;
-                            }
-                        }
+                        && reader
+                            .footer()
+                            .blobs
+                            .iter()
+                            .any(|b| b.r#type.starts_with("org.apache.iceberg.vector"))
+                    {
+                        *n += 1;
                     }
                 } else if name.contains(".tq8.")
                     || name.contains(".hnsw.")

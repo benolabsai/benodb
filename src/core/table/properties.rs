@@ -13,7 +13,7 @@
 //!   (unless the table had no provenance, i.e. it is being adopted), and
 //! - vectors written through the engine have the declared dimension.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use arrow::array::{Array, LargeListArray, LargeStringArray, ListArray, StringArray};
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
@@ -542,26 +542,20 @@ mod tests {
             ]))],
         )
         .unwrap();
-        assert!(validate_embedding_batches_inner(
-            "file:///t",
-            &props(None, Some("3")),
-            &[good],
-            true
-        )
-        .is_ok());
+        assert!(
+            validate_embedding_batches_inner("file:///t", &props(None, Some("3")), &[good], true)
+                .is_ok()
+        );
 
         let bad = RecordBatch::try_new(
             std::sync::Arc::new(schema),
             vec![std::sync::Arc::new(StringArray::from(vec!["[1.0, 2.0]"]))],
         )
         .unwrap();
-        assert!(validate_embedding_batches_inner(
-            "file:///t",
-            &props(None, Some("3")),
-            &[bad],
-            true
-        )
-        .is_err());
+        assert!(
+            validate_embedding_batches_inner("file:///t", &props(None, Some("3")), &[bad], true)
+                .is_err()
+        );
     }
 
     #[test]

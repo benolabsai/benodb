@@ -1,12 +1,12 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
-use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_credential_types::Credentials;
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_sigv4::http_request::{
-    sign, PayloadChecksumKind, SignableBody, SignableRequest, SigningParams, SigningSettings,
+    PayloadChecksumKind, SignableBody, SignableRequest, SigningParams, SigningSettings, sign,
 };
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
@@ -451,19 +451,19 @@ impl RestCatalogClient {
                 // Fast path: check valid cached token
                 {
                     let cache = self.token_cache.read().await;
-                    if let Some(ref cached) = *cache {
-                        if Instant::now() < cached.expires_at {
-                            return Ok(Some(cached.token.clone()));
-                        }
+                    if let Some(ref cached) = *cache
+                        && Instant::now() < cached.expires_at
+                    {
+                        return Ok(Some(cached.token.clone()));
                     }
                 }
 
                 // Slow path: acquire write lock and refresh
                 let mut write_cache = self.token_cache.write().await;
-                if let Some(ref cached) = *write_cache {
-                    if Instant::now() < cached.expires_at {
-                        return Ok(Some(cached.token.clone()));
-                    }
+                if let Some(ref cached) = *write_cache
+                    && Instant::now() < cached.expires_at
+                {
+                    return Ok(Some(cached.token.clone()));
                 }
 
                 let mut params = vec![
@@ -471,7 +471,7 @@ impl RestCatalogClient {
                     ("client_id", client_id.as_str()),
                     ("client_secret", client_secret.as_str()),
                 ];
-                if let Some(ref s) = scope {
+                if let Some(s) = scope {
                     params.push(("scope", s.as_str()));
                 }
 
@@ -663,16 +663,15 @@ impl RestCatalogClient {
 
     /// Apply a `/v1/config` response to the routing prefix and merged defaults.
     async fn apply_config(&self, cfg: &CatalogConfigResponse) {
-        if !self.prefix_explicit {
-            if let Some(pfx) = cfg
+        if !self.prefix_explicit
+            && let Some(pfx) = cfg
                 .overrides
                 .get("prefix")
                 .or_else(|| cfg.defaults.get("prefix"))
-            {
-                let clean = pfx.trim_matches('/').to_string();
-                if !clean.is_empty() {
-                    *self.prefix.write().await = clean;
-                }
+        {
+            let clean = pfx.trim_matches('/').to_string();
+            if !clean.is_empty() {
+                *self.prefix.write().await = clean;
             }
         }
 

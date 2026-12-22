@@ -25,10 +25,10 @@ use anyhow::Result;
 
 // Re-export core algorithmic mechanisms and scaling laws from benodb-gpu-ann
 pub use benodb_gpu_ann::e_means::{
-    is_emeans_eligible, resolve_alpha0, resolve_batch_size, round_power_of_two, scheduled_alpha,
-    BatchLaw, BatchLawCoefficients, EMeansConfig, StepLawCoefficients, ALPHA_LAW, ALPHA_MIN_FACTOR,
-    AUTO_QUALITY_MAX_D, BATCH_LAW_QUALITY, BATCH_LAW_THROUGHPUT, CHECK_UNUSED_EVERY, INIT_USAGE,
-    NO_REVIVAL_MAX_D, SPLIT_EPSILON, UNUSED_THRESHOLD,
+    ALPHA_LAW, ALPHA_MIN_FACTOR, AUTO_QUALITY_MAX_D, BATCH_LAW_QUALITY, BATCH_LAW_THROUGHPUT,
+    BatchLaw, BatchLawCoefficients, CHECK_UNUSED_EVERY, EMeansConfig, INIT_USAGE, NO_REVIVAL_MAX_D,
+    SPLIT_EPSILON, StepLawCoefficients, UNUSED_THRESHOLD, is_emeans_eligible, resolve_alpha0,
+    resolve_batch_size, round_power_of_two, scheduled_alpha,
 };
 
 /// Canonical deterministic seed used throughout BenoDB.

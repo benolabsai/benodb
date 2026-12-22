@@ -11,10 +11,10 @@ use std::sync::Arc;
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::manifest::IndexAlgorithm;
 use benodb::core::search::KeywordSearchParams;
 use benodb::core::table::properties::declared_analyzer;
-use benodb::Table;
 use tempfile::tempdir;
 
 #[test]

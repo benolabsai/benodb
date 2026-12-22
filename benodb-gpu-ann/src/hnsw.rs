@@ -239,10 +239,10 @@ impl HnswIndex {
         }
 
         while let Some(c) = candidates.pop() {
-            if let Some(furthest) = w.peek() {
-                if c.distance > furthest.distance {
-                    break;
-                }
+            if let Some(furthest) = w.peek()
+                && c.distance > furthest.distance
+            {
+                break;
             }
 
             let neighbors = &self.nodes[c.node_idx].neighbors[lc];
@@ -471,10 +471,10 @@ impl HnswIndex {
             .into_iter()
             .filter_map(|c| {
                 let id = self.ids[c.node_idx];
-                if let Some(f) = filter {
-                    if !f.contains(id as u32) {
-                        return None;
-                    }
+                if let Some(f) = filter
+                    && !f.contains(id as u32)
+                {
+                    return None;
                 }
                 Some(SearchResult {
                     id,
@@ -483,20 +483,21 @@ impl HnswIndex {
             })
             .collect();
 
-        if let Some(f) = filter {
-            if results.len() < k && (f.len() as usize) <= 1024 {
-                let existing: HashSet<u64> = results.iter().map(|r| r.id).collect();
-                for id in f.iter() {
-                    let id64 = id as u64;
-                    if !existing.contains(&id64) {
-                        if let Some(node_idx) = self.ids.iter().position(|&x| x == id64) {
-                            let d = self.dist(query, node_idx);
-                            results.push(SearchResult {
-                                id: id64,
-                                distance: d,
-                            });
-                        }
-                    }
+        if let Some(f) = filter
+            && results.len() < k
+            && (f.len() as usize) <= 1024
+        {
+            let existing: HashSet<u64> = results.iter().map(|r| r.id).collect();
+            for id in f.iter() {
+                let id64 = id as u64;
+                if !existing.contains(&id64)
+                    && let Some(node_idx) = self.ids.iter().position(|&x| x == id64)
+                {
+                    let d = self.dist(query, node_idx);
+                    results.push(SearchResult {
+                        id: id64,
+                        distance: d,
+                    });
                 }
             }
         }

@@ -8,8 +8,8 @@ use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use rayon::prelude::*; // used in join
-                       // allow wide imports to find standard items
-use crate::core::index::gpu::{set_global_gpu_context, ComputeContext};
+// allow wide imports to find standard items
+use crate::core::index::gpu::{ComputeContext, set_global_gpu_context};
 use crate::core::manifest::{ColumnStats, ManifestEntry, ManifestValue, VectorStats};
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
@@ -163,17 +163,16 @@ pub(crate) fn relativize_against(root_uri: &str, file_path: &str) -> String {
     let path_norm = benodb_iceberg::normalize_scheme(file_path);
     let root = benodb_iceberg::strip_file_scheme(&root_norm).trim_end_matches('/');
     let p = benodb_iceberg::strip_file_scheme(&path_norm);
-    if !root.is_empty() {
-        if let Some(rest) = p.strip_prefix(root) {
-            if rest.is_empty() || rest.starts_with('/') {
-                return rest.trim_start_matches('/').to_string();
-            }
-        }
+    if !root.is_empty()
+        && let Some(rest) = p.strip_prefix(root)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return rest.trim_start_matches('/').to_string();
     }
-    if path_norm.contains("://") || path_norm.starts_with("file:/") {
-        if let Ok(url) = url::Url::parse(&path_norm) {
-            return url.path().trim_start_matches('/').to_string();
-        }
+    if (path_norm.contains("://") || path_norm.starts_with("file:/"))
+        && let Ok(url) = url::Url::parse(&path_norm)
+    {
+        return url.path().trim_start_matches('/').to_string();
     }
     file_path
         .split('/')
@@ -514,12 +513,12 @@ async fn read_puffin_footer_blobs(
     store_path: &object_store::path::Path,
     local_path: Option<&str>,
 ) -> Result<Option<Vec<crate::core::puffin::PuffinBlobMetadata>>> {
-    if let Some(lp) = local_path {
-        if std::path::Path::new(lp).exists() {
-            let file = File::open(lp)?;
-            let reader = crate::core::puffin::PuffinReader::new(file)?;
-            return Ok(Some(reader.footer().blobs.clone()));
-        }
+    if let Some(lp) = local_path
+        && std::path::Path::new(lp).exists()
+    {
+        let file = File::open(lp)?;
+        let reader = crate::core::puffin::PuffinReader::new(file)?;
+        return Ok(Some(reader.footer().blobs.clone()));
     }
     let meta = match store.head(store_path).await {
         Ok(m) => m,
@@ -1228,11 +1227,11 @@ impl HybridSegmentWriter {
                 // Group postings by unique row_id
                 let mut doc_postings: Vec<(u32, Vec<u32>)> = Vec::new();
                 for (row_id, pos) in postings {
-                    if let Some(last) = doc_postings.last_mut() {
-                        if last.0 == row_id {
-                            last.1.push(pos);
-                            continue;
-                        }
+                    if let Some(last) = doc_postings.last_mut()
+                        && last.0 == row_id
+                    {
+                        last.1.push(pos);
+                        continue;
                     }
                     doc_postings.push((row_id, vec![pos]));
                 }
@@ -1917,24 +1916,26 @@ impl HybridSegmentWriter {
             // Avoid creating a new context if the existing one already matches the desired device backend.
             // CudaDevice::new() allocates memory, so we want to reuse it.
             let mut needs_new_context = true;
-            if let Some(existing_ctx) = crate::core::index::gpu::get_thread_gpu_context() {
-                if existing_ctx.backend_name() == device_str
-                    || (device_str == "auto" && existing_ctx.is_available())
-                {
-                    needs_new_context = false;
-                }
+            if let Some(existing_ctx) = crate::core::index::gpu::get_thread_gpu_context()
+                && (existing_ctx.backend_name() == device_str
+                    || (device_str == "auto" && existing_ctx.is_available()))
+            {
+                needs_new_context = false;
             }
 
             if needs_new_context {
-                if let Ok(ctx) = ComputeContext::from_device_str(device_str) {
-                    tracing::info!(
-                        "Successfully set global GPU context to {:?} for column {}",
-                        ctx.backend,
-                        col_name
-                    );
-                    set_global_gpu_context(Some(ctx));
-                } else {
-                    tracing::warn!("Failed to parse device string: {}", device_str);
+                match ComputeContext::from_device_str(device_str) {
+                    Ok(ctx) => {
+                        tracing::info!(
+                            "Successfully set global GPU context to {:?} for column {}",
+                            ctx.backend,
+                            col_name
+                        );
+                        set_global_gpu_context(Some(ctx));
+                    }
+                    _ => {
+                        tracing::warn!("Failed to parse device string: {}", device_str);
+                    }
                 }
             }
         }

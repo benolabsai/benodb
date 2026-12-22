@@ -15,7 +15,7 @@
 //! `ALTER TABLE ... EXECUTE`, `SET benodb.*`, `SHOW benodb.*`,
 //! `DELETE FROM`) are handled by a small hand-rolled pre-parser.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use arrow::array::{ArrayRef, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -30,8 +30,8 @@ use futures::StreamExt;
 use std::sync::Arc;
 
 use crate::core::manifest::IndexAlgorithm;
-use crate::core::sql::session::BenoDbSession;
 use crate::core::sql::BenoDbTableProvider;
+use crate::core::sql::session::BenoDbSession;
 use crate::core::table::Table;
 use object_store::ObjectStoreExt as _;
 
@@ -256,12 +256,12 @@ pub async fn try_parse_and_execute(
             let mut alg = index_algorithm_from_sql(&parse_sql);
             // `WITH (paths = '$.a,$.b')` supplies the JSON paths a `json_path`
             // index needs (the `USING` clause alone cannot carry them).
-            if matches!(alg, IndexAlgorithm::JsonPath { .. }) {
-                if let Some(paths) = &index_paths {
-                    alg = IndexAlgorithm::JsonPath {
-                        paths: paths.clone(),
-                    };
-                }
+            if matches!(alg, IndexAlgorithm::JsonPath { .. })
+                && let Some(paths) = &index_paths
+            {
+                alg = IndexAlgorithm::JsonPath {
+                    paths: paths.clone(),
+                };
             }
             create_index(session, ci, alg).await?;
             Ok(Some(empty_batch()))
@@ -320,20 +320,20 @@ async fn try_hand_rolled(session: &BenoDbSession, sql: &str) -> Result<Option<Re
 
     // SET benodb.<key> = <value>
     if upper.starts_with("SET ") {
-        if let Some(rest) = trimmed.get(4..) {
-            if is_engine_setting_prefix(rest.trim_start()) {
-                return set_session_setting(session, rest.trim()).await.map(Some);
-            }
+        if let Some(rest) = trimmed.get(4..)
+            && is_engine_setting_prefix(rest.trim_start())
+        {
+            return set_session_setting(session, rest.trim()).await.map(Some);
         }
         return Ok(None);
     }
 
     // SHOW benodb.<key>
     if upper.starts_with("SHOW ") {
-        if let Some(rest) = trimmed.get(5..) {
-            if is_engine_setting_prefix(rest.trim_start()) {
-                return show_session_setting(session, rest.trim()).await.map(Some);
-            }
+        if let Some(rest) = trimmed.get(5..)
+            && is_engine_setting_prefix(rest.trim_start())
+        {
+            return show_session_setting(session, rest.trim()).await.map(Some);
         }
         return Ok(None);
     }
@@ -527,11 +527,7 @@ fn parse_named_str(args: &str, key: &str) -> Option<String> {
             .chars()
             .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
             .collect();
-        if val.is_empty() {
-            None
-        } else {
-            Some(val)
-        }
+        if val.is_empty() { None } else { Some(val) }
     }
 }
 
@@ -741,21 +737,19 @@ async fn create_table(session: &BenoDbSession, ct: &CreateTable, raw_sql: &str) 
     ensure_catalog_schema(session, &db, &schema).await?;
 
     let ext = session.catalog_for(&db).await;
-    if ct.if_not_exists {
-        if let Some(cat_provider) = session.get_ctx().catalog(&db) {
-            if let Some(schema_provider) = cat_provider.schema(&schema) {
-                if schema_provider.table_exist(&table) {
-                    return Ok(());
-                }
-            }
-        }
+    if ct.if_not_exists
+        && let Some(cat_provider) = session.get_ctx().catalog(&db)
+        && let Some(schema_provider) = cat_provider.schema(&schema)
+        && schema_provider.table_exist(&table)
+    {
+        return Ok(());
     }
 
-    if let Some(cat) = &ext {
-        if !(ct.if_not_exists && cat.table_exists(&schema, &table).await.unwrap_or(false)) {
-            cat.create_table(&schema, &table, arrow_schema.clone(), Some(&location))
-                .await?;
-        }
+    if let Some(cat) = &ext
+        && !(ct.if_not_exists && cat.table_exists(&schema, &table).await.unwrap_or(false))
+    {
+        cat.create_table(&schema, &table, arrow_schema.clone(), Some(&location))
+            .await?;
     }
 
     let created = if let Some(cat) = ext {
@@ -886,11 +880,7 @@ fn extract_ctas_query(raw_sql: &str) -> Option<String> {
             query = inner.trim().to_string();
         }
     }
-    if query.is_empty() {
-        None
-    } else {
-        Some(query)
-    }
+    if query.is_empty() { None } else { Some(query) }
 }
 
 fn apply_table_options(table: &Table, ct: &CreateTable) -> Result<()> {
@@ -1043,11 +1033,7 @@ fn extract_using_algorithm(sql: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    if name.is_empty() { None } else { Some(name) }
 }
 
 /// Resolve the index algorithm for a `CREATE INDEX ... [USING <name>]`.

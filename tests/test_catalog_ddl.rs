@@ -3,8 +3,8 @@
 //! Extensive end-to-end tests for the SQL DDL / maintenance surface
 //! (`src/core/sql/catalog_ddl.rs`).
 
-use benodb::core::sql::session::BenoDbSession;
 use benodb::core::sql::BenoDbTableProvider;
+use benodb::core::sql::session::BenoDbSession;
 use datafusion::common::TableReference;
 use tempfile::tempdir;
 
@@ -59,12 +59,14 @@ async fn create_database_and_schema() -> anyhow::Result<()> {
     assert!(session.get_ctx().catalog("mydb").is_some());
 
     session.sql("CREATE SCHEMA mydb.myschema;").await?;
-    assert!(session
-        .get_ctx()
-        .catalog("mydb")
-        .unwrap()
-        .schema("myschema")
-        .is_some());
+    assert!(
+        session
+            .get_ctx()
+            .catalog("mydb")
+            .unwrap()
+            .schema("myschema")
+            .is_some()
+    );
 
     // IF NOT EXISTS is idempotent.
     session.sql("CREATE DATABASE IF NOT EXISTS mydb;").await?;
@@ -169,11 +171,13 @@ async fn drop_table_deregisters() -> anyhow::Result<()> {
     let dir = tempdir()?;
     let session = setup(&dir).await?;
     session.sql("DROP TABLE mydb.myschema.t;").await?;
-    assert!(session
-        .get_ctx()
-        .table_provider(TableReference::full("mydb", "myschema", "t"))
-        .await
-        .is_err());
+    assert!(
+        session
+            .get_ctx()
+            .table_provider(TableReference::full("mydb", "myschema", "t"))
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -465,10 +469,12 @@ async fn extra_whitespace_is_tolerated() -> anyhow::Result<()> {
 async fn execute_unknown_action_errors() -> anyhow::Result<()> {
     let dir = tempdir()?;
     let session = setup(&dir).await?;
-    assert!(session
-        .sql("ALTER TABLE mydb.myschema.t EXECUTE not_a_real_action;")
-        .await
-        .is_err());
+    assert!(
+        session
+            .sql("ALTER TABLE mydb.myschema.t EXECUTE not_a_real_action;")
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -519,7 +525,7 @@ async fn set_does_not_touch_process_env() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn is_handled_classification() {
-    use benodb::core::sql::catalog_ddl::{classify, is_handled, Handled};
+    use benodb::core::sql::catalog_ddl::{Handled, classify, is_handled};
     assert!(is_handled("CREATE DATABASE db;"));
     assert!(is_handled("CREATE SCHEMA db.s;"));
     assert!(is_handled("CREATE TABLE db.s.t (id INT);"));

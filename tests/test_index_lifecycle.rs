@@ -3,9 +3,9 @@
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::manifest::IndexAlgorithm;
 use benodb::core::sql::session::BenoDbSession;
-use benodb::Table;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -165,7 +165,10 @@ async fn test_index_lifecycle_add_drop_readd() -> anyhow::Result<()> {
     // this will now be a normal DataFusion Filter on the text column.
     // It should STILL find the row if exact match, but BM25 is keyword.
     // Our test data "BenoDB is a fast database" != "database", so expected 0 results without index.
-    assert!(results.is_empty(), "Keyword search should return empty results if index is dropped because equality filter falls back to exact match");
+    assert!(
+        results.is_empty(),
+        "Keyword search should return empty results if index is dropped because equality filter falls back to exact match"
+    );
 
     Ok(())
 }

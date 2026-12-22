@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
+use crate::SegmentConfig;
 use crate::core::manifest::{IndexAlgorithm, ManifestManager};
 use crate::core::reader::HybridReader;
 use crate::core::segment::HybridSegmentWriter;
-use crate::SegmentConfig;
 /// Index configuration: setting indexed columns, adding/dropping indexes,
 /// backfill logic, and physical-index inference.
 ///
@@ -1206,17 +1206,20 @@ impl Table {
                         _ => None,
                     };
 
-                    if let Some(a) = alg {
-                        if !algorithms.contains(&a) {
-                            algorithms.push(a);
-                        }
+                    if let Some(a) = alg
+                        && !algorithms.contains(&a)
+                    {
+                        algorithms.push(a);
                     }
                 }
             }
         }
 
         if !inferred_specs.is_empty() {
-            tracing::info!("Implicit Inference: Detected legacy physical indexes for columns {:?}. Updating manifest...", inferred_specs.keys());
+            tracing::info!(
+                "Implicit Inference: Detected legacy physical indexes for columns {:?}. Updating manifest...",
+                inferred_specs.keys()
+            );
             self.set_index_columns(inferred_specs).await?;
         }
 
@@ -1306,66 +1309,57 @@ pub(crate) async fn read_inverted_analyzer(
     if full.ends_with(".puffin") || inv.blob_offset.is_some() {
         // Read only the Puffin footer (tail + footer JSON) so large HNSW blobs aren't fetched.
         let size = store.head(&path).await.ok()?.size;
-        if size >= 12 {
-            if let Ok(tail) = store.get_range(&path, (size - 12)..size).await {
-                if tail.len() == 12 && tail[8..12] == crate::core::puffin::PUFFIN_MAGIC {
-                    let footer_size =
-                        u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64;
-                    let flags = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
-                    if footer_size + 12 <= size {
-                        let footer_start = size - 12 - footer_size;
-                        if let Ok(footer_bytes) =
-                            store.get_range(&path, footer_start..(size - 12)).await
-                        {
-                            let footer_payload = if flags & 0x01 != 0 {
-                                zstd::decode_all(&footer_bytes[..]).ok()?
-                            } else {
-                                footer_bytes.to_vec()
-                            };
-                            if let Ok(footer) = serde_json::from_slice::<
-                                crate::core::puffin::PuffinFooter,
-                            >(&footer_payload)
-                            {
-                                let matched_blob = inv
-                                    .blob_offset
-                                    .zip(inv.blob_length)
-                                    .and_then(|(off, len)| {
-                                        footer
-                                            .blobs
-                                            .iter()
-                                            .find(|b| b.offset == off && b.length == len)
-                                    })
-                                    .or_else(|| {
-                                        footer.blobs.iter().find(|b| {
-                                            b.r#type
-                                                == crate::core::puffin::PUFFIN_BLOB_LEXICAL_BM25
-                                        })
-                                    });
-                                if let Some(blob) = matched_blob {
-                                    if let Some(a) = blob.properties.get("analyzer") {
-                                        return Some(a.clone());
-                                    }
-                                    // Fallback to reading the single blob range's Parquet KV metadata.
-                                    if blob.offset >= 0 && blob.length > 0 {
-                                        let range = (blob.offset as u64)
-                                            ..((blob.offset as u64)
-                                                .saturating_add(blob.length as u64));
-                                        if let Ok(raw) = store.get_range(&path, range).await {
-                                            let decoded = if blob.compression_codec.as_deref()
-                                                == Some("zstd")
-                                            {
-                                                zstd::decode_all(&raw[..])
-                                                    .ok()
-                                                    .map(bytes::Bytes::from)
-                                            } else {
-                                                Some(raw)
-                                            };
-                                            if let Some(buf) = decoded {
-                                                if let Some(a) = extract_from_parquet(buf) {
-                                                    return Some(a);
-                                                }
-                                            }
-                                        }
+        if size >= 12
+            && let Ok(tail) = store.get_range(&path, (size - 12)..size).await
+            && tail.len() == 12
+            && tail[8..12] == crate::core::puffin::PUFFIN_MAGIC
+        {
+            let footer_size = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64;
+            let flags = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
+            if footer_size + 12 <= size {
+                let footer_start = size - 12 - footer_size;
+                if let Ok(footer_bytes) = store.get_range(&path, footer_start..(size - 12)).await {
+                    let footer_payload = if flags & 0x01 != 0 {
+                        zstd::decode_all(&footer_bytes[..]).ok()?
+                    } else {
+                        footer_bytes.to_vec()
+                    };
+                    if let Ok(footer) =
+                        serde_json::from_slice::<crate::core::puffin::PuffinFooter>(&footer_payload)
+                    {
+                        let matched_blob = inv
+                            .blob_offset
+                            .zip(inv.blob_length)
+                            .and_then(|(off, len)| {
+                                footer
+                                    .blobs
+                                    .iter()
+                                    .find(|b| b.offset == off && b.length == len)
+                            })
+                            .or_else(|| {
+                                footer.blobs.iter().find(|b| {
+                                    b.r#type == crate::core::puffin::PUFFIN_BLOB_LEXICAL_BM25
+                                })
+                            });
+                        if let Some(blob) = matched_blob {
+                            if let Some(a) = blob.properties.get("analyzer") {
+                                return Some(a.clone());
+                            }
+                            // Fallback to reading the single blob range's Parquet KV metadata.
+                            if blob.offset >= 0 && blob.length > 0 {
+                                let range = (blob.offset as u64)
+                                    ..((blob.offset as u64).saturating_add(blob.length as u64));
+                                if let Ok(raw) = store.get_range(&path, range).await {
+                                    let decoded =
+                                        if blob.compression_codec.as_deref() == Some("zstd") {
+                                            zstd::decode_all(&raw[..]).ok().map(bytes::Bytes::from)
+                                        } else {
+                                            Some(raw)
+                                        };
+                                    if let Some(buf) = decoded
+                                        && let Some(a) = extract_from_parquet(buf)
+                                    {
+                                        return Some(a);
                                     }
                                 }
                             }

@@ -195,19 +195,19 @@ impl IvfFlatIndex {
             for (local_idx, &dist) in distances.iter().enumerate() {
                 let id = bucket_ids[local_idx];
 
-                if let Some(f) = filter {
-                    if !f.contains(id as u32) {
-                        continue;
-                    }
+                if let Some(f) = filter
+                    && !f.contains(id as u32)
+                {
+                    continue;
                 }
 
                 if heap.len() < k {
                     heap.push(SearchResult { id, distance: dist });
-                } else if let Some(top) = heap.peek() {
-                    if dist < top.distance {
-                        heap.pop();
-                        heap.push(SearchResult { id, distance: dist });
-                    }
+                } else if let Some(top) = heap.peek()
+                    && dist < top.distance
+                {
+                    heap.pop();
+                    heap.push(SearchResult { id, distance: dist });
                 }
             }
         }

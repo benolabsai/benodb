@@ -7,9 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
+use crate::SegmentConfig;
 use crate::core::manifest::ManifestEntry;
 use crate::core::table::merge::MergeMode;
-use crate::SegmentConfig;
 
 pub enum MergeCommitAction {
     /// Overwrite an entire data file (CoW)
@@ -293,11 +293,16 @@ async fn scan_merge_segment(
                 if scan_fields.iter().any(|f| f.name() == column) {
                     continue;
                 }
-                if let Ok(f) = source_schema.field_with_name(column) {
-                    scan_fields.push(Arc::new(f.clone()));
-                } else if let Some(ref ts) = table_schema {
-                    if let Ok(f) = ts.field_with_name(column) {
+                match source_schema.field_with_name(column) {
+                    Ok(f) => {
                         scan_fields.push(Arc::new(f.clone()));
+                    }
+                    _ => {
+                        if let Some(ref ts) = table_schema
+                            && let Ok(f) = ts.field_with_name(column)
+                        {
+                            scan_fields.push(Arc::new(f.clone()));
+                        }
                     }
                 }
             }

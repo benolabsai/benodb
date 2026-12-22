@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use crate::core::index::gpu::{compute_distance, ComputeBackend};
-use crate::core::index::{distance, VectorMetric};
+use crate::core::index::gpu::{ComputeBackend, compute_distance};
+use crate::core::index::{VectorMetric, distance};
 use crate::python_gpu_context::PyDevice;
 use numpy::{
     AllowTypeChange, PyArray1, PyArray2, PyArrayLike1, PyArrayMethods, PyReadonlyArray1,
@@ -1641,7 +1641,7 @@ pub fn py_cdist<'py>(
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "Unknown metric: {}",
                 other
-            )))
+            )));
         }
     };
 

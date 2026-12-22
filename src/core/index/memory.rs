@@ -25,29 +25,31 @@ fn l2_distance_scalar(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn l2_distance_avx2(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len();
-    let mut i = 0;
-    let mut sum_vec = _mm256_setzero_ps();
+    unsafe {
+        let n = a.len();
+        let mut i = 0;
+        let mut sum_vec = _mm256_setzero_ps();
 
-    while i + 8 <= n {
-        let va = _mm256_loadu_ps(a.as_ptr().add(i));
-        let vb = _mm256_loadu_ps(b.as_ptr().add(i));
-        let diff = _mm256_sub_ps(va, vb);
-        sum_vec = _mm256_fmadd_ps(diff, diff, sum_vec);
-        i += 8;
+        while i + 8 <= n {
+            let va = _mm256_loadu_ps(a.as_ptr().add(i));
+            let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+            let diff = _mm256_sub_ps(va, vb);
+            sum_vec = _mm256_fmadd_ps(diff, diff, sum_vec);
+            i += 8;
+        }
+
+        let mut sums = [0.0f32; 8];
+        _mm256_storeu_ps(sums.as_mut_ptr(), sum_vec);
+        let mut total = sums.iter().sum::<f32>();
+
+        // Tail
+        while i < n {
+            let diff = a[i] - b[i];
+            total += diff * diff;
+            i += 1;
+        }
+        total
     }
-
-    let mut sums = [0.0f32; 8];
-    _mm256_storeu_ps(sums.as_mut_ptr(), sum_vec);
-    let mut total = sums.iter().sum::<f32>();
-
-    // Tail
-    while i < n {
-        let diff = a[i] - b[i];
-        total += diff * diff;
-        i += 1;
-    }
-    total
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -338,10 +340,10 @@ impl InMemoryVectorIndex {
                 let rows = chunk.data.len().checked_div(dim).unwrap_or(0);
                 (0..rows).into_par_iter().filter_map(move |local| {
                     let row = chunk.start_row + local;
-                    if let Some(f) = filter {
-                        if !f.contains(row as u32) {
-                            return None;
-                        }
+                    if let Some(f) = filter
+                        && !f.contains(row as u32)
+                    {
+                        return None;
                     }
                     let start = local * dim;
                     let vec = &chunk.data[start..start + dim];

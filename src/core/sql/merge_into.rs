@@ -33,7 +33,7 @@
 //! key does not. `DELETE` clauses are applied via [`Table::delete_async`] using a
 //! key filter built from the matched target keys.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -522,17 +522,17 @@ fn collect_equi_keys(
             op: BinaryOperator::Eq,
             right,
         } => {
-            if let Some(t) = qualified_column(left, target_ref) {
-                if qualified_column(right, source_ref).is_some() {
-                    out.push(t);
-                    return Ok(());
-                }
+            if let Some(t) = qualified_column(left, target_ref)
+                && qualified_column(right, source_ref).is_some()
+            {
+                out.push(t);
+                return Ok(());
             }
-            if let Some(t) = qualified_column(right, target_ref) {
-                if qualified_column(left, source_ref).is_some() {
-                    out.push(t);
-                    return Ok(());
-                }
+            if let Some(t) = qualified_column(right, target_ref)
+                && qualified_column(left, source_ref).is_some()
+            {
+                out.push(t);
+                return Ok(());
             }
             bail!(
                 "MERGE ... ON equality must compare a target column with a source column \
@@ -547,10 +547,11 @@ fn collect_equi_keys(
 /// If `expr` is a column reference qualified by `qualifier`, return the bare
 /// column name.
 fn qualified_column(expr: &SqlExpr, qualifier: &str) -> Option<String> {
-    if let SqlExpr::CompoundIdentifier(parts) = expr {
-        if parts.len() == 2 && parts[0].value == qualifier {
-            return Some(parts[1].value.clone());
-        }
+    if let SqlExpr::CompoundIdentifier(parts) = expr
+        && parts.len() == 2
+        && parts[0].value == qualifier
+    {
+        return Some(parts[1].value.clone());
     }
     None
 }

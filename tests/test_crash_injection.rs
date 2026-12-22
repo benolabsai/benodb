@@ -11,12 +11,12 @@ use anyhow::Result;
 use arrow::array::{Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::manifest::{CommitMetadata, ManifestEntry, ManifestManager};
 use benodb::core::storage::create_object_store;
-use benodb::core::table::builder::TableBuilder;
 use benodb::core::table::WalDurability;
-use benodb::core::wal::{extract_wal_tx, tag_batch_with_wal_tx, WriteAheadLog};
-use benodb::Table;
+use benodb::core::table::builder::TableBuilder;
+use benodb::core::wal::{WriteAheadLog, extract_wal_tx, tag_batch_with_wal_tx};
 use std::sync::Arc;
 
 async fn create_test_batch(start_id: i32, num_rows: usize) -> RecordBatch {
@@ -159,9 +159,11 @@ async fn test_compaction_precondition_aborts_on_missing_candidate() -> Result<()
 
     // Verify snapshot v1 contains file A
     let (_, entries_v1, _) = manifest.load_latest_full().await?;
-    assert!(entries_v1
-        .iter()
-        .any(|e| e.file_path == "data/file_a.parquet"));
+    assert!(
+        entries_v1
+            .iter()
+            .any(|e| e.file_path == "data/file_a.parquet")
+    );
 
     // Attempt compaction replacing file_a AND a non-existent file_b with require_remove_paths_exist = true
     let entry_c = ManifestEntry {

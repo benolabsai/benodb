@@ -27,9 +27,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use arrow::array::Int32Array;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::fault_injection::{arm, disarm, CrashPoint};
-use benodb::core::manifest::IndexAlgorithm;
 use benodb::Table;
+use benodb::core::fault_injection::{CrashPoint, arm, disarm};
+use benodb::core::manifest::IndexAlgorithm;
 use tempfile::tempdir;
 
 /// The fault injector (`benodb::core::fault_injection`) uses a single
@@ -56,10 +56,10 @@ async fn read_ids(table: &Table) -> anyhow::Result<Vec<i32>> {
     let batches = table.read_async(None, None, None).await?;
     let mut ids = Vec::new();
     for b in &batches {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                ids.extend(arr.iter().flatten());
-            }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            ids.extend(arr.iter().flatten());
         }
     }
     Ok(ids)

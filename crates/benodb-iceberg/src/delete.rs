@@ -354,15 +354,18 @@ impl EqualityDeleteReader {
         // 3. Find projection mask indices
         let mut indices = Vec::new();
         for col_name in &column_names {
-            if let Ok(idx) = arrow_schema.index_of(col_name) {
-                indices.push(idx);
-            } else {
-                // If column missing in delete file, it implies no deletes for that ID?
-                // Or maybe partial schema match. For now, strict requirement.
-                return Err(anyhow::anyhow!(
-                    "Column {} not found in equality delete file",
-                    col_name
-                ));
+            match arrow_schema.index_of(col_name) {
+                Ok(idx) => {
+                    indices.push(idx);
+                }
+                _ => {
+                    // If column missing in delete file, it implies no deletes for that ID?
+                    // Or maybe partial schema match. For now, strict requirement.
+                    return Err(anyhow::anyhow!(
+                        "Column {} not found in equality delete file",
+                        col_name
+                    ));
+                }
             }
         }
 

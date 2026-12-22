@@ -2,7 +2,7 @@
 #![allow(deprecated)]
 
 use crate::core::sql::session::BenoDbSession;
-use crate::python::helpers::{arrow_batches_to_pyarrow, TOKIO_RUNTIME};
+use crate::python::helpers::{TOKIO_RUNTIME, arrow_batches_to_pyarrow};
 use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::prelude::*;
 use pyo3::prelude::*;

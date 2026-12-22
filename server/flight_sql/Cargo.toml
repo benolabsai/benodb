@@ -1,7 +1,7 @@
 [package]
 name = "benodb-flight"
 version.workspace = true
-edition = "2021"
+edition = "2024"
 license = "MIT AND Apache-2.0"
 description = "BenoDB Flight SQL - Arrow Flight SQL gateway over BenoDB"
 repository = "https://github.com/benolabsai/benodb"

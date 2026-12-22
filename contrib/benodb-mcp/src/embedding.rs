@@ -6,13 +6,13 @@
 //! (Ollama, OpenAI-compatible, Hugging Face Inference, TEI) remain available for
 //! GPU or managed inference.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, Config as BertConfig};
 use hf_hub::api::sync::ApiBuilder;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
 
@@ -126,36 +126,33 @@ impl EmbeddingConfig {
         if let Ok(v) = std::env::var("BDB_EMBEDDING_PROVIDER") {
             self.provider = parse_provider(&v).or(self.provider);
         }
-        if let Ok(v) = std::env::var("BDB_EMBEDDING_MODEL") {
-            if !v.trim().is_empty() {
-                self.model = v.trim().to_string();
-            }
+        if let Ok(v) = std::env::var("BDB_EMBEDDING_MODEL")
+            && !v.trim().is_empty()
+        {
+            self.model = v.trim().to_string();
         }
-        if let Ok(v) = std::env::var("BDB_EMBEDDING_DIM") {
-            if let Ok(d) = v.trim().parse::<usize>() {
-                if d > 0 {
-                    self.dim = Some(d);
-                }
-            }
+        if let Ok(v) = std::env::var("BDB_EMBEDDING_DIM")
+            && let Ok(d) = v.trim().parse::<usize>()
+            && d > 0
+        {
+            self.dim = Some(d);
         }
-        if let Ok(v) = std::env::var("BDB_EMBEDDING_CACHE_DIR") {
-            if !v.trim().is_empty() {
-                self.cache_dir = PathBuf::from(v.trim());
-            }
+        if let Ok(v) = std::env::var("BDB_EMBEDDING_CACHE_DIR")
+            && !v.trim().is_empty()
+        {
+            self.cache_dir = PathBuf::from(v.trim());
         }
-        if let Ok(v) = std::env::var("BDB_EMBEDDING_BATCH_SIZE") {
-            if let Ok(n) = v.trim().parse::<usize>() {
-                if n > 0 {
-                    self.batch_size = n;
-                }
-            }
+        if let Ok(v) = std::env::var("BDB_EMBEDDING_BATCH_SIZE")
+            && let Ok(n) = v.trim().parse::<usize>()
+            && n > 0
+        {
+            self.batch_size = n;
         }
-        if let Ok(v) = std::env::var("BDB_EMBEDDING_MAX_LENGTH") {
-            if let Ok(n) = v.trim().parse::<usize>() {
-                if n > 0 {
-                    self.max_length = n;
-                }
-            }
+        if let Ok(v) = std::env::var("BDB_EMBEDDING_MAX_LENGTH")
+            && let Ok(n) = v.trim().parse::<usize>()
+            && n > 0
+        {
+            self.max_length = n;
         }
         if let Ok(v) = std::env::var("BDB_EMBEDDING_QUERY_PREFIX") {
             self.query_prefix = Some(v);
@@ -163,15 +160,15 @@ impl EmbeddingConfig {
         if let Ok(v) = std::env::var("BDB_EMBEDDING_DOCUMENT_PREFIX") {
             self.document_prefix = Some(v);
         }
-        if let Ok(v) = std::env::var("BDB_EMBEDDING_URL") {
-            if !v.trim().is_empty() {
-                self.url = Some(v.trim().to_string());
-            }
+        if let Ok(v) = std::env::var("BDB_EMBEDDING_URL")
+            && !v.trim().is_empty()
+        {
+            self.url = Some(v.trim().to_string());
         }
-        if let Ok(v) = std::env::var("BDB_EMBEDDING_API_KEY") {
-            if !v.trim().is_empty() {
-                self.api_key = Some(v.trim().to_string());
-            }
+        if let Ok(v) = std::env::var("BDB_EMBEDDING_API_KEY")
+            && !v.trim().is_empty()
+        {
+            self.api_key = Some(v.trim().to_string());
         }
         if let Ok(v) = std::env::var("BDB_EMBEDDING_SHOW_DOWNLOAD_PROGRESS") {
             self.show_download_progress = parse_bool(&v).unwrap_or(self.show_download_progress);

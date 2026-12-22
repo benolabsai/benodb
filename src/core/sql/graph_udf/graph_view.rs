@@ -20,9 +20,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
-    ListArray, ListBuilder, StringArray, UInt16Array, UInt32Array, UInt64Array, UInt64Builder,
-    UInt8Array,
+    Array, ArrayRef, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    ListArray, ListBuilder, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    UInt64Builder,
 };
 use arrow::datatypes::{DataType, Field};
 use datafusion::error::{DataFusionError, Result};
@@ -90,10 +90,10 @@ pub fn coerce_to_u64_array(array: &ArrayRef) -> Result<Arc<UInt64Array>> {
             Ok(Arc::new(builder.finish()))
         }
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            if let Ok(casted) = arrow::compute::cast(array.as_ref(), &DataType::UInt64) {
-                if let Some(u64_arr) = casted.as_any().downcast_ref::<UInt64Array>() {
-                    return Ok(Arc::new(u64_arr.clone()));
-                }
+            if let Ok(casted) = arrow::compute::cast(array.as_ref(), &DataType::UInt64)
+                && let Some(u64_arr) = casted.as_any().downcast_ref::<UInt64Array>()
+            {
+                return Ok(Arc::new(u64_arr.clone()));
             }
             let mut builder = UInt64Builder::with_capacity(array.len());
             for i in 0..array.len() {
@@ -184,12 +184,11 @@ pub fn extract_scalar_u64(array: &ArrayRef, idx: usize) -> Option<u64> {
     {
         return a.value(idx).trim().parse::<u64>().ok();
     }
-    if let Ok(casted) = arrow::compute::cast(array.as_ref(), &DataType::UInt64) {
-        if let Some(u) = casted.as_any().downcast_ref::<UInt64Array>() {
-            if u.is_valid(idx) {
-                return Some(u.value(idx));
-            }
-        }
+    if let Ok(casted) = arrow::compute::cast(array.as_ref(), &DataType::UInt64)
+        && let Some(u) = casted.as_any().downcast_ref::<UInt64Array>()
+        && u.is_valid(idx)
+    {
+        return Some(u.value(idx));
     }
     None
 }
@@ -556,10 +555,10 @@ impl<G: GraphView> GraphView for CachingGraph<G> {
         let mut state = self.cache.lock();
         // Evict (FIFO) until the new entry fits within the budget.
         while state.used_bytes + bytes > self.budget_bytes && !state.order.is_empty() {
-            if let Some(old) = state.order.pop_front() {
-                if let Some(v) = state.map.remove(&old) {
-                    state.used_bytes = state.used_bytes.saturating_sub(neighbor_bytes(v.len()));
-                }
+            if let Some(old) = state.order.pop_front()
+                && let Some(v) = state.map.remove(&old)
+            {
+                state.used_bytes = state.used_bytes.saturating_sub(neighbor_bytes(v.len()));
             }
         }
         state.map.insert(node, Arc::clone(&neighbors));
@@ -585,10 +584,10 @@ impl<G: GraphView> GraphView for CachingGraph<G> {
         let mut state = self.cache.lock();
         // Evict (FIFO) until the new entry fits within the budget.
         while state.used_bytes + bytes > self.budget_bytes && !state.order.is_empty() {
-            if let Some(old) = state.order.pop_front() {
-                if let Some(v) = state.map.remove(&old) {
-                    state.used_bytes = state.used_bytes.saturating_sub(neighbor_bytes(v.len()));
-                }
+            if let Some(old) = state.order.pop_front()
+                && let Some(v) = state.map.remove(&old)
+            {
+                state.used_bytes = state.used_bytes.saturating_sub(neighbor_bytes(v.len()));
             }
         }
         state.map.insert(node, Arc::from(appended));
@@ -931,24 +930,24 @@ impl GraphAccumulatorBase {
             self.target_chunks.push(Arc::new(UInt64Array::from(t)));
         }
 
-        if let Some(idx) = uri_idx {
-            if self.graph_uri.is_none() && values.len() > idx && !values[idx].is_empty() {
-                if let Some(arr) = values[idx].as_any().downcast_ref::<StringArray>() {
-                    if arr.is_valid(0) {
-                        self.graph_uri = Some(arr.value(0).to_string());
-                    }
-                }
-            }
+        if let Some(idx) = uri_idx
+            && self.graph_uri.is_none()
+            && values.len() > idx
+            && !values[idx].is_empty()
+            && let Some(arr) = values[idx].as_any().downcast_ref::<StringArray>()
+            && arr.is_valid(0)
+        {
+            self.graph_uri = Some(arr.value(0).to_string());
         }
 
-        if let Some(idx) = mode_idx {
-            if self.mode.is_none() && values.len() > idx && !values[idx].is_empty() {
-                if let Some(arr) = values[idx].as_any().downcast_ref::<StringArray>() {
-                    if arr.is_valid(0) {
-                        self.mode = Some(arr.value(0).to_string());
-                    }
-                }
-            }
+        if let Some(idx) = mode_idx
+            && self.mode.is_none()
+            && values.len() > idx
+            && !values[idx].is_empty()
+            && let Some(arr) = values[idx].as_any().downcast_ref::<StringArray>()
+            && arr.is_valid(0)
+        {
+            self.mode = Some(arr.value(0).to_string());
         }
 
         Ok(())
@@ -1011,28 +1010,28 @@ impl GraphAccumulatorBase {
             }
         }
 
-        if let Some(idx) = uri_idx {
-            if self.graph_uri.is_none() && states.len() > idx {
-                if let Some(arr) = states[idx].as_any().downcast_ref::<StringArray>() {
-                    for i in 0..arr.len() {
-                        if arr.is_valid(i) {
-                            self.graph_uri = Some(arr.value(i).to_string());
-                            break;
-                        }
-                    }
+        if let Some(idx) = uri_idx
+            && self.graph_uri.is_none()
+            && states.len() > idx
+            && let Some(arr) = states[idx].as_any().downcast_ref::<StringArray>()
+        {
+            for i in 0..arr.len() {
+                if arr.is_valid(i) {
+                    self.graph_uri = Some(arr.value(i).to_string());
+                    break;
                 }
             }
         }
 
-        if let Some(idx) = mode_idx {
-            if self.mode.is_none() && states.len() > idx {
-                if let Some(arr) = states[idx].as_any().downcast_ref::<StringArray>() {
-                    for i in 0..arr.len() {
-                        if arr.is_valid(i) {
-                            self.mode = Some(arr.value(i).to_string());
-                            break;
-                        }
-                    }
+        if let Some(idx) = mode_idx
+            && self.mode.is_none()
+            && states.len() > idx
+            && let Some(arr) = states[idx].as_any().downcast_ref::<StringArray>()
+        {
+            for i in 0..arr.len() {
+                if arr.is_valid(i) {
+                    self.mode = Some(arr.value(i).to_string());
+                    break;
                 }
             }
         }

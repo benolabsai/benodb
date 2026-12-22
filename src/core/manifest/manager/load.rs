@@ -53,16 +53,14 @@ impl ManifestManager {
         while let Some(meta) = stream.next().await {
             let meta = meta?;
             let path = meta.location.as_ref();
-            if path.ends_with(".json") {
-                if let Some(filename) = path.split('/').next_back() {
-                    if filename.starts_with('v') && filename.ends_with(".json") {
-                        if let Ok(ver) = filename[1..filename.len() - 5].parse::<u64>() {
-                            if ver >= max_ver {
-                                max_ver = ver;
-                            }
-                        }
-                    }
-                }
+            if path.ends_with(".json")
+                && let Some(filename) = path.split('/').next_back()
+                && filename.starts_with('v')
+                && filename.ends_with(".json")
+                && let Ok(ver) = filename[1..filename.len() - 5].parse::<u64>()
+                && ver >= max_ver
+            {
+                max_ver = ver;
             }
         }
         Ok(max_ver)
@@ -180,15 +178,16 @@ impl ManifestManager {
             let meta = meta?;
             let path_str = meta.location.to_string();
             // Expected format: v{N}.json
-            if let Some(filename) = path_str.split('/').next_back() {
-                if filename.starts_with('v') && filename.ends_with(".json") {
-                    let ver_str = &filename[1..filename.len() - 5]; // strip 'v' and '.json'
-                    if let Ok(ver) = ver_str.parse::<u64>() {
-                        if ver > max_ver {
-                            max_ver = ver;
-                            latest_path = Some(meta.location);
-                        }
-                    }
+            if let Some(filename) = path_str.split('/').next_back()
+                && filename.starts_with('v')
+                && filename.ends_with(".json")
+            {
+                let ver_str = &filename[1..filename.len() - 5]; // strip 'v' and '.json'
+                if let Ok(ver) = ver_str.parse::<u64>()
+                    && ver > max_ver
+                {
+                    max_ver = ver;
+                    latest_path = Some(meta.location);
                 }
             }
         }
@@ -254,10 +253,9 @@ impl ManifestManager {
         if let Some(ver) = crate::core::cache::LATEST_VERSION_CACHE
             .get_with_metrics(&cache_key, "latest_version")
             .await
+            && let Ok(full) = self.load_version_full_arc(ver).await
         {
-            if let Ok(full) = self.load_version_full_arc(ver).await {
-                return Ok(full);
-            }
+            return Ok(full);
         }
         let max_ver = self.resolve_latest_version_direct().await?;
         if max_ver > 0 {
@@ -467,10 +465,10 @@ impl ManifestManager {
             let mut futures = futures::stream::FuturesUnordered::new();
 
             for entry in list.manifest_files {
-                if let Some(e) = expr {
-                    if !manifest_partition_summary_matches(&entry, e) {
-                        continue;
-                    }
+                if let Some(e) = expr
+                    && !manifest_partition_summary_matches(&entry, e)
+                {
+                    continue;
                 }
                 let filename = entry
                     .manifest_path
@@ -950,10 +948,10 @@ impl ManifestManager {
         if target.is_empty() {
             return false;
         }
-        if let Some(inline) = manifest.properties.get(super::COMMITTED_WORK_UNITS_KEY) {
-            if inline.split(',').any(|t| t.trim() == target) {
-                return true;
-            }
+        if let Some(inline) = manifest.properties.get(super::COMMITTED_WORK_UNITS_KEY)
+            && inline.split(',').any(|t| t.trim() == target)
+        {
+            return true;
         }
         let mut needed = std::collections::HashSet::new();
         needed.insert(target.to_string());

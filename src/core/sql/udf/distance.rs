@@ -1,11 +1,11 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use crate::core::index::distance;
 use crate::core::index::SparseVector;
+use crate::core::index::distance;
 #[allow(unused_imports)]
 use arrow::array::{
-    Array, ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, Int8Array, ListArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, ListArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::DataType;
 use datafusion::common::cast::as_fixed_size_list_array;
@@ -164,7 +164,7 @@ fn parse_vec_from_str(s: &str) -> Option<Vec<f32>> {
 
 /// Generic Macro to define vector distance UDFs
 macro_rules! make_vector_dist_udf {
-    ($name:ident, $func_name:expr, $dist_fn:ident, $metric:expr) => {
+    ($name:ident, $func_name:expr_2021, $dist_fn:ident, $metric:expr_2021) => {
         #[derive(Debug)]
         pub struct $name {
             name: &'static str,

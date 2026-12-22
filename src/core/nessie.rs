@@ -106,14 +106,12 @@ impl NessieClient {
             .get("contents")
             .and_then(|c| c.as_array())
             .and_then(|a| a.first())
-        {
-            if let Some(meta_loc) = content
+            && let Some(meta_loc) = content
                 .get("content")
                 .and_then(|c| c.get("metadataLocation"))
                 .and_then(|v| v.as_str())
-            {
-                return Ok(meta_loc.to_string());
-            }
+        {
+            return Ok(meta_loc.to_string());
         }
 
         anyhow::bail!(

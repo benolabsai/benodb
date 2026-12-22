@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
-use apache_avro::{types::Value as AvroValue, Reader};
+use apache_avro::{Reader, types::Value as AvroValue};
 use std::io::Read;
 
 use super::types::{

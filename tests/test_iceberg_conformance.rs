@@ -17,13 +17,13 @@ use std::sync::Arc;
 use arrow::array::{Int32Array, TimestampNanosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::iceberg::{read_manifest, read_manifest_list};
 use benodb::core::storage::create_object_store;
-use benodb::Table;
 use futures::StreamExt;
-use object_store::path::Path as ObjPath;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
+use object_store::path::Path as ObjPath;
 use tempfile::tempdir;
 
 fn int_batch(start: i32, n: i32) -> RecordBatch {
@@ -59,14 +59,12 @@ async fn latest_metadata_json(store: &Arc<dyn ObjectStore>) -> anyhow::Result<se
     while let Some(meta) = stream.next().await {
         let meta = meta?;
         let name = meta.location.filename().unwrap_or("").to_string();
-        if let Some(rest) = name.strip_prefix('v') {
-            if let Some(num) = rest.strip_suffix(".metadata.json") {
-                if let Ok(v) = num.parse::<u64>() {
-                    if best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true) {
-                        best = Some((v, meta.location));
-                    }
-                }
-            }
+        if let Some(rest) = name.strip_prefix('v')
+            && let Some(num) = rest.strip_suffix(".metadata.json")
+            && let Ok(v) = num.parse::<u64>()
+            && best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true)
+        {
+            best = Some((v, meta.location));
         }
     }
     let (_, path) = best.ok_or_else(|| anyhow::anyhow!("no metadata JSON found"))?;

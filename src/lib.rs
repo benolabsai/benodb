@@ -51,7 +51,7 @@ pub mod python_gpu_context;
 pub mod python_distance;
 
 // Re-export main types for convenience
-pub use crate::core::catalog::{create_catalog, create_catalog_async, Catalog, CatalogType};
+pub use crate::core::catalog::{Catalog, CatalogType, create_catalog, create_catalog_async};
 pub use crate::core::error::{BenoDbError, Result};
 pub use crate::core::index::VectorMetric;
 pub use crate::core::table::{GraphNeighborhoodOptions, Table, VectorSearchParams};
@@ -378,42 +378,45 @@ impl SegmentConfig {
     /// against this segment's authoritative data constraints.
     pub fn is_index_valid(&self, idx: &crate::core::manifest::IndexFile) -> bool {
         // 1. Checksum Match (if present on data file)
-        if let Some(ref data_checksum) = self.file_checksum {
-            if !idx.source_data_checksum.is_empty() && idx.source_data_checksum != *data_checksum {
-                tracing::warn!(
-                    "Index {} rejected: checksum mismatch (expected {}, got {})",
-                    idx.file_path,
-                    data_checksum,
-                    idx.source_data_checksum
-                );
-                return false;
-            }
+        if let Some(ref data_checksum) = self.file_checksum
+            && !idx.source_data_checksum.is_empty()
+            && idx.source_data_checksum != *data_checksum
+        {
+            tracing::warn!(
+                "Index {} rejected: checksum mismatch (expected {}, got {})",
+                idx.file_path,
+                data_checksum,
+                idx.source_data_checksum
+            );
+            return false;
         }
 
         // 2. Record Count Match
-        if let Some(data_records) = self.record_count {
-            if idx.source_record_count > 0 && idx.source_record_count as u64 != data_records {
-                tracing::warn!(
-                    "Index {} rejected: record count mismatch (expected {}, got {})",
-                    idx.file_path,
-                    data_records,
-                    idx.source_record_count
-                );
-                return false;
-            }
+        if let Some(data_records) = self.record_count
+            && idx.source_record_count > 0
+            && idx.source_record_count as u64 != data_records
+        {
+            tracing::warn!(
+                "Index {} rejected: record count mismatch (expected {}, got {})",
+                idx.file_path,
+                data_records,
+                idx.source_record_count
+            );
+            return false;
         }
 
         // 3. Snapshot ID
-        if let Some(active_snapshot) = self.active_snapshot_id {
-            if idx.source_snapshot_id > 0 && idx.source_snapshot_id > active_snapshot {
-                tracing::warn!(
-                    "Index {} rejected: from future snapshot {} (active {})",
-                    idx.file_path,
-                    idx.source_snapshot_id,
-                    active_snapshot
-                );
-                return false;
-            }
+        if let Some(active_snapshot) = self.active_snapshot_id
+            && idx.source_snapshot_id > 0
+            && idx.source_snapshot_id > active_snapshot
+        {
+            tracing::warn!(
+                "Index {} rejected: from future snapshot {} (active {})",
+                idx.file_path,
+                idx.source_snapshot_id,
+                active_snapshot
+            );
+            return false;
         }
 
         // 4. Sidecar format version negotiation. `format_version` records the

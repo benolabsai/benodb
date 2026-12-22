@@ -1,6 +1,6 @@
+use arrow_flight::sql::ProstMessageExt;
 use arrow_flight::sql::metadata::SqlInfoDataBuilder;
 use arrow_flight::sql::server::FlightSqlService;
-use arrow_flight::sql::ProstMessageExt;
 use arrow_flight::sql::{
     ActionBeginTransactionRequest, ActionBeginTransactionResult,
     ActionClosePreparedStatementRequest, ActionCreatePreparedStatementRequest,
@@ -15,8 +15,8 @@ use arrow_flight::{
     Action, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo, HandshakeRequest,
     HandshakeResponse, IpcMessage, SchemaAsIpc, Ticket,
 };
-use futures::stream::BoxStream;
 use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -85,7 +85,7 @@ fn session_mut(
             None => {
                 return Err(Status::resource_exhausted(format!(
                     "{MAX_SESSIONS} Flight SQL sessions are open; commit or roll back a transaction"
-                )))
+                )));
             }
         }
     }
@@ -115,12 +115,12 @@ fn require_write_access<T>(request: &Request<T>) -> Result<(), Status> {
     if flight_read_only() {
         return Err(Status::permission_denied("Server is in read-only mode"));
     }
-    if let Some(claims) = request.extensions().get::<benodb::core::auth::AuthClaims>() {
-        if !claims.can(benodb::core::auth::Action::Write) {
-            return Err(Status::permission_denied(
-                "write role required for writes (admin, writer, or editor)",
-            ));
-        }
+    if let Some(claims) = request.extensions().get::<benodb::core::auth::AuthClaims>()
+        && !claims.can(benodb::core::auth::Action::Write)
+    {
+        return Err(Status::permission_denied(
+            "write role required for writes (admin, writer, or editor)",
+        ));
     }
     Ok(())
 }
@@ -239,20 +239,19 @@ fn session_key<T>(request: &Request<T>) -> String {
         .get::<benodb::core::auth::AuthClaims>()
         .map(|c| c.subject.clone());
     let peer = request.remote_addr().map(|a| a.to_string());
-    if let Some(id) = request.metadata().get("x-benodb-session-id") {
-        if let Ok(value) = id.to_str() {
-            if !value.is_empty() {
-                // Scope the pin to the caller. A bare `hdr:{value}` let any two
-                // clients that sent the same header share one
-                // `TransactionState`, so one could stage SQL into the other's
-                // transaction and commit it. Authenticated callers are separated
-                // by subject; unauthenticated ones by peer address.
-                return match subject {
-                    Some(subject) => format!("hdr:{subject}:{value}"),
-                    None => format!("hdr:{}:{value}", peer.as_deref().unwrap_or("-")),
-                };
-            }
-        }
+    if let Some(id) = request.metadata().get("x-benodb-session-id")
+        && let Ok(value) = id.to_str()
+        && !value.is_empty()
+    {
+        // Scope the pin to the caller. A bare `hdr:{value}` let any two
+        // clients that sent the same header share one
+        // `TransactionState`, so one could stage SQL into the other's
+        // transaction and commit it. Authenticated callers are separated
+        // by subject; unauthenticated ones by peer address.
+        return match subject {
+            Some(subject) => format!("hdr:{subject}:{value}"),
+            None => format!("hdr:{}:{value}", peer.as_deref().unwrap_or("-")),
+        };
     }
     match peer {
         Some(addr) => format!("peer:{addr}"),
@@ -603,30 +602,30 @@ impl FlightSqlService for BenoDbFlightSqlService {
         cmd: Command,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        if let Command::Unknown(any) = &cmd {
-            if any.type_url == SUBSCRIBE_TYPE_URL {
-                let options = datafusion::arrow::ipc::writer::IpcWriteOptions::default();
-                let schema = subscribe_events_schema();
-                let schema_as_ipc = SchemaAsIpc::new(schema.as_ref(), &options);
-                let schema_bytes = IpcMessage::try_from(schema_as_ipc)
-                    .map_err(|e| Status::internal(e.to_string()))?
-                    .0;
-                let ticket = Ticket::new(any.encode_to_vec());
-                let endpoint = FlightEndpoint {
-                    ticket: Some(ticket),
-                    location: vec![],
-                    ..Default::default()
-                };
-                return Ok(Response::new(FlightInfo {
-                    schema: schema_bytes,
-                    endpoint: vec![endpoint],
-                    flight_descriptor: Some(request.into_inner()),
-                    total_bytes: -1,
-                    total_records: -1,
-                    ordered: false,
-                    app_metadata: vec![].into(),
-                }));
-            }
+        if let Command::Unknown(any) = &cmd
+            && any.type_url == SUBSCRIBE_TYPE_URL
+        {
+            let options = datafusion::arrow::ipc::writer::IpcWriteOptions::default();
+            let schema = subscribe_events_schema();
+            let schema_as_ipc = SchemaAsIpc::new(schema.as_ref(), &options);
+            let schema_bytes = IpcMessage::try_from(schema_as_ipc)
+                .map_err(|e| Status::internal(e.to_string()))?
+                .0;
+            let ticket = Ticket::new(any.encode_to_vec());
+            let endpoint = FlightEndpoint {
+                ticket: Some(ticket),
+                location: vec![],
+                ..Default::default()
+            };
+            return Ok(Response::new(FlightInfo {
+                schema: schema_bytes,
+                endpoint: vec![endpoint],
+                flight_descriptor: Some(request.into_inner()),
+                total_bytes: -1,
+                total_records: -1,
+                ordered: false,
+                app_metadata: vec![].into(),
+            }));
         }
         Err(Status::unimplemented(format!(
             "get_flight_info: invalid request: {}",
@@ -1716,10 +1715,12 @@ mod stream_tests {
         };
         let mut read_req = Request::new(FlightDescriptor::new_cmd(vec![]));
         read_req.extensions_mut().insert(reader_claims.clone());
-        assert!(service
-            .get_flight_info_statement(read_cmd, read_req)
-            .await
-            .is_ok());
+        assert!(
+            service
+                .get_flight_info_statement(read_cmd, read_req)
+                .await
+                .is_ok()
+        );
 
         // DDL via GetFlightInfo denied for viewer role
         let ddl_cmd = CommandStatementQuery {

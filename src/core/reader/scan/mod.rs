@@ -3,23 +3,23 @@
 use crate::core::cache::CacheExt;
 use crate::core::index::bm25::Bm25Params;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 // use std::collections::HashSet;
-use crate::core::index::hnsw_ivf::HnswIvfIndex;
 use crate::core::index::VectorMetric;
+use crate::core::index::hnsw_ivf::HnswIvfIndex;
 use crate::core::planner::FilterExpr;
 use crate::core::reader::object_store_reader::ObjectStoreReader;
 use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use futures::StreamExt;
-use object_store::{path::Path, ObjectMeta, ObjectStore};
+use object_store::{ObjectMeta, ObjectStore, path::Path};
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
 };
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
-use parquet::arrow::ProjectionMask;
 use parquet::file::statistics::Statistics as ParquetStats;
 
 use anyhow::{Context, Result};
@@ -271,10 +271,10 @@ impl HybridReader {
                         if deleted.contains(row_id as u32) {
                             continue;
                         }
-                        if let Some(ref eq_k) = eq_keep {
-                            if !eq_k.is_valid(i) || !eq_k.value(i) {
-                                continue;
-                            }
+                        if let Some(ref eq_k) = eq_keep
+                            && (!eq_k.is_valid(i) || !eq_k.value(i))
+                        {
+                            continue;
                         }
                         if !mask.is_valid(i) || !mask.value(i) {
                             continue;
@@ -439,10 +439,10 @@ impl HybridReader {
 
             for delete in &equality_deletes {
                 for column in &delete.columns {
-                    if let Ok(idx) = file_arrow_schema.index_of(column) {
-                        if !column_indices.contains(&idx) {
-                            column_indices.push(idx);
-                        }
+                    if let Ok(idx) = file_arrow_schema.index_of(column)
+                        && !column_indices.contains(&idx)
+                    {
+                        column_indices.push(idx);
                     }
                 }
             }
@@ -593,17 +593,17 @@ impl HybridReader {
                         if deleted_bm.contains(row_id as u32) {
                             continue;
                         }
-                        if let Some(ref eq_k) = eq_keep {
-                            if !eq_k.is_valid(i) || !eq_k.value(i) {
-                                continue;
-                            }
+                        if let Some(ref eq_k) = eq_keep
+                            && (!eq_k.is_valid(i) || !eq_k.value(i))
+                        {
+                            continue;
                         }
 
                         // Check filter (allowed_bitmap)
-                        if let Some(ref bm) = allowed_bm {
-                            if !bm.contains(row_id as u32) {
-                                continue;
-                            }
+                        if let Some(ref bm) = allowed_bm
+                            && !bm.contains(row_id as u32)
+                        {
+                            continue;
                         }
 
                         let Some(v) = Self::extract_vector_at(col.as_ref(), i, q_vec_clone.len())
@@ -899,7 +899,7 @@ impl HybridReader {
         }
 
         // Handle keyword search regardless of filter path
-        if let crate::core::index::VectorValue::Keyword(ref q) = query {
+        if let crate::core::index::VectorValue::Keyword(q) = query {
             let results = match self
                 .keyword_search_index(column, q, k, &Bm25Params::default(), None, filter)
                 .await
@@ -1191,10 +1191,9 @@ impl HybridReader {
                 .map(|p| format!("{}.doclen.parquet", p))
                 .unwrap_or_default();
             if !doclen_path_str.is_empty() {
-                if let Ok(res) = self.store.get(&Path::from(doclen_path_str.as_str())).await {
-                    res.bytes().await.ok()
-                } else {
-                    None
+                match self.store.get(&Path::from(doclen_path_str.as_str())).await {
+                    Ok(res) => res.bytes().await.ok(),
+                    _ => None,
                 }
             } else {
                 None
@@ -1207,22 +1206,21 @@ impl HybridReader {
             crate::telemetry::metrics::IO_BYTES_READ_TOTAL.inc_by(doclen_bytes.len() as u64);
             if let Ok(dl_builder) =
                 parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(doclen_bytes)
+                && let Ok(dl_reader) = dl_builder.build()
             {
-                if let Ok(dl_reader) = dl_builder.build() {
-                    for batch in dl_reader.filter_map(Result::ok) {
-                        if let (Some(row_ids), Some(counts)) = (
-                            batch
-                                .column(0)
-                                .as_any()
-                                .downcast_ref::<arrow::array::UInt32Array>(),
-                            batch
-                                .column(1)
-                                .as_any()
-                                .downcast_ref::<arrow::array::UInt32Array>(),
-                        ) {
-                            for i in 0..batch.num_rows() {
-                                doc_lengths_map.insert(row_ids.value(i), counts.value(i));
-                            }
+                for batch in dl_reader.filter_map(Result::ok) {
+                    if let (Some(row_ids), Some(counts)) = (
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<arrow::array::UInt32Array>(),
+                        batch
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<arrow::array::UInt32Array>(),
+                    ) {
+                        for i in 0..batch.num_rows() {
+                            doc_lengths_map.insert(row_ids.value(i), counts.value(i));
                         }
                     }
                 }
@@ -1314,73 +1312,71 @@ impl HybridReader {
             format!("{}/{}", self.cache_root(), full_inv_path_str)
         };
 
-        let batches = if let Some(cached) = crate::core::cache::INVERTED_INDEX_CACHE
+        let batches = match crate::core::cache::INVERTED_INDEX_CACHE
             .get_with_metrics(&cache_key, "inverted_index")
             .await
         {
-            if analyzer.is_none()
-                && crate::core::cache::ANALYZER_META_CACHE
-                    .get(&cache_key)
-                    .await
-                    .is_none()
-            {
-                if let Ok(inv_bytes) = self.load_inverted_bytes(&full_inv_path_str, idx_info).await
-                {
-                    if let Ok(builder) =
+            Some(cached) => {
+                if analyzer.is_none()
+                    && crate::core::cache::ANALYZER_META_CACHE
+                        .get(&cache_key)
+                        .await
+                        .is_none()
+                    && let Ok(inv_bytes) =
+                        self.load_inverted_bytes(&full_inv_path_str, idx_info).await
+                    && let Ok(builder) =
                         parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
                             Bytes::from(inv_bytes),
                         )
-                    {
-                        if let Some(kv_list) =
-                            builder.metadata().file_metadata().key_value_metadata()
-                        {
-                            for kv in kv_list {
-                                if kv.key == "analyzer" {
-                                    if let Some(value) = &kv.value {
-                                        crate::core::cache::ANALYZER_META_CACHE
-                                            .insert(cache_key.clone(), value.clone())
-                                            .await;
-                                    }
-                                    break;
-                                }
+                    && let Some(kv_list) = builder.metadata().file_metadata().key_value_metadata()
+                {
+                    for kv in kv_list {
+                        if kv.key == "analyzer" {
+                            if let Some(value) = &kv.value {
+                                crate::core::cache::ANALYZER_META_CACHE
+                                    .insert(cache_key.clone(), value.clone())
+                                    .await;
                             }
+                            break;
                         }
                     }
                 }
+                cached.as_ref().clone()
             }
-            cached.as_ref().clone()
-        } else {
-            // Cache Miss - Load from Disk
-            let inv_bytes = self
-                .load_inverted_bytes(&full_inv_path_str, idx_info)
-                .await?;
+            _ => {
+                // Cache Miss - Load from Disk
+                let inv_bytes = self
+                    .load_inverted_bytes(&full_inv_path_str, idx_info)
+                    .await?;
 
-            let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                Bytes::from(inv_bytes),
-            )?;
-            // Record the analyzer name from the footer's key/value metadata so
-            // repeated queries re-tokenize identically without re-reading.
-            if let Some(kv_list) = builder.metadata().file_metadata().key_value_metadata() {
-                for kv in kv_list {
-                    if kv.key == "analyzer" {
-                        if let Some(value) = &kv.value {
-                            crate::core::cache::ANALYZER_META_CACHE
-                                .insert(cache_key.clone(), value.clone())
-                                .await;
+                let builder =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                        Bytes::from(inv_bytes),
+                    )?;
+                // Record the analyzer name from the footer's key/value metadata so
+                // repeated queries re-tokenize identically without re-reading.
+                if let Some(kv_list) = builder.metadata().file_metadata().key_value_metadata() {
+                    for kv in kv_list {
+                        if kv.key == "analyzer" {
+                            if let Some(value) = &kv.value {
+                                crate::core::cache::ANALYZER_META_CACHE
+                                    .insert(cache_key.clone(), value.clone())
+                                    .await;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
+                let reader = builder.build()?;
+                let mut decoded = Vec::new();
+                for batch_result in reader {
+                    decoded.push(batch_result?);
+                }
+                crate::core::cache::INVERTED_INDEX_CACHE
+                    .insert(cache_key.clone(), Arc::new(decoded.clone()))
+                    .await;
+                decoded
             }
-            let reader = builder.build()?;
-            let mut decoded = Vec::new();
-            for batch_result in reader {
-                decoded.push(batch_result?);
-            }
-            crate::core::cache::INVERTED_INDEX_CACHE
-                .insert(cache_key.clone(), Arc::new(decoded.clone()))
-                .await;
-            decoded
         };
 
         // 3. Tokenize Query
@@ -1625,70 +1621,68 @@ impl HybridReader {
             format!("{}/{}", self.cache_root(), full_inv_path_str)
         };
 
-        let batches = if let Some(cached) = crate::core::cache::INVERTED_INDEX_CACHE
+        let batches = match crate::core::cache::INVERTED_INDEX_CACHE
             .get_with_metrics(&cache_key, "inverted_index")
             .await
         {
-            if analyzer.is_none()
-                && crate::core::cache::ANALYZER_META_CACHE
-                    .get(&cache_key)
-                    .await
-                    .is_none()
-            {
-                if let Ok(inv_bytes) = self.load_inverted_bytes(&full_inv_path_str, idx_info).await
-                {
-                    if let Ok(builder) =
+            Some(cached) => {
+                if analyzer.is_none()
+                    && crate::core::cache::ANALYZER_META_CACHE
+                        .get(&cache_key)
+                        .await
+                        .is_none()
+                    && let Ok(inv_bytes) =
+                        self.load_inverted_bytes(&full_inv_path_str, idx_info).await
+                    && let Ok(builder) =
                         parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
                             Bytes::from(inv_bytes),
                         )
-                    {
-                        if let Some(kv_list) =
-                            builder.metadata().file_metadata().key_value_metadata()
-                        {
-                            for kv in kv_list {
-                                if kv.key == "analyzer" {
-                                    if let Some(value) = &kv.value {
-                                        crate::core::cache::ANALYZER_META_CACHE
-                                            .insert(cache_key.clone(), value.clone())
-                                            .await;
-                                    }
-                                    break;
-                                }
+                    && let Some(kv_list) = builder.metadata().file_metadata().key_value_metadata()
+                {
+                    for kv in kv_list {
+                        if kv.key == "analyzer" {
+                            if let Some(value) = &kv.value {
+                                crate::core::cache::ANALYZER_META_CACHE
+                                    .insert(cache_key.clone(), value.clone())
+                                    .await;
                             }
+                            break;
                         }
                     }
                 }
+                cached.as_ref().clone()
             }
-            cached.as_ref().clone()
-        } else {
-            let inv_bytes = self
-                .load_inverted_bytes(&full_inv_path_str, idx_info)
-                .await?;
+            _ => {
+                let inv_bytes = self
+                    .load_inverted_bytes(&full_inv_path_str, idx_info)
+                    .await?;
 
-            let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                Bytes::from(inv_bytes),
-            )?;
-            if let Some(kv_list) = builder.metadata().file_metadata().key_value_metadata() {
-                for kv in kv_list {
-                    if kv.key == "analyzer" {
-                        if let Some(value) = &kv.value {
-                            crate::core::cache::ANALYZER_META_CACHE
-                                .insert(cache_key.clone(), value.clone())
-                                .await;
+                let builder =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                        Bytes::from(inv_bytes),
+                    )?;
+                if let Some(kv_list) = builder.metadata().file_metadata().key_value_metadata() {
+                    for kv in kv_list {
+                        if kv.key == "analyzer" {
+                            if let Some(value) = &kv.value {
+                                crate::core::cache::ANALYZER_META_CACHE
+                                    .insert(cache_key.clone(), value.clone())
+                                    .await;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
+                let reader = builder.build()?;
+                let mut decoded = Vec::new();
+                for batch_result in reader {
+                    decoded.push(batch_result?);
+                }
+                crate::core::cache::INVERTED_INDEX_CACHE
+                    .insert(cache_key.clone(), Arc::new(decoded.clone()))
+                    .await;
+                decoded
             }
-            let reader = builder.build()?;
-            let mut decoded = Vec::new();
-            for batch_result in reader {
-                decoded.push(batch_result?);
-            }
-            crate::core::cache::INVERTED_INDEX_CACHE
-                .insert(cache_key.clone(), Arc::new(decoded.clone()))
-                .await;
-            decoded
         };
 
         // 3. Tokenize Query
@@ -1749,7 +1743,7 @@ impl HybridReader {
                     None => {
                         return Err(anyhow::anyhow!(
                             "Phrase search requires position-aware inverted index"
-                        ))
+                        ));
                     }
                 };
 
@@ -1796,10 +1790,10 @@ impl HybridReader {
             if deleted.contains(doc_id) {
                 continue;
             }
-            if let Some(ref bm) = allowed_bitmap {
-                if !bm.contains(doc_id) {
-                    continue;
-                }
+            if let Some(ref bm) = allowed_bitmap
+                && !bm.contains(doc_id)
+            {
+                continue;
             }
             let in_all = token_doc_positions[1..]
                 .iter()
@@ -2004,31 +1998,33 @@ impl HybridReader {
 
         // Score-only short-circuit: only safe when neither a residual filter
         // nor equality deletes need physical column values.
-        if let Some(schema) = target_schema.as_ref() {
-            if schema.fields().is_empty() && filter.is_none() && eq_deletes.is_empty() {
-                let row_ids: Vec<u32> = bitmap.iter().collect();
-                let batch_distances: Vec<f32> = row_ids
-                    .iter()
-                    .map(|id| row_distances.get(id).copied().unwrap_or(f32::MAX))
-                    .collect();
+        if let Some(schema) = target_schema.as_ref()
+            && schema.fields().is_empty()
+            && filter.is_none()
+            && eq_deletes.is_empty()
+        {
+            let row_ids: Vec<u32> = bitmap.iter().collect();
+            let batch_distances: Vec<f32> = row_ids
+                .iter()
+                .map(|id| row_distances.get(id).copied().unwrap_or(f32::MAX))
+                .collect();
 
-                let distance_array =
-                    std::sync::Arc::new(arrow::array::Float32Array::from(batch_distances.clone()));
-                let final_schema = std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
-                    arrow::datatypes::Field::new(
-                        "distance",
-                        arrow::datatypes::DataType::Float32,
-                        false,
-                    ),
-                ]));
-                let final_batch = RecordBatch::try_new_with_options(
-                    final_schema,
-                    vec![distance_array],
-                    &arrow::record_batch::RecordBatchOptions::new()
-                        .with_row_count(Some(batch_distances.len())),
-                )?;
-                return Ok(vec![(final_batch, batch_distances)]);
-            }
+            let distance_array =
+                std::sync::Arc::new(arrow::array::Float32Array::from(batch_distances.clone()));
+            let final_schema = std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
+                arrow::datatypes::Field::new(
+                    "distance",
+                    arrow::datatypes::DataType::Float32,
+                    false,
+                ),
+            ]));
+            let final_batch = RecordBatch::try_new_with_options(
+                final_schema,
+                vec![distance_array],
+                &arrow::record_batch::RecordBatchOptions::new()
+                    .with_row_count(Some(batch_distances.len())),
+            )?;
+            return Ok(vec![(final_batch, batch_distances)]);
         }
 
         // Fetch rows from the store that serves this segment's path: the
@@ -2564,15 +2560,15 @@ impl HybridReader {
 
             if let Some(col) = batch.column_by_name(column) {
                 for (i, &row_id) in batch_row_ids.iter().enumerate() {
-                    if let Some(ref eq_k) = eq_keep {
-                        if !eq_k.is_valid(i) || !eq_k.value(i) {
-                            continue;
-                        }
+                    if let Some(ref eq_k) = eq_keep
+                        && (!eq_k.is_valid(i) || !eq_k.value(i))
+                    {
+                        continue;
                     }
-                    if let Some(ref m) = filter_mask {
-                        if !m.is_valid(i) || !m.value(i) {
-                            continue;
-                        }
+                    if let Some(ref m) = filter_mask
+                        && (!m.is_valid(i) || !m.value(i))
+                    {
+                        continue;
                     }
                     let Some(v) = Self::extract_vector_at(col.as_ref(), i, q_vec.len()) else {
                         continue;
@@ -2873,30 +2869,28 @@ impl HybridReader {
             .downcast_ref::<arrow::array::FixedSizeListArray>()
         {
             let dim = list.value_length() as usize;
-            if dim == q_vec.len() && list.len() == sorted_row_ids.len() {
-                if let Some(floats) = list
+            if dim == q_vec.len()
+                && list.len() == sorted_row_ids.len()
+                && let Some(floats) = list
                     .values()
                     .as_any()
                     .downcast_ref::<arrow::array::Float32Array>()
-                {
-                    let raw_floats = floats.values();
-                    for (i, &row_id) in sorted_row_ids.iter().enumerate() {
-                        if list.is_null(i) {
-                            continue;
-                        }
-                        let start = i * dim;
-                        let end = start + dim;
-                        if end <= raw_floats.len() {
-                            let v_slice = &raw_floats[start..end];
-                            let exact_dist =
-                                Self::compute_vector_distance_f32(v_slice, q_vec, metric);
-                            rescored.push((row_id as usize, exact_dist));
-                        }
+            {
+                let raw_floats = floats.values();
+                for (i, &row_id) in sorted_row_ids.iter().enumerate() {
+                    if list.is_null(i) {
+                        continue;
                     }
-                    rescored
-                        .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-                    return Ok(rescored);
+                    let start = i * dim;
+                    let end = start + dim;
+                    if end <= raw_floats.len() {
+                        let v_slice = &raw_floats[start..end];
+                        let exact_dist = Self::compute_vector_distance_f32(v_slice, q_vec, metric);
+                        rescored.push((row_id as usize, exact_dist));
+                    }
                 }
+                rescored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                return Ok(rescored);
             }
         }
 
@@ -2981,11 +2975,7 @@ impl HybridReader {
             if allowed_bitmap.is_some() {
                 20
             } else if let Some(ef) = ef_search {
-                if ef >= 100 {
-                    32
-                } else {
-                    16
-                }
+                if ef >= 100 { 32 } else { 16 }
             } else {
                 10
             }

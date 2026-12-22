@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
+use crate::SegmentConfig;
 use crate::core::index::memory::InMemoryVectorIndex;
 use crate::core::query::QueryConfig;
-use crate::SegmentConfig;
 /// Table state management: indexing state, catalog identity, and configuration accessors.
 ///
 /// Contains:
@@ -217,10 +217,11 @@ impl Table {
     /// Check if the table currently has an active in-memory vector index.
     pub fn has_memory_index(&self) -> bool {
         let pc_guard = self.commit_buffer.pending_commit.lock();
-        if let Some(pc) = pc_guard.as_ref() {
-            if pc.phase == super::CommitPhase::Staging && pc.frozen_memory_index.is_some() {
-                return true;
-            }
+        if let Some(pc) = pc_guard.as_ref()
+            && pc.phase == super::CommitPhase::Staging
+            && pc.frozen_memory_index.is_some()
+        {
+            return true;
         }
         self.indexing.memory_index.read().is_some()
     }

@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use axum::Json;
 use benodb::{BenoDbError, Table};
 use serde_json::{Map, Value};
 
@@ -61,19 +61,22 @@ pub(crate) async fn create_index_core(
         })?;
 
     // Register in the external catalog if configured
-    if let Some(catalog) = &state.catalog {
-        if let Ok(false) = catalog.table_exists(&state.catalog_namespace, index).await {
-            if let Err(e) = catalog
-                .create_table(&state.catalog_namespace, index, schema, Some(&uri))
-                .await
-            {
+    if let Some(catalog) = &state.catalog
+        && let Ok(false) = catalog.table_exists(&state.catalog_namespace, index).await
+    {
+        match catalog
+            .create_table(&state.catalog_namespace, index, schema, Some(&uri))
+            .await
+        {
+            Err(e) => {
                 tracing::warn!(
                     index = %index,
                     namespace = %state.catalog_namespace,
                     error = %e,
                     "Failed to register index in external catalog on PUT"
                 );
-            } else {
+            }
+            _ => {
                 tracing::info!(
                     index = %index,
                     namespace = %state.catalog_namespace,
@@ -549,10 +552,12 @@ mod tests {
         assert_eq!(create_res["acknowledged"], true);
 
         // Verify registered in MockCatalog
-        assert!(mock_cat
-            .table_exists("analytics", "catalog_idx")
-            .await
-            .unwrap());
+        assert!(
+            mock_cat
+                .table_exists("analytics", "catalog_idx")
+                .await
+                .unwrap()
+        );
 
         // 2. Index exists returns true
         assert!(state.index_exists("catalog_idx").await);
@@ -593,10 +598,12 @@ mod tests {
             mock_cat.dropped.read().unwrap().as_slice(),
             &["catalog_idx"]
         );
-        assert!(!mock_cat
-            .table_exists("analytics", "catalog_idx")
-            .await
-            .unwrap());
+        assert!(
+            !mock_cat
+                .table_exists("analytics", "catalog_idx")
+                .await
+                .unwrap()
+        );
         assert!(!state.index_exists("catalog_idx").await);
     }
 

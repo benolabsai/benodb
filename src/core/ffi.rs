@@ -1,14 +1,14 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
+use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jdouble, jint, jlong, jstring};
-use jni::JNIEnv;
 // use std::sync::Arc;
+use crate::SegmentConfig;
 use crate::core::manifest::IndexAlgorithm;
 use crate::core::reader::HybridReader;
 use crate::core::storage::create_object_store;
 use crate::core::table::Table;
-use crate::SegmentConfig;
 use futures::StreamExt;
 use object_store::ObjectStoreExt as _;
 use std::sync::LazyLock;
@@ -136,7 +136,7 @@ impl BenoDbSession {
     }
 }
 
-use arrow::ffi::{to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, to_ffi};
 
 use arrow::array::Array; // Fix E0599
 
@@ -1289,8 +1289,8 @@ fn staged_appends() -> &'static std::sync::Mutex<std::collections::HashMap<Strin
 /// The map only ever holds whole `RecordBatch`es, so a panic elsewhere while it
 /// was locked cannot leave it half-mutated; failing the write instead of
 /// recovering would turn an unrelated panic into permanent data loss.
-fn lock_staged_appends(
-) -> std::sync::MutexGuard<'static, std::collections::HashMap<String, StagedAppends>> {
+fn lock_staged_appends()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, StagedAppends>> {
     match staged_appends().lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),

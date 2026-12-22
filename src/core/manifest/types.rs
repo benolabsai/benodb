@@ -9,9 +9,8 @@
 use crate::core::iceberg::value::decode_iceberg_value;
 use anyhow::Result;
 pub use benodb_iceberg::manifest_types::{
-    encode_composite_key, ColumnStats, DeleteContent, DeleteFile, IndexAlgorithm,
-    ManifestListEntry, ManifestValue, PartitionField, PartitionSpec, Schema, SchemaField,
-    VectorStats,
+    ColumnStats, DeleteContent, DeleteFile, IndexAlgorithm, ManifestListEntry, ManifestValue,
+    PartitionField, PartitionSpec, Schema, SchemaField, VectorStats, encode_composite_key,
 };
 use benodb_iceberg::types::IcebergManifestEntry;
 use chrono::Utc;

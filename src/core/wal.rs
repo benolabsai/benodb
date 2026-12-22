@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
 static WAL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -33,10 +33,10 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     {
         match File::open(dir) {
             Ok(d) => {
-                if let Err(e) = d.sync_all() {
-                    if e.kind() != std::io::ErrorKind::InvalidInput {
-                        return Err(e.into());
-                    }
+                if let Err(e) = d.sync_all()
+                    && e.kind() != std::io::ErrorKind::InvalidInput
+                {
+                    return Err(e.into());
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -756,12 +756,11 @@ impl WalMirror {
                 Ok(Some(meta)) => {
                     for part in meta.location.parts() {
                         let name = part.as_ref();
-                        if let Some(digits) = name.strip_prefix('g') {
-                            if digits.len() == 12 {
-                                if let Ok(gen) = digits.parse::<u64>() {
-                                    lowest = Some(lowest.map_or(gen, |l: u64| l.min(gen)));
-                                }
-                            }
+                        if let Some(digits) = name.strip_prefix('g')
+                            && digits.len() == 12
+                            && let Ok(r#gen) = digits.parse::<u64>()
+                        {
+                            lowest = Some(lowest.map_or(r#gen, |l: u64| l.min(r#gen)));
                         }
                     }
                 }
@@ -1012,7 +1011,7 @@ impl WalMirror {
             Err(e) => {
                 return Err(anyhow::anyhow!(
                     "WAL writer lease unreadable at the ownership check: {e}"
-                ))
+                ));
             }
         };
         let lease: WalLease = serde_json::from_slice(&bytes).map_err(|e| {
@@ -1638,14 +1637,14 @@ impl WalMirror {
 
         // The previous generation is unreachable now; reclaim it. Failure is not
         // a durability problem — the objects are unreferenced.
-        if let Some(previous) = from {
-            if let Err(e) = self.delete_generation(previous).await {
-                tracing::warn!(
-                    generation = previous,
-                    error = %e,
-                    "Failed to reclaim the previous WAL mirror generation; it is unreferenced"
-                );
-            }
+        if let Some(previous) = from
+            && let Err(e) = self.delete_generation(previous).await
+        {
+            tracing::warn!(
+                generation = previous,
+                error = %e,
+                "Failed to reclaim the previous WAL mirror generation; it is unreferenced"
+            );
         }
         Ok(())
     }
@@ -1962,10 +1961,10 @@ fn validate_wal_segment_for_recovery(path: &Path) -> Result<StrictSegmentRead> {
     for item in reader.by_ref() {
         match item {
             Ok(batch) => {
-                if let Some(hdr) = extract_wal_tx(&batch) {
-                    if !out.tx_keys.insert((hdr.tx_id, hdr.sequence_number)) {
-                        out.duplicate_keys = true;
-                    }
+                if let Some(hdr) = extract_wal_tx(&batch)
+                    && !out.tx_keys.insert((hdr.tx_id, hdr.sequence_number))
+                {
+                    out.duplicate_keys = true;
                 }
                 out.batches.push(batch);
             }
@@ -2344,12 +2343,12 @@ async fn sync_and_notify_pending(
         None => Ok(()),
     };
 
-    if outcome.is_ok() {
-        if let (Some(mirror), false) = (mirror, pending_mirror.is_empty()) {
-            // Every pending batch is already attributed to the segment that
-            // owns it, so the upload needs no registry state.
-            outcome = mirror.upload(pending_mirror).await;
-        }
+    if outcome.is_ok()
+        && let (Some(mirror), false) = (mirror, pending_mirror.is_empty())
+    {
+        // Every pending batch is already attributed to the segment that
+        // owns it, so the upload needs no registry state.
+        outcome = mirror.upload(pending_mirror).await;
     }
 
     match outcome {
@@ -2799,9 +2798,9 @@ impl WriteAheadLog {
 
                                 let t_wal_write = std::time::Instant::now();
                                 let rows = batch.num_rows();
-                                if let Err(e) = writer.write(&batch) {
+                                match writer.write(&batch) { Err(e) => {
                                     let _ = reply_tx.send(Err(anyhow::anyhow!("WAL write failed: {}", e)));
-                                } else {
+                                } _ => {
                                     record_batch_tx(&batch, &segments);
                                     if mirror.is_some() {
                                         match attribute_batch_to_active_segment(batch, &segments)
@@ -2825,7 +2824,7 @@ impl WriteAheadLog {
                                         let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
                                         batch_count = 0;
                                     }
-                                }
+                                }}
                             }
                             Some(LogOp::AppendSync(batch, reply_tx)) => {
                                 let writer = match ensure_worker_writer(
@@ -2846,9 +2845,9 @@ impl WriteAheadLog {
                                     }
                                 };
 
-                                if let Err(e) = writer.write(&batch) {
+                                match writer.write(&batch) { Err(e) => {
                                     let _ = reply_tx.send(Err(anyhow::anyhow!("WAL write failed: {}", e)));
-                                } else {
+                                } _ => {
                                     record_batch_tx(&batch, &segments);
                                     if mirror.is_some() {
                                         match attribute_batch_to_active_segment(batch, &segments)
@@ -2863,7 +2862,7 @@ impl WriteAheadLog {
                                     pending_syncs.push(reply_tx);
                                     let _ = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
                                     batch_count = 0;
-                                }
+                                }}
                             }
                             Some(LogOp::Flush(reply_tx)) => {
                                 let res = sync_and_notify_pending(&mut writer_opt, &mut pending_syncs, mirror.as_ref(), &segments, &mut pending_mirror).await;
@@ -2973,11 +2972,12 @@ impl WriteAheadLog {
                         )
                         .await
                         {
-                            Ok(writer) => {
-                                if let Err(e) = writer.write(&batch) {
+                            Ok(writer) => match writer.write(&batch) {
+                                Err(e) => {
                                     let _ = reply_tx
                                         .send(Err(anyhow::anyhow!("WAL write failed: {}", e)));
-                                } else {
+                                }
+                                _ => {
                                     record_batch_tx(&batch, &segments);
                                     if mirror.is_some() {
                                         match attribute_batch_to_active_segment(batch, &segments) {
@@ -2990,7 +2990,7 @@ impl WriteAheadLog {
                                     }
                                     pending_syncs.push(reply_tx);
                                 }
-                            }
+                            },
                             Err(e) => {
                                 let _ = reply_tx.send(Err(e));
                             }
@@ -3491,12 +3491,12 @@ impl Drop for WriteAheadLog {
     fn drop(&mut self) {
         // Only finish if we have a direct writer (synchronous mode)
         // If tx is Some, the worker handles the finish.
-        if self.tx.is_none() {
-            if let Some(mut writer) = self.writer.take() {
-                let _ = writer.finish();
-                if let Ok(file) = writer.into_inner() {
-                    let _ = file.sync_all();
-                }
+        if self.tx.is_none()
+            && let Some(mut writer) = self.writer.take()
+        {
+            let _ = writer.finish();
+            if let Ok(file) = writer.into_inner() {
+                let _ = file.sync_all();
             }
         }
     }
@@ -3984,17 +3984,19 @@ mod tests {
         assert!(fuzz_replay_wal_bytes(b"NOT_ARROW_IPC").is_err());
         assert!(fuzz_replay_wal_bytes(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).is_err());
         let oversized = (65u32 * 1024 * 1024).to_le_bytes();
-        assert!(fuzz_replay_wal_bytes(&[
-            0xFF,
-            0xFF,
-            0xFF,
-            0xFF,
-            oversized[0],
-            oversized[1],
-            oversized[2],
-            oversized[3]
-        ])
-        .is_err());
+        assert!(
+            fuzz_replay_wal_bytes(&[
+                0xFF,
+                0xFF,
+                0xFF,
+                0xFF,
+                oversized[0],
+                oversized[1],
+                oversized[2],
+                oversized[3]
+            ])
+            .is_err()
+        );
 
         // Valid multi-batch WAL stream with tx tags + truncated EOF tail preserves prefix batch cleanly.
         let tx_id = uuid::Uuid::new_v4();

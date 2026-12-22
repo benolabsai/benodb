@@ -2,8 +2,8 @@
 
 mod gpu_test_helpers;
 use anyhow::Result;
-use benodb::core::index::gpu::{compute_distance, set_thread_gpu_context, ComputeContext};
 use benodb::core::index::VectorMetric;
+use benodb::core::index::gpu::{ComputeContext, compute_distance, set_thread_gpu_context};
 
 #[test]
 fn test_jaccard_distance_cpu() -> Result<()> {
@@ -109,8 +109,8 @@ fn test_jaccard_distance_cuda_vs_cpu_parity() -> Result<()> {
     let mut rng = rand::thread_rng();
     let query: Vec<f32> = (0..dim)
         .map(|_| {
-            if rng.gen::<f32>() > 0.3 {
-                rng.gen::<f32>()
+            if rng.r#gen::<f32>() > 0.3 {
+                rng.r#gen::<f32>()
             } else {
                 0.0
             }
@@ -118,8 +118,8 @@ fn test_jaccard_distance_cuda_vs_cpu_parity() -> Result<()> {
         .collect();
     let vectors: Vec<f32> = (0..n_vectors * dim)
         .map(|_| {
-            if rng.gen::<f32>() > 0.3 {
-                rng.gen::<f32>()
+            if rng.r#gen::<f32>() > 0.3 {
+                rng.r#gen::<f32>()
             } else {
                 0.0
             }
@@ -192,8 +192,8 @@ fn test_jaccard_distance_cuda_large_batch() -> Result<()> {
     let mut rng = rand::thread_rng();
     let query: Vec<f32> = (0..dim)
         .map(|_| {
-            if rng.gen::<f32>() > 0.3 {
-                rng.gen::<f32>()
+            if rng.r#gen::<f32>() > 0.3 {
+                rng.r#gen::<f32>()
             } else {
                 0.0
             }
@@ -201,8 +201,8 @@ fn test_jaccard_distance_cuda_large_batch() -> Result<()> {
         .collect();
     let vectors: Vec<f32> = (0..n_vectors * dim)
         .map(|_| {
-            if rng.gen::<f32>() > 0.3 {
-                rng.gen::<f32>()
+            if rng.r#gen::<f32>() > 0.3 {
+                rng.r#gen::<f32>()
             } else {
                 0.0
             }

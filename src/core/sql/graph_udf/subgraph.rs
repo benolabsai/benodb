@@ -2,7 +2,7 @@
 #![allow(unused_imports, unused_mut, unused_variables, dead_code)]
 
 use crate::core::sql::graph_udf::graph_view::{
-    extract_scalar_u32, extract_u64_list, GraphAccumulatorBase,
+    GraphAccumulatorBase, extract_scalar_u32, extract_u64_list,
 };
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, ListArray, ListBuilder, StructBuilder,
@@ -134,10 +134,11 @@ impl Accumulator for SubgraphAccumulator {
                 })?;
             if !seeds_list.is_empty() && seeds_list.is_valid(0) {
                 let s_arr = seeds_list.value(0);
-                if let Some(s) = s_arr.as_any().downcast_ref::<arrow::array::UInt64Array>() {
-                    if !s.is_empty() && self.seeds.is_empty() {
-                        self.seeds.extend_from_slice(s.values());
-                    }
+                if let Some(s) = s_arr.as_any().downcast_ref::<arrow::array::UInt64Array>()
+                    && !s.is_empty()
+                    && self.seeds.is_empty()
+                {
+                    self.seeds.extend_from_slice(s.values());
                 }
             }
         }
@@ -283,17 +284,18 @@ impl Accumulator for SubgraphAccumulator {
                 self.seeds = parsed_seeds;
             }
         }
-        if values.len() > 3 && !values[3].is_empty() {
-            if let Some(val) = extract_scalar_u32(&values[3], 0) {
-                self.hops = Some(val);
-            }
+        if values.len() > 3
+            && !values[3].is_empty()
+            && let Some(val) = extract_scalar_u32(&values[3], 0)
+        {
+            self.hops = Some(val);
         }
-        if values.len() > 4 && !values[4].is_empty() {
-            if let Some(dir_arr) = values[4].as_any().downcast_ref::<BooleanArray>() {
-                if dir_arr.is_valid(0) {
-                    self.directed = Some(dir_arr.value(0));
-                }
-            }
+        if values.len() > 4
+            && !values[4].is_empty()
+            && let Some(dir_arr) = values[4].as_any().downcast_ref::<BooleanArray>()
+            && dir_arr.is_valid(0)
+        {
+            self.directed = Some(dir_arr.value(0));
         }
 
         Ok(())
@@ -536,12 +538,12 @@ impl Accumulator for ConnectingPathsAccumulator {
                 self.seeds = parsed_seeds;
             }
         }
-        if values.len() > 3 && !values[3].is_empty() {
-            if let Some(dir_arr) = values[3].as_any().downcast_ref::<BooleanArray>() {
-                if dir_arr.is_valid(0) {
-                    self.directed = Some(dir_arr.value(0));
-                }
-            }
+        if values.len() > 3
+            && !values[3].is_empty()
+            && let Some(dir_arr) = values[3].as_any().downcast_ref::<BooleanArray>()
+            && dir_arr.is_valid(0)
+        {
+            self.directed = Some(dir_arr.value(0));
         }
 
         Ok(())

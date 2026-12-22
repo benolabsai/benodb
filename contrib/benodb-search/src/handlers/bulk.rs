@@ -18,7 +18,7 @@ use benodb::BenoDbError;
 use rayon::prelude::*;
 use serde_json::{Map, Value};
 
-use crate::handlers::docs::{translate_write_error, with_id, ID_COLUMN};
+use crate::handlers::docs::{ID_COLUMN, translate_write_error, with_id};
 use crate::infer;
 use crate::state::AppState;
 
@@ -273,13 +273,13 @@ async fn write_index_docs(
     };
 
     // A table created by this request gets `_id` as its primary key.
-    if !existed_before && table.get_primary_key().is_empty() {
-        if let Err(e) = table
+    if !existed_before
+        && table.get_primary_key().is_empty()
+        && let Err(e) = table
             .set_primary_key_async(vec![ID_COLUMN.to_string()])
             .await
-        {
-            tracing::warn!(error = %e, "failed to set _id primary key on new index '{index}'");
-        }
+    {
+        tracing::warn!(error = %e, "failed to set _id primary key on new index '{index}'");
     }
 
     // 4. Merge the table's current schema with the document schema.
@@ -307,11 +307,14 @@ async fn write_index_docs(
             ));
             continue;
         };
-        if let Err(e) = with_id(&mut doc, &item.id) {
-            results.push(err_result(*pos, item, 400, e.to_string()));
-        } else {
-            docs.push(doc);
-            valid_items.push((*pos, *item));
+        match with_id(&mut doc, &item.id) {
+            Err(e) => {
+                results.push(err_result(*pos, item, 400, e.to_string()));
+            }
+            _ => {
+                docs.push(doc);
+                valid_items.push((*pos, *item));
+            }
         }
     }
 

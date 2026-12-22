@@ -191,13 +191,13 @@ impl TableMetadata {
             .iter()
             .any(|s| s.snapshot_id == snapshot.snapshot_id)
         {
-            if self.format_version >= 3 {
-                if let Some(n) = candidate_next_row_id {
-                    let prev = self.next_row_id.unwrap_or(0);
-                    if n > prev {
-                        self.next_row_id = Some(n);
-                        return true;
-                    }
+            if self.format_version >= 3
+                && let Some(n) = candidate_next_row_id
+            {
+                let prev = self.next_row_id.unwrap_or(0);
+                if n > prev {
+                    self.next_row_id = Some(n);
+                    return true;
                 }
             }
             return false;
@@ -226,10 +226,10 @@ impl TableMetadata {
         });
         self.snapshots.push(snapshot);
 
-        if self.format_version >= 3 {
-            if let Some(n) = candidate_next_row_id {
-                self.next_row_id = Some(self.next_row_id.unwrap_or(0).max(n));
-            }
+        if self.format_version >= 3
+            && let Some(n) = candidate_next_row_id
+        {
+            self.next_row_id = Some(self.next_row_id.unwrap_or(0).max(n));
         }
         true
     }
@@ -367,14 +367,13 @@ impl TableMetadata {
                 Err(object_store::Error::NotFound { .. }) => continue,
                 Err(e) => return Err(e.into()),
             };
-            if let Some(name) = meta.location.filename() {
-                if let Some(v_num) = name
+            if let Some(name) = meta.location.filename()
+                && let Some(v_num) = name
                     .strip_prefix('v')
                     .and_then(|s| s.strip_suffix(".metadata.json"))
                     .and_then(|s| s.parse::<i32>().ok())
-                {
-                    best = Some(best.map_or(v_num, |b| b.max(v_num)));
-                }
+            {
+                best = Some(best.map_or(v_num, |b| b.max(v_num)));
             }
         }
         Ok(best)
@@ -572,34 +571,26 @@ impl TableMetadata {
     /// newer `v{N}.metadata.json` files if the hint lags or is absent.
     pub async fn load_latest(storage: &dyn object_store::ObjectStore) -> anyhow::Result<Self> {
         let hint_path = object_store::path::Path::from("metadata/version-hint.text");
-        if let Ok(res) = storage.get(&hint_path).await {
-            if let Ok(bytes) = res.bytes().await {
-                if let Ok(version_str) = String::from_utf8(bytes.to_vec()) {
-                    if let Ok(version) = version_str.trim().parse::<i32>() {
-                        let next_path = object_store::path::Path::from(format!(
-                            "metadata/v{}.metadata.json",
-                            version + 1
-                        ));
-                        if storage.head(&next_path).await.is_ok() {
-                            if let Ok(Some(max_v)) = Self::latest_version_in_store(storage).await {
-                                let path = object_store::path::Path::from(format!(
-                                    "metadata/v{}.metadata.json",
-                                    max_v
-                                ));
-                                if let Ok(meta) = Self::load_from_store(storage, &path).await {
-                                    return Ok(meta);
-                                }
-                            }
-                        }
-                        let path = object_store::path::Path::from(format!(
-                            "metadata/v{}.metadata.json",
-                            version
-                        ));
-                        if let Ok(meta) = Self::load_from_store(storage, &path).await {
-                            return Ok(meta);
-                        }
-                    }
+        if let Ok(res) = storage.get(&hint_path).await
+            && let Ok(bytes) = res.bytes().await
+            && let Ok(version_str) = String::from_utf8(bytes.to_vec())
+            && let Ok(version) = version_str.trim().parse::<i32>()
+        {
+            let next_path =
+                object_store::path::Path::from(format!("metadata/v{}.metadata.json", version + 1));
+            if storage.head(&next_path).await.is_ok()
+                && let Ok(Some(max_v)) = Self::latest_version_in_store(storage).await
+            {
+                let path =
+                    object_store::path::Path::from(format!("metadata/v{}.metadata.json", max_v));
+                if let Ok(meta) = Self::load_from_store(storage, &path).await {
+                    return Ok(meta);
                 }
+            }
+            let path =
+                object_store::path::Path::from(format!("metadata/v{}.metadata.json", version));
+            if let Ok(meta) = Self::load_from_store(storage, &path).await {
+                return Ok(meta);
             }
         }
 

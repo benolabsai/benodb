@@ -95,19 +95,18 @@ fn cgroup_memory_limit_bytes() -> Option<u64> {
             let mut parts = line.splitn(3, ':');
             if let (Some(_hier), Some(controllers), Some(path)) =
                 (parts.next(), parts.next(), parts.next())
+                && controllers.split(',').any(|c| c == "memory")
             {
-                if controllers.split(',').any(|c| c == "memory") {
-                    let rel = path.trim().trim_start_matches('/');
-                    let file = if rel.is_empty() {
-                        std::path::PathBuf::from("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-                    } else {
-                        std::path::Path::new("/sys/fs/cgroup/memory")
-                            .join(rel)
-                            .join("memory.limit_in_bytes")
-                    };
-                    if let Some(limit) = read_limit(&file) {
-                        return Some(limit);
-                    }
+                let rel = path.trim().trim_start_matches('/');
+                let file = if rel.is_empty() {
+                    std::path::PathBuf::from("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                } else {
+                    std::path::Path::new("/sys/fs/cgroup/memory")
+                        .join(rel)
+                        .join("memory.limit_in_bytes")
+                };
+                if let Some(limit) = read_limit(&file) {
+                    return Some(limit);
                 }
             }
         }

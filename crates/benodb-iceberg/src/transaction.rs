@@ -13,7 +13,7 @@
 use crate::catalog::{TableRequirement, TableUpdate};
 use crate::manifest_types::Schema;
 use crate::types::{IcebergSnapshot, SnapshotRef};
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::collections::HashMap;
 
 /// A commit in progress: assertions about the base metadata plus the updates

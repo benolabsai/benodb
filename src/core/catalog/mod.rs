@@ -49,10 +49,10 @@ pub(crate) fn catalog_http_client_with_options(no_proxy: bool) -> reqwest::Clien
 use arrow::datatypes::SchemaRef;
 pub use config::CatalogConfig;
 pub use policy::{
-    get_catalog_policy, lint_policy, lock_catalog_read_only, record_policy_denial,
-    resolve_permissions_for_untrusted_connector, set_catalog_policy, set_catalog_schema_access,
-    CatalogPolicy, PolicyLintReport, SchemaPermissions, CATALOG_POLICY_FILE,
-    IMMUTABLE_SYSTEM_SCHEMAS, SCRATCH_SCHEMA,
+    CATALOG_POLICY_FILE, CatalogPolicy, IMMUTABLE_SYSTEM_SCHEMAS, PolicyLintReport, SCRATCH_SCHEMA,
+    SchemaPermissions, get_catalog_policy, lint_policy, lock_catalog_read_only,
+    record_policy_denial, resolve_permissions_for_untrusted_connector, set_catalog_policy,
+    set_catalog_schema_access,
 };
 
 /// Abstract Catalog Interface (Iceberg Compatible)
@@ -248,10 +248,10 @@ pub async fn create_catalog_async(
     // any client.
     if crate::core::storage::ssrf_guard_enabled() {
         for key in ["url", "uri", "oauth2-server-uri", "oauth2_server_uri"] {
-            if let Some(v) = config.get(key) {
-                if v.contains("://") {
-                    crate::core::storage::validate_external_uri(v)?;
-                }
+            if let Some(v) = config.get(key)
+                && v.contains("://")
+            {
+                crate::core::storage::validate_external_uri(v)?;
             }
         }
     }
@@ -559,9 +559,11 @@ mod tests {
             "warehouse".to_string(),
             "arn:aws:s3tables:us-west-2:123456789012:bucket/prod".to_string(),
         );
-        assert!(create_catalog_async(CatalogType::S3Tables, s3_cfg)
-            .await
-            .is_ok());
+        assert!(
+            create_catalog_async(CatalogType::S3Tables, s3_cfg)
+                .await
+                .is_ok()
+        );
 
         let mut s3_ssrf = HashMap::new();
         s3_ssrf.insert(
@@ -569,17 +571,21 @@ mod tests {
             "arn:aws:s3tables:us-west-2:123456789012:bucket/prod".to_string(),
         );
         s3_ssrf.insert("url".to_string(), "http://127.0.0.1:9999".to_string());
-        assert!(create_catalog_async(CatalogType::S3Tables, s3_ssrf)
-            .await
-            .is_err());
+        assert!(
+            create_catalog_async(CatalogType::S3Tables, s3_ssrf)
+                .await
+                .is_err()
+        );
 
         let mut glue_rest = HashMap::new();
         glue_rest.insert("mode".to_string(), "rest".to_string());
         glue_rest.insert("region".to_string(), "eu-central-1".to_string());
         glue_rest.insert("catalog_id".to_string(), "123456789012".to_string());
-        assert!(create_catalog_async(CatalogType::Glue, glue_rest)
-            .await
-            .is_ok());
+        assert!(
+            create_catalog_async(CatalogType::Glue, glue_rest)
+                .await
+                .is_ok()
+        );
 
         let mut unity_rest = HashMap::new();
         unity_rest.insert(
@@ -588,18 +594,22 @@ mod tests {
         );
         unity_rest.insert("token".to_string(), "pat-123".to_string());
         unity_rest.insert("warehouse".to_string(), "main".to_string());
-        assert!(create_catalog_async(CatalogType::Unity, unity_rest)
-            .await
-            .is_ok());
+        assert!(
+            create_catalog_async(CatalogType::Unity, unity_rest)
+                .await
+                .is_ok()
+        );
 
         let mut rest_sigv4 = HashMap::new();
         rest_sigv4.insert("url".to_string(), "https://api.example.com".to_string());
         rest_sigv4.insert("auth".to_string(), "sigv4".to_string());
         rest_sigv4.insert("region".to_string(), "us-east-1".to_string());
         rest_sigv4.insert("service".to_string(), "s3tables".to_string());
-        assert!(create_catalog_async(CatalogType::Rest, rest_sigv4)
-            .await
-            .is_ok());
+        assert!(
+            create_catalog_async(CatalogType::Rest, rest_sigv4)
+                .await
+                .is_ok()
+        );
 
         Ok(())
     }

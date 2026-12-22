@@ -15,13 +15,13 @@
 //! to scope aggregations in v1). See `docs/OPENSEARCH_COMPATIBILITY.md`.
 
 use arrow::array::{
-    Array, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
-    LargeStringArray, StringArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeStringArray, StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
 use benodb::{BenoDbError, Table};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 fn bad(reason: impl Into<String>) -> BenoDbError {
     BenoDbError::SchemaIncompatible {
@@ -692,7 +692,7 @@ async fn composite(
             other => {
                 return Err(bad(format!(
                     "composite source '{name}': unsupported order '{other}'"
-                )))
+                )));
             }
         };
         let missing_bucket = sbody
@@ -741,7 +741,7 @@ async fn composite(
             other => {
                 return Err(bad(format!(
                     "composite source '{name}': unsupported source type '{other}'"
-                )))
+                )));
             }
         };
 
@@ -867,10 +867,10 @@ async fn composite(
     }
 
     let mut out = Map::new();
-    if let Some(last) = buckets.last() {
-        if let Some(key) = last.get("key") {
-            out.insert("after_key".to_string(), key.clone());
-        }
+    if let Some(last) = buckets.last()
+        && let Some(key) = last.get("key")
+    {
+        out.insert("after_key".to_string(), key.clone());
     }
     out.insert("buckets".to_string(), Value::Array(buckets));
     Ok(Value::Object(out))

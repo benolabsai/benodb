@@ -4,9 +4,9 @@ use anyhow::Result;
 use arrow::array::{FixedSizeListArray, Float32Array, Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::index::VectorValue;
 use benodb::core::table::VectorSearchParams;
-use benodb::Table;
 use std::sync::Arc;
 
 #[tokio::test]

@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 // Licensed under MIT OR Apache-2.0.
 
-use benodb_gpu_ann::backend::cpu::CpuBackend;
 use benodb_gpu_ann::backend::GpuBackend;
+use benodb_gpu_ann::backend::cpu::CpuBackend;
 use benodb_gpu_ann::metric::Metric;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;

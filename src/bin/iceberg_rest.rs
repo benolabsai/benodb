@@ -7,12 +7,12 @@
 )]
 
 use ax_lib::{
+    Json, Router,
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
-    Json, Router,
 };
-use benodb::core::auth::{extract_auth_token, AuthConfig};
+use benodb::core::auth::{AuthConfig, extract_auth_token};
 use benodb::core::manifest::ManifestManager;
 use benodb::core::metadata::TableMetadata;
 use futures::StreamExt;
@@ -177,7 +177,7 @@ async fn health_check(state: ax_lib::extract::State<StartState>) -> impl IntoRes
 }
 
 async fn metrics_handler() -> impl IntoResponse {
-    use prometheus::{gather, TextEncoder};
+    use prometheus::{TextEncoder, gather};
     let encoder = TextEncoder::new();
     let metric_families = gather();
     let mut result = String::new();
@@ -271,10 +271,12 @@ async fn list_namespaces(
     while let Some(meta) = stream.next().await {
         if let Ok(meta) = meta {
             let path_str: String = meta.location.to_string();
-            if let Some(ns) = path_str.split('/').next() {
-                if !ns.is_empty() && !ns.starts_with('_') && !ns.contains('.') {
-                    namespaces.insert(vec![ns.to_string()]);
-                }
+            if let Some(ns) = path_str.split('/').next()
+                && !ns.is_empty()
+                && !ns.starts_with('_')
+                && !ns.contains('.')
+            {
+                namespaces.insert(vec![ns.to_string()]);
             }
         }
     }
@@ -317,17 +319,17 @@ async fn list_tables(
     while let Some(meta) = stream.next().await {
         if let Ok(meta) = meta {
             let path_str: String = meta.location.to_string();
-            if path_str.contains("/_manifest/") {
-                if let Some(table_name) = path_str.strip_prefix(&(namespace.clone() + "/")) {
-                    let parts: Vec<&str> = table_name.split('/').collect();
-                    if let Some(name) = parts.first() {
-                        if seen_tables.insert(name.to_string()) {
-                            tables.push(serde_json::json!({
-                                "namespace": [namespace],
-                                "name": name
-                            }));
-                        }
-                    }
+            if path_str.contains("/_manifest/")
+                && let Some(table_name) = path_str.strip_prefix(&(namespace.clone() + "/"))
+            {
+                let parts: Vec<&str> = table_name.split('/').collect();
+                if let Some(name) = parts.first()
+                    && seen_tables.insert(name.to_string())
+                {
+                    tables.push(serde_json::json!({
+                        "namespace": [namespace],
+                        "name": name
+                    }));
                 }
             }
         }
@@ -377,20 +379,21 @@ async fn get_table(
     let metadata_result = TableMetadata::load_latest(store.as_ref()).await;
 
     // Get version from hint for filename
-    let version = if let Ok(res) = store
+    let version = match store
         .get(&object_store::path::Path::from(
             "metadata/version-hint.text",
         ))
         .await
     {
-        let bytes = res.bytes().await.unwrap_or_default();
-        String::from_utf8(bytes.to_vec())
-            .unwrap_or_else(|_| "0".to_string())
-            .trim()
-            .parse::<i32>()
-            .unwrap_or(0)
-    } else {
-        0
+        Ok(res) => {
+            let bytes = res.bytes().await.unwrap_or_default();
+            String::from_utf8(bytes.to_vec())
+                .unwrap_or_else(|_| "0".to_string())
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(0)
+        }
+        _ => 0,
     };
 
     match metadata_result {
@@ -770,25 +773,25 @@ async fn update_table(
         .await
         .unwrap_or((benodb::core::manifest::Manifest::default(), 0));
 
-    if let Some(ref reqs) = payload.requirements {
-        if let Err(msg) = validate_requirements(
+    if let Some(ref reqs) = payload.requirements
+        && let Err(msg) = validate_requirements(
             reqs,
             existing_meta.as_ref(),
             &current_manifest,
             current_manifest_ver,
-        ) {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": {
-                        "message": msg,
-                        "type": "CommitFailedException",
-                        "code": 409
-                    }
-                })),
-            )
-                .into_response();
-        }
+        )
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": {
+                    "message": msg,
+                    "type": "CommitFailedException",
+                    "code": 409
+                }
+            })),
+        )
+            .into_response();
     }
 
     let expected_manifest_ver = if payload.requirements.as_ref().is_some_and(|r| !r.is_empty())
@@ -921,25 +924,24 @@ async fn update_table(
                                     Ok(m_res) => {
                                         println!("Read manifest file: {}", clean_path);
                                         let m_bytes = m_res.bytes().await.unwrap_or_default();
-                                        if let Ok(m_entries) =
-                                            benodb::core::iceberg::read_manifest(&m_bytes[..])
-                                        {
-                                            println!(
-                                                "Manifest contains {} entries",
-                                                m_entries.len()
-                                            );
-                                            // Convert entries
-                                            let schema = current_manifest
-                                                .schemas
-                                                .last()
-                                                .or(current_manifest.schemas.first());
+                                        match benodb::core::iceberg::read_manifest(&m_bytes[..]) {
+                                            Ok(m_entries) => {
+                                                println!(
+                                                    "Manifest contains {} entries",
+                                                    m_entries.len()
+                                                );
+                                                // Convert entries
+                                                let schema = current_manifest
+                                                    .schemas
+                                                    .last()
+                                                    .or(current_manifest.schemas.first());
 
-                                            if let Some(s) = schema {
-                                                for ie in m_entries {
-                                                    // Only add active files
-                                                    if ie.status == 1 || ie.status == 0 {
-                                                        // ADDED or EXISTING
-                                                        match benodb::core::iceberg::convert_iceberg_to_object(&ie, s, &current_manifest.partition_spec) {
+                                                if let Some(s) = schema {
+                                                    for ie in m_entries {
+                                                        // Only add active files
+                                                        if ie.status == 1 || ie.status == 0 {
+                                                            // ADDED or EXISTING
+                                                            match benodb::core::iceberg::convert_iceberg_to_object(&ie, s, &current_manifest.partition_spec) {
                                                              Ok(benodb::core::iceberg::IcebergManifestObject::Data(me)) => {
                                                                  snapshot_data_entries.push(*me);
                                                              },
@@ -950,18 +952,20 @@ async fn update_table(
                                                                  println!("Warning: Failed to convert iceberg object: {}", e);
                                                              }
                                                          }
+                                                        }
                                                     }
+                                                } else {
+                                                    println!(
+                                                        "Warning: No schema available to decode stats"
+                                                    );
                                                 }
-                                            } else {
+                                            }
+                                            _ => {
                                                 println!(
-                                                    "Warning: No schema available to decode stats"
+                                                    "Failed to parse Avro manifest: {}",
+                                                    clean_path
                                                 );
                                             }
-                                        } else {
-                                            println!(
-                                                "Failed to parse Avro manifest: {}",
-                                                clean_path
-                                            );
                                         }
                                     }
                                     Err(e) => {
@@ -1088,29 +1092,27 @@ async fn update_table(
 
     match manager.commit(&new_entries, &[], commit_metadata).await {
         Ok(committed_manifest) => {
-            if has_meta_updates {
-                if let Some(ref ts) = table_store {
-                    let _ = TableMetadata::commit_update_atomic(
-                        ts.as_ref(),
-                        committed_manifest.version as i32,
-                        move |existing| match existing {
-                            Some(mut meta) => {
-                                meta.schemas = committed_manifest.schemas.clone();
-                                meta.current_schema_id = committed_manifest.current_schema_id;
-                                meta.properties = committed_manifest.properties.clone();
-                                meta.last_updated_ms =
-                                    meta.last_updated_ms.max(committed_manifest.timestamp_ms);
-                                Ok(benodb::core::metadata::MetadataUpdateOutcome::Updated(meta))
-                            }
-                            None => Ok(
-                                benodb::core::metadata::MetadataUpdateOutcome::AlreadyCurrent(
-                                    TableMetadata::default(),
-                                ),
+            if has_meta_updates && let Some(ref ts) = table_store {
+                let _ = TableMetadata::commit_update_atomic(
+                    ts.as_ref(),
+                    committed_manifest.version as i32,
+                    move |existing| match existing {
+                        Some(mut meta) => {
+                            meta.schemas = committed_manifest.schemas.clone();
+                            meta.current_schema_id = committed_manifest.current_schema_id;
+                            meta.properties = committed_manifest.properties.clone();
+                            meta.last_updated_ms =
+                                meta.last_updated_ms.max(committed_manifest.timestamp_ms);
+                            Ok(benodb::core::metadata::MetadataUpdateOutcome::Updated(meta))
+                        }
+                        None => Ok(
+                            benodb::core::metadata::MetadataUpdateOutcome::AlreadyCurrent(
+                                TableMetadata::default(),
                             ),
-                        },
-                    )
-                    .await;
-                }
+                        ),
+                    },
+                )
+                .await;
             }
             // Return updated metadata
             get_table(ax_lib::extract::Path((prefix, namespace, table)))

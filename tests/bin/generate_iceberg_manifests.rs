@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use apache_avro::{
-    types::{Record, Value},
     Codec, Schema, Writer,
+    types::{Record, Value},
 };
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field as ArrowField, Schema as ArrowSchema};

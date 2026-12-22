@@ -408,10 +408,10 @@ pub fn merge_schemas(base: &Schema, incoming: &Schema) -> Result<Schema, InferEr
 /// Re-point a field-less [`InferError::Conflict`] at the column being
 /// merged.
 fn rewrite_field(mut err: InferError, field: &str) -> InferError {
-    if let InferError::Conflict { field: f, .. } = &mut err {
-        if f.is_empty() {
-            *f = field.to_string();
-        }
+    if let InferError::Conflict { field: f, .. } = &mut err
+        && f.is_empty()
+    {
+        *f = field.to_string();
     }
     err
 }

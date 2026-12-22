@@ -17,7 +17,7 @@
 //! single-level Louvain implementation.
 
 use crate::core::sql::graph_udf::graph_view::{
-    coerce_to_u64_array, extract_scalar_f32, GraphAccumulatorBase,
+    GraphAccumulatorBase, coerce_to_u64_array, extract_scalar_f32,
 };
 use arrow::array::{Array, ArrayRef, Float32Array, Float64Array, ListBuilder, UInt64Builder};
 use arrow::datatypes::{DataType, Field};
@@ -192,10 +192,10 @@ impl Accumulator for LeidenAccumulator {
         if let Some(r_arr) = states
             .get(5)
             .and_then(|a| a.as_any().downcast_ref::<Float32Array>())
+            && !r_arr.is_empty()
+            && r_arr.is_valid(0)
         {
-            if !r_arr.is_empty() && r_arr.is_valid(0) {
-                self.resolution = r_arr.value(0);
-            }
+            self.resolution = r_arr.value(0);
         }
 
         Ok(())

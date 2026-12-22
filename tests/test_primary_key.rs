@@ -106,10 +106,11 @@ async fn test_compound_primary_key_uniqueness() -> anyhow::Result<()> {
         res.is_err(),
         "Should have failed due to duplicate compound PK (1, 100)"
     );
-    assert!(res
-        .unwrap_err()
-        .to_string()
-        .contains("Duplicate primary key error"));
+    assert!(
+        res.unwrap_err()
+            .to_string()
+            .contains("Duplicate primary key error")
+    );
 
     Ok(())
 }
@@ -246,10 +247,11 @@ async fn test_compound_primary_key_staged_write_uniqueness() -> anyhow::Result<(
         res4.is_err(),
         "Should have failed due to duplicate compound PK within batch"
     );
-    assert!(res4
-        .unwrap_err()
-        .to_string()
-        .contains("Duplicate primary key error"));
+    assert!(
+        res4.unwrap_err()
+            .to_string()
+            .contains("Duplicate primary key error")
+    );
 
     Ok(())
 }
@@ -302,9 +304,11 @@ async fn test_concurrent_primary_key_writes_serialized() -> anyhow::Result<()> {
 
     assert_eq!(successes, 1, "Exactly one concurrent write must succeed");
     assert_eq!(failures.len(), 1);
-    assert!(failures[0]
-        .to_string()
-        .contains("Duplicate primary key error"));
+    assert!(
+        failures[0]
+            .to_string()
+            .contains("Duplicate primary key error")
+    );
 
     Ok(())
 }
@@ -352,10 +356,11 @@ async fn test_composite_pk_multi_row_single_batch() -> anyhow::Result<()> {
 
     let res = table.write_async(vec![dup_batch]).await;
     assert!(res.is_err(), "Duplicate composite key must be rejected");
-    assert!(res
-        .unwrap_err()
-        .to_string()
-        .contains("Duplicate primary key error"));
+    assert!(
+        res.unwrap_err()
+            .to_string()
+            .contains("Duplicate primary key error")
+    );
 
     Ok(())
 }
@@ -453,10 +458,11 @@ async fn test_staged_writes_enforce_pk_uniqueness_at_commit_boundary() -> anyhow
         res.is_err(),
         "Task 2 must be rejected at commit boundary due to duplicate PK committed by Task 1"
     );
-    assert!(res
-        .unwrap_err()
-        .to_string()
-        .contains("Duplicate primary key error"));
+    assert!(
+        res.unwrap_err()
+            .to_string()
+            .contains("Duplicate primary key error")
+    );
 
     Ok(())
 }
@@ -583,10 +589,11 @@ async fn test_mixed_write_path_pk_race_buffered_and_staged() -> anyhow::Result<(
         res.is_err(),
         "Staged commit must reject key present in active write buffer"
     );
-    assert!(res
-        .unwrap_err()
-        .to_string()
-        .contains("Duplicate primary key error"));
+    assert!(
+        res.unwrap_err()
+            .to_string()
+            .contains("Duplicate primary key error")
+    );
 
     Ok(())
 }

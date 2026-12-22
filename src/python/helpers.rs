@@ -646,10 +646,11 @@ pub fn validate_record_batch(obj: &Bound<'_, PyAny>) -> PyResult<()> {
     // PyArrow RecordBatch reports its type as "RecordBatch" or "pyarrow.lib.RecordBatch"
     let type_name_str = type_name.to_string_lossy();
     if !type_name_str.ends_with("RecordBatch") {
-        return Err(pyo3::exceptions::PyTypeError::new_err(
-            format!("Expected pyarrow.RecordBatch, got '{}'. \
-                     Pass a RecordBatch, a list of RecordBatches, a PyArrow Table, or a Pandas DataFrame.", type_name)
-        ));
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "Expected pyarrow.RecordBatch, got '{}'. \
+                     Pass a RecordBatch, a list of RecordBatches, a PyArrow Table, or a Pandas DataFrame.",
+            type_name
+        )));
     }
     Ok(())
 }

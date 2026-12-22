@@ -12,8 +12,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use lazy_static::lazy_static;
-use prometheus::register_int_counter_vec;
 use prometheus::IntCounterVec;
+use prometheus::register_int_counter_vec;
 
 lazy_static! {
     /// Outcome of the per-file parsed-delete cache lookup. Label `result`

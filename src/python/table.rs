@@ -561,7 +561,7 @@ impl PyTable {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "Unsupported quantization type: {}. Use 'tq8', 'sq8', 'tq4', or 'pq'.",
                     type_
-                )))
+                )));
             }
         };
 
@@ -853,7 +853,7 @@ impl PyTable {
         filter: Option<String>,
         columns: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
-        use crate::core::dlpack::{export_buffer, DlPackDType};
+        use crate::core::dlpack::{DlPackDType, export_buffer};
 
         let column_refs: Option<Vec<&str>> = columns
             .as_ref()
@@ -1954,7 +1954,10 @@ impl PyTable {
         // Auto-detect the edge endpoint columns (source/src/… , target/dst/…)
         // rather than assuming `source`/`target`.
         let (src, tgt) = edge_endpoint_columns(&self.table);
-        let query = format!("SELECT unnest(graph_pagerank(arrow_cast({src}, 'UInt64'), arrow_cast({tgt}, 'UInt64'), arrow_cast({}, 'Float64'), arrow_cast({}, 'UInt32'))) FROM t", damping, iterations);
+        let query = format!(
+            "SELECT unnest(graph_pagerank(arrow_cast({src}, 'UInt64'), arrow_cast({tgt}, 'UInt64'), arrow_cast({}, 'Float64'), arrow_cast({}, 'UInt32'))) FROM t",
+            damping, iterations
+        );
         self.execute_sql(py, query)
     }
 
@@ -2142,7 +2145,10 @@ impl PyTable {
 
     fn shortest_path(&self, py: Python<'_>, start_node: u64, end_node: u64) -> PyResult<Py<PyAny>> {
         let (src, tgt) = edge_endpoint_columns(&self.table);
-        let query = format!("SELECT unnest(graph_shortest_path(arrow_cast({src}, 'UInt64'), arrow_cast({tgt}, 'UInt64'), arrow_cast({}, 'UInt64'), arrow_cast({}, 'UInt64'))) AS node FROM t", start_node, end_node);
+        let query = format!(
+            "SELECT unnest(graph_shortest_path(arrow_cast({src}, 'UInt64'), arrow_cast({tgt}, 'UInt64'), arrow_cast({}, 'UInt64'), arrow_cast({}, 'UInt64'))) AS node FROM t",
+            start_node, end_node
+        );
         self.execute_sql(py, query)
     }
 
@@ -2291,7 +2297,7 @@ impl PyTable {
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "unknown drift mode '{other}' (expected auto|in_memory|out_of_core|cached)"
-                )))
+                )));
             }
         };
         let rt = self.table.runtime();
@@ -2994,7 +3000,10 @@ impl PyTable {
         node1: u64,
         node2: u64,
     ) -> PyResult<Py<PyAny>> {
-        let query = format!("SELECT graph_preferential_attachment(arrow_cast(source, 'UInt64'), arrow_cast(target, 'UInt64'), arrow_cast({}, 'UInt64'), arrow_cast({}, 'UInt64')) AS score FROM t", node1, node2);
+        let query = format!(
+            "SELECT graph_preferential_attachment(arrow_cast(source, 'UInt64'), arrow_cast(target, 'UInt64'), arrow_cast({}, 'UInt64'), arrow_cast({}, 'UInt64')) AS score FROM t",
+            node1, node2
+        );
         self.execute_sql(py, query)
     }
 

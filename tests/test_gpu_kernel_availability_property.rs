@@ -6,10 +6,10 @@
 // Property: For any distance metric (Cosine, Inner Product, L1, Hamming, Jaccard) and any
 // available GPU backend, the system should successfully compute distances using GPU acceleration.
 
-use benodb::core::index::gpu::{
-    compute_distance, set_thread_gpu_context, ComputeBackend, ComputeContext,
-};
 use benodb::core::index::VectorMetric;
+use benodb::core::index::gpu::{
+    ComputeBackend, ComputeContext, compute_distance, set_thread_gpu_context,
+};
 use proptest::prelude::*;
 
 // Strategy for generating valid vector dimensions

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use super::Table;
 use crate::core::manifest::ManifestManager;
-use crate::core::merge::{align_batch_to_schema, MergeCommitAction, MergePlanner};
+use crate::core::merge::{MergeCommitAction, MergePlanner, align_batch_to_schema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeMode {

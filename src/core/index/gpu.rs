@@ -23,13 +23,13 @@ use std::collections::HashMap;
     not(all(target_os = "windows", target_arch = "aarch64")),
     feature = "cuda"
 ))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 #[cfg(all(
     not(target_os = "macos"),
     not(all(target_os = "windows", target_arch = "aarch64")),
     feature = "cuda"
 ))]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(all(
     not(target_os = "macos"),
@@ -2093,12 +2093,12 @@ pub fn compute_binary_distance(
     if n < threshold && context.backend != ComputeBackend::Cpu {
         return compute_binary_cpu(query, vectors, dim_bytes, metric);
     }
-    if let Some(imp) = &context.implementation {
-        if let Ok(out) = imp.compute_binary_distance(query, vectors, dim_bytes, metric) {
-            return Ok(out);
-        }
-        // Backend has no packed kernel -> fall through to CPU.
+    if let Some(imp) = &context.implementation
+        && let Ok(out) = imp.compute_binary_distance(query, vectors, dim_bytes, metric)
+    {
+        return Ok(out);
     }
+    // Backend has no packed kernel -> fall through to CPU.
     compute_binary_cpu(query, vectors, dim_bytes, metric)
 }
 
@@ -2623,19 +2623,15 @@ mod tests {
     fn random_vectors(n: usize, dim: usize, seed: u64, binary: bool) -> (Vec<f32>, Vec<f32>) {
         use rand::{Rng, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let gen = |rng: &mut rand::rngs::StdRng| {
+        let r#gen = |rng: &mut rand::rngs::StdRng| {
             if binary {
-                if rng.gen_bool(0.5) {
-                    1.0
-                } else {
-                    0.0
-                }
+                if rng.gen_bool(0.5) { 1.0 } else { 0.0 }
             } else {
                 rng.gen_range(-1.0f32..1.0f32)
             }
         };
-        let query: Vec<f32> = (0..dim).map(|_| gen(&mut rng)).collect();
-        let vectors: Vec<f32> = (0..n * dim).map(|_| gen(&mut rng)).collect();
+        let query: Vec<f32> = (0..dim).map(|_| r#gen(&mut rng)).collect();
+        let vectors: Vec<f32> = (0..n * dim).map(|_| r#gen(&mut rng)).collect();
         (query, vectors)
     }
 
@@ -2738,8 +2734,8 @@ mod tests {
     fn random_packed(n: usize, dim_bytes: usize, seed: u64) -> (Vec<u8>, Vec<u8>) {
         use rand::{Rng, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let query: Vec<u8> = (0..dim_bytes).map(|_| rng.gen()).collect();
-        let vectors: Vec<u8> = (0..n * dim_bytes).map(|_| rng.gen()).collect();
+        let query: Vec<u8> = (0..dim_bytes).map(|_| rng.r#gen()).collect();
+        let vectors: Vec<u8> = (0..n * dim_bytes).map(|_| rng.r#gen()).collect();
         (query, vectors)
     }
 

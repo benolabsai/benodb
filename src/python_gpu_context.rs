@@ -81,19 +81,19 @@ impl PyDevice {
                     ))
                 })?
             }
-            "rocm" | "hip" => ComputeContext::cached(ComputeBackend::Rocm, device_id).map_err(
-                |e| {
+            "rocm" | "hip" => {
+                ComputeContext::cached(ComputeBackend::Rocm, device_id).map_err(|e| {
                     pyo3::exceptions::PyRuntimeError::new_err(format!(
                         "ROCm device {} not available: {}",
                         device_id, e
                     ))
-                },
-            )?,
+                })?
+            }
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "Unknown device type '{}'. Valid types: 'cpu', 'cuda', 'mps', 'intel', 'rocm', 'gpu', 'auto'",
                     backend_str
-                )))
+                )));
             }
         };
 

@@ -12,9 +12,9 @@ use std::sync::Arc;
 use arrow::array::UInt64Array;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::sql::graph_udf::graph_view::GraphView;
 use benodb::core::table::graph::GraphNeighborhoodOptions;
-use benodb::Table;
 use tempfile::tempdir;
 
 fn edges(edges: &[(u64, u64)]) -> RecordBatch {

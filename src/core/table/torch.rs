@@ -32,7 +32,7 @@
 //! CPU first; [`Table::to_tensors_async`] stages the exported copy onto the
 //! requested device.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use arrow::array::{Array, FixedSizeListArray, Float32Array, Float64Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -43,8 +43,8 @@ use tch::{Device, Kind, Tensor};
 
 use crate::core::planner::FilterExpr;
 use crate::core::search::rrf::ScoredResult;
-use crate::core::table::read::coalesce_record_batch_stream;
 use crate::core::table::Table;
+use crate::core::table::read::coalesce_record_batch_stream;
 
 /// Column name used when `write_tensor_async` receives an id tensor.
 pub const TORCH_ID_COLUMN: &str = "id";

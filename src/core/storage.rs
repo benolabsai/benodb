@@ -2,8 +2,8 @@
 
 use anyhow::{Context, Result};
 use object_store::{
-    aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, gcp::GoogleCloudStorageBuilder,
-    http::HttpBuilder, local::LocalFileSystem, memory::InMemory, ObjectStore,
+    ObjectStore, aws::AmazonS3Builder, azure::MicrosoftAzureBuilder,
+    gcp::GoogleCloudStorageBuilder, http::HttpBuilder, local::LocalFileSystem, memory::InMemory,
 };
 use std::collections::HashMap;
 use std::net::ToSocketAddrs;
@@ -117,10 +117,10 @@ pub(crate) fn is_already_exists(err: &object_store::Error) -> bool {
 pub(crate) fn is_emfile(err: &object_store::Error) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = current {
-        if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
-            if io_err.raw_os_error() == Some(24) {
-                return true;
-            }
+        if let Some(io_err) = e.downcast_ref::<std::io::Error>()
+            && io_err.raw_os_error() == Some(24)
+        {
+            return true;
         }
         current = e.source();
     }
@@ -275,10 +275,10 @@ pub fn validate_external_uri(uri: &str) -> Result<()> {
         None => return Ok(()), // no host → nothing to check (e.g. `memory://`)
     };
     // Test-only escape hatch; see `SSRF_ALLOW_HOSTS_ENV`.
-    if let Some(host_str) = url.host_str() {
-        if is_allowlisted_loopback(host_str) {
-            return Ok(());
-        }
+    if let Some(host_str) = url.host_str()
+        && is_allowlisted_loopback(host_str)
+    {
+        return Ok(());
     }
     match host {
         url::Host::Domain(d) => {
@@ -290,12 +290,10 @@ pub fn validate_external_uri(uri: &str) -> Result<()> {
             }
             // Non-special schemes (`az://`, `gs://`) parse IP literals as
             // opaque domains rather than `Host::Ipv4`/`Ipv6`, so re-check.
-            if let Ok(ip) = d.parse::<std::net::IpAddr>() {
-                if is_internal_ip(ip) {
-                    anyhow::bail!(
-                        "SSRF guard: internal address {ip} is not allowed in external URIs"
-                    );
-                }
+            if let Ok(ip) = d.parse::<std::net::IpAddr>()
+                && is_internal_ip(ip)
+            {
+                anyhow::bail!("SSRF guard: internal address {ip} is not allowed in external URIs");
             }
             // Resolve the name only for the schemes that fetch over HTTP. A
             // bucket name in `s3://`, `gs://`, or `az://` is not a DNS name:
@@ -311,16 +309,16 @@ pub fn validate_external_uri(uri: &str) -> Result<()> {
             // to, so a rebinding attack that answers differently between this
             // check and the connect is not caught here. Pinning belongs in the
             // HTTP connector, not in a URI validator.
-            if matches!(url.scheme(), "http" | "https") {
-                if let Ok(addrs) = (d, 0u16).to_socket_addrs() {
-                    for addr in addrs {
-                        if is_internal_ip(addr.ip()) {
-                            anyhow::bail!(
-                                "SSRF guard: host '{}' resolves to internal address {}",
-                                d,
-                                addr.ip()
-                            );
-                        }
+            if matches!(url.scheme(), "http" | "https")
+                && let Ok(addrs) = (d, 0u16).to_socket_addrs()
+            {
+                for addr in addrs {
+                    if is_internal_ip(addr.ip()) {
+                        anyhow::bail!(
+                            "SSRF guard: host '{}' resolves to internal address {}",
+                            d,
+                            addr.ip()
+                        );
                     }
                 }
             }
@@ -397,14 +395,14 @@ fn validate_endpoint_env_vars() -> Result<()> {
         "GOOGLE_ENDPOINT",
         "GCS_ENDPOINT",
     ] {
-        if let Ok(v) = std::env::var(key) {
-            if v.contains("://") {
-                validate_external_uri(&v).with_context(|| format!("SSRF guard: {key}"))?;
-                // Residency pin (gap 6): a custom endpoint outside the
-                // allowlisted regions is a rejection while the pin is set.
-                crate::core::residency::check_endpoint(&v)
-                    .with_context(|| format!("residency pin: {key}"))?;
-            }
+        if let Ok(v) = std::env::var(key)
+            && v.contains("://")
+        {
+            validate_external_uri(&v).with_context(|| format!("SSRF guard: {key}"))?;
+            // Residency pin (gap 6): a custom endpoint outside the
+            // allowlisted regions is a rejection while the pin is set.
+            crate::core::residency::check_endpoint(&v)
+                .with_context(|| format!("residency pin: {key}"))?;
         }
     }
     Ok(())
@@ -674,10 +672,12 @@ mod tests {
     fn test_unsupported_scheme() {
         let result = create_object_store("ftp://example.com/bucket");
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Unsupported scheme"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Unsupported scheme")
+        );
     }
 
     #[test]
@@ -708,14 +708,18 @@ mod tests {
         assert!(result2.is_err());
 
         // Both should fail due to missing credentials, not URI parsing
-        assert!(!result1
-            .unwrap_err()
-            .to_string()
-            .contains("Unsupported scheme"));
-        assert!(!result2
-            .unwrap_err()
-            .to_string()
-            .contains("Unsupported scheme"));
+        assert!(
+            !result1
+                .unwrap_err()
+                .to_string()
+                .contains("Unsupported scheme")
+        );
+        assert!(
+            !result2
+                .unwrap_err()
+                .to_string()
+                .contains("Unsupported scheme")
+        );
     }
 
     #[test]

@@ -165,9 +165,11 @@ async fn manifest_metadata_scales_and_prunes() -> Result<()> {
 
     // A non-matching predicate prunes everything.
     let none_expr = FilterExpr::parse_sql("year = 1900", table.arrow_schema()).await?;
-    assert!(planner
-        .prune_entries(&entries, Some(&none_expr), None)
-        .is_empty());
+    assert!(
+        planner
+            .prune_entries(&entries, Some(&none_expr), None)
+            .is_empty()
+    );
 
     eprintln!(
         "manifest scale: entries={total} per_year={per_year} commit={commit_ms}ms load_latest_full={load_ms}ms manifest_list={list_ms}ms full_decode={full_decode_ms}ms pruned_decode={pruned_decode_ms}ms prune(year=2012)={prune_ms}ms kept={}",

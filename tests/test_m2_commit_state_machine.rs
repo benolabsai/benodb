@@ -10,8 +10,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -24,10 +24,11 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
-use benodb::core::catalog::rest::RestCatalogClient;
+use benodb::Table;
 use benodb::core::catalog::Catalog;
+use benodb::core::catalog::rest::RestCatalogClient;
 use benodb::core::error::BenoDbError;
-use benodb::core::fault_injection::{arm, disarm, CrashPoint};
+use benodb::core::fault_injection::{CrashPoint, arm, disarm};
 use benodb::core::index::{VectorMetric, VectorValue};
 use benodb::core::manifest::{
     IndexAlgorithm, ManifestEntry, ManifestManager, PartitionSpec, SortOrder,
@@ -36,11 +37,10 @@ use benodb::core::metadata::{Snapshot, TableMetadata};
 use benodb::core::storage::create_object_store;
 use benodb::core::table::builder::TableBuilder;
 use benodb::core::table::{TableEvent, VectorSearchParams, WalDurability};
-use benodb::Table;
 use futures::stream::BoxStream;
+use object_store::ObjectStoreExt as _;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
-use object_store::ObjectStoreExt as _;
 use object_store::{
     GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
@@ -264,10 +264,10 @@ fn collect_parquet_rel_paths(dir: &Path) -> Result<HashSet<String>> {
                     continue;
                 }
                 walk(root, &path, out)?;
-            } else if path.extension().and_then(|s| s.to_str()) == Some("parquet") {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    out.insert(rel.to_string_lossy().to_string());
-                }
+            } else if path.extension().and_then(|s| s.to_str()) == Some("parquet")
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.insert(rel.to_string_lossy().to_string());
             }
         }
         Ok(())
@@ -920,10 +920,10 @@ async fn rest_commit_table(
                 }
             }
             "add-snapshot" => {
-                if let Some(snap_val) = u.get("snapshot") {
-                    if let Ok(snap) = serde_json::from_value::<Snapshot>(snap_val.clone()) {
-                        meta.add_snapshot(snap);
-                    }
+                if let Some(snap_val) = u.get("snapshot")
+                    && let Ok(snap) = serde_json::from_value::<Snapshot>(snap_val.clone())
+                {
+                    meta.add_snapshot(snap);
                 }
             }
             "set-current-snapshot" => {

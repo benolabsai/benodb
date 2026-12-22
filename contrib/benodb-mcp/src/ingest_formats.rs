@@ -14,7 +14,7 @@
 use anyhow::{Context, Result};
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -97,10 +97,11 @@ pub fn extract_docx_records(data: &[u8], file_path: &str, chunk_size: usize) -> 
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if in_p && in_t {
-                    if let Ok(text) = e.unescape() {
-                        cur_para.push_str(&text);
-                    }
+                if in_p
+                    && in_t
+                    && let Ok(text) = e.unescape()
+                {
+                    cur_para.push_str(&text);
                 }
             }
             Ok(Event::Eof) => break,
@@ -180,10 +181,8 @@ pub fn extract_pptx_records(data: &[u8], file_path: &str) -> Result<Vec<Value>> 
                     }
                 }
                 Ok(Event::Text(ref e)) => {
-                    if in_t {
-                        if let Ok(t) = e.unescape() {
-                            slide_text.push_str(&t);
-                        }
+                    if in_t && let Ok(t) = e.unescape() {
+                        slide_text.push_str(&t);
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -234,29 +233,28 @@ pub fn extract_xml_records(data: &[u8], file_path: &str) -> Result<Vec<Value>> {
             }
             Ok(Event::End(ref e)) => {
                 let tag_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if let Some(depth) = cur_record_depth {
-                    if path_stack.len() == depth {
-                        if let Some(map) = cur_record_map.take() {
-                            records.push(Value::Object(map));
-                        }
-                        cur_record_depth = None;
+                if let Some(depth) = cur_record_depth
+                    && path_stack.len() == depth
+                {
+                    if let Some(map) = cur_record_map.take() {
+                        records.push(Value::Object(map));
                     }
+                    cur_record_depth = None;
                 }
-                if let Some(last) = path_stack.last() {
-                    if last == &tag_name {
-                        path_stack.pop();
-                    }
+                if let Some(last) = path_stack.last()
+                    && last == &tag_name
+                {
+                    path_stack.pop();
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if let Some(ref mut map) = cur_record_map {
-                    if let Some(tag) = path_stack.last() {
-                        if let Ok(text) = e.unescape() {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                map.insert(tag.clone(), json!(trimmed));
-                            }
-                        }
+                if let Some(ref mut map) = cur_record_map
+                    && let Some(tag) = path_stack.last()
+                    && let Ok(text) = e.unescape()
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        map.insert(tag.clone(), json!(trimmed));
                     }
                 }
             }
@@ -428,10 +426,10 @@ pub fn parse_file_bytes_with_custom(
     custom_extractor: Option<CustomFileExtractor>,
 ) -> Result<Vec<Value>> {
     // 1. Check custom domain extractor first
-    if let Some(custom) = custom_extractor {
-        if let Some(res) = custom(raw_bytes, file_path, ext, chunk_size) {
-            return res;
-        }
+    if let Some(custom) = custom_extractor
+        && let Some(res) = custom(raw_bytes, file_path, ext, chunk_size)
+    {
+        return res;
     }
 
     // 2. Transparent Zstandard decompression (.zst, .zstd)

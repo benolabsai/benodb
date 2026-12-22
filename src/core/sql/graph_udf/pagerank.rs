@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::sql::graph_udf::graph_view::{
-    extract_scalar_f64, extract_scalar_u32, GraphAccumulatorBase,
+    GraphAccumulatorBase, extract_scalar_f64, extract_scalar_u32,
 };
 use ahash::AHashMap as HashMap;
 use arrow::array::{Array, ArrayRef, ListBuilder, StructBuilder, UInt64Builder};
@@ -120,15 +120,15 @@ impl Accumulator for PageRankAccumulator {
         let damping_idx = states.len().saturating_sub(2).max(4);
         let iter_idx = states.len().saturating_sub(1).max(5);
 
-        if states.len() > damping_idx {
-            if let Some(val) = extract_scalar_f64(&states[damping_idx], 0) {
-                self.damping = val;
-            }
+        if states.len() > damping_idx
+            && let Some(val) = extract_scalar_f64(&states[damping_idx], 0)
+        {
+            self.damping = val;
         }
-        if states.len() > iter_idx {
-            if let Some(val) = extract_scalar_u32(&states[iter_idx], 0) {
-                self.iterations = val;
-            }
+        if states.len() > iter_idx
+            && let Some(val) = extract_scalar_u32(&states[iter_idx], 0)
+        {
+            self.iterations = val;
         }
 
         Ok(())
@@ -143,16 +143,18 @@ impl Accumulator for PageRankAccumulator {
 
         self.base.update_edge_batch(values, Some(4), Some(5))?;
 
-        if values.len() > 2 && !values[2].is_empty() {
-            if let Some(val) = extract_scalar_f64(&values[2], 0) {
-                self.damping = val;
-            }
+        if values.len() > 2
+            && !values[2].is_empty()
+            && let Some(val) = extract_scalar_f64(&values[2], 0)
+        {
+            self.damping = val;
         }
 
-        if values.len() > 3 && !values[3].is_empty() {
-            if let Some(val) = extract_scalar_u32(&values[3], 0) {
-                self.iterations = val;
-            }
+        if values.len() > 3
+            && !values[3].is_empty()
+            && let Some(val) = extract_scalar_u32(&values[3], 0)
+        {
+            self.iterations = val;
         }
 
         Ok(())

@@ -47,7 +47,8 @@ fn vector_batch(n: i32, dim: usize) -> anyhow::Result<RecordBatch> {
 async fn commit_builds_cluster_artifact_above_row_threshold() -> anyhow::Result<()> {
     // This test binary is its own process, so the override lands before the
     // first read of the OnceLock-cached threshold.
-    std::env::set_var("BDB_AUTO_CLUSTER_MIN_ROWS", "100");
+    // FIXME: Audit that the environment access only happens in single-threaded code.
+    unsafe { std::env::set_var("BDB_AUTO_CLUSTER_MIN_ROWS", "100") };
 
     let dir = tempfile::tempdir()?;
     let uri = format!("file://{}", dir.path().display());

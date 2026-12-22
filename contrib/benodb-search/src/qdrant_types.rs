@@ -439,14 +439,14 @@ impl WithPayload {
         match self {
             WithPayload::Bool(_) => true,
             WithPayload::Selector(sel) => {
-                if let Some(include) = &sel.include {
-                    if !include.is_empty() {
-                        return include.iter().any(|i| {
-                            i == field
-                                || i.starts_with(&format!("{field}."))
-                                || field.starts_with(&format!("{i}."))
-                        });
-                    }
+                if let Some(include) = &sel.include
+                    && !include.is_empty()
+                {
+                    return include.iter().any(|i| {
+                        i == field
+                            || i.starts_with(&format!("{field}."))
+                            || field.starts_with(&format!("{i}."))
+                    });
                 }
                 if let Some(exclude) = &sel.exclude {
                     return !exclude

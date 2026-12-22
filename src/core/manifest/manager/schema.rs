@@ -242,11 +242,11 @@ impl ManifestManager {
             let mut changed = false;
 
             for field in &mut new_fields {
-                if let Some(new_indexes) = column_indexes.get(&field.name) {
-                    if field.indexes != *new_indexes {
-                        field.indexes = new_indexes.clone();
-                        changed = true;
-                    }
+                if let Some(new_indexes) = column_indexes.get(&field.name)
+                    && field.indexes != *new_indexes
+                {
+                    field.indexes = new_indexes.clone();
+                    changed = true;
                 }
             }
 

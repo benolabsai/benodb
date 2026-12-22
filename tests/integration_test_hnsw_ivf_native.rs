@@ -3,8 +3,8 @@
 use anyhow::Result;
 use arrow::array::Int32Array;
 use arrow::record_batch::RecordBatch;
-use benodb::core::reader::HybridReader;
 use benodb::SegmentConfig;
+use benodb::core::reader::HybridReader;
 
 use object_store::memory::InMemory;
 use std::sync::Arc;
@@ -61,12 +61,14 @@ async fn test_hnsw_ivf_native_integration() -> Result<()> {
     index.save(base_path_str)?;
 
     // 5. Verify Files Exist
-    assert!(base_path
-        .with_file_name(format!(
-            "{}.centroids.parquet",
-            base_path.file_name().unwrap().to_str().unwrap()
-        ))
-        .exists());
+    assert!(
+        base_path
+            .with_file_name(format!(
+                "{}.centroids.parquet",
+                base_path.file_name().unwrap().to_str().unwrap()
+            ))
+            .exists()
+    );
 
     // 6. Test Loading via HybridReader
     // HybridReader uses ObjectStore for Parquet but local FS for HNSW index loading currently?

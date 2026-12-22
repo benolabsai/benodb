@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use arrow::datatypes::SchemaRef;
 use async_trait::async_trait;
-use sqlx::{any::AnyPoolOptions, AnyPool, Row};
+use sqlx::{AnyPool, Row, any::AnyPoolOptions};
 use std::future::Future;
 use std::sync::Once;
 use std::time::Duration;
@@ -89,12 +89,13 @@ impl JdbcCatalogClient {
         let connect_uri = if is_sqlite && lower.starts_with("sqlite://") && !is_in_memory {
             let without_scheme = uri.trim_start_matches("sqlite://");
             let file_part = without_scheme.split('?').next().unwrap_or(without_scheme);
-            if !file_part.is_empty() && file_part != ":memory:" {
-                if let Some(parent) = std::path::Path::new(file_part).parent() {
-                    if !parent.as_os_str().is_empty() && !parent.exists() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
+            if !file_part.is_empty()
+                && file_part != ":memory:"
+                && let Some(parent) = std::path::Path::new(file_part).parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                let _ = std::fs::create_dir_all(parent);
             }
             if !lower.contains("mode=") {
                 if uri.contains('?') {

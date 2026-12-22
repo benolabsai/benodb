@@ -19,8 +19,8 @@
 //! achieving 4-6x faster inverted list traversal than standard lookups.
 
 use anyhow::Result;
-use rand::seq::SliceRandom;
 use rand::SeedableRng;
+use rand::seq::SliceRandom;
 
 /// Fixed number of clusters per subvector for 4-bit quantization (2^4 = 16).
 pub const FASTSCAN_K_SUB: usize = 16;
@@ -259,57 +259,59 @@ impl FastScanCodebook {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2")]
     unsafe fn scan_block_avx2(&self, block: &[u8], lut_u8: &[u8]) -> [u32; FASTSCAN_BLOCK_SIZE] {
-        #[cfg(target_arch = "x86")]
-        use std::arch::x86::*;
-        #[cfg(target_arch = "x86_64")]
-        use std::arch::x86_64::*;
+        unsafe {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::*;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::*;
 
-        let mask_0f = _mm_set1_epi8(0x0F);
-        let zero = _mm_setzero_si128();
+            let mask_0f = _mm_set1_epi8(0x0F);
+            let zero = _mm_setzero_si128();
 
-        let mut acc_0_7 = _mm_setzero_si128();
-        let mut acc_8_15 = _mm_setzero_si128();
-        let mut acc_16_23 = _mm_setzero_si128();
-        let mut acc_24_31 = _mm_setzero_si128();
+            let mut acc_0_7 = _mm_setzero_si128();
+            let mut acc_8_15 = _mm_setzero_si128();
+            let mut acc_16_23 = _mm_setzero_si128();
+            let mut acc_24_31 = _mm_setzero_si128();
 
-        for sub in 0..self.m {
-            // Load 16 bytes of LUT for this subvector into 128-bit register
-            let lut_128 = _mm_loadu_si128(lut_u8.as_ptr().add(sub * 16) as *const __m128i);
+            for sub in 0..self.m {
+                // Load 16 bytes of LUT for this subvector into 128-bit register
+                let lut_128 = _mm_loadu_si128(lut_u8.as_ptr().add(sub * 16) as *const __m128i);
 
-            // Load 16 bytes of codes (holding 32 4-bit codes for 32 vectors)
-            let codes_128 = _mm_loadu_si128(block.as_ptr().add(sub * 16) as *const __m128i);
+                // Load 16 bytes of codes (holding 32 4-bit codes for 32 vectors)
+                let codes_128 = _mm_loadu_si128(block.as_ptr().add(sub * 16) as *const __m128i);
 
-            // Extract low nibbles (vectors 0..16) and high nibbles (vectors 16..32)
-            let low_nibbles = _mm_and_si128(codes_128, mask_0f);
-            let high_nibbles = _mm_and_si128(_mm_srli_epi16(codes_128, 4), mask_0f);
+                // Extract low nibbles (vectors 0..16) and high nibbles (vectors 16..32)
+                let low_nibbles = _mm_and_si128(codes_128, mask_0f);
+                let high_nibbles = _mm_and_si128(_mm_srli_epi16(codes_128, 4), mask_0f);
 
-            // In-register byte shuffle evaluates 32 distances simultaneously!
-            let dist_low_u8 = _mm_shuffle_epi8(lut_128, low_nibbles);
-            let dist_high_u8 = _mm_shuffle_epi8(lut_128, high_nibbles);
+                // In-register byte shuffle evaluates 32 distances simultaneously!
+                let dist_low_u8 = _mm_shuffle_epi8(lut_128, low_nibbles);
+                let dist_high_u8 = _mm_shuffle_epi8(lut_128, high_nibbles);
 
-            // Unpack 8-bit unsigned distances to 16-bit to prevent overflow across up to 255 subvectors
-            let d_low_lo = _mm_unpacklo_epi8(dist_low_u8, zero);
-            let d_low_hi = _mm_unpackhi_epi8(dist_low_u8, zero);
-            let d_high_lo = _mm_unpacklo_epi8(dist_high_u8, zero);
-            let d_high_hi = _mm_unpackhi_epi8(dist_high_u8, zero);
+                // Unpack 8-bit unsigned distances to 16-bit to prevent overflow across up to 255 subvectors
+                let d_low_lo = _mm_unpacklo_epi8(dist_low_u8, zero);
+                let d_low_hi = _mm_unpackhi_epi8(dist_low_u8, zero);
+                let d_high_lo = _mm_unpacklo_epi8(dist_high_u8, zero);
+                let d_high_hi = _mm_unpackhi_epi8(dist_high_u8, zero);
 
-            acc_0_7 = _mm_adds_epu16(acc_0_7, d_low_lo);
-            acc_8_15 = _mm_adds_epu16(acc_8_15, d_low_hi);
-            acc_16_23 = _mm_adds_epu16(acc_16_23, d_high_lo);
-            acc_24_31 = _mm_adds_epu16(acc_24_31, d_high_hi);
+                acc_0_7 = _mm_adds_epu16(acc_0_7, d_low_lo);
+                acc_8_15 = _mm_adds_epu16(acc_8_15, d_low_hi);
+                acc_16_23 = _mm_adds_epu16(acc_16_23, d_high_lo);
+                acc_24_31 = _mm_adds_epu16(acc_24_31, d_high_hi);
+            }
+
+            let mut raw16 = [0u16; FASTSCAN_BLOCK_SIZE];
+            _mm_storeu_si128(raw16.as_mut_ptr() as *mut __m128i, acc_0_7);
+            _mm_storeu_si128(raw16.as_mut_ptr().add(8) as *mut __m128i, acc_8_15);
+            _mm_storeu_si128(raw16.as_mut_ptr().add(16) as *mut __m128i, acc_16_23);
+            _mm_storeu_si128(raw16.as_mut_ptr().add(24) as *mut __m128i, acc_24_31);
+
+            let mut results = [0u32; FASTSCAN_BLOCK_SIZE];
+            for i in 0..FASTSCAN_BLOCK_SIZE {
+                results[i] = raw16[i] as u32;
+            }
+            results
         }
-
-        let mut raw16 = [0u16; FASTSCAN_BLOCK_SIZE];
-        _mm_storeu_si128(raw16.as_mut_ptr() as *mut __m128i, acc_0_7);
-        _mm_storeu_si128(raw16.as_mut_ptr().add(8) as *mut __m128i, acc_8_15);
-        _mm_storeu_si128(raw16.as_mut_ptr().add(16) as *mut __m128i, acc_16_23);
-        _mm_storeu_si128(raw16.as_mut_ptr().add(24) as *mut __m128i, acc_24_31);
-
-        let mut results = [0u32; FASTSCAN_BLOCK_SIZE];
-        for i in 0..FASTSCAN_BLOCK_SIZE {
-            results[i] = raw16[i] as u32;
-        }
-        results
     }
 
     /// Portable scalar scan implementation.
@@ -376,11 +378,7 @@ mod tests {
                 .fold(
                     (0usize, u32::MAX),
                     |(bi, bd), (i, &d)| {
-                        if d < bd {
-                            (i, d)
-                        } else {
-                            (bi, bd)
-                        }
+                        if d < bd { (i, d) } else { (bi, bd) }
                     },
                 );
         assert_eq!(

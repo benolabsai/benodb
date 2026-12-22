@@ -7,11 +7,11 @@ use object_store::ObjectStore;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+use crate::SegmentConfig;
 use crate::core::index::VectorMetric;
 use crate::core::manifest::ManifestEntry;
 use crate::core::planner::FilterExpr;
 use crate::core::reader::HybridReader;
-use crate::SegmentConfig;
 
 /// Configuration for query execution
 #[derive(Clone, Debug, Default)]
@@ -143,10 +143,10 @@ fn get_available_memory_bytes() -> Option<usize> {
             for line in contents.lines() {
                 if line.starts_with("MemAvailable:") {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 2 {
-                        if let Ok(kb) = parts[1].parse::<usize>() {
-                            return Some(kb * 1024); // Convert KB to bytes
-                        }
+                    if parts.len() >= 2
+                        && let Ok(kb) = parts[1].parse::<usize>()
+                    {
+                        return Some(kb * 1024); // Convert KB to bytes
                     }
                 }
             }
@@ -524,15 +524,18 @@ pub async fn execute_multi_vector_search_with_config(
     let mut columns = concatenated.columns().to_vec();
     let mut fields = concatenated.schema().fields().to_vec();
 
-    if let Ok(idx) = concatenated.schema().index_of("distance") {
-        columns[idx] = Arc::new(arrow::array::Float32Array::from(scores));
-    } else {
-        fields.push(Arc::new(arrow::datatypes::Field::new(
-            "distance",
-            arrow::datatypes::DataType::Float32,
-            false,
-        )));
-        columns.push(Arc::new(arrow::array::Float32Array::from(scores)));
+    match concatenated.schema().index_of("distance") {
+        Ok(idx) => {
+            columns[idx] = Arc::new(arrow::array::Float32Array::from(scores));
+        }
+        _ => {
+            fields.push(Arc::new(arrow::datatypes::Field::new(
+                "distance",
+                arrow::datatypes::DataType::Float32,
+                false,
+            )));
+            columns.push(Arc::new(arrow::array::Float32Array::from(scores)));
+        }
     }
     let final_schema = Arc::new(arrow::datatypes::Schema::new(fields));
     let final_batch = RecordBatch::try_new(final_schema, columns)?;
@@ -1067,7 +1070,7 @@ pub async fn execute_vector_search_raw_with_config(
                     "Vector search raw failed on segment {}: {}",
                     i,
                     e
-                ))
+                ));
             }
         }
     }

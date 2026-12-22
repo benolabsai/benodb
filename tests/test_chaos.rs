@@ -4,8 +4,8 @@ use anyhow::Result;
 use arrow::array::{FixedSizeListArray, Float32Array, Int32Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::table::VectorSearchParams;
 use benodb::Table;
+use benodb::core::table::VectorSearchParams;
 use std::fs;
 use std::sync::Arc;
 

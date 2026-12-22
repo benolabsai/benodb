@@ -6,7 +6,7 @@ use tracing::{Metadata, Subscriber};
 use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layer, SubscriberExt};
-use tracing_subscriber::{layer::Context, Registry};
+use tracing_subscriber::{Registry, layer::Context};
 
 struct ReloadableFilter {
     filter: Arc<RwLock<EnvFilter>>,
@@ -117,7 +117,8 @@ pub fn update_log_level(level: &str) -> Result<(), String> {
         *filter = new_filter;
         Ok(())
     } else {
-        std::env::set_var("RUST_LOG", level);
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("RUST_LOG", level) };
         Ok(())
     }
 }

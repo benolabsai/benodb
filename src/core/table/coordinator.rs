@@ -25,8 +25,8 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use object_store::path::Path;
 use object_store::ObjectStore;
+use object_store::path::Path;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -365,15 +365,18 @@ impl WorkCoordinator for ObjectStoreCoordinator {
                 self.ttl.as_secs().max(1),
             )
             .with_clock_skew(self.clock_skew_ms);
-            if let Some(guard) = lock.try_acquire().await? {
-                // Double-check the completion marker under the acquired lease
-                if self.is_completed(unit).await? {
-                    drop(guard);
-                    continue;
+            match lock.try_acquire().await? {
+                Some(guard) => {
+                    // Double-check the completion marker under the acquired lease
+                    if self.is_completed(unit).await? {
+                        drop(guard);
+                        continue;
+                    }
+                    return Ok(ClaimOutcome::Claimed(Lease::new(unit.clone(), guard)));
                 }
-                return Ok(ClaimOutcome::Claimed(Lease::new(unit.clone(), guard)));
-            } else {
-                saw_busy = true;
+                _ => {
+                    saw_busy = true;
+                }
             }
         }
         if saw_busy {
@@ -424,12 +427,11 @@ impl WorkCoordinator for ObjectStoreCoordinator {
         loop {
             match stream.try_next().await {
                 Ok(Some(meta)) => {
-                    if let Ok(res) = self.store.get(&meta.location).await {
-                        if let Ok(bytes) = res.bytes().await {
-                            if let Ok(key) = String::from_utf8(bytes.to_vec()) {
-                                done.insert(key);
-                            }
-                        }
+                    if let Ok(res) = self.store.get(&meta.location).await
+                        && let Ok(bytes) = res.bytes().await
+                        && let Ok(key) = String::from_utf8(bytes.to_vec())
+                    {
+                        done.insert(key);
                     }
                 }
                 Ok(None) => break,
@@ -606,10 +608,12 @@ mod tests {
         // c1's stale lease must be rejected by verify_lease!
         let verify_res = c1.verify_lease(&l1).await;
         assert!(verify_res.is_err(), "stale lease holder must be fenced out");
-        assert!(verify_res
-            .unwrap_err()
-            .to_string()
-            .contains("Lease fencing violation"));
+        assert!(
+            verify_res
+                .unwrap_err()
+                .to_string()
+                .contains("Lease fencing violation")
+        );
     }
 
     #[tokio::test]
@@ -657,10 +661,12 @@ mod tests {
             commit_res.is_err(),
             "Worker A must be fenced out of publication"
         );
-        assert!(commit_res
-            .unwrap_err()
-            .to_string()
-            .contains("Lease fencing violation"));
+        assert!(
+            commit_res
+                .unwrap_err()
+                .to_string()
+                .contains("Lease fencing violation")
+        );
 
         // Worker A cannot mark the unit as complete
         let complete_res = c1.complete(l1).await;

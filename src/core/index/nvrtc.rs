@@ -23,8 +23,8 @@
 //! 5. `LD_LIBRARY_PATH` entries
 //! 6. system multiarch (`/usr/lib/x86_64-linux-gnu`, `/usr/lib64`, `/usr/lib`)
 
-use anyhow::{anyhow, bail, Context, Result};
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use anyhow::{Context, Result, anyhow, bail};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 

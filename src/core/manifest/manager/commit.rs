@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::types::*;
 use super::{
-    CommitMetadata, ManifestManager, WalTxArchive, MAX_TRACKED_WAL_TX, WAL_TX_ARCHIVE_BATCH,
-    WAL_TX_ARCHIVE_KEY,
+    CommitMetadata, MAX_TRACKED_WAL_TX, ManifestManager, WAL_TX_ARCHIVE_BATCH, WAL_TX_ARCHIVE_KEY,
+    WalTxArchive,
 };
 use crate::core::storage::is_already_exists;
 use object_store::ObjectStoreExt as _;
@@ -722,31 +722,30 @@ impl ManifestManager {
                 }
             }
 
-            if let Some(expected) = metadata.expected_version {
-                if current_ver != expected {
-                    return Err(anyhow::Error::new(
-                        crate::core::error::BenoDbError::ManifestVersionMismatch {
-                            expected,
-                            actual: current_ver,
-                        },
-                    ));
-                }
+            if let Some(expected) = metadata.expected_version
+                && current_ver != expected
+            {
+                return Err(anyhow::Error::new(
+                    crate::core::error::BenoDbError::ManifestVersionMismatch {
+                        expected,
+                        actual: current_ver,
+                    },
+                ));
             }
 
-            if let Some(ref unit_id) = metadata.work_unit_id {
-                if self
+            if let Some(ref unit_id) = metadata.work_unit_id
+                && self
                     .is_work_unit_committed(&current_manifest, unit_id)
                     .await
-                {
-                    tracing::info!(
-                        work_unit = %unit_id,
-                        version = current_ver,
-                        "Coordinated work unit already durably committed; converging idempotently"
-                    );
-                    self.update_version_cache_monotonic(&current_manifest, current_ver)
-                        .await;
-                    return Ok(current_manifest);
-                }
+            {
+                tracing::info!(
+                    work_unit = %unit_id,
+                    version = current_ver,
+                    "Coordinated work unit already durably committed; converging idempotently"
+                );
+                self.update_version_cache_monotonic(&current_manifest, current_ver)
+                    .await;
+                return Ok(current_manifest);
             }
 
             // 1. Calculate new state
@@ -783,13 +782,13 @@ impl ManifestManager {
             // version.
             if let Some((instance, epoch)) = &metadata.wal_fence {
                 let fences = super::wal_fences(&current_manifest)?;
-                if let Some(recorded) = fences.get(instance) {
-                    if *recorded > *epoch {
-                        return Err(anyhow::anyhow!(
-                            "WAL writer namespace '{instance}' was fenced at epoch {recorded} by a \
+                if let Some(recorded) = fences.get(instance)
+                    && *recorded > *epoch
+                {
+                    return Err(anyhow::anyhow!(
+                        "WAL writer namespace '{instance}' was fenced at epoch {recorded} by a \
                              lease takeover; refusing publication at epoch {epoch}"
-                        ));
-                    }
+                    ));
                 }
             }
 
@@ -862,33 +861,31 @@ impl ManifestManager {
             // manifest files, consolidate with a full rewrite instead of appending
             // another. `load_manifest_list` is cached, so this is a cheap hit.
             let mut prev_manifest_files: Vec<ManifestListEntry> = Vec::new();
-            if is_append_only {
-                if let Some(prev_list_path) = &current_manifest.manifest_list_path {
-                    // Decode the carried-forward manifest entries' partition
-                    // summaries as well, so they survive this manifest-list
-                    // rewrite (#157).
-                    let prev_schema = current_manifest
-                        .schemas
-                        .iter()
-                        .find(|s| s.schema_id == current_manifest.current_schema_id)
-                        .or(current_manifest.schemas.last())
-                        .cloned();
-                    let prev_list = match prev_schema.as_ref() {
-                        Some(s) if !current_manifest.partition_spec.fields.is_empty() => {
-                            self.load_manifest_list_decoded(
-                                prev_list_path,
-                                &current_manifest.partition_spec,
-                                s,
-                            )
-                            .await?
-                        }
-                        _ => self.load_manifest_list(prev_list_path).await?,
-                    };
-                    if prev_list.manifest_files.len() >= max_manifest_files_before_consolidation() {
-                        is_append_only = false;
-                    } else {
-                        prev_manifest_files = prev_list.manifest_files;
+            if is_append_only && let Some(prev_list_path) = &current_manifest.manifest_list_path {
+                // Decode the carried-forward manifest entries' partition
+                // summaries as well, so they survive this manifest-list
+                // rewrite (#157).
+                let prev_schema = current_manifest
+                    .schemas
+                    .iter()
+                    .find(|s| s.schema_id == current_manifest.current_schema_id)
+                    .or(current_manifest.schemas.last())
+                    .cloned();
+                let prev_list = match prev_schema.as_ref() {
+                    Some(s) if !current_manifest.partition_spec.fields.is_empty() => {
+                        self.load_manifest_list_decoded(
+                            prev_list_path,
+                            &current_manifest.partition_spec,
+                            s,
+                        )
+                        .await?
                     }
+                    _ => self.load_manifest_list(prev_list_path).await?,
+                };
+                if prev_list.manifest_files.len() >= max_manifest_files_before_consolidation() {
+                    is_append_only = false;
+                } else {
+                    prev_manifest_files = prev_list.manifest_files;
                 }
             }
 
@@ -897,13 +894,13 @@ impl ManifestManager {
                 // BenoDB Optimization: If the existing entry already has indexes,
                 // and the new one doesn't (or has fewer), PRESERVE the indexes!
                 // This prevents 'flush_async' main thread from overwriting background indexing results.
-                if let Some(existing) = active_map.get(&entry.file_path) {
-                    if existing.index_files.len() > entry.index_files.len() {
-                        let mut merged = entry.clone();
-                        merged.index_files = existing.index_files.clone();
-                        active_map.insert(entry.file_path.clone(), merged);
-                        continue;
-                    }
+                if let Some(existing) = active_map.get(&entry.file_path)
+                    && existing.index_files.len() > entry.index_files.len()
+                {
+                    let mut merged = entry.clone();
+                    merged.index_files = existing.index_files.clone();
+                    active_map.insert(entry.file_path.clone(), merged);
+                    continue;
                 }
                 active_map.insert(entry.file_path.clone(), entry.clone());
             }
@@ -1367,14 +1364,14 @@ impl ManifestManager {
             new_manifest.manifest_list_path = manifest_list_path;
 
             // 3b. Verify publication fencing invariant (if configured)
-            if let Some(fence) = &metadata.publication_fence {
-                if let Err(e) = fence().await {
-                    for arch_path in pending_archive_paths.drain(..) {
-                        let _ = self.store.delete(&arch_path).await;
-                    }
-                    self.cleanup_uncommitted_files(&written_avro_paths).await;
-                    return Err(e);
+            if let Some(fence) = &metadata.publication_fence
+                && let Err(e) = fence().await
+            {
+                for arch_path in pending_archive_paths.drain(..) {
+                    let _ = self.store.delete(&arch_path).await;
                 }
+                self.cleanup_uncommitted_files(&written_avro_paths).await;
+                return Err(e);
             }
 
             // 4. Write v{N+1}.json with PutMode::Create (Atomic)
@@ -1404,16 +1401,14 @@ impl ManifestManager {
                     if metadata_only
                         && (metadata.updated_properties.is_some()
                             || metadata.removed_properties.is_some())
+                        && let Err(e) = self.sync_metadata_properties(&new_manifest).await
                     {
-                        if let Err(e) = self.sync_metadata_properties(&new_manifest).await {
-                            metrics::counter!("bdb_metadata_property_sync_failures_total")
-                                .increment(1);
-                            tracing::warn!(
-                                error = %e,
-                                version = new_ver,
-                                "Committed table properties to the manifest but failed to mirror them into Iceberg metadata"
-                            );
-                        }
+                        metrics::counter!("bdb_metadata_property_sync_failures_total").increment(1);
+                        tracing::warn!(
+                            error = %e,
+                            version = new_ver,
+                            "Committed table properties to the manifest but failed to mirror them into Iceberg metadata"
+                        );
                     }
 
                     return Ok(new_manifest);
@@ -1693,10 +1688,11 @@ impl ManifestManager {
             let mut synced_deletes: Vec<crate::core::manifest::DeleteFile> = Vec::new();
             let mut seen_deletes: HashSet<String> = HashSet::new();
             for mut entry in snapshot_entries.clone() {
-                if let Some(existing) = existing_map.remove(&entry.file_path) {
-                    if entry.index_files.is_empty() && !existing.index_files.is_empty() {
-                        entry.index_files = existing.index_files;
-                    }
+                if let Some(existing) = existing_map.remove(&entry.file_path)
+                    && entry.index_files.is_empty()
+                    && !existing.index_files.is_empty()
+                {
+                    entry.index_files = existing.index_files;
                 }
                 for df in entry.delete_files.drain(..) {
                     if seen_deletes.insert(df.file_path.clone()) {
@@ -2218,19 +2214,20 @@ impl ManifestManager {
         for v in start_ver_now..=latest_ver_now {
             let m_path = self.manifest_dir.clone().join(format!("v{}.json", v));
             manifest_files_to_keep.insert(m_path.to_string());
-            if v > latest_ver && v < latest_ver_now {
-                if let Some(mid_m) = self.load_version_skipping_missing(v).await? {
-                    let mid_entries = self.load_all_entries(&mid_m).await.map_err(|e| {
+            if v > latest_ver
+                && v < latest_ver_now
+                && let Some(mid_m) = self.load_version_skipping_missing(v).await?
+            {
+                let mid_entries = self.load_all_entries(&mid_m).await.map_err(|e| {
                         anyhow::anyhow!(
                             "Vacuum aborted: failed to load manifest entries for v{} during revalidation: {}",
                             v,
                             e
                         )
                     })?;
-                    self.collect_referenced_files(&mid_m, &mid_entries, &mut active_files);
-                    if let Some(ref mlp) = mid_m.manifest_list_path {
-                        manifest_files_to_keep.insert(self.relativize_path(mlp));
-                    }
+                self.collect_referenced_files(&mid_m, &mid_entries, &mut active_files);
+                if let Some(ref mlp) = mid_m.manifest_list_path {
+                    manifest_files_to_keep.insert(self.relativize_path(mlp));
                 }
             }
         }
@@ -2376,10 +2373,9 @@ impl ManifestManager {
                 if let Some(ver_str) = name
                     .strip_prefix('v')
                     .and_then(|s| s.strip_suffix(".metadata.json"))
+                    && let Ok(v) = ver_str.parse::<i32>()
                 {
-                    if let Ok(v) = ver_str.parse::<i32>() {
-                        versions.push((v, meta.location));
-                    }
+                    versions.push((v, meta.location));
                 }
             }
             versions.sort_by_key(|(v, _)| *v);
@@ -2956,10 +2952,12 @@ mod tests {
             latest.properties.get("custom.key").map(String::as_str),
             Some("custom.val")
         );
-        assert!(latest
-            .properties
-            .get("benodb.committed_wal_tx")
-            .is_some_and(|s| s.contains(&tx.to_string())));
+        assert!(
+            latest
+                .properties
+                .get("benodb.committed_wal_tx")
+                .is_some_and(|s| s.contains(&tx.to_string()))
+        );
         assert_eq!(latest.partition_specs.len(), 2);
         assert_eq!(latest.default_spec_id, 1);
 

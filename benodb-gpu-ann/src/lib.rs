@@ -49,7 +49,7 @@ pub mod metric;
 
 pub use backend::{ComputeContext, GpuBackend};
 pub use cagra::CagraIndex;
-pub use e_means::{train_emeans, BatchLaw, EMeansConfig};
+pub use e_means::{BatchLaw, EMeansConfig, train_emeans};
 pub use fastscan::FastScanCodebook;
 pub use hnsw::HnswIndex;
 pub use ivf_fastscan::IvfFastScanIndex;

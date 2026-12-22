@@ -2,8 +2,8 @@
 
 mod gpu_test_helpers;
 use anyhow::Result;
-use benodb::core::index::gpu::{compute_distance, set_thread_gpu_context, ComputeContext};
 use benodb::core::index::VectorMetric;
+use benodb::core::index::gpu::{ComputeContext, compute_distance, set_thread_gpu_context};
 
 #[test]
 fn test_inner_product_cpu() -> Result<()> {
@@ -107,8 +107,8 @@ fn test_inner_product_cuda_vs_cpu_parity() -> Result<()> {
 
     // Generate random vectors
     let mut rng = rand::thread_rng();
-    let query: Vec<f32> = (0..dim).map(|_| rng.gen::<f32>()).collect();
-    let vectors: Vec<f32> = (0..n_vectors * dim).map(|_| rng.gen::<f32>()).collect();
+    let query: Vec<f32> = (0..dim).map(|_| rng.r#gen::<f32>()).collect();
+    let vectors: Vec<f32> = (0..n_vectors * dim).map(|_| rng.r#gen::<f32>()).collect();
 
     // Compute on CPU
     let cpu_context = ComputeContext::default();

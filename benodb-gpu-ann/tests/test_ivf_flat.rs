@@ -44,7 +44,7 @@ fn test_ivf_flat_filter_cpu() {
 
     let mut vectors = vec![0.0f32; n_vectors * dim];
     for v in vectors.iter_mut() {
-        *v = rng.gen();
+        *v = rng.r#gen();
     }
 
     let index = IndexBuilder::new(dim, Metric::L2)

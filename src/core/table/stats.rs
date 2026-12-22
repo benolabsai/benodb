@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
+use crate::SegmentConfig;
 use crate::core::manifest::{Manifest, ManifestEntry, ManifestManager};
 use crate::core::planner::{FilterExpr, QueryFilter, QueryPlanner};
 use crate::core::reader::HybridReader;
 use crate::core::storage::create_object_store;
-use crate::SegmentConfig;
 /// Statistics and connector APIs: data file enumeration, split generation,
 /// table-level statistics, and index coverage reporting.
 ///
@@ -301,10 +301,9 @@ impl Table {
                         // Check bitmap
                         if let Ok(Some(bitmap)) =
                             reader.get_scalar_filter_bitmap(query_filter).await
+                            && bitmap.is_empty()
                         {
-                            if bitmap.is_empty() {
-                                skip_file = true;
-                            }
+                            skip_file = true;
                         }
                     }
                 }
@@ -392,10 +391,10 @@ impl Table {
                     let reader = HybridReader::new(config, self.store.clone(), &self.uri);
 
                     // Check bitmap
-                    if let Ok(Some(bitmap)) = reader.get_scalar_filter_bitmap(query_filter).await {
-                        if bitmap.is_empty() {
-                            skip_file = true;
-                        }
+                    if let Ok(Some(bitmap)) = reader.get_scalar_filter_bitmap(query_filter).await
+                        && bitmap.is_empty()
+                    {
+                        skip_file = true;
                     }
                 }
             }
@@ -1244,10 +1243,10 @@ impl Table {
         let pc_guard = self.commit_buffer.pending_commit.lock();
         let pending = self.commit_buffer.pending_writes.read();
         let mut combined = Vec::new();
-        if let Some(pc) = pc_guard.as_ref() {
-            if pc.phase == super::CommitPhase::Staging {
-                combined.extend(pc.batches.iter().cloned());
-            }
+        if let Some(pc) = pc_guard.as_ref()
+            && pc.phase == super::CommitPhase::Staging
+        {
+            combined.extend(pc.batches.iter().cloned());
         }
         combined.extend(pending.iter().map(|p| p.batch.clone()));
         combined

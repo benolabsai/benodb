@@ -10,7 +10,7 @@
 
 use anyhow::Result;
 use futures::StreamExt;
-use object_store::{path::Path, ObjectStore};
+use object_store::{ObjectStore, path::Path};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -327,11 +327,12 @@ impl ManifestManager {
     /// Check if any manifests exist in the directory
     pub async fn exists(&self) -> Result<bool> {
         let mut stream = self.store.list(Some(&self.manifest_dir));
-        if let Some(meta) = stream.next().await {
-            let _n = meta?.location.as_ref().len();
-            Ok(true)
-        } else {
-            Ok(false)
+        match stream.next().await {
+            Some(meta) => {
+                let _n = meta?.location.as_ref().len();
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 

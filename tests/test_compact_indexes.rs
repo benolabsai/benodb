@@ -18,7 +18,7 @@ use arrow::record_batch::RecordBatch;
 use benodb::core::index::VectorValue;
 use benodb::core::manifest::{IndexAlgorithm, ManifestManager};
 use benodb::core::puffin::{
-    PuffinReader, PUFFIN_BLOB_VECTOR_CLUSTER_NODE_META, PUFFIN_BLOB_VECTOR_HNSW_GRAPH,
+    PUFFIN_BLOB_VECTOR_CLUSTER_NODE_META, PUFFIN_BLOB_VECTOR_HNSW_GRAPH, PuffinReader,
 };
 use benodb::core::storage::create_object_store;
 use benodb::core::table::{PreloadOptions, Table, VectorSearchParams};
@@ -712,10 +712,10 @@ async fn test_sequential_sharded_cluster_index_traversal() -> anyhow::Result<()>
 
         let mut shard_clusters = Vec::new();
         for blob in &reader.footer().blobs {
-            if let Some(cid_str) = blob.properties.get("cluster_id") {
-                if blob.r#type == PUFFIN_BLOB_VECTOR_HNSW_GRAPH {
-                    shard_clusters.push(cid_str.parse::<usize>()?);
-                }
+            if let Some(cid_str) = blob.properties.get("cluster_id")
+                && blob.r#type == PUFFIN_BLOB_VECTOR_HNSW_GRAPH
+            {
+                shard_clusters.push(cid_str.parse::<usize>()?);
             }
         }
         shard_clusters.sort_unstable();

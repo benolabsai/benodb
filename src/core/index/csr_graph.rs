@@ -545,11 +545,12 @@ mod tests {
     fn csr_offsets_non_multiple_rejected() {
         let res = MmapCsrGraph::try_from_bytes(vec![0u8; 12], vec![], vec![]);
         assert!(res.is_err());
-        assert!(res
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("not a multiple of 8"));
+        assert!(
+            res.err()
+                .unwrap()
+                .to_string()
+                .contains("not a multiple of 8")
+        );
     }
 
     #[test]
@@ -590,11 +591,12 @@ mod tests {
         .to_vec();
         let res = MmapCsrGraph::try_from_bytes(offsets, edges, vec![]);
         assert!(res.is_err());
-        assert!(res
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("exceeds total edges count"));
+        assert!(
+            res.err()
+                .unwrap()
+                .to_string()
+                .contains("exceeds total edges count")
+        );
     }
 
     #[test]
@@ -636,11 +638,12 @@ mod tests {
         .to_vec();
         let res = MmapCsrGraph::try_from_bytes(offsets, edges, vec![]);
         assert!(res.is_err());
-        assert!(res
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("does not equal total edges count"));
+        assert!(
+            res.err()
+                .unwrap()
+                .to_string()
+                .contains("does not equal total edges count")
+        );
     }
 
     #[test]
@@ -679,11 +682,12 @@ mod tests {
         let dict = bytemuck::cast_slice(&[100u64]).to_vec(); // Length 1 != num_nodes (2)
         let res = MmapCsrGraph::try_from_bytes(offsets, edges, dict);
         assert!(res.is_err());
-        assert!(res
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("does not match num_nodes"));
+        assert!(
+            res.err()
+                .unwrap()
+                .to_string()
+                .contains("does not match num_nodes")
+        );
     }
 
     #[test]
@@ -703,10 +707,11 @@ mod tests {
         let dict = bytemuck::cast_slice(&[200u64, 100u64]).to_vec(); // Not strictly sorted
         let res = MmapCsrGraph::try_from_bytes(offsets, edges, dict);
         assert!(res.is_err());
-        assert!(res
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("not strictly sorted"));
+        assert!(
+            res.err()
+                .unwrap()
+                .to_string()
+                .contains("not strictly sorted")
+        );
     }
 }

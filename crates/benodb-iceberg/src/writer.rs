@@ -803,8 +803,8 @@ impl IcebergWriter {
             crate::manifest_types::ColumnStats,
         > = std::collections::HashMap::new();
 
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Clone)]
         struct ByteTracker<W: std::io::Write> {

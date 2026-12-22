@@ -16,9 +16,9 @@ pub mod query_string;
 pub mod search;
 pub mod snapshots;
 
+use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use benodb::BenoDbError;
 use serde::Serialize;
 
