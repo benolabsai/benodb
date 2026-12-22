@@ -185,6 +185,14 @@ impl MmapCsrGraph {
         edges_mmap: Arc<Mmap>,
         dict_mmap: Arc<Mmap>,
     ) -> Result<Self> {
+        // Page-residency probe (BDB_INDEX_RESIDENCY_PROBE): charge the mapped
+        // offsets and edges spans to the shared residency counters, like the
+        // cluster index and hnsw_ivf loaders do.
+        #[cfg(unix)]
+        if super::residency::residency_probe_enabled() {
+            super::residency::record_span_residency(&offsets_mmap[..], 0);
+            super::residency::record_span_residency(&edges_mmap[..], 0);
+        }
         if offsets_mmap.len() < std::mem::size_of::<u64>() {
             anyhow::bail!(
                 "CSR offsets buffer too small: {} bytes (must be at least 8 bytes)",

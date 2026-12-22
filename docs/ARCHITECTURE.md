@@ -67,6 +67,7 @@ BenoDB combines scalar pre-filtering, vector search, and in-memory caching for u
 ## Table-Level Cluster Indexing & Sequential 512 MiB Puffin Sharding
 
 For multi-million and 100M+ vector tables, per-segment vector sidecars create query fan-out overhead across hundreds of small HNSW graphs. BenoDB provides **Table-Level Cluster Indexing** (`ClusterIndex`) via `table.rebuild_cluster_index()`:
+It is built automatically on commit once a vector-indexed table crosses `BDB_AUTO_CLUSTER_MIN_ROWS` rows (default 250,000; `BDB_AUTO_CLUSTER_INDEX=0` disables) — codes-only, auto cluster count, the table's metric — so large tables query the IVF path without a manual maintenance call.
 
 ```text
                         Table-Level Cluster Index (v42)

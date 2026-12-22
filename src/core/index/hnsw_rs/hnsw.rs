@@ -976,9 +976,15 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
         layer: u8,
         filter: Option<&roaring::RoaringBitmap>,
     ) -> BinaryHeap<Arc<PointWithOrder<T>>> {
-        self.search_layer_with_scorer(entry_point, ef, layer, filter, &|v| {
-            self.dist_f.eval(point, v)
-        })
+        let mut nodes_visited = 0u64;
+        self.search_layer_with_scorer(
+            entry_point,
+            ef,
+            layer,
+            filter,
+            &|v| self.dist_f.eval(point, v),
+            &mut nodes_visited,
+        )
     }
 
     fn search_layer_with_scorer<F: Fn(&[T]) -> f32 + ?Sized>(
@@ -988,6 +994,7 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
         layer: u8,
         filter: Option<&roaring::RoaringBitmap>,
         score_fn: &F,
+        nodes: &mut u64,
     ) -> BinaryHeap<Arc<PointWithOrder<T>>> {
         let _span = tracing::debug_span!("hnsw_search_layer", layer = layer, ef = ef).entered();
         self.profile.record_search_layer();
@@ -1045,6 +1052,7 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
         while !candidate_points.is_empty() {
             // get nearest point in candidate_points
             let c = candidate_points.pop().unwrap();
+            *nodes += 1;
             // f farthest point to
             let f = return_points.peek();
             if let Some(f_pt) = f {
@@ -1596,6 +1604,11 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
 
         let mut dist_to_entry = score_fn(&entry_point.as_ref().v);
         let mut pivot = Arc::clone(&entry_point);
+        // Query-work counters: the profile already counts every distance
+        // evaluation; take its delta for this search and count expanded nodes
+        // locally, then flush both to the process-wide counters once.
+        let evals_before = self.profile.distance_evals.load(AtomicOrdering::Relaxed);
+        let mut nodes_visited = 0u64;
 
         for layer in (1..=entry_point.p_id.0).rev() {
             let mut new_pivot = None;
@@ -1615,7 +1628,21 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
         }
 
         let ef = ef_arg.max(knbn);
-        let neighbours_heap = self.search_layer_with_scorer(pivot, ef, 0, filter, &score_fn);
+        let neighbours_heap =
+            self.search_layer_with_scorer(pivot, ef, 0, filter, &score_fn, &mut nodes_visited);
+        let evals = self
+            .profile
+            .distance_evals
+            .load(AtomicOrdering::Relaxed)
+            .saturating_sub(evals_before);
+        if nodes_visited > 0 {
+            crate::core::reader::stats::GRAPH_NODES_VISITED
+                .fetch_add(nodes_visited, AtomicOrdering::Relaxed);
+        }
+        if evals > 0 {
+            crate::core::reader::stats::GRAPH_DISTANCE_EVALS
+                .fetch_add(evals, AtomicOrdering::Relaxed);
+        }
         let neighbours = neighbours_heap.into_sorted_vec();
 
         let last = knbn.min(ef).min(neighbours.len());

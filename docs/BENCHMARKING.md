@@ -650,3 +650,64 @@ The pair that matters is `rows_decoded` against `rows_selected`. A sparse read t
 `BDB_READER_SKIP=0` forces a full `RowSelection`, every row group read to the end. It measures the read cost of the same query, but it is **not** a matched recall arm: the rescore path expects a compacted candidate array, sees the full row count instead, and returns the graph order without rescoring. The reader logs `rescore_candidates vector count mismatch` when this happens. Use it for the byte comparison only, and use a coarse page size (`BDB_PARQUET_PAGE_BYTES` near the row group size) when the control must still rescore.
 
 `BDB_BENCH_EVICT=query` drops the Parquet pages before every timed query with `posix_fadvise`, and forces a single query worker because a cold measurement and a thread pool are incompatible. Without it the table stays in page cache, `read_bytes` barely moves, and the skip looks like it saves nothing.
+
+### Query work counters
+
+Latency alone cannot say why a query got slower — a graph traversal that visits
+twice as many nodes and a quantized scan that decodes twice as many codes can
+produce the same p50 on a warm cache. `bdb.reader_stats()` also returns the
+work the retrieval stages actually performed, reset with the rest of the
+counters by `bdb.reset_reader_stats()` before a measured pass:
+
+| Field | Meaning |
+|---|---|
+| `graph_nodes_visited` | HNSW graph nodes expanded (popped from the candidate set) during traversal |
+| `graph_distance_evals` | Distance evaluations performed during HNSW graph traversal |
+| `codes_decoded` | Quantized vector codes decoded and scored by the cluster index |
+| `candidates_produced` | Candidates produced by the ANN stage before the final top-k truncation |
+| `exact_distance_evals` | Exact float32 distance evaluations (Parquet rerank and the unquantized fallback) |
+| `cluster_corpus_rows` | Vectors in the clusters a query actually scanned (the coverage denominator) |
+| `cluster_range_gets` / `cluster_range_bytes` | Range GETs issued to fetch cluster bytes and the bytes they returned |
+| `cluster_span_resident_bytes` / `cluster_span_fault_bytes` | Resident vs non-resident bytes of a probed codes span (`BDB_INDEX_RESIDENCY_PROBE=1`) |
+
+Read them together:
+
+- `graph_distance_evals / searches` is the average graph work per query — the
+  number that should stay flat as the corpus grows if the graph is doing its job.
+- `codes_decoded` is the quantized scan cost per query; compare it with
+  `cluster_corpus_rows` to put two quantizers or two clusterings on equal work.
+- `exact_distance_evals` is the rerank cost: it should track
+  `k * refine_factor` per query, not the candidate list length.
+- `candidates_produced` before truncation shows how wide the ANN shortlist was.
+
+A recall/QPS sweep that changes `ef_search` should show `graph_nodes_visited`
+and `graph_distance_evals` rising with the recall, while a quantizer change
+moves `codes_decoded` and `exact_distance_evals` without moving the graph
+counters. Counters are process-wide atomics: reset after the index is built,
+before the timed query pass.
+
+### Cluster-index harness (`run_cluster.py`)
+
+`benchmarks/ann_benchmarks/run_cluster.py` measures the table-level cluster
+(Voronoi/IVF) artifact that `Table.rebuild_cluster_index` builds: probe the
+nearest clusters, scan their quantized codes, then rerank from Parquet. It
+mirrors `run.py`'s dataset loading, exact ground truth, record schema and
+`work_per_query` counters, so the numbers compare directly with the
+segment-level `hnsw` records.
+
+```bash
+python benchmarks/ann_benchmarks/run_cluster.py \
+  --dataset sift-128-euclidean --limit 1000000 --queries 500 --k 10 \
+  --algorithm tq8 --m 0 --probes 32 --refine-factor 2 --out /tmp/cluster_1m.json
+```
+
+- `--algorithm tq8|sq8|tq4|pq` selects the quantizer; `--m 0` builds codes only
+  (no per-cluster HNSW graph, the fastest build); `--probes`/`--refine-factor`
+  sweep the recall/QPS curve; `--k-clusters 0` lets the engine choose the
+  cluster count.
+- The record's `work_per_query` shows what the query did: `codes_decoded`,
+  `candidates_produced` and `exact_distance_evals` for the cluster path (vs
+  `graph_nodes_visited` / `graph_distance_evals` for the segment HNSW).
+- Tables above `BDB_AUTO_CLUSTER_MIN_ROWS` (default 250,000) build the cluster
+  artifact automatically on commit when a vector index is declared, so a plain
+  `run.py --index hnsw --limit 1000000` now exercises this path too.

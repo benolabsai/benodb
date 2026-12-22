@@ -906,8 +906,82 @@ impl Table {
     #[tracing::instrument(skip(self))]
     pub async fn flush_async(&self) -> Result<()> {
         self.ensure_writable()?;
-        let _maintenance_guard = self.locks.maintenance_lock.read().await;
-        self.flush_unlocked_async().await
+        {
+            let _maintenance_guard = self.locks.maintenance_lock.read().await;
+            self.flush_unlocked_async().await?;
+        }
+        self.maybe_auto_build_cluster_index_async().await
+    }
+
+    /// Build the table-level cluster index once a vector-indexed table crosses
+    /// the row threshold (docs/ARCHITECTURE.md "Table-Level Cluster Indexing").
+    ///
+    /// A table with only a segment-level vector index searches its per-segment
+    /// HNSW graph; at 1M rows that is ~129k distance evaluations per query
+    /// against ~51k codes + a ~40-candidate rerank on the cluster artifact.
+    /// The artifact uses TQ8 (8-bit Blocked8 rotation + SQ) — the engine's own
+    /// default algorithm and the smallest 8-bit footprint at 100M
+    /// (BENCHMARK_REPORT.md §9, §11.1). `BDB_AUTO_CLUSTER_ALGORITHM` selects
+    /// `tq8` (default), `sq8` or `tq4`; SQ8 is the better high-recall ceiling
+    /// at 100M and 768-D, TQ4 is the memory-constrained option.
+    /// Runs once per column — an existing artifact (`Manifest::table_indexes`)
+    /// skips the build. `BDB_AUTO_CLUSTER_INDEX=0` disables it;
+    /// `BDB_AUTO_CLUSTER_MIN_ROWS` overrides the 250,000-row default.
+    /// Quantizer for the auto-built cluster artifact: `BDB_AUTO_CLUSTER_ALGORITHM`
+    /// (`tq8` default, `sq8`, `tq4`).
+    fn auto_cluster_algorithm() -> crate::core::manifest::IndexAlgorithm {
+        use crate::core::manifest::IndexAlgorithm;
+        match std::env::var("BDB_AUTO_CLUSTER_ALGORITHM")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "sq8" | "sq" => IndexAlgorithm::hnsw_sq8(),
+            "tq4" => IndexAlgorithm::hnsw_tq4(),
+            _ => IndexAlgorithm::hnsw_tq8(),
+        }
+    }
+
+    async fn maybe_auto_build_cluster_index_async(&self) -> Result<()> {
+        if !crate::core::config::auto_cluster_index_enabled() {
+            return Ok(());
+        }
+        let columns = self.indexing.index_columns.read().clone();
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let (manifest, entries, _version) = manager.load_latest_direct_full_arc().await?;
+        let total_rows: u64 = entries.iter().map(|e| e.record_count.max(0) as u64).sum();
+        if total_rows < crate::core::config::auto_cluster_index_min_rows() {
+            return Ok(());
+        }
+        for column in columns {
+            if manifest
+                .table_indexes
+                .iter()
+                .any(|t| t.column_name == column && t.index_category == "vector")
+            {
+                continue;
+            }
+            tracing::info!(
+                column = %column,
+                rows = total_rows,
+                "auto cluster index: building table-level artifact (codes-only, auto k)"
+            );
+            self.rebuild_cluster_index_with_options(
+                column,
+                0, // auto cluster count
+                0, // codes-only (no per-cluster HNSW graph)
+                200,
+                None,
+                Some(Self::auto_cluster_algorithm()),
+                false, // keep the table's configured metric
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Internal flush implementation without acquiring `maintenance_lock.read()`.

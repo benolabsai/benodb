@@ -1,3 +1,43 @@
+## [0.20.2] - 2026-12-21
+
+### 8-bit quantizers default to a refine factor of 2
+
+`QuantizerImpl::default_refine_factor` now returns 2 for the 8-bit quantizers
+(`tq8`, `sq8`) and keeps 4 for 4-bit `tq4` — the highest-recall configuration
+per precision in `BENCHMARK_REPORT.md` §9. A search that passes no explicit
+`refine_factor` now reranks 2k candidates from Parquet: 1M SIFT TQ8 cluster
+search at default probes moves from recall 0.9778 @ 320 qps to **0.9994 @
+255 qps**; glove-100 1.18M reaches 0.9812 @ 129 qps (was ~0.908 at rf=1).
+### Automatic table-level cluster index for large tables (BDB_AUTO_CLUSTER_INDEX)
+
+A vector-indexed table above `BDB_AUTO_CLUSTER_MIN_ROWS` rows (default
+250,000) now builds the table-level cluster artifact on commit when none
+exists: codes-only (`m=0`), auto cluster count (`k=None`), TQ8 codes (8-bit
+Blocked8 rotation + SQ — the engine default; `BDB_AUTO_CLUSTER_ALGORITHM=sq8`
+or `tq4` overrides, per BENCHMARK_REPORT.md §9/§11.1/§12) and the table's
+configured metric. Without it a 1M-row table queried the per-segment HNSW
+graph (~129k distance evaluations per query, 74.9 qps at recall 0.9846); the
+cluster artifact serves IVF probes + quantized codes + Parquet rerank. Set `BDB_AUTO_CLUSTER_INDEX=0` to disable;
+`BDB_AUTO_CLUSTER_MIN_ROWS=N` to move the threshold. Existing artifacts are
+never rebuilt.
+
+### Query work counters for the retrieval stages
+
+`bdb.reader_stats()` now also returns the work the retrieval stages actually
+did, reset with the existing `bdb.reset_reader_stats()` before a measured pass:
+
+- `graph_nodes_visited` — HNSW graph nodes expanded (popped from the candidate
+  set) during traversal;
+- `graph_distance_evals` — distance evaluations performed during graph
+  traversal;
+- `codes_decoded` — quantized codes decoded and scored by the cluster index;
+- `candidates_produced` — candidates produced by the ANN stage before the final
+  top-k truncation;
+- `exact_distance_evals` — exact float32 distance evaluations (the Parquet
+  rerank and the unquantized cluster fallback).
+
+Documented in `docs/BENCHMARKING.md` §"Query work counters".
+
 ## [0.20.1] - 2026-12-21
 
 v0.20.1 is a patch release with no breaking API changes. It adds an opt-in

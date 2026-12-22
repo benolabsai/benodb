@@ -867,6 +867,14 @@ pub fn reader_stats(py: Python<'_>) -> PyResult<Py<PyAny>> {
         "cluster_stream_fallbacks",
         counters.cluster_stream_fallbacks,
     )?;
+    // Query work counters: what the retrieval stages actually did, so a
+    // latency change can be attributed to graph traversal, code decoding,
+    // candidate generation or the exact float32 rerank.
+    out.set_item("graph_nodes_visited", counters.graph_nodes_visited)?;
+    out.set_item("graph_distance_evals", counters.graph_distance_evals)?;
+    out.set_item("codes_decoded", counters.codes_decoded)?;
+    out.set_item("candidates_produced", counters.candidates_produced)?;
+    out.set_item("exact_distance_evals", counters.exact_distance_evals)?;
     Ok(out.into())
 }
 
