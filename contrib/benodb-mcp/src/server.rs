@@ -15,13 +15,19 @@ use benodb::core::sql::session::BenoDbSession;
 pub const SCRATCH_SCHEMA: &str = "scratch";
 
 /// Sanitize a session subject (JWT `sub` / API-key id) into its per-session
-/// scratch schema name `scratch_<subject>` (#113).
+/// scratch schema name `scratch_<subject>_<hash12>` (#113).
 ///
-/// Lowercased, non-alphanumerics collapsed to `_`, subject part bounded to 40
-/// characters; a blank subject maps to the shared `scratch` schema.
+/// Lowercased, non-alphanumerics collapsed to `_`, subject prefix bounded to 32
+/// characters, plus a 12-hex-character SHA-256 suffix of the raw trimmed
+/// subject so distinct subjects that sanitize to the same prefix (for example
+/// `alice.smith` vs `alice-smith`, or long shared-prefix IAM ARNs) never
+/// collide on the same scratch schema. A blank subject maps to the shared
+/// `scratch` schema.
 pub fn scratch_schema_for_subject(subject: &str) -> String {
-    let cleaned: String = subject
-        .trim()
+    use sha2::{Digest, Sha256};
+
+    let trimmed = subject.trim();
+    let cleaned: String = trimmed
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -35,22 +41,35 @@ pub fn scratch_schema_for_subject(subject: &str) -> String {
     if cleaned.is_empty() {
         return SCRATCH_SCHEMA.to_string();
     }
-    let subject_part = &cleaned[..cleaned.len().min(40)];
-    format!("{}_{}", SCRATCH_SCHEMA, subject_part.trim_end_matches('_'))
+    let subject_part = &cleaned[..cleaned.len().min(32)];
+    let subject_part = subject_part.trim_end_matches('_');
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut hash = String::with_capacity(12);
+    for b in &digest[..6] {
+        hash.push_str(&format!("{b:02x}"));
+    }
+    format!("{}_{}_{}", SCRATCH_SCHEMA, subject_part, hash)
 }
 
 /// Default scratch-table TTL (#113): `BDB_MCP_SCRATCH_TTL_SECS` in seconds,
-/// 86400 (24 h) when unset, `None` (never expire) when 0 or unparseable.
+/// 86400 (24 h) when unset or unparseable (logs a warning on invalid values),
+/// `None` (never expire) only when explicitly set to `0`.
 fn default_scratch_ttl() -> Option<std::time::Duration> {
-    let raw = std::env::var("BDB_MCP_SCRATCH_TTL_SECS").ok();
-    match raw
-        .as_deref()
-        .map(str::trim)
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        Some(0) => None,
-        Some(secs) => Some(std::time::Duration::from_secs(secs)),
-        None => Some(std::time::Duration::from_secs(24 * 3600)),
+    let raw = std::env::var("BDB_MCP_SCRATCH_TTL_SECS").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(std::time::Duration::from_secs(24 * 3600));
+    }
+    match trimmed.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(std::time::Duration::from_secs(secs)),
+        Err(_) => {
+            warn!(
+                value = %raw,
+                "Invalid BDB_MCP_SCRATCH_TTL_SECS; defaulting to 86400s (set '0' to disable expiration)"
+            );
+            Some(std::time::Duration::from_secs(24 * 3600))
+        }
     }
 }
 
@@ -6818,15 +6837,27 @@ mod scratch_session_tests {
 
     #[test]
     fn subject_maps_to_a_sanitized_scratch_schema() {
-        assert_eq!(scratch_schema_for_subject("alice"), "scratch_alice");
-        assert_eq!(
-            scratch_schema_for_subject("Alice.Smith@corp"),
-            "scratch_alice_smith_corp"
+        let alice = scratch_schema_for_subject("alice");
+        assert!(alice.starts_with("scratch_alice_"), "{alice}");
+        assert_eq!(alice, scratch_schema_for_subject("alice"));
+
+        let corp = scratch_schema_for_subject("Alice.Smith@corp");
+        assert!(corp.starts_with("scratch_alice_smith_corp_"), "{corp}");
+        assert_ne!(
+            scratch_schema_for_subject("alice.smith"),
+            scratch_schema_for_subject("alice-smith"),
+            "distinct subjects must not collide after sanitization"
         );
+
         assert_eq!(scratch_schema_for_subject("  "), SCRATCH_SCHEMA);
-        let long = scratch_schema_for_subject(&"x".repeat(80));
-        assert!(long.len() <= 48, "subject part must be bounded: {long}");
-        assert!(long.starts_with("scratch_"));
+        let long_a = scratch_schema_for_subject(&format!("{}a", "x".repeat(80)));
+        let long_b = scratch_schema_for_subject(&format!("{}b", "x".repeat(80)));
+        assert!(long_a.len() <= 53, "subject part must be bounded: {long_a}");
+        assert!(long_a.starts_with("scratch_"));
+        assert_ne!(
+            long_a, long_b,
+            "long shared-prefix subjects must not collide"
+        );
     }
 
     #[tokio::test]

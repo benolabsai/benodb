@@ -314,6 +314,17 @@ fn append_delete_record<W: std::io::Write>(
     Ok(())
 }
 
+/// Serialized manifest chunk returned by [`IcebergWriter::write_manifest_chunks`]:
+/// `(bytes, added_files, existing_files, added_rows, existing_rows, partition_stats)`.
+pub type ManifestChunk = (
+    Vec<u8>,
+    usize,
+    usize,
+    i64,
+    i64,
+    std::collections::HashMap<String, crate::manifest_types::ColumnStats>,
+);
+
 impl IcebergWriter {
     /// Writer for Iceberg V2 manifests (the default, and what every `format-version = 2`
     /// table must keep emitting).
@@ -768,6 +779,8 @@ impl IcebergWriter {
     /// Data entries only. Delete files are written by
     /// [`IcebergWriter::write_delete_manifest`] because Iceberg requires a
     /// manifest to contain a single content type.
+    /// Returns `(bytes, added_files, existing_files, added_rows, existing_rows,
+    /// partition_stats)` per chunk.
     pub fn write_manifest_chunks(
         &self,
         entries: &[crate::types::IcebergManifestEntry],
@@ -776,20 +789,15 @@ impl IcebergWriter {
         snapshot_id: i64,
         seq_num: i64,
         target_size_bytes: usize,
-    ) -> Result<
-        Vec<(
-            Vec<u8>,
-            usize,
-            i64,
-            std::collections::HashMap<String, crate::manifest_types::ColumnStats>,
-        )>,
-    > {
+    ) -> Result<Vec<ManifestChunk>> {
         let schema_json = self.generate_manifest_schema(partition_spec, schema);
         let avro_schema = apache_avro::Schema::parse_str(&schema_json)?;
 
         let mut chunks = Vec::new();
-        let mut current_file_count = 0;
-        let mut current_row_count = 0;
+        let mut current_added_files = 0usize;
+        let mut current_existing_files = 0usize;
+        let mut current_added_rows = 0i64;
+        let mut current_existing_rows = 0i64;
         let mut current_partition_stats: std::collections::HashMap<
             String,
             crate::manifest_types::ColumnStats,
@@ -992,8 +1000,13 @@ impl IcebergWriter {
 
             record.put("data_file", data_file);
             writer.append(record)?;
-            current_file_count += 1;
-            current_row_count += entry.data_file.record_count;
+            if entry.status == 0 {
+                current_existing_files += 1;
+                current_existing_rows += entry.data_file.record_count;
+            } else {
+                current_added_files += 1;
+                current_added_rows += entry.data_file.record_count;
+            }
 
             // Per-manifest partition summaries (min/max per partition field),
             // reported in the manifest list so readers can prune manifest files
@@ -1026,8 +1039,10 @@ impl IcebergWriter {
                 let tracker = writer.into_inner()?;
                 chunks.push((
                     tracker.inner,
-                    current_file_count,
-                    current_row_count,
+                    current_added_files,
+                    current_existing_files,
+                    current_added_rows,
+                    current_existing_rows,
                     std::mem::take(&mut current_partition_stats),
                 ));
 
@@ -1046,18 +1061,22 @@ impl IcebergWriter {
                     "0",
                     self.format_version,
                 )?;
-                current_file_count = 0;
-                current_row_count = 0;
+                current_added_files = 0;
+                current_existing_files = 0;
+                current_added_rows = 0;
+                current_existing_rows = 0;
             }
         }
 
-        if current_file_count > 0 {
+        if current_added_files + current_existing_files > 0 {
             writer.flush()?;
             let tracker = writer.into_inner()?;
             chunks.push((
                 tracker.inner,
-                current_file_count,
-                current_row_count,
+                current_added_files,
+                current_existing_files,
+                current_added_rows,
+                current_existing_rows,
                 std::mem::take(&mut current_partition_stats),
             ));
         }
@@ -1522,7 +1541,7 @@ mod bounds_roundtrip_tests {
 
         let mut saw_lower = false;
         let mut saw_upper = false;
-        for (bytes, _, _, _) in &chunks {
+        for (bytes, _, _, _, _, _) in &chunks {
             let reader = apache_avro::Reader::new(&bytes[..]).expect("avro reader");
             for rec in reader {
                 let apache_avro::types::Value::Record(top) = rec.expect("avro record") else {

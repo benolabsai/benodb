@@ -4,12 +4,9 @@
 //! a round trip over it. Built from the harness in
 //! `src/bin/bench_throttling.rs`; see plans/retrieval_study.md 16.
 
-use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use arrow::array::Int32Array;
@@ -18,14 +15,8 @@ use arrow::record_batch::RecordBatch;
 use benodb::core::table::builder::TableBuilder;
 use benodb::core::testing::ThrottledStore;
 use benodb::Table;
-use futures::stream::BoxStream;
-use futures::StreamExt;
 use object_store::memory::InMemory;
-use object_store::path::Path as ObjPath;
-use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
+use object_store::ObjectStore;
 use tempfile::tempdir;
 
 // ---------------------------------------------------------------------------

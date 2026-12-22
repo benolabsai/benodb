@@ -432,8 +432,10 @@ impl ManifestManager {
             crate::core::manifest::types::MANIFEST_TARGET_SIZE_BYTES,
         )?;
 
-        for (chunk_idx, (bytes, file_count, row_count, partition_stats)) in
-            chunks.into_iter().enumerate()
+        for (
+            chunk_idx,
+            (bytes, added_files, existing_files, added_rows, existing_rows, partition_stats),
+        ) in chunks.into_iter().enumerate()
         {
             let uuid = uuid::Uuid::new_v4();
             let filename = format!("{}-m{}.avro", uuid, chunk_idx);
@@ -459,11 +461,11 @@ impl ManifestManager {
                     sequence_number: new_ver_i64,
                     min_sequence_number: new_ver_i64,
                     added_snapshot_id: new_ver_i64,
-                    added_files_count: file_count as i32,
-                    existing_files_count: 0,
+                    added_files_count: added_files as i32,
+                    existing_files_count: existing_files as i32,
                     deleted_files_count: 0,
-                    added_rows_count: row_count,
-                    existing_rows_count: 0,
+                    added_rows_count: added_rows,
+                    existing_rows_count: existing_rows,
                     deleted_rows_count: 0,
                     partition_stats,
                 })
@@ -1006,8 +1008,17 @@ impl ManifestManager {
 
                     let mut new_manifest_files = Vec::new();
                     let mut futures = futures::stream::FuturesUnordered::new();
-                    for (chunk_idx, (bytes, file_count, row_count, partition_stats)) in
-                        chunks.into_iter().enumerate()
+                    for (
+                        chunk_idx,
+                        (
+                            bytes,
+                            added_files,
+                            existing_files,
+                            added_rows,
+                            existing_rows,
+                            partition_stats,
+                        ),
+                    ) in chunks.into_iter().enumerate()
                     {
                         let uuid = uuid::Uuid::new_v4();
                         let filename = format!("{}-m{}.avro", uuid, chunk_idx);
@@ -1031,11 +1042,11 @@ impl ManifestManager {
                                 sequence_number: new_ver_i64,
                                 min_sequence_number: new_ver_i64,
                                 added_snapshot_id: new_ver_i64,
-                                added_files_count: file_count as i32,
-                                existing_files_count: 0,
+                                added_files_count: added_files as i32,
+                                existing_files_count: existing_files as i32,
                                 deleted_files_count: 0,
-                                added_rows_count: row_count,
-                                existing_rows_count: 0,
+                                added_rows_count: added_rows,
+                                existing_rows_count: existing_rows,
                                 deleted_rows_count: 0,
                                 partition_stats,
                             })

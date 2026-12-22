@@ -827,12 +827,22 @@ impl Table {
                 );
             }
             let rel = crate::core::segment::relativize_against(&self.uri, raw);
+            if rel.split('/').any(|seg| seg == "..") {
+                anyhow::bail!(
+                    "register_parquet_files: '{raw}' escapes the table root '{}'",
+                    self.uri
+                );
+            }
             if existing_paths.contains(&rel) {
                 tracing::debug!(file = %rel, "register_parquet_files: already registered — skipping");
                 continue;
             }
-            let path = object_store::path::Path::parse(&rel)
-                .unwrap_or_else(|_| object_store::path::Path::from(rel.clone()));
+            let path = object_store::path::Path::parse(&rel).with_context(|| {
+                format!(
+                    "register_parquet_files: invalid path '{raw}' under table root '{}'",
+                    self.uri
+                )
+            })?;
             let head = self.store.head(&path).await.with_context(|| {
                 format!("register_parquet_files: '{raw}' not found in the object store")
             })?;

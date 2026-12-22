@@ -499,13 +499,22 @@ impl CudaBackend {
         Ok(buffer)
     }
 
+    /// Maximum host+device byte size cached per vector slot (64 MiB). Larger
+    /// batches bypass the cache so a single scan never pins hundreds of MiB in
+    /// both host RAM and GPU VRAM.
+    const MAX_CACHED_VECTOR_BYTES: usize = 64 * 1024 * 1024;
+
     /// Reuse the device copy of a vector batch when the same bytes are passed
     /// to the distance kernel again (#108).
     ///
     /// Keyed by content (a host copy is kept only for the equality check), so a
     /// mutated or different batch always re-uploads; a stale pointer cannot
-    /// produce wrong distances.
+    /// produce wrong distances. Batches larger than
+    /// [`Self::MAX_CACHED_VECTOR_BYTES`] bypass the cache to bound memory use.
     fn cached_vectors(&self, vectors: &[f32]) -> Result<Arc<cudarc::driver::CudaSlice<f32>>> {
+        if std::mem::size_of_val(vectors) > Self::MAX_CACHED_VECTOR_BYTES {
+            return Ok(Arc::new(self.stream.clone_htod(vectors)?));
+        }
         let mut cache = self
             .vector_cache
             .lock()
@@ -521,6 +530,9 @@ impl CudaBackend {
     }
 
     fn cached_binary_vectors(&self, vectors: &[u8]) -> Result<Arc<cudarc::driver::CudaSlice<u8>>> {
+        if vectors.len() > Self::MAX_CACHED_VECTOR_BYTES {
+            return Ok(Arc::new(self.stream.clone_htod(vectors)?));
+        }
         let mut cache = self
             .binary_vector_cache
             .lock()

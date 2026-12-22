@@ -123,13 +123,53 @@ pub async fn commit_group(
         .await
         .with_context(|| format!("commit_group: writing the group record under '{group_root}'"))?;
     let pointer = serde_json::json!({"group_id": group_id, "created_ms": now_ms});
-    store
-        .put(
-            &object_store::path::Path::from(LATEST_KEY),
-            serde_json::to_vec(&pointer)?.into(),
-        )
+    let pointer_bytes: bytes::Bytes = serde_json::to_vec(&pointer)?.into();
+    let latest_path = object_store::path::Path::from(LATEST_KEY);
+    // Use conditional PUT so two concurrent commit_group calls cannot silently
+    // clobber each other's LATEST.json pointer; fall back to unconditional PUT
+    // only on stores that do not support conditional writes (e.g. local FS).
+    let mode = match store.head(&latest_path).await {
+        Ok(meta) => object_store::PutMode::Update(object_store::UpdateVersion {
+            e_tag: meta.e_tag,
+            version: meta.version,
+        }),
+        Err(object_store::Error::NotFound { .. }) => object_store::PutMode::Create,
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("commit_group: checking LATEST pointer under '{group_root}'")
+            });
+        }
+    };
+    let opts = object_store::PutOptions {
+        mode,
+        ..Default::default()
+    };
+    match store
+        .put_opts(&latest_path, pointer_bytes.clone().into(), opts)
         .await
-        .with_context(|| format!("commit_group: updating LATEST pointer under '{group_root}'"))?;
+    {
+        Ok(_) => {}
+        Err(object_store::Error::NotImplemented { .. })
+        | Err(object_store::Error::NotSupported { .. }) => {
+            store
+                .put(&latest_path, pointer_bytes.into())
+                .await
+                .with_context(|| {
+                    format!("commit_group: updating LATEST pointer under '{group_root}'")
+                })?;
+        }
+        Err(object_store::Error::AlreadyExists { .. })
+        | Err(object_store::Error::Precondition { .. }) => {
+            anyhow::bail!(
+                "commit_group: concurrent update to LATEST pointer under '{group_root}'; retry"
+            );
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("commit_group: updating LATEST pointer under '{group_root}'")
+            });
+        }
+    }
     tracing::info!(
         group_id = %group_id,
         members = record.members.len(),
