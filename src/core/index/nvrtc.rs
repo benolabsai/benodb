@@ -115,7 +115,8 @@ fn self_site_packages() -> Option<PathBuf> {
         dli_sname: *const c_char,
         dli_saddr: *mut c_void,
     }
-    extern "C" {
+    // SAFETY: `dladdr` is a POSIX libc function with the documented C signature.
+    unsafe extern "C" {
         fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
     }
 
@@ -146,7 +147,8 @@ fn self_site_packages() -> Option<PathBuf> {
 fn self_site_packages() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
 
-    extern "system" {
+    // SAFETY: kernel32.dll exports these functions with the documented stdcall signatures.
+    unsafe extern "system" {
         fn GetModuleHandleExW(
             dwFlags: u32,
             lpModuleName: *const u16,
@@ -496,17 +498,21 @@ unsafe fn read_log(
     get_log_size: NvrtcGetLogSize,
     get_log: NvrtcGetLog,
 ) -> String {
-    let mut size: usize = 0;
-    if get_log_size(prog, &mut size) != 0 || size == 0 {
-        return String::new();
+    // SAFETY: caller guarantees `prog` is a valid NVRTC program handle and
+    // `get_log_size`/`get_log` are valid function pointers from the loaded libnvrtc.
+    unsafe {
+        let mut size: usize = 0;
+        if get_log_size(prog, &mut size) != 0 || size == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; size];
+        if get_log(prog, buf.as_mut_ptr() as *mut c_char) != 0 {
+            return String::new();
+        }
+        CStr::from_ptr(buf.as_ptr() as *const c_char)
+            .to_string_lossy()
+            .into_owned()
     }
-    let mut buf = vec![0u8; size];
-    if get_log(prog, buf.as_mut_ptr() as *mut c_char) != 0 {
-        return String::new();
-    }
-    CStr::from_ptr(buf.as_ptr() as *const c_char)
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// Compile CUDA C source to PTX using the resolved nvrtc.

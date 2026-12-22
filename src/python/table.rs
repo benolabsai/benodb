@@ -36,20 +36,23 @@ unsafe extern "C" fn dlpack_capsule_destructor(capsule: *mut pyo3::ffi::PyObject
     if capsule.is_null() {
         return;
     }
-    let name = pyo3::ffi::PyCapsule_GetName(capsule);
-    if name.is_null() {
-        return;
-    }
-    if CStr::from_ptr(name).to_bytes() != b"dltensor" {
-        return;
-    }
-    let tensor =
-        pyo3::ffi::PyCapsule_GetPointer(capsule, name) as *mut crate::core::dlpack::DLManagedTensor;
-    if tensor.is_null() {
-        return;
-    }
-    if let Some(deleter) = (*tensor).deleter {
-        deleter(tensor);
+    // SAFETY: CPython passes a valid PyCapsule object to its destructor.
+    unsafe {
+        let name = pyo3::ffi::PyCapsule_GetName(capsule);
+        if name.is_null() {
+            return;
+        }
+        if CStr::from_ptr(name).to_bytes() != b"dltensor" {
+            return;
+        }
+        let tensor = pyo3::ffi::PyCapsule_GetPointer(capsule, name)
+            as *mut crate::core::dlpack::DLManagedTensor;
+        if tensor.is_null() {
+            return;
+        }
+        if let Some(deleter) = (*tensor).deleter {
+            deleter(tensor);
+        }
     }
 }
 

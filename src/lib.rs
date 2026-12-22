@@ -70,7 +70,8 @@ use pyo3::prelude::*;
 #[cfg(all(feature = "python", target_os = "linux", target_env = "gnu"))]
 fn tame_glibc_arenas() {
     const M_ARENA_MAX: i32 = -8; // glibc mallopt param (not exported by libc crate)
-    extern "C" {
+    // SAFETY: `mallopt` is a glibc libc function with the documented C signature.
+    unsafe extern "C" {
         fn mallopt(param: i32, value: i32) -> i32;
     }
     if std::env::var_os("MALLOC_ARENA_MAX").is_none() {

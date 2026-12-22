@@ -2542,10 +2542,11 @@ mod tests {
         }
         // Make nvrtc discoverable: the environment, or a repo-local venv (local
         // dev). Skip cleanly if neither is available.
-        if crate::core::index::nvrtc::resolve_nvrtc().is_none() {
-            if let Some(p) = crate::core::index::nvrtc::dev_repo_venv_nvrtc() {
-                std::env::set_var("BDB_NVRTC_PATH", &p);
-            }
+        if crate::core::index::nvrtc::resolve_nvrtc().is_none()
+            && let Some(p) = crate::core::index::nvrtc::dev_repo_venv_nvrtc()
+        {
+            // SAFETY: test-only env var setup before spawning CUDA driver init.
+            unsafe { std::env::set_var("BDB_NVRTC_PATH", &p) };
         }
         if crate::core::index::nvrtc::resolve_nvrtc().is_none() {
             return;
@@ -2598,10 +2599,11 @@ mod tests {
         {
             // Under `cargo test` the interpreter's site-packages isn't reported,
             // so point the resolver at a repo-local venv if one exists.
-            if crate::core::index::nvrtc::resolve_nvrtc().is_none() {
-                if let Some(p) = crate::core::index::nvrtc::dev_repo_venv_nvrtc() {
-                    std::env::set_var("BDB_NVRTC_PATH", &p);
-                }
+            if crate::core::index::nvrtc::resolve_nvrtc().is_none()
+                && let Some(p) = crate::core::index::nvrtc::dev_repo_venv_nvrtc()
+            {
+                // SAFETY: test-only env var setup before spawning CUDA driver init.
+                unsafe { std::env::set_var("BDB_NVRTC_PATH", &p) };
             }
             if let Ok(b) = CudaBackend::new(0) {
                 out.push(("cuda", Arc::new(b)));

@@ -535,7 +535,8 @@ fn apply_mmap_prefetch_policy(mmap: &memmap2::Mmap, prefetch: bool) {
             virtual_address: *mut std::ffi::c_void,
             number_of_bytes: usize,
         }
-        extern "system" {
+        // SAFETY: kernel32.dll exports these functions with the documented stdcall signatures.
+        unsafe extern "system" {
             fn GetCurrentProcess() -> *mut std::ffi::c_void;
             fn PrefetchVirtualMemory(
                 h_process: *mut std::ffi::c_void,
