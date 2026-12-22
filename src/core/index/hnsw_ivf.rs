@@ -3242,48 +3242,50 @@ impl HnswIvfIndex {
         use crate::core::puffin::{PuffinIndexReader, PUFFIN_BLOB_HNSW_IVF_CENTROIDS};
         use std::io::Cursor;
 
-        // One read of the container: mmap it when the store is local (the page
-        // cache then serves only the blob actually touched), else fetch bytes.
-        let container: bytes::Bytes = if use_mmap {
-            match DiskCache::new(store.clone())
+        // Local store: mmap the container (the page cache serves only the blob
+        // touched). Remote store: read the footer + the centroids blob with
+        // ranged GETs — a routing call needs none of the graph/vector blobs.
+        let mmap = if use_mmap {
+            DiskCache::new(store.clone())
                 .get_mmap_prefetch(puffin_path)
                 .await
-            {
-                Ok(mmap) => {
-                    #[cfg(unix)]
-                    if super::residency::residency_probe_enabled() {
-                        super::residency::record_span_residency(&mmap[..], 0);
-                    }
-                    super::residency::bytes_from_mmap(mmap)
-                }
-                Err(_) => {
-                    store
-                        .get(&object_store::path::Path::from(puffin_path))
-                        .await?
-                        .bytes()
-                        .await?
-                }
-            }
+                .ok()
         } else {
-            store
-                .get(&object_store::path::Path::from(puffin_path))
-                .await?
-                .bytes()
-                .await?
+            None
         };
-
-        let mut reader = PuffinIndexReader::new(Cursor::new(container))?;
-        // Scope by column: a multi-vector table carries one centroids blob per
-        // indexed column under the same blob type.
-        let blob = reader
-            .read_blob_by_type_for_column(PUFFIN_BLOB_HNSW_IVF_CENTROIDS, column)?
+        let blob: Vec<u8> = match mmap {
+            Some(mmap) => {
+                #[cfg(unix)]
+                if super::residency::residency_probe_enabled() {
+                    super::residency::record_span_residency(&mmap[..], 0);
+                }
+                let container = super::residency::bytes_from_mmap(mmap);
+                let mut reader = PuffinIndexReader::new(Cursor::new(container))?;
+                reader
+                    .read_blob_by_type_for_column(PUFFIN_BLOB_HNSW_IVF_CENTROIDS, column)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Puffin bundle '{}' has no centroids blob for column {:?}",
+                            puffin_path,
+                            column
+                        )
+                    })?
+            }
+            None => crate::core::puffin::read_puffin_blob_by_type_ranged(
+                store.as_ref(),
+                puffin_path,
+                PUFFIN_BLOB_HNSW_IVF_CENTROIDS,
+                column,
+            )
+            .await?
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "Puffin bundle '{}' has no centroids blob for column {:?}",
                     puffin_path,
                     column
                 )
-            })?;
+            })?,
+        };
 
         let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
             bytes::Bytes::from(blob),
