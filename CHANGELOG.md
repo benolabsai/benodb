@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.20.2] - 2026-12-21
 
 ### 8-bit quantizers default to a refine factor of 2
 
