@@ -14,6 +14,12 @@ multi-hop GraphRAG benchmark:
 Both use the same upstream inputs Zilliz/HippoRAG publish, so the comparison is
 like-for-like on the corpus, the graph, and the 1,000-question sample.
 
+> **Two tracks.** The tables in this file are the parity track
+> (`BAAI/bge-large-en-v1.5`, 1024-d, f32) and the entity-level demo. The
+> open-weights Pareto track (`Qwen/Qwen3-Embedding-0.6B` / `-4B` plus a local
+> `Qwen3-Reranker-0.6B` / `-4B`, still $0/query) and the Stage-1 pool-recall
+> sweep live in [`MUSIQUE_RESULTS.md`](MUSIQUE_RESULTS.md).
+
 ---
 
 ## 1. Engine-native passage-level retrieval (headline)
@@ -25,7 +31,9 @@ index, BGE cross-encoder reranker. **No hosted LLM, no outbound calls.**
 |---|---:|
 | Hop-1 vector search | 0.5600 |
 | Native Personalized PageRank (`graph_rag_search`) | 0.5520 |
-| **Two-stage + BGE cross-encoder** | **0.5943** |
+| Two-stage + BGE cross-encoder | 0.5943 |
+| Two-stage + Qwen3-Reranker-0.6B (local llama.cpp) | 0.6252 |
+| Two-stage + Qwen3-Reranker-4B (local llama.cpp) | 0.6554 |
 
 Zilliz's published **Naive RAG (BGE-large-en-v1.5) is 0.5803**. The two-stage
 row clears it with the entire retrieval loop running inside BenoDB —

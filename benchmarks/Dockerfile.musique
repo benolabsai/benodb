@@ -83,13 +83,14 @@ ENV PATH="/opt/venv/bin:$PATH"
 ARG TORCH_INDEX_URL=""
 
 # Benchmark dependencies (matching exact requirements for Parquet, Arrow, and Graph evaluation).
-# einops/accelerate are required by nvidia/NV-Embed-v2's remote modeling code;
+# einops/accelerate/datasets are required by nvidia/NV-Embed-v2's remote modeling code;
+# that model targets transformers 4.x, so the nvembed profile needs a 4.46 environment.
 # bitsandbytes is only needed for --embed-dtype int8, which requires CUDA.
 RUN pip install --upgrade pip \
     && if [ -n "$TORCH_INDEX_URL" ]; then \
          pip install torch --index-url "$TORCH_INDEX_URL"; \
        fi \
-    && pip install numpy pandas pyarrow psutil sentence-transformers einops accelerate \
+    && pip install numpy pandas pyarrow psutil sentence-transformers einops accelerate datasets \
     && if [ -n "$TORCH_INDEX_URL" ]; then pip install bitsandbytes; fi
 
 WORKDIR /opt/bench

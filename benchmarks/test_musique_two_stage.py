@@ -410,6 +410,185 @@ def test_report(tmp_dir="/tmp/musique_two_stage_report"):
         check("json keeps stage metrics", json.load(fh)["two_stage_minilm"]["stage2_p50_ms"] == 9.4)
 
 
+def test_qwen3_embedding_profiles():
+    for key, dim in (("qwen3-embedding-0.6b", 1024), ("qwen3-embedding-4b", 2560),
+                     ("qwen3-embedding-8b", 4096)):
+        profile = m.embedding_profile(key)
+        check(f"{key} is {dim}-d", profile["dim"] == dim, profile["dim"])
+        check(f"{key} uses the decoder embedding family",
+              profile["family"] == "qwen3-embedding", profile["family"])
+        check(f"{key} carries the Instruct/Query prefix",
+              profile["query_instruction"].startswith("Instruct:")
+              and profile["query_instruction"].endswith("Query:"), profile["query_instruction"])
+        check(f"{key} is MRL-truncatable", profile.get("matryoshka") is True)
+    check("0.6b shares bge-large's 1024-d width for a fair index comparison",
+          m.embedding_profile("qwen3-embedding-0.6b")["dim"]
+          == m.embedding_profile("bge-large")["dim"])
+    check("8b reserves more than a 16 GiB card",
+          m.embedding_profile("qwen3-embedding-8b")["weights_gb"] > 14.0,
+          m.embedding_profile("qwen3-embedding-8b")["weights_gb"])
+    check("cache stem is filesystem-safe for a dotted key",
+          m.embedding_cache_stem("qwen3-embedding-0.6b") == "qwen3-embedding-0-6b")
+
+
+def test_embed_dim_validation():
+    backend = m.EmbeddingBackend("qwen3-embedding-4b", device="cpu", embed_dim=1024)
+    check("MRL truncation sets the output width", backend.dim == 1024, backend.dim)
+    check("native width is still recorded", backend.native_dim == 2560, backend.native_dim)
+    check("describe names the truncation", "MRL of 2560" in backend.describe(), backend.describe())
+    try:
+        m.EmbeddingBackend("qwen3-embedding-0.6b", device="cpu", embed_dim=2048)
+    except SystemExit as exc:
+        check("embed-dim above native width is refused", "out of range" in str(exc), str(exc))
+    else:
+        check("embed-dim above native width is refused", False)
+    try:
+        m.EmbeddingBackend("bge-large", device="cpu", embed_dim=512)
+    except SystemExit as exc:
+        check("embed-dim on a non-Matryoshka model is refused",
+              "Matryoshka" in str(exc), str(exc))
+    else:
+        check("embed-dim on a non-Matryoshka model is refused", False)
+
+
+def test_corpus_hash_cache_keys():
+    passages = {
+        "a::1": {"id": 0, "key": "a::1"},
+        "b::2": {"id": 1, "key": "b::2"},
+    }
+    backend = m.EmbeddingBackend("qwen3-embedding-0.6b", device="cpu")
+    digest = m.corpus_content_hash(passages)
+    check("corpus hash is stable", digest == m.corpus_content_hash(dict(passages)))
+    changed = dict(passages)
+    changed["c::3"] = {"id": 2, "key": "c::3"}
+    check("corpus hash changes with the passage set",
+          digest != m.corpus_content_hash(changed))
+    path = m.corpus_vector_cache_path("/tmp/scratch", backend, digest)
+    check("vector cache path carries model, dim, dtype, and corpus hash",
+          path.endswith(f"vectors_qwen3-embedding-0-6b_1024_bfloat16_{digest}.npy"), path)
+    check("unhashed path stays available for legacy adoption",
+          m.corpus_vector_cache_path("/tmp/scratch", backend, "")
+          .endswith("vectors_qwen3-embedding-0-6b_1024_bfloat16.npy"))
+    q1 = m.query_vector_cache_path("/tmp/scratch", backend, digest, "abc123")
+    check("query cache path carries the query-set hash",
+          q1.endswith(f"queries_qwen3-embedding-0-6b_1024_bfloat16_{digest}_abc123.npy"), q1)
+    int8_backend = m.EmbeddingBackend("qwen3-embedding-0.6b", device="cpu")
+    int8_backend.dtype = "int8"
+    int8_backend.device = "cuda:0"
+    int8_path = m.corpus_vector_cache_path("/tmp/scratch", int8_backend, digest)
+    check("a different dtype gets a different cache key",
+          int8_path != path and "_int8_" in int8_path, int8_path)
+
+
+def test_dtype_mismatch(tmp_dir="/tmp/musique_dtype_meta"):
+    os.makedirs(tmp_dir, exist_ok=True)
+    meta_path = m.embedding_metadata_path(tmp_dir)
+    if os.path.exists(meta_path):
+        os.remove(meta_path)
+    backend = m.EmbeddingBackend("qwen3-embedding-0.6b", device="cpu")
+    m.write_embedding_metadata(tmp_dir, backend, rows=10)
+    check("same dtype has no mismatch", m.corpus_embedding_mismatch(tmp_dir, backend) == "")
+    other = m.EmbeddingBackend("qwen3-embedding-0.6b", device="cpu")
+    other.dtype = "int8"
+    reason = m.corpus_embedding_mismatch(tmp_dir, other)
+    check("dtype switch detected", "bfloat16" in reason and "int8" in reason, reason)
+
+
+def test_parse_int_list():
+    check("parses a comma list", m.parse_int_list("24,48,64,96") == [24, 48, 64, 96])
+    check("empty list is empty", m.parse_int_list("") == [])
+    check("tolerates spaces and trailing commas", m.parse_int_list(" 24 , 48 ,") == [24, 48])
+    try:
+        m.parse_int_list("24,abc")
+    except SystemExit:
+        check("malformed list exits cleanly", True)
+    else:
+        check("malformed list exits cleanly", False)
+
+
+def test_rrf_fuse():
+    fused = m.rrf_fuse([[1, 2, 3], [3, 4], []], k=60)
+    check("rrf includes every candidate", set(fused) == {1, 2, 3, 4}, fused)
+    # 3 is rank 3 dense + rank 1 lexical; 1 is rank 1 dense only.
+    check("rrf promotes a two-channel candidate", fused[0] == 3, fused)
+    check("rrf is deterministic on ties", m.rrf_fuse([[1, 2], [2, 1]]) == [1, 2],
+          m.rrf_fuse([[1, 2], [2, 1]]))
+
+
+def test_bm25_index():
+    index = m.BM25Index({
+        1: "UHF: 1989 film starring Weird Al",
+        2: "Amblin: studio founded by Spielberg",
+        3: "Orion Pictures: co-founded by Mike Medavoy",
+    })
+    hits = index.search("who co-founded Orion Pictures", k=3)
+    check("bm25 ranks the lexical match first", hits and hits[0] == 3, hits)
+    check("bm25 tokenizer lowercases and splits",
+          m.bm25_tokens("Mike Medavoy's Orion") == ["mike", "medavoy", "s", "orion"])
+    check("bm25 tolerates an empty index", m.BM25Index({}).search("anything") == [])
+
+
+def test_hybrid_stage1_rrf():
+    corpus = FakeCorpus([10, 11, 12, 13])
+    edges = FakeEdges({10: [20]})
+    bm25 = m.BM25Index({20: "bridge passage mentions the answer", 12: "unrelated filler"})
+    pool, vector_ids, bm25_ids = m.stage1_hybrid_rrf_pool(
+        corpus, edges, np.zeros(4), "bridge passage answer",
+        top_k=5, seed_k=1, candidates=6, hops=1, bm25_index=bm25,
+    )
+    check("hybrid stage1 over-fetches dense candidates",
+          corpus.vector_calls[0]["k"] >= 12, corpus.vector_calls[0])
+    check("hybrid stage1 returns the dense ranking", vector_ids[:2] == [10, 11], vector_ids)
+    check("hybrid stage1 returns lexical hits", 20 in bm25_ids, bm25_ids)
+    check("hybrid stage1 admits the lexical-only bridge", 20 in pool, pool)
+    check("hybrid stage1 keeps the pool at the requested cap", len(pool) <= 6, pool)
+    check("hybrid variant maps to its reranker",
+          m.reranker_variant("hybrid_two_stage_qwen3-4b") == "qwen3-4b")
+    check("hybrid variant activates one backend",
+          m.active_reranker_backends("hybrid_two_stage_qwen3-0.6b") == ["qwen3-0.6b"])
+
+
+def test_pool_recall_report(tmp_dir="/tmp/musique_pool_recall_report"):
+    os.makedirs(tmp_dir, exist_ok=True)
+    results = {
+        "hybrid_two_stage_qwen3-0.6b": {
+            "evidence_recall_at_k": 0.66, "precision_at_k": 0.33, "qps": 12.0,
+            "p50_ms": 80.0, "p99_ms": 140.0, "queries_evaluated": 10,
+            "reranker_backend": "qwen3-0.6b:Qwen/Qwen3-Reranker-0.6B@llama.cpp",
+            "stage1_mode": "hybrid_rrf", "seed_k": 2, "candidate_pool_size": 24,
+            "avg_pool_size": 24.0, "stage1_p50_ms": 6.0, "stage2_p50_ms": 74.0,
+            "stage2_p99_ms": 120.0, "stage2_ms_per_candidate": 3.1,
+            "pool_recall_at_k": {"24": 0.70, "48": 0.75, "96": 0.79},
+        },
+    }
+    m.save_report(results, 5, tmp_dir, stem="pool_recall_probe")
+    with open(os.path.join(tmp_dir, "pool_recall_probe.md")) as fh:
+        report = fh.read()
+    check("report has the pool recall table", "Stage-1 Pool Recall" in report, report[:200])
+    check("pool recall columns render", "Pool Recall@96" in report)
+    check("hybrid label renders", "Hybrid RRF Stage 1" in report)
+    with open(os.path.join(tmp_dir, "pool_recall_probe.json")) as fh:
+        saved = json.load(fh)
+    check("json keeps the pool recall map",
+          saved["hybrid_two_stage_qwen3-0.6b"]["pool_recall_at_k"]["96"] == 0.79)
+
+
+def test_report_stem_identity(tmp_dir="/tmp/musique_stem_report"):
+    os.makedirs(tmp_dir, exist_ok=True)
+    results = {"vector_only": {"evidence_recall_at_k": 0.5, "precision_at_k": 0.2, "qps": 10.0,
+                               "p50_ms": 5.0, "p99_ms": 9.0, "queries_evaluated": 10,
+                               "embedding_model": "Qwen/Qwen3-Embedding-4B",
+                               "embedding_profile": "qwen3-embedding-4b",
+                               "embedding_dim": 2560, "embedding_device": "cuda"}}
+    meta = {"rows": 11656, "encode_seconds": 123.4, "device": "cuda", "dtype": "bfloat16"}
+    m.save_report(results, 5, tmp_dir, corpus_meta=meta, stem="musique_parity_qwen3_2560d")
+    with open(os.path.join(tmp_dir, "musique_parity_qwen3_2560d.md")) as fh:
+        report = fh.read()
+    check("report header names the embedder and width",
+          "Qwen/Qwen3-Embedding-4B" in report and "2560-d" in report)
+    check("report header carries the corpus encode time", "123.4s" in report, report[:400])
+
+
 if __name__ == "__main__":
     test_stage1_merge()
     test_stage1_two_hop_expansion()
@@ -430,4 +609,14 @@ if __name__ == "__main__":
     test_encode_projection_uses_run_batch()
     test_encode_resumable()
     test_report()
+    test_qwen3_embedding_profiles()
+    test_embed_dim_validation()
+    test_corpus_hash_cache_keys()
+    test_dtype_mismatch()
+    test_parse_int_list()
+    test_rrf_fuse()
+    test_bm25_index()
+    test_hybrid_stage1_rrf()
+    test_pool_recall_report()
+    test_report_stem_identity()
     print("\nALL TWO-STAGE CHECKS PASSED")

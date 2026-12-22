@@ -43,9 +43,14 @@ MuSiQue-style retrieval, but it changes the cost profile materially:
 NV-Embed-v2 requires trust_remote_code and the following extra packages, and its
 weights must be pre-fetched on the host because the container runs offline:
 
-    pip install einops accelerate
+    pip install einops accelerate datasets
     python -c "from huggingface_hub import snapshot_download; \
         snapshot_download('nvidia/NV-Embed-v2')"
+
+Its remote modeling code targets transformers 4.x (the 5.x Mistral attention and
+cache APIs are not compatible), so run it from an environment pinned to
+transformers 4.46. The model is CC-BY-NC-4.0, so its numbers are not for
+commercial use.
 
 Design reference for the two-stage merge: Zilliz's "Improving Vector Graph RAG
 with Two-Stage Jev Reranking" (https://milvus.io/blog/improving-vector-graph-rag-with-two-stage-jev-reranking.md).
@@ -120,6 +125,53 @@ EMBED_MODEL_PROFILES = {
         "trust_remote_code": False,
         "notes": "1024-d asymmetric-retrieval bi-encoder; cheap step up from MiniLM.",
     },
+    # Open-weights Pareto track: Qwen3-Embedding decoder-based embedders with
+    # last-token pooling and Matryoshka representation learning (MRL). The 0.6B
+    # model is the same 1024-d width as bge-large, so index size is identical
+    # and the recall delta isolates embedder quality. The 4B/8B models can be
+    # truncated to 1024-d (MRL) to keep the index footprint flat.
+    "qwen3-embedding-0.6b": {
+        "hf_id": "Qwen/Qwen3-Embedding-0.6B",
+        "dim": 1024,
+        "family": "qwen3-embedding",
+        "query_instruction": "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
+        "max_seq_length": 512,
+        "weights_gb": 1.2,
+        "runtime_gb": 2.0,
+        "default_dtype": "bfloat16",
+        "trust_remote_code": False,
+        "matryoshka": True,
+        "notes": "1024-d open-weights embedder; same index width as bge-large, so the "
+                 "recall delta is embedder quality alone.",
+    },
+    "qwen3-embedding-4b": {
+        "hf_id": "Qwen/Qwen3-Embedding-4B",
+        "dim": 2560,
+        "family": "qwen3-embedding",
+        "query_instruction": "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
+        "max_seq_length": 512,
+        "weights_gb": 8.1,
+        "runtime_gb": 3.0,
+        "default_dtype": "bfloat16",
+        "trust_remote_code": False,
+        "matryoshka": True,
+        "notes": "2560-d (MRL-truncatable to 1024-d) open-weights embedder; fits one "
+                 "16 GiB card at bfloat16.",
+    },
+    "qwen3-embedding-8b": {
+        "hf_id": "Qwen/Qwen3-Embedding-8B",
+        "dim": 4096,
+        "family": "qwen3-embedding",
+        "query_instruction": "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:",
+        "max_seq_length": 512,
+        "weights_gb": 15.2,
+        "runtime_gb": 3.0,
+        "default_dtype": "bfloat16",
+        "trust_remote_code": False,
+        "matryoshka": True,
+        "notes": "4096-d (MRL-truncatable) open-weights embedder; bfloat16 exceeds a "
+                 "16 GiB card, so it needs int8 or a larger device.",
+    },
     "nvembed": {
         "hf_id": "nvidia/NV-Embed-v2",
         "dim": 4096,
@@ -161,6 +213,34 @@ def embedding_profile(key: str) -> dict:
 def embedding_cache_stem(key: str) -> str:
     """Stable cache/table stem for a profile, so models never share cached vectors."""
     return key.replace("/", "-").replace(".", "-")
+
+
+def parse_int_list(value: str) -> list:
+    """Parse a comma-separated integer list; empty or malformed entries are dropped."""
+    out = []
+    for part in str(value or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.append(int(part))
+        except ValueError:
+            raise SystemExit(f"[ERROR] expected a comma-separated integer list, got '{value}'")
+    return out
+
+
+def parse_device(value: str) -> str:
+    """Validate a device spec: auto, cpu, cuda, or an indexed cuda:N."""
+    value = str(value).strip()
+    if value in ("auto", "cpu", "cuda"):
+        return value
+    if value.startswith("cuda:"):
+        try:
+            int(value.split(":", 1)[1])
+            return value
+        except ValueError:
+            pass
+    raise SystemExit(f"[ERROR] invalid device '{value}'; use auto, cpu, cuda, or cuda:N")
 
 
 def passage_key(title: str, text: str) -> str:
@@ -268,7 +348,8 @@ def apply_hardware(args):
     # has to survive the load path (mmap + a transient host copy). Sizing the
     # cache as if 15.7 GiB were still resident would throw away memory for nothing.
     embed_profile = embedding_profile(args.embed_model)
-    embed_on_gpu = args.embed_device == "cuda" or (args.embed_device == "auto" and cuda_available())
+    embed_on_gpu = (str(args.embed_device).startswith("cuda")
+                    or (args.embed_device == "auto" and cuda_available()))
     if embed_on_gpu:
         embed_resident_gb = max(2.0, embed_profile["runtime_gb"] * 0.5 + 2.0)
         resident_txt = (f"GPU-resident weights ({embed_profile['weights_gb']:.1f} GiB VRAM); "
@@ -529,6 +610,22 @@ def tensor_to_numpy(value) -> np.ndarray:
     return np.asarray(value, dtype=np.float32)
 
 
+def last_token_pool(hidden_states, attention_mask):
+    """Pool the final non-pad token, the Qwen3-Embedding pooling rule.
+
+    Batches are left-padded, so the last column is the real last token when
+    every row is padded. If a batch happened to be right-padded, index each
+    row at its own final non-pad position instead of reading the pad column.
+    """
+    import torch
+    left_padding = bool((attention_mask[:, -1].sum() == attention_mask.shape[0]).item())
+    if left_padding:
+        return hidden_states[:, -1]
+    seq_lengths = attention_mask.sum(dim=1) - 1
+    batch_idx = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+    return hidden_states[batch_idx, seq_lengths]
+
+
 class EmbeddingBackend:
     """Profile-driven bi-encoder with explicit asymmetric query/document encoding.
 
@@ -546,17 +643,33 @@ class EmbeddingBackend:
     """
 
     def __init__(self, key: str = DEFAULT_EMBED_MODEL, device: str = "auto",
-                 dtype: str = "auto", max_seq_length: int = 0):
+                 dtype: str = "auto", max_seq_length: int = 0, embed_dim: int = 0,
+                 multi_gpu: bool = False):
         self.key = key
         self.profile = embedding_profile(key)
         self.hf_id = self.profile["hf_id"]
-        self.dim = int(self.profile["dim"])
+        self.native_dim = int(self.profile["dim"])
+        requested_dim = int(embed_dim or self.native_dim)
+        if requested_dim <= 0 or requested_dim > self.native_dim:
+            raise SystemExit(
+                f"[ERROR] --embed-dim {requested_dim} is out of range for {self.hf_id} "
+                f"(native width {self.native_dim})."
+            )
+        if requested_dim != self.native_dim and not self.profile.get("matryoshka"):
+            raise SystemExit(
+                f"[ERROR] --embed-dim {requested_dim} requires a Matryoshka embedder; "
+                f"{self.hf_id} only produces {self.native_dim}-d vectors. Drop --embed-dim."
+            )
+        self.dim = requested_dim
         self.family = self.profile["family"]
         self.trust_remote_code = bool(self.profile.get("trust_remote_code"))
         self.max_seq_length = int(max_seq_length or self.profile["max_seq_length"])
         self.device = self._resolve_device(device)
         self.dtype = self._resolve_dtype(dtype)
+        self.multi_gpu = bool(multi_gpu)
+        self.device_label = self.device
         self._model = None
+        self._tokenizer = None
 
     def _resolve_device(self, device: str) -> str:
         if device == "cuda" and not cuda_available():
@@ -576,9 +689,9 @@ class EmbeddingBackend:
                   f"for {self.hf_id}.", flush=True)
             requested = "bfloat16"
         if requested == "int8":
-            if self.family != "nv-embed":
+            if self.family not in ("nv-embed", "qwen3-embedding"):
                 raise SystemExit(
-                    f"[ERROR] --embed-dtype int8 is wired for the nvembed profile only; "
+                    f"[ERROR] --embed-dtype int8 is wired for the decoder embedders only; "
                     f"{self.hf_id} is a {self.family} model. Use bfloat16/float16 or --embed-device cpu."
                 )
             if not self.device.startswith("cuda"):
@@ -589,33 +702,87 @@ class EmbeddingBackend:
         return requested
 
     def describe(self) -> str:
-        return (f"{self.hf_id} ({self.dim}-d, {self.family}, {self.dtype}, "
-                f"{self.device}, max_seq={self.max_seq_length})")
+        width = f"{self.dim}-d" if self.dim == self.native_dim else f"{self.dim}-d (MRL of {self.native_dim})"
+        return (f"{self.hf_id} ({width}, {self.family}, {self.dtype}, "
+                f"{self.device_label}, max_seq={self.max_seq_length})")
+
+    def _should_shard(self) -> bool:
+        """True when --embed-multi-gpu can split the weights across CUDA cards.
+
+        A single 16 GiB card cannot hold a 7.5B bf16 embedder (15.2 GiB of
+        weights before activations). Sharding by layer across both cards keeps
+        the model in its native dtype instead of quantizing it, at the cost of
+        one PCIe hop per token.
+        """
+        if not self.multi_gpu or self.dtype == "int8" or not self.device.startswith("cuda"):
+            return False
+        if cuda_device_count() < 2:
+            return False
+        import torch
+        needed = profile_weights_gb(self.profile, self.dtype) + 1.5
+        total_free = sum(torch.cuda.mem_get_info(i)[0] for i in range(torch.cuda.device_count())) / GIB
+        return total_free >= needed * 1.1
 
     def _load(self):
         if self._model is not None:
             return self._model
-        if self.family == "nv-embed":
+        if self.family in ("nv-embed", "qwen3-embedding"):
             import torch
             from transformers import AutoModel
-            assert_device_fits(self.profile, self.device, self.dtype)
+            shard = self._should_shard()
+            if not shard:
+                assert_device_fits(self.profile, self.device, self.dtype)
             weights_gb = profile_weights_gb(self.profile, self.dtype)
-            print(f"[musique] Loading {self.hf_id} as {self.dtype} on {self.device} "
-                  f"(~{weights_gb:.1f} GiB of weights)...", flush=True)
-            kwargs = {"trust_remote_code": True}
             if self.dtype == "int8":
+                print(f"[musique] Loading {self.hf_id} as {self.dtype} on {self.device} "
+                      f"(~{weights_gb:.1f} GiB of weights)...", flush=True)
                 from transformers import BitsAndBytesConfig
-                kwargs["quantization_config"] = BitsAndBytesConfig(
-                    load_in_8bit=True, llm_int8_enable_fp32_cpu_offload=False,
+                model = AutoModel.from_pretrained(
+                    self.hf_id, trust_remote_code=self.trust_remote_code,
+                    quantization_config=BitsAndBytesConfig(
+                        load_in_8bit=True, llm_int8_enable_fp32_cpu_offload=False,
+                    ),
+                    device_map={"": self.device},
                 )
-                kwargs["device_map"] = {"": self.device}
-                model = AutoModel.from_pretrained(self.hf_id, **kwargs)
                 self._model = model.eval()
             else:
-                model = AutoModel.from_pretrained(
-                    self.hf_id, trust_remote_code=True, torch_dtype=getattr(torch, self.dtype),
+                import transformers
+                try:
+                    major = int(transformers.__version__.split(".")[0])
+                except Exception:
+                    major = 4
+                dtype_kw = "dtype" if major >= 5 else "torch_dtype"
+                if shard:
+                    max_memory = {}
+                    for idx in range(torch.cuda.device_count()):
+                        free_gb = torch.cuda.mem_get_info(idx)[0] / GIB
+                        # accelerate treats a bare int as bytes; pass a unit string.
+                        max_memory[idx] = f"{max(1, int(free_gb * 0.9))}GiB"
+                    self.device_label = "+".join(f"cuda:{i}" for i in range(torch.cuda.device_count()))
+                    print(f"[musique] Loading {self.hf_id} as {self.dtype} sharded across "
+                          f"{self.device_label} (max_memory={max_memory}, "
+                          f"~{weights_gb:.1f} GiB of weights)...", flush=True)
+                    model = AutoModel.from_pretrained(
+                        self.hf_id, trust_remote_code=self.trust_remote_code,
+                        device_map="auto", max_memory=max_memory,
+                        **{dtype_kw: getattr(torch, self.dtype)},
+                    )
+                    self._model = model.eval()
+                    print(f"[musique] Shard map: {getattr(model, 'hf_device_map', 'n/a')}", flush=True)
+                else:
+                    print(f"[musique] Loading {self.hf_id} as {self.dtype} on {self.device} "
+                          f"(~{weights_gb:.1f} GiB of weights)...", flush=True)
+                    model = AutoModel.from_pretrained(
+                        self.hf_id, trust_remote_code=self.trust_remote_code,
+                        **{dtype_kw: getattr(torch, self.dtype)},
+                    )
+                    self._model = model.to(self.device).eval()
+            if self.family == "qwen3-embedding":
+                from transformers import AutoTokenizer
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    self.hf_id, padding_side="left",
+                    trust_remote_code=self.trust_remote_code,
                 )
-                self._model = model.to(self.device).eval()
         else:
             from sentence_transformers import SentenceTransformer
             assert_device_fits(self.profile, self.device, self.dtype)
@@ -639,14 +806,42 @@ class EmbeddingBackend:
             return np.zeros((0, self.dim), dtype=np.float32)
         model = self._load()
 
-        if self.family == "nv-embed":
+        if self.family == "qwen3-embedding":
+            import torch
+            tokenizer = self._tokenizer
+            if instruction:
+                texts = [f"{instruction}{t}" for t in texts]
+            chunks = []
+            total = max(1, (len(texts) + batch_size - 1) // batch_size)
+            with torch.inference_mode():
+                for idx, start in enumerate(range(0, len(texts), batch_size)):
+                    batch = texts[start:start + batch_size]
+                    enc = tokenizer(batch, padding=True, truncation=True,
+                                    max_length=self.max_seq_length, return_tensors="pt")
+                    enc = {k: v.to(model.device) for k, v in enc.items()}
+                    out = model(**enc)
+                    hidden = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+                    chunks.append(tensor_to_numpy(last_token_pool(hidden, enc["attention_mask"])))
+                    if show_progress_bar:
+                        print(f"\r    encoded {min(start + batch_size, len(texts)):,}/{len(texts):,} "
+                              f"({idx + 1}/{total} batches)", end="", flush=True)
+            if show_progress_bar:
+                print("", flush=True)
+            matrix = np.vstack(chunks)
+            if self.dim != self.native_dim:
+                # Matryoshka truncation: the leading dims are the trained prefix.
+                matrix = matrix[:, :self.dim]
+        elif self.family == "nv-embed":
             import torch
             chunks = []
             total = max(1, (len(texts) + batch_size - 1) // batch_size)
             with torch.inference_mode():
                 for idx, start in enumerate(range(0, len(texts), batch_size)):
                     batch = texts[start:start + batch_size]
-                    emb = model.encode(batch, instruction=instruction, max_length=self.max_seq_length)
+                    # NV-Embed-v2's remote encode expects a string instruction and
+                    # calls len() on it; documents carry no instruction.
+                    emb = model.encode(batch, instruction=instruction or "",
+                                       max_length=self.max_seq_length)
                     chunks.append(tensor_to_numpy(emb))
                     if show_progress_bar:
                         print(f"\r    encoded {min(start + batch_size, len(texts)):,}/{len(texts):,} "
@@ -839,9 +1034,12 @@ def encode_corpus_multi(backends, passage_texts, embed_dim: int, cache_path: str
 
 
 def configure_embedding(key: str = DEFAULT_EMBED_MODEL, device: str = "auto",
-                        dtype: str = "auto", max_seq_length: int = 0) -> EmbeddingBackend:
+                        dtype: str = "auto", max_seq_length: int = 0,
+                        embed_dim: int = 0, multi_gpu: bool = False) -> EmbeddingBackend:
     global _EMBED_BACKEND
-    _EMBED_BACKEND = EmbeddingBackend(key, device=device, dtype=dtype, max_seq_length=max_seq_length)
+    _EMBED_BACKEND = EmbeddingBackend(key, device=device, dtype=dtype,
+                                      max_seq_length=max_seq_length, embed_dim=embed_dim,
+                                      multi_gpu=multi_gpu)
     return _EMBED_BACKEND
 
 
@@ -1202,8 +1400,12 @@ def _start_qwen3_llama_server(key: str) -> str:
         device = _pick_rerank_device(binary, env)
     if device:
         cmd += ["--device", device]
+    threads = os.environ.get("BDB_QWEN3_RERANKER_THREADS", "").strip()
+    if threads:
+        cmd += ["-t", threads]
+    runtime_device = device if (ngl and ngl != "0" and device) else "cpu"
     print(f"[musique] Starting llama-server for {key} ({os.path.basename(gguf)}) "
-          f"on 127.0.0.1:{port} ...", flush=True)
+          f"on 127.0.0.1:{port} [{runtime_device}] ...", flush=True)
     proc = subprocess.Popen(
         cmd, stdout=log_fh, stderr=subprocess.STDOUT, env=env,
         preexec_fn=_set_pdeathsig,
@@ -1236,7 +1438,8 @@ def _start_qwen3_llama_server(key: str) -> str:
         raise SystemExit(
             f"[ERROR] llama-server for {key} did not become ready within {timeout:.0f}s "
             f"({last_err}); see {log_path}")
-    QWEN3_SERVERS[key] = {"proc": proc, "log": log_path, "log_fh": log_fh, "url": url}
+    QWEN3_SERVERS[key] = {"proc": proc, "log": log_path, "log_fh": log_fh, "url": url,
+                          "device": runtime_device}
     QWEN3_RERANK_URL_CACHE[key] = url
     print(f"[musique] llama-server ready for {key} at {url} (log: {log_path})", flush=True)
     return url
@@ -1337,6 +1540,20 @@ def reranker_scores(backend: str, query: str, candidate_texts: list) -> np.ndarr
     return cross_encoder_scores(encoder, query, candidate_texts)
 
 
+def qwen3_runtime_device(backend: str) -> str:
+    """Report the device the Qwen3 reranker actually runs on.
+
+    The torch device and the llama-server device are separate choices: a GPU
+    torch build can still host the reranker on CPU if the server was started
+    without offload. Recording the server's own device keeps a CPU latency row
+    from being labelled as a GPU row.
+    """
+    info = QWEN3_SERVERS.get(backend)
+    if not info:
+        return "external"
+    return info.get("device", "unknown")
+
+
 def _minmax(scores: np.ndarray) -> np.ndarray:
     if scores.size == 0:
         return scores
@@ -1365,7 +1582,7 @@ def reranker_variant(mode: str) -> str:
     ``two_stage_minilm`` and ``ppr_rerank_minilm`` share the MiniLM Stage 2; the
     only difference is how the candidate pool was produced.
     """
-    for prefix in ("two_stage_", "ppr_rerank_"):
+    for prefix in ("two_stage_", "ppr_rerank_", "hybrid_two_stage_"):
         if mode.startswith(prefix):
             return mode[len(prefix):]
     return ""
@@ -1492,21 +1709,38 @@ def graph_mismatch(scratch_dir: str, edge_weighting: str) -> str:
 
 
 def write_embedding_metadata(scratch_dir: str, backend, rows: int, encode_seconds: float = 0.0,
-                             device: str = "") -> dict:
+                             device: str = "", index_mode: str = "") -> dict:
     payload = {
         "profile": backend.key,
         "hf_id": backend.hf_id,
         "family": backend.family,
         "dim": backend.dim,
         "dtype": backend.dtype,
-        "device": device or backend.device,
+        "device": device or getattr(backend, "device_label", backend.device),
         "max_seq_length": backend.max_seq_length,
         "rows": rows,
         "encode_seconds": round(encode_seconds, 3),
+        "index_mode": index_mode,
     }
     with open(embedding_metadata_path(scratch_dir), "w") as fh:
         json.dump(payload, fh, indent=2)
     return payload
+
+
+def index_mode_mismatch(scratch_dir: str, mode: str) -> str:
+    """Detect a corpus table built with a different vector index mode.
+
+    ``f32`` and ``tq8`` build different index types over the same vectors. A
+    mode switch that reused the existing table would report the old index's
+    numbers under the new label, so the caller rebuilds instead.
+    """
+    meta = read_embedding_metadata(scratch_dir)
+    if not meta:
+        return ""
+    built = meta.get("index_mode", "") or "f32"
+    if built == mode:
+        return ""
+    return f"existing corpus index is '{built}', requested '{mode}'"
 
 
 def corpus_embedding_mismatch(scratch_dir: str, backend) -> str:
@@ -1524,7 +1758,114 @@ def corpus_embedding_mismatch(scratch_dir: str, backend) -> str:
         return f"existing corpus was built with {meta.get('hf_id')}"
     if int(meta.get("dim", -1)) != backend.dim:
         return f"existing corpus was built at {meta.get('dim')}-d, this model is {backend.dim}-d"
+    built_dtype = meta.get("dtype", "")
+    if built_dtype and built_dtype != backend.dtype:
+        return (f"existing corpus was encoded at {built_dtype}, this run uses {backend.dtype}")
     return ""
+
+
+def corpus_content_hash(unique_passages) -> str:
+    """Stable digest of the corpus identity (ordered passage keys).
+
+    Vector caches are keyed by ``(embed_model, dim, dtype, corpus_hash)`` so a
+    reranker or candidate-pool sweep reuses the encoded matrix instead of
+    re-encoding, while a changed corpus (different question limit, different
+    corpus JSON) never reuses vectors computed over a different passage set.
+    """
+    digest = hashlib.sha1()
+    for info in sorted(unique_passages.values(), key=lambda x: int(x["id"])):
+        digest.update(str(info["key"]).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()[:12]
+
+
+def corpus_vector_cache_path(scratch_dir: str, backend, corpus_hash: str = "") -> str:
+    stem = f"vectors_{embedding_cache_stem(backend.key)}_{backend.dim}_{backend.dtype}"
+    if corpus_hash:
+        stem += f"_{corpus_hash}"
+    return os.path.join(scratch_dir, stem + ".npy")
+
+
+def query_set_hash(records: list) -> str:
+    digest = hashlib.sha1()
+    for r in records:
+        digest.update(str(r.get("id", "")).encode("utf-8"))
+        digest.update(b"\t")
+        digest.update(str(r.get("question", "")).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()[:12]
+
+
+def cached_encode_seconds(scratch_dir: str, backend, corpus_hash: str = "") -> float:
+    """Read the recorded corpus encode time from the vector-cache sidecar.
+
+    The table can be reused without calling the builder, so embed_meta may have
+    been overwritten by another embedder in the meantime. The per-cache sidecar
+    is keyed by the same (model, dim, corpus hash) as the vectors themselves.
+    """
+    meta_path = corpus_vector_cache_path(scratch_dir, backend, corpus_hash)[:-4] + ".json"
+    if not os.path.exists(meta_path):
+        return 0.0
+    try:
+        with open(meta_path) as fh:
+            meta = json.load(fh)
+    except Exception:
+        return 0.0
+    if meta.get("hf_id") != backend.hf_id or int(meta.get("dim", -1)) != backend.dim:
+        return 0.0
+    return float(meta.get("encode_seconds", 0.0) or 0.0)
+
+
+def query_vector_cache_path(scratch_dir: str, backend, corpus_hash: str, q_hash: str) -> str:
+    stem = f"queries_{embedding_cache_stem(backend.key)}_{backend.dim}_{backend.dtype}"
+    if corpus_hash:
+        stem += f"_{corpus_hash}"
+    if q_hash:
+        stem += f"_{q_hash}"
+    return os.path.join(scratch_dir, stem + ".npy")
+
+
+def encode_queries_cached(backend, records: list, scratch_dir: str = "", corpus_hash: str = "",
+                          batch_size: int = 32):
+    """Encode evaluation queries, reusing a per-(model, corpus, query-set) cache.
+
+    Returns ``(matrix, mean_ms, cache_hit)``. The mean encode latency is stored
+    beside the matrix so a cache hit still reports the real per-query encode
+    cost instead of zero.
+    """
+    q_texts = [r["question"] for r in records]
+    cache_path = ""
+    if scratch_dir:
+        cache_path = query_vector_cache_path(scratch_dir, backend, corpus_hash,
+                                             query_set_hash(records))
+        if os.path.exists(cache_path):
+            cached = np.load(cache_path)
+            if cached.shape == (len(q_texts), backend.dim):
+                meta = {}
+                meta_path = cache_path[:-4] + ".json"
+                if os.path.exists(meta_path):
+                    try:
+                        with open(meta_path) as fh:
+                            meta = json.load(fh)
+                    except Exception:
+                        meta = {}
+                print(f"    -> Reusing cached query vectors from {os.path.basename(cache_path)} "
+                      f"({len(q_texts):,} queries).", flush=True)
+                return (cached.astype(np.float32, copy=False),
+                        float(meta.get("query_encode_mean_ms", 0.0)), True)
+
+    t_encode = time.perf_counter()
+    matrix = backend.encode_queries(q_texts, batch_size=batch_size, show_progress_bar=False)
+    total_ms = (time.perf_counter() - t_encode) * 1000.0
+    mean_ms = total_ms / max(1, len(q_texts))
+    if cache_path:
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        np.save(cache_path, matrix)
+        with open(cache_path[:-4] + ".json", "w") as fh:
+            json.dump({"rows": len(q_texts), "dim": backend.dim, "hf_id": backend.hf_id,
+                       "query_encode_mean_ms": mean_ms,
+                       "encode_seconds": round(total_ms / 1000.0, 3)}, fh, indent=2)
+    return matrix, mean_ms, False
 
 
 def build_tables(bdb, scratch_dir: str, records: list, mode: str = "tq8", backend=None,
@@ -1711,20 +2052,49 @@ def build_tables(bdb, scratch_dir: str, records: list, mode: str = "tq8", backen
     print(f"    -> Informative Entity Edges: {len(edges):,} "
           f"({edge_weighting} weights, pruned super-node hubs)", flush=True)
 
-    # Dense passage embeddings, cached per model and dimension. A cache built by a
-    # different embedder must never be reused, and a shape mismatch is validated
-    # rather than trusted: the corpus can grow between question limits.
-    vec_cache_path = os.path.join(
-        scratch_dir, f"vectors_{embedding_cache_stem(backend.key)}_{embed_dim}.npy"
-    )
-    # Adopt the pre-profile cache file name for MiniLM, so existing scratch
-    # directories do not pay for a redundant re-encode of an unchanged corpus.
-    legacy_cache_path = os.path.join(scratch_dir, "vectors_all_minilm.npy")
-    if backend.key == "minilm" and not os.path.exists(vec_cache_path) and os.path.exists(legacy_cache_path):
-        legacy = np.load(legacy_cache_path)
-        if legacy.shape == (len(unique_passages), embed_dim):
-            print(f"    -> Adopting legacy MiniLM cache as {os.path.basename(vec_cache_path)}", flush=True)
-            np.save(vec_cache_path, legacy.astype(np.float32, copy=False))
+    # Dense passage embeddings, cached per (model, dimension, corpus hash). A cache
+    # built by a different embedder must never be reused, and a shape mismatch is
+    # validated rather than trusted: the corpus can grow between question limits.
+    corpus_hash = corpus_content_hash(unique_passages)
+    vec_cache_path = corpus_vector_cache_path(scratch_dir, backend, corpus_hash)
+    # Adopt an unhashed cache from an earlier run of the same embedder over the
+    # same corpus shape, so an upgrade to hash-keyed caches does not pay for a
+    # redundant re-encode of an unchanged corpus.
+    legacy_candidates = [
+        os.path.join(scratch_dir,
+                     f"vectors_{embedding_cache_stem(backend.key)}_{embed_dim}_{corpus_hash}.npy"),
+        os.path.join(scratch_dir, f"vectors_{embedding_cache_stem(backend.key)}_{embed_dim}.npy"),
+    ]
+    if backend.key == "minilm":
+        legacy_candidates.append(os.path.join(scratch_dir, "vectors_all_minilm.npy"))
+    if not os.path.exists(vec_cache_path):
+        for legacy_cache_path in legacy_candidates:
+            if not os.path.exists(legacy_cache_path):
+                continue
+            # A cache from another dtype is a different vector space (int8 vs
+            # bfloat16 for the same model), so only adopt when the sidecar
+            # agrees on the dtype when one exists.
+            legacy_meta_path = legacy_cache_path[:-4] + ".json"
+            legacy_meta = {}
+            if os.path.exists(legacy_meta_path):
+                try:
+                    with open(legacy_meta_path) as fh:
+                        legacy_meta = json.load(fh)
+                except Exception:
+                    legacy_meta = {}
+            if legacy_meta and (legacy_meta.get("hf_id") != backend.hf_id
+                                or int(legacy_meta.get("dim", -1)) != embed_dim
+                                or legacy_meta.get("dtype") != backend.dtype):
+                continue
+            legacy = np.load(legacy_cache_path)
+            if legacy.shape == (len(unique_passages), embed_dim):
+                print(f"    -> Adopting cache {os.path.basename(legacy_cache_path)} as "
+                      f"{os.path.basename(vec_cache_path)}", flush=True)
+                np.save(vec_cache_path, legacy.astype(np.float32, copy=False))
+                if legacy_meta:
+                    with open(vec_cache_path[:-4] + ".json", "w") as fh:
+                        json.dump(legacy_meta, fh, indent=2)
+                break
 
     embeds_matrix = None
     encode_seconds = 0.0
@@ -1755,10 +2125,39 @@ def build_tables(bdb, scratch_dir: str, records: list, mode: str = "tq8", backen
         print(f"    -> Corpus encoding: {len(passage_texts):,} passages in "
               f"{format_duration(encode_seconds)} "
               f"({len(passage_texts) / max(encode_seconds, 1e-9):.2f} passages/s)", flush=True)
+        # Record the encode cost beside the vector cache, so a later run that
+        # adopts this cache after another embedder has overwritten embed_meta
+        # still knows what the build cost.
+        with open(vec_cache_path[:-4] + ".json", "w") as fh:
+            json.dump({"hf_id": backend.hf_id, "profile": backend.key, "dim": embed_dim,
+                       "rows": len(unique_passages),
+                       "encode_seconds": round(encode_seconds, 3),
+                       "device": ",".join(b.device for b in encode_backends),
+                       "dtype": backend.dtype}, fh, indent=2)
+    else:
+        # A cache hit did not time an encode. Carry forward the recorded encode
+        # time when the cache belongs to the same embedder and width, so the
+        # report and output filename keep the build cost instead of showing 0s.
+        prior = read_embedding_metadata(scratch_dir)
+        if (prior.get("hf_id") == backend.hf_id
+                and int(prior.get("dim", -1)) == embed_dim):
+            encode_seconds = float(prior.get("encode_seconds", 0.0) or 0.0)
+        cache_meta_path = vec_cache_path[:-4] + ".json"
+        if encode_seconds <= 0.0 and os.path.exists(cache_meta_path):
+            try:
+                with open(cache_meta_path) as fh:
+                    cache_meta = json.load(fh)
+                if (cache_meta.get("hf_id") == backend.hf_id
+                        and int(cache_meta.get("dim", -1)) == embed_dim):
+                    encode_seconds = float(cache_meta.get("encode_seconds", 0.0) or 0.0)
+            except Exception:
+                pass
 
     write_embedding_metadata(scratch_dir, backend, rows=len(unique_passages),
                              encode_seconds=encode_seconds,
-                             device=",".join(b.device for b in encode_backends))
+                             device=",".join(getattr(b, "device_label", b.device)
+                                             for b in encode_backends),
+                             index_mode=mode)
 
     # 1. Ingest Corpus Table
     print(f"    -> Writing musique_corpus Iceberg table ({embed_dim}-d embeddings)...", flush=True)
@@ -1876,6 +2275,41 @@ def build_passage_text_index(corpus_table, unique_passages, records: list) -> di
     return id_to_text
 
 
+def expand_graph_targets(edge_table, seeds: list, seen: set, hops: int = 1,
+                         max_frontier: int = 16, budget: int = 48):
+    """Bounded breadth-first walk of entity edges from the seed passages.
+
+    Returns the graph targets in discovery order. A missing CSR index or an
+    unparsable predicate yields an empty list: expansion must degrade the pool
+    to pure vector candidates, never fail the query.
+    """
+    graph_targets = []
+    seen_graph = set()
+    frontier = list(seeds)
+    for _ in range(max(1, min(hops, 3))):
+        if not frontier or len(graph_targets) >= budget:
+            break
+        id_list_str = ", ".join(str(i) for i in frontier[:max_frontier])
+        try:
+            edge_res = edge_table.to_arrow(filter=f"source IN ({id_list_str})", columns=["target"])
+        except Exception:
+            break
+        if "target" not in edge_res.column_names:
+            break
+        next_frontier = []
+        for dst_id in edge_res.column("target").to_pylist():
+            dst_id = int(dst_id)
+            if dst_id in seen or dst_id in seen_graph:
+                continue
+            seen_graph.add(dst_id)
+            graph_targets.append(dst_id)
+            next_frontier.append(dst_id)
+            if len(graph_targets) >= budget:
+                break
+        frontier = next_frontier
+    return graph_targets
+
+
 def stage1_candidate_pool(corpus_table, edge_table, q_embed, top_k: int, seed_k: int,
                           candidates: int, ef_search: int = DEFAULT_EF_SEARCH, hops: int = 1,
                           max_frontier: int = 16):
@@ -1903,33 +2337,10 @@ def stage1_candidate_pool(corpus_table, edge_table, q_embed, top_k: int, seed_k:
     pool = vector_ids[:seed_k]
     seen = set(pool)
 
-    graph_targets = []
-    seen_graph = set()
-    frontier = list(pool)
-    graph_budget = max(candidates * 2, candidates)
-    for _ in range(max(1, min(hops, 3))):
-        if not frontier or len(graph_targets) >= graph_budget:
-            break
-        id_list_str = ", ".join(str(i) for i in frontier[:max_frontier])
-        try:
-            edge_res = edge_table.to_arrow(filter=f"source IN ({id_list_str})", columns=["target"])
-        except Exception:
-            # A missing CSR index or an unparsable predicate must degrade the pool
-            # to pure vector candidates, never fail the query.
-            break
-        if "target" not in edge_res.column_names:
-            break
-        next_frontier = []
-        for dst_id in edge_res.column("target").to_pylist():
-            dst_id = int(dst_id)
-            if dst_id in seen or dst_id in seen_graph:
-                continue
-            seen_graph.add(dst_id)
-            graph_targets.append(dst_id)
-            next_frontier.append(dst_id)
-            if len(graph_targets) >= graph_budget:
-                break
-        frontier = next_frontier
+    graph_targets = expand_graph_targets(
+        edge_table, pool, seen, hops=hops, max_frontier=max_frontier,
+        budget=max(candidates * 2, candidates),
+    )
 
     # Alternate graph neighbours with leftover vector hits. A single high-degree
     # seed can otherwise emit more neighbours than the pool holds, which would
@@ -1956,6 +2367,116 @@ def stage1_candidate_pool(corpus_table, edge_table, q_embed, top_k: int, seed_k:
     return pool, vector_ids
 
 
+_BM25_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def bm25_tokens(text: str) -> list:
+    return _BM25_TOKEN_RE.findall(str(text).lower())
+
+
+class BM25Index:
+    """In-memory BM25 over the passage text index (title plus body).
+
+    The dense index answers what the question looks like; BM25 answers which
+    passages literally name the question's entities. A multi-hop bridge passage
+    often shares an entity name with the question and little else, so lexical
+    retrieval recovers it even when the dense ranking misses. The index is built
+    once outside the timed loop; scoring a query is one tokenizer pass plus a
+    walk over the matching postings lists.
+    """
+
+    def __init__(self, id_to_text: dict, k1: float = 1.5, b: float = 0.75):
+        self.k1 = k1
+        self.b = b
+        self.ids = []
+        self.postings = defaultdict(list)
+        self.doc_len = []
+        for pid, text in id_to_text.items():
+            row = len(self.ids)
+            self.ids.append(int(pid))
+            tokens = bm25_tokens(text)
+            self.doc_len.append(len(tokens))
+            counts = defaultdict(int)
+            for tok in tokens:
+                counts[tok] += 1
+            for tok, tf in counts.items():
+                self.postings[tok].append((row, tf))
+        self.n_docs = len(self.ids)
+        self.avgdl = (sum(self.doc_len) / self.n_docs) if self.n_docs else 1.0
+
+    def search(self, query: str, k: int = 50) -> list:
+        if not self.ids:
+            return []
+        scores = defaultdict(float)
+        for tok in bm25_tokens(query):
+            plist = self.postings.get(tok)
+            if not plist:
+                continue
+            df = len(plist)
+            idf = math.log(1.0 + (self.n_docs - df + 0.5) / (df + 0.5))
+            for row, tf in plist:
+                dl = self.doc_len[row]
+                denom = tf + self.k1 * (1.0 - self.b + self.b * dl / max(self.avgdl, 1e-9))
+                scores[row] += idf * (tf * (self.k1 + 1.0)) / denom
+        ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+        return [self.ids[row] for row, _ in ranked]
+
+
+def rrf_fuse(rankings, k: int = 60) -> list:
+    """Reciprocal rank fusion over ranked id lists (1-based ranks).
+
+    Fusing on rank instead of raw score avoids calibrating cosine similarity
+    against BM25 scores against graph order; a passage that ranks well in two
+    channels outranks one that is merely first in a single channel.
+    """
+    scores = defaultdict(float)
+    for ranking in rankings:
+        for rank, pid in enumerate(ranking, start=1):
+            scores[int(pid)] += 1.0 / (k + rank)
+    return [pid for pid, _ in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def stage1_hybrid_rrf_pool(corpus_table, edge_table, q_embed, query_text: str, top_k: int,
+                           seed_k: int, candidates: int, ef_search: int = DEFAULT_EF_SEARCH,
+                           hops: int = 1, bm25_index=None, rrf_k: int = 60,
+                           max_frontier: int = 16):
+    """Stage 1 hybrid: reciprocal rank fusion over dense, BM25, and entity edges.
+
+    Returns ``(pool_ids, vector_ids, bm25_ids)``. Each channel over-fetches so a
+    passage that is rank 30 in dense and rank 4 in BM25 still lands in the top
+    of the fused pool. Graph neighbours come from the same bounded expansion the
+    dense-only Stage 1 uses, ranked seed-first.
+    """
+    candidates = max(top_k, candidates)
+    fetch_k = max(candidates * 2, candidates)
+    res = corpus_table.to_arrow(
+        vector_filter={"column": "embedding", "query": q_embed.tolist(),
+                       "k": fetch_k, "ef_search": ef_search},
+        columns=["id"],
+    )
+    vector_ids = [int(x) for x in res.column("id").to_pylist()] if "id" in res.column_names else []
+    seed_k = max(1, min(seed_k, len(vector_ids)))
+    seeds = vector_ids[:seed_k]
+
+    graph_targets = expand_graph_targets(edge_table, seeds, set(seeds), hops=hops,
+                                         max_frontier=max_frontier, budget=fetch_k)
+    graph_ranked = seeds + graph_targets
+
+    bm25_ids = []
+    if bm25_index is not None:
+        bm25_ids = bm25_index.search(query_text, k=fetch_k)
+
+    fused = rrf_fuse([vector_ids, bm25_ids, graph_ranked], k=rrf_k)
+    pool = fused[:candidates]
+    if len(pool) < candidates:
+        for pid in vector_ids:
+            if pid not in pool:
+                pool.append(pid)
+                if len(pool) >= candidates:
+                    break
+    return pool, vector_ids, bm25_ids
+
+
 # --------------------------------------------------------------------------- #
 # Evaluation Loops
 # --------------------------------------------------------------------------- #
@@ -1965,15 +2486,32 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
                    include_query_encode: bool = False, query_batch_size: int = 32,
                    expand_hops: int = 1, ppr_seeds: int = 5, ppr_hops: int = 3,
                    ppr_pool: int = 30, ppr_max_degree: int = 25, ppr_rerank: bool = True,
-                   dedupe_title: bool = False, ef_search: int = DEFAULT_EF_SEARCH):
-    """Run comparative evaluation: Vector Baseline vs SQL GraphRAG vs Topological PPR vs Two-Stage Rerankers."""
+                   dedupe_title: bool = False, ef_search: int = DEFAULT_EF_SEARCH,
+                   stage1: str = "graph", pool_recall_ks=(),
+                   baselines: bool = True, rrf_k: int = 60,
+                   query_cache_dir: str = "", corpus_hash: str = ""):
+    """Run comparative evaluation: Vector Baseline vs SQL GraphRAG vs Topological PPR vs Two-Stage Rerankers.
+
+    ``stage1`` selects the two-stage candidate generator: ``graph`` is the
+    dense-seed plus entity-expansion pool, ``hybrid_rrf`` fuses dense, BM25, and
+    entity-edge rankings with reciprocal rank fusion before Stage 2.
+
+    ``pool_recall_ks`` measures Stage-1 candidate-pool recall at each K before
+    reranking, so a recall gap can be attributed to candidate generation
+    (evidence never reaches the pool) or to reranker ordering (evidence is in
+    the pool but ranked below top-k).
+    """
     backend = get_embedding_model()
     print("\n" + "=" * 80)
     print(f"RUNNING MUSIQUE EVALUATION ({len(records):,} Multi-Hop Questions, Top-k: {top_k}, Reranker: {reranker})")
     print(f"Retrieval embedder: {backend.describe()}")
     if reranker != "none":
-        print(f"Two-stage pool: top-{max(seed_k, 1)} HNSW seeds + {expand_hops}-hop CSR expansion -> "
+        generator = "dense seeds + BM25 + entity edges (RRF)" if stage1 == "hybrid_rrf" \
+            else "HNSW seeds + CSR expansion"
+        print(f"Two-stage pool: {generator}, top-{max(seed_k, 1)} seeds, {expand_hops}-hop -> "
               f"max {max(top_k, candidates)} candidates -> in-process cross-encoder")
+    if pool_recall_ks:
+        print(f"Stage-1 pool recall measured at K = {', '.join(str(k) for k in pool_recall_ks)}")
     print("=" * 80, flush=True)
 
     # Key lookup & passage text mapping
@@ -1999,12 +2537,16 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
 
     print(f"--- Pre-Encoding {len(records):,} Evaluation Queries with {backend.hf_id} ---", flush=True)
     q_texts = [r["question"] for r in records]
-    t_query_encode = time.perf_counter()
-    q_embeds_matrix = backend.encode_queries(q_texts, batch_size=query_batch_size, show_progress_bar=False)
-    query_encode_total_ms = (time.perf_counter() - t_query_encode) * 1000.0
-    query_encode_mean_ms = query_encode_total_ms / max(1, len(q_texts))
-    print(f"    -> Query encoding: {query_encode_total_ms / 1000.0:.2f}s total, "
-          f"{query_encode_mean_ms:.2f} ms/query", flush=True)
+    q_embeds_matrix, query_encode_mean_ms, query_cache_hit = encode_queries_cached(
+        backend, records, scratch_dir=query_cache_dir, corpus_hash=corpus_hash,
+        batch_size=query_batch_size,
+    )
+    if query_cache_hit:
+        print(f"    -> Query encoding: cache hit, {query_encode_mean_ms:.2f} ms/query "
+              f"(measured when the cache was built)", flush=True)
+    else:
+        print(f"    -> Query encoding: {query_encode_mean_ms * len(q_texts) / 1000.0:.2f}s total, "
+              f"{query_encode_mean_ms:.2f} ms/query", flush=True)
     if not include_query_encode:
         print("    -> Query encoding is pre-computed, so it is excluded from the per-query latency "
               "below. Pass --include-query-encode to charge the mean encode cost to every query.",
@@ -2033,6 +2575,13 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
         except Exception:
             pass
 
+    bm25_index = None
+    if stage1 == "hybrid_rrf" and reranker != "none":
+        bm25_index = BM25Index(id_to_text)
+        print(f"Hybrid Stage 1: BM25 index over {bm25_index.n_docs:,} passages "
+              f"(avg {bm25_index.avgdl:.1f} tokens).", flush=True)
+    pool_recall_ks = sorted({int(k) for k in pool_recall_ks if int(k) > 0})
+
     variants = []
     if reranker in ("minilm", "all"):
         variants.append("minilm")
@@ -2049,8 +2598,9 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
     if reranker in ("qwen3-4b", "qwen3-both", "all"):
         variants.append("qwen3-4b")
 
-    modes = ["vector_only", "sql_recursive_join", "topological_ppr"]
-    modes.extend(f"two_stage_{variant}" for variant in variants)
+    modes = ["vector_only", "sql_recursive_join", "topological_ppr"] if baselines else []
+    stage_prefix = "hybrid_two_stage_" if stage1 == "hybrid_rrf" else "two_stage_"
+    modes.extend(f"{stage_prefix}{variant}" for variant in variants)
     if ppr_rerank:
         # HippoRAG-2-shaped path: Personalized PageRank proposes, the cross-encoder
         # disposes. Same reranker set as the two-stage family, different proposal.
@@ -2093,6 +2643,7 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
         stage1_ms = []
         stage2_ms = []
         pool_sizes = []
+        pool_recalls = {k: [] for k in pool_recall_ks}
         scored_pairs = 0
 
         t_start = time.perf_counter()
@@ -2256,19 +2807,34 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
                 stage2_ms.append((time.perf_counter() - t_stage2) * 1000.0)
                 scored_pairs += len(candidate_texts)
 
-            elif mode.startswith("two_stage"):
-                # Stage 1: Hop-1 HNSW seeds + bounded CSR entity expansion -> merged pool.
-                # The pool is wider than top_k on purpose: the bridge passage has low
-                # cosine similarity to the question, so it only reaches the pool via
-                # an entity edge, not via the vector ranking.
+            elif mode.startswith("two_stage") or mode.startswith("hybrid_two_stage"):
+                # Stage 1: dense seeds + bounded entity expansion (or RRF over
+                # dense, BM25, and entity edges) -> merged pool. The pool is wider
+                # than top_k on purpose: the bridge passage has low cosine
+                # similarity to the question, so it only reaches the pool via an
+                # entity edge or a lexical entity-name match, not the dense list.
                 t_stage1 = time.perf_counter()
-                pool_ids, _ = stage1_candidate_pool(
-                    corpus_table, edge_table, q_embed,
-                    top_k=top_k, seed_k=seed_k, candidates=candidates, hops=expand_hops,
-                    ef_search=ef_search,
-                )
+                pool_measure_k = max([candidates] + pool_recall_ks)
+                if mode.startswith("hybrid_two_stage"):
+                    full_pool, _, _ = stage1_hybrid_rrf_pool(
+                        corpus_table, edge_table, q_embed, q_text,
+                        top_k=top_k, seed_k=seed_k, candidates=pool_measure_k,
+                        ef_search=ef_search, hops=expand_hops,
+                        bm25_index=bm25_index, rrf_k=rrf_k,
+                    )
+                else:
+                    full_pool, _ = stage1_candidate_pool(
+                        corpus_table, edge_table, q_embed,
+                        top_k=top_k, seed_k=seed_k, candidates=pool_measure_k,
+                        hops=expand_hops, ef_search=ef_search,
+                    )
+                pool_ids = full_pool[:candidates]
                 stage1_ms.append((time.perf_counter() - t_stage1) * 1000.0)
                 pool_sizes.append(len(pool_ids))
+                for k in pool_recall_ks:
+                    pool_recalls[k].append(
+                        len(set(full_pool[:k]) & gt_ids) / len(gt_ids) if gt_ids else 0.0
+                    )
 
                 # Stage 2: local cross-encoder re-scores the merged pool against the
                 # question. Everything stays in-process; no API key, no per-token bill.
@@ -2334,10 +2900,16 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
             "embedding_model": backend.hf_id,
             "embedding_profile": backend.key,
             "embedding_dim": backend.dim,
-            "embedding_device": backend.device,
+            "embedding_dtype": backend.dtype,
+            "embedding_device": getattr(backend, "device_label", backend.device),
             "query_encode_mean_ms": query_encode_mean_ms,
             "include_query_encode": include_query_encode,
             "dedupe_title": dedupe_title,
+            "stage1_mode": ("hybrid_rrf" if mode.startswith("hybrid_two_stage")
+                            else "graph" if mode.startswith("two_stage")
+                            else "ppr" if mode.startswith("ppr_rerank") else ""),
+            "index_mode": (read_embedding_metadata(query_cache_dir).get("index_mode", "")
+                           if query_cache_dir else ""),
         }
 
         print(f"    -> Recall@{top_k}: {mean_recall:.4f} | Hit@{top_k}: {mean_hit:.4f} | "
@@ -2350,12 +2922,20 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
             s2_p99 = float(np.percentile(stage2_ms, 99)) if stage2_ms else 0.0
             avg_pool = float(np.mean(pool_sizes)) if pool_sizes else 0.0
             per_candidate_ms = (sum(stage2_ms) / scored_pairs) if scored_pairs else 0.0
+            qwen_backends = [b for b in stage2_backends if b in QWEN3_RERANKER_MODELS]
+            rerank_dev = qwen3_runtime_device(qwen_backends[0]) if qwen_backends \
+                else resolve_rerank_device()
+            pool_recall_means = {
+                str(k): float(np.mean(vals)) for k, vals in pool_recalls.items() if vals
+            }
             results[mode].update({
                 "reranker_backend": reranker_backend_label(mode),
-                "rerank_device": resolve_rerank_device(),
+                "rerank_device": rerank_dev,
+                "rerank_engine": "llama.cpp" if qwen_backends else "torch",
                 "seed_k": seed_k,
                 "expand_hops": expand_hops,
                 "candidate_pool_size": candidates,
+                "rrf_k": rrf_k if stage1 == "hybrid_rrf" else 0,
                 "ppr_seeds": ppr_seeds,
                 "ppr_hops": ppr_hops,
                 "ppr_pool": ppr_pool,
@@ -2366,9 +2946,14 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
                 "stage2_p99_ms": s2_p99,
                 "stage2_ms_per_candidate": per_candidate_ms,
             })
+            if pool_recall_means:
+                results[mode]["pool_recall_at_k"] = pool_recall_means
             print(f"    -> Stage 1 (HNSW seeds + CSR expansion) p50: {s1_p50:.2f} ms | "
                   f"Stage 2 (in-process rerank over {avg_pool:.1f} candidates) p50: {s2_p50:.2f} ms / "
                   f"p99: {s2_p99:.2f} ms | {per_candidate_ms:.2f} ms per scored candidate", flush=True)
+            if pool_recall_means:
+                print("    -> Stage-1 pool recall before reranking: " + " | ".join(
+                    f"K={k}: {v:.4f}" for k, v in pool_recall_means.items()), flush=True)
 
     return results
 
@@ -2378,13 +2963,14 @@ def run_evaluation(corpus_table, edge_table, unique_passages, records: list, top
 # --------------------------------------------------------------------------- #
 
 def save_report(results: dict, top_k: int, out_dir: str, corpus_meta: dict | None = None,
-                graph_source: str = ""):
+                graph_source: str = "", stem: str = ""):
     os.makedirs(out_dir, exist_ok=True)
-    json_path = os.path.join(out_dir, "musique_graphrag_results.json")
+    stem = stem or "musique_graphrag_results"
+    json_path = os.path.join(out_dir, f"{stem}.json")
     with open(json_path, "w") as f:
         json.dump(results, f, indent=2)
 
-    md_path = os.path.join(out_dir, "MUSIQUE_BENCHMARK_REPORT.md")
+    md_path = os.path.join(out_dir, f"{stem}.md")
     labels = {
         "vector_only": "Hop-1 Pure Vector Search (Baseline)",
         "sql_recursive_join": "In-Process DataFusion SQL Recursive Join",
@@ -2395,6 +2981,12 @@ def save_report(results: dict, top_k: int, out_dir: str, corpus_meta: dict | Non
         "two_stage_jev": f"Two-Stage Merge + Jev ({_JEV_CONFIG['model']} via OpenRouter)",
         "two_stage_qwen3-0.6b": "Two-Stage Merge + Qwen3-Reranker-0.6B (llama.cpp)",
         "two_stage_qwen3-4b": "Two-Stage Merge + Qwen3-Reranker-4B (llama.cpp)",
+        "hybrid_two_stage_minilm": "Hybrid RRF Stage 1 + MiniLM-L6 Rerank (in-process)",
+        "hybrid_two_stage_bge": "Hybrid RRF Stage 1 + BGE-base Rerank (in-process)",
+        "hybrid_two_stage_ensemble": "**Hybrid RRF Stage 1 + MiniLM/BGE Ensemble Rerank**",
+        "hybrid_two_stage_jev": f"Hybrid RRF Stage 1 + Jev ({_JEV_CONFIG['model']} via OpenRouter)",
+        "hybrid_two_stage_qwen3-0.6b": "Hybrid RRF Stage 1 + Qwen3-Reranker-0.6B (llama.cpp)",
+        "hybrid_two_stage_qwen3-4b": "Hybrid RRF Stage 1 + Qwen3-Reranker-4B (llama.cpp)",
         "ppr_rerank_minilm": "PPR Candidate Set + MiniLM-L6 Rerank (in-process)",
         "ppr_rerank_bge": "PPR Candidate Set + BGE-base Rerank (in-process)",
         "ppr_rerank_ensemble": "**PPR Candidate Set + MiniLM/BGE Ensemble Rerank**",
@@ -2403,22 +2995,35 @@ def save_report(results: dict, top_k: int, out_dir: str, corpus_meta: dict | Non
         "ppr_rerank_qwen3-4b": "PPR Candidate Set + Qwen3-Reranker-4B Rerank (llama.cpp)",
     }
 
+    sample = next(iter(results.values()), {})
+    corpus_meta = corpus_meta or {}
     md = [
         "# MuSiQue Multi-Hop GraphRAG Retrieval Benchmark",
         "",
-        "Empirical evaluation on 2,417 multi-hop reasoning questions from the MuSiQue dataset,",
+        "Empirical evaluation on multi-hop reasoning questions from the MuSiQue dataset,",
         "comparing single-hop vector retrieval against in-process recursive SQL, topological PageRank,",
         "and a two-stage candidate merge reranked by a local cross-encoder.",
+    ]
+    if sample.get("embedding_model"):
+        md.extend([
+            "",
+            f"**Run identity:** embedder `{sample['embedding_model']}` "
+            f"(profile `{sample.get('embedding_profile', 'n/a')}`, "
+            f"{sample.get('embedding_dim', 0)}-d), corpus encode "
+            f"{corpus_meta.get('encode_seconds', 0.0):.1f}s on "
+            f"`{corpus_meta.get('device', 'n/a')}` ({corpus_meta.get('dtype', 'n/a')}).",
+        ])
+    md.extend([
         "",
         "The two-stage design mirrors Zilliz's published MuSiQue recipe "
         "(two-stage Jev relationship selection, then passage reranking), with the proprietary "
         "TypeSafe/Jev API calls replaced by cross-encoders executing inside the benchmark process:",
         "seed retrieval and 1-hop entity expansion run in Apache DataFusion, and the rerank stage",
-        "runs on CPU with no outbound network requests and no per-token cost.",
+        "runs locally with no outbound network requests and no per-token cost.",
         "",
         f"| Retrieval Strategy | Evidence Recall@{top_k} | Hit@{top_k} | All-hit@{top_k} | Precision@{top_k} | Throughput (QPS) | p50 Latency (ms) | p99 Latency (ms) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
-    ]
+    ])
 
     for mode, data in results.items():
         md.append(
@@ -2427,7 +3032,6 @@ def save_report(results: dict, top_k: int, out_dir: str, corpus_meta: dict | Non
             f"{data['precision_at_k']:.4f} | {data['qps']:,.1f} | {data['p50_ms']:.2f} | {data['p99_ms']:.2f} |"
         )
 
-    sample = next(iter(results.values()), {})
     if sample.get("embedding_model"):
         encode_note = (
             f"{sample.get('query_encode_mean_ms', 0.0):.2f} ms/query, charged to every query "
@@ -2443,6 +3047,9 @@ def save_report(results: dict, top_k: int, out_dir: str, corpus_meta: dict | Non
             "",
             f"- Embedding model: `{sample['embedding_model']}` "
             f"(profile `{sample.get('embedding_profile', 'n/a')}`, {sample.get('embedding_dim', 0)}-d).",
+            f"- Corpus embeddings: {corpus_meta.get('rows', 0):,} passages, "
+            f"encode {corpus_meta.get('encode_seconds', 0.0):.1f}s on "
+            f"`{corpus_meta.get('device', 'n/a')}` ({corpus_meta.get('dtype', 'n/a')}).",
             f"- Corpus embeddings encoded on: `{corpus_meta.get('device', 'n/a')}` "
             f"({corpus_meta.get('dtype', 'n/a')}); evaluation queries encoded on: "
             f"`{sample.get('embedding_device', 'n/a')}`.",
@@ -2485,6 +3092,27 @@ def save_report(results: dict, top_k: int, out_dir: str, corpus_meta: dict | Non
             "it can be reranked. That extra request width is part of the cost of the two-stage",
             "strategy and is included in the Stage 1 numbers, not hidden in a separate line item.",
         ])
+
+    pool_ks = sorted({int(k) for data in results.values()
+                      for k in (data.get("pool_recall_at_k") or {})})
+    if pool_ks:
+        md.extend([
+            "",
+            "## Stage-1 Pool Recall (before reranking)",
+            "",
+            "Recall of the Stage-1 candidate pool truncated to K, measured before Stage 2 scores",
+            "anything. This separates a candidate-generation miss (evidence never reaches the pool)",
+            "from a reranker ordering miss (evidence is in the pool but ranked below top-k).",
+            "",
+            "| Strategy | Stage 1 | " + " | ".join(f"Pool Recall@{k}" for k in pool_ks) + " |",
+            "| :--- | :--- | " + " | ".join(":---:" for _ in pool_ks) + " |",
+        ])
+        for mode, data in results.items():
+            pr = data.get("pool_recall_at_k")
+            if not pr:
+                continue
+            cells = " | ".join(f"{pr.get(str(k), 0.0):.4f}" for k in pool_ks)
+            md.append(f"| {labels.get(mode, mode)} | `{data.get('stage1_mode', 'n/a')}` | {cells} |")
 
     findings = [
         "1. **Multi-Hop Evidence Recovery:** Pure vector search misses bridge passages in multi-hop questions because query similarity is dominated by Hop-1 keywords. Combining vector seeds with in-process entity edge traversal boosts Multi-Hop Evidence Recall.",
@@ -2561,8 +3189,9 @@ def main():
                         help="Retrieval embedder profile: minilm (384-d, reference), bge-large (1024-d), "
                              "nvembed (nvidia/NV-Embed-v2, 4096-d, 7B, needs a 32 GiB+ envelope) "
                              f"(default: {DEFAULT_EMBED_MODEL})")
-    parser.add_argument("--embed-device", choices=["auto", "cpu", "cuda"], default="auto",
-                        help="Device for the retrieval embedder and rerankers (default: auto)")
+    parser.add_argument("--embed-device", type=parse_device, default="auto",
+                        help="Device for the retrieval embedder: auto, cpu, cuda, or cuda:N "
+                             "(default: auto). Use cuda:N to pin a multi-GPU host's card.")
     parser.add_argument("--embed-dtype",
                         choices=["auto", "float32", "float16", "bfloat16", "int8"], default="auto",
                         help="Weight dtype for the retrieval embedder; auto uses the profile default "
@@ -2570,6 +3199,14 @@ def main():
                              "nvembed on CUDA and requires bitsandbytes")
     parser.add_argument("--embed-max-seq", type=int, default=0,
                         help="Override the profile's max sequence length (0 = profile default)")
+    parser.add_argument("--embed-dim", type=int, default=0,
+                        help="Output width for a Matryoshka embedder (0 = profile native width). "
+                             "Applies the trained prefix truncation to the 1024/2560/4096-d Qwen3 "
+                             "embedding models so the index width can be held flat across models.")
+    parser.add_argument("--embed-multi-gpu", action="store_true",
+                        help="Shard a decoder embedder by layer across all visible CUDA cards when "
+                             "it does not fit one card (for example Qwen3-Embedding-8B at bfloat16 "
+                             "on two 16 GiB cards). Ignored for int8 and CPU runs.")
     parser.add_argument("--rerank-device", choices=["auto", "cpu", "cuda"], default="auto",
                         help="Device for the Stage-2 cross-encoders, independent of --embed-device "
                              "(default: auto)")
@@ -2643,6 +3280,20 @@ def main():
                              "bind tighter (default), binary = every shared entity weighs 1.0")
     parser.add_argument("--candidates", type=int, default=10,
                         help="Maximum merged candidate pool size passed to the Stage-2 reranker (default: 10)")
+    parser.add_argument("--stage1", choices=["graph", "hybrid_rrf"], default="graph",
+                        help="Two-stage candidate generator: graph = dense seeds plus entity-edge "
+                             "expansion (default), hybrid_rrf = reciprocal rank fusion over dense, "
+                             "BM25, and entity edges")
+    parser.add_argument("--rrf-k", type=int, default=60,
+                        help="Reciprocal rank fusion constant when --stage1 hybrid_rrf (default: 60)")
+    parser.add_argument("--pool-recall-ks", type=str, default="",
+                        help="Comma-separated K values (e.g. '24,48,64,96') at which to measure "
+                             "Stage-1 candidate-pool recall before reranking (default: off)")
+    parser.add_argument("--no-baselines", dest="baselines", action="store_false",
+                        help="Skip the vector_only / sql_recursive_join / topological_ppr rows. "
+                             "Use during reranker or candidate-pool sweeps, where the baseline "
+                             "rows are unchanged and topological PPR dominates the run time")
+    parser.set_defaults(baselines=True)
     parser.add_argument("--ef-search", type=int, default=DEFAULT_EF_SEARCH,
                         help=f"HNSW ef_search for every vector lookup (default: {DEFAULT_EF_SEARCH})")
     parser.add_argument("--corpus-json", type=str, default="",
@@ -2689,13 +3340,15 @@ def main():
         print(f"[musique] Jev reranker configured via OpenRouter: {jev_id} (workers={args.jev_workers})",
               flush=True)
     if args.reranker in QWEN3_RERANKER_CHOICES:
-        configure_qwen3_rerankers(args.reranker)
+        pass  # servers start after the corpus build so they do not compete for VRAM
 
     backend = configure_embedding(
         args.embed_model,
         device=args.embed_device,
         dtype=args.embed_dtype,
         max_seq_length=args.embed_max_seq,
+        embed_dim=args.embed_dim,
+        multi_gpu=args.embed_multi_gpu,
     )
     print(f"[musique] Retrieval embedder configured: {backend.describe()}", flush=True)
 
@@ -2706,7 +3359,8 @@ def main():
     if encode_devices:
         encode_backends = [
             EmbeddingBackend(args.embed_model, device=d, dtype=args.embed_dtype,
-                             max_seq_length=args.embed_max_seq)
+                             max_seq_length=args.embed_max_seq, embed_dim=args.embed_dim,
+                             multi_gpu=args.embed_multi_gpu)
             for d in encode_devices
         ]
         print(f"[musique] Corpus encode devices: {', '.join(b.device for b in encode_backends)}",
@@ -2753,6 +3407,11 @@ def main():
     if graph_stale and not args.rebuild:
         print(f"[musique] {graph_stale}; rebuilding the edge table with "
               f"'{args.edge_weighting}' weighting.", flush=True)
+        args.rebuild = True
+
+    mode_stale = index_mode_mismatch(args.scratch_dir, args.mode)
+    if mode_stale and not args.rebuild:
+        print(f"[musique] {mode_stale}; rebuilding the corpus index.", flush=True)
         args.rebuild = True
 
     # Tables built before edge weight metadata existed cannot be verified: the old
@@ -2814,6 +3473,12 @@ def main():
               f"skipping evaluation. Re-run without --build-only to benchmark.", flush=True)
         return
 
+    # Start the local reranker servers only after the corpus build: a large
+    # embedder's weights plus activations occupy most of a 16 GiB card, and a
+    # co-resident llama-server would push the encode into an OOM.
+    if args.reranker in QWEN3_RERANKER_CHOICES:
+        configure_qwen3_rerankers(args.reranker)
+
     results = run_evaluation(
         corpus_table, edge_table, unique_passages, records,
         top_k=args.top_k,
@@ -2830,10 +3495,23 @@ def main():
         ppr_rerank=args.ppr_rerank,
         dedupe_title=args.dedupe_title,
         ef_search=args.ef_search,
+        stage1=args.stage1,
+        pool_recall_ks=parse_int_list(args.pool_recall_ks),
+        baselines=args.baselines,
+        rrf_k=args.rrf_k,
+        query_cache_dir=args.scratch_dir,
+        corpus_hash=corpus_content_hash(unique_passages),
     )
+    corpus_meta = read_embedding_metadata(args.scratch_dir)
+    corpus_hash = corpus_content_hash(unique_passages)
+    if float(corpus_meta.get("encode_seconds", 0.0) or 0.0) <= 0.0:
+        cached_secs = cached_encode_seconds(args.scratch_dir, backend, corpus_hash)
+        if cached_secs > 0.0:
+            corpus_meta = dict(corpus_meta)
+            corpus_meta["encode_seconds"] = cached_secs
     save_report(
         results, args.top_k, args.out_dir,
-        corpus_meta=read_embedding_metadata(args.scratch_dir),
+        corpus_meta=corpus_meta,
         graph_source=("HippoRAG OpenIE triplets" if args.triplets_json
                       else "proper-noun co-occurrence"),
     )
