@@ -303,79 +303,6 @@ impl<R: Read + Seek> PuffinIndexReader<R> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_streaming_puffin_writer_and_reader() -> Result<()> {
-        let temp_dir = tempfile::tempdir()?;
-        let puffin_path = temp_dir.path().join("test.puffin");
-        let payload1_path = temp_dir.path().join("payload1.bin");
-        let payload2_path = temp_dir.path().join("payload2.bin");
-
-        let data1 = vec![42u8; 100_000];
-        let data2 = vec![99u8; 200_000];
-        std::fs::write(&payload1_path, &data1)?;
-        std::fs::write(&payload2_path, &data2)?;
-
-        let puffin_file = std::fs::File::create(&puffin_path)?;
-        let mut writer = PuffinIndexWriter::new(
-            std::io::BufWriter::new(puffin_file),
-            puffin_path.to_string_lossy().to_string(),
-            1,
-            "chk123".to_string(),
-            300,
-        )?;
-
-        let mut props1 = HashMap::new();
-        props1.insert("filename".to_string(), "payload1.bin".to_string());
-        writer.add_index_blob_from_file(
-            "vector",
-            "tq8",
-            "embedding",
-            PUFFIN_BLOB_VECTOR_HNSW_GRAPH,
-            payload1_path.to_str().unwrap(),
-            vec![],
-            props1,
-        )?;
-
-        let mut props2 = HashMap::new();
-        props2.insert("filename".to_string(), "payload2.bin".to_string());
-        writer.add_index_blob_from_file(
-            "vector",
-            "centroids",
-            "embedding",
-            PUFFIN_BLOB_HNSW_IVF_CENTROIDS,
-            payload2_path.to_str().unwrap(),
-            vec![],
-            props2,
-        )?;
-
-        let (mut file_writer, entries) = writer.finish()?;
-        use std::io::Write;
-        file_writer.flush()?;
-        drop(file_writer);
-
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].blob_length, Some(100_000));
-        assert_eq!(entries[1].blob_length, Some(200_000));
-
-        // Read back with PuffinReader
-        let read_file = std::fs::File::open(&puffin_path)?;
-        let mut reader = PuffinReader::new(read_file)?;
-        let blobs = reader.footer().blobs.clone();
-        assert_eq!(blobs.len(), 2);
-
-        let read_data1 = reader.read_blob(0)?;
-        assert_eq!(read_data1, data1);
-        let read_data2 = reader.read_blob(1)?;
-        assert_eq!(read_data2, data2);
-
-        Ok(())
-    }
-}
-
 /// Read one Puffin blob by type from an object store using ranged GETs only:
 /// the 12-byte footer trailer, the footer payload, and the blob itself.
 ///
@@ -459,4 +386,77 @@ pub async fn read_puffin_blob_by_type_ranged(
         }
     }
     Ok(Some(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_streaming_puffin_writer_and_reader() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let puffin_path = temp_dir.path().join("test.puffin");
+        let payload1_path = temp_dir.path().join("payload1.bin");
+        let payload2_path = temp_dir.path().join("payload2.bin");
+
+        let data1 = vec![42u8; 100_000];
+        let data2 = vec![99u8; 200_000];
+        std::fs::write(&payload1_path, &data1)?;
+        std::fs::write(&payload2_path, &data2)?;
+
+        let puffin_file = std::fs::File::create(&puffin_path)?;
+        let mut writer = PuffinIndexWriter::new(
+            std::io::BufWriter::new(puffin_file),
+            puffin_path.to_string_lossy().to_string(),
+            1,
+            "chk123".to_string(),
+            300,
+        )?;
+
+        let mut props1 = HashMap::new();
+        props1.insert("filename".to_string(), "payload1.bin".to_string());
+        writer.add_index_blob_from_file(
+            "vector",
+            "tq8",
+            "embedding",
+            PUFFIN_BLOB_VECTOR_HNSW_GRAPH,
+            payload1_path.to_str().unwrap(),
+            vec![],
+            props1,
+        )?;
+
+        let mut props2 = HashMap::new();
+        props2.insert("filename".to_string(), "payload2.bin".to_string());
+        writer.add_index_blob_from_file(
+            "vector",
+            "centroids",
+            "embedding",
+            PUFFIN_BLOB_HNSW_IVF_CENTROIDS,
+            payload2_path.to_str().unwrap(),
+            vec![],
+            props2,
+        )?;
+
+        let (mut file_writer, entries) = writer.finish()?;
+        use std::io::Write;
+        file_writer.flush()?;
+        drop(file_writer);
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].blob_length, Some(100_000));
+        assert_eq!(entries[1].blob_length, Some(200_000));
+
+        // Read back with PuffinReader
+        let read_file = std::fs::File::open(&puffin_path)?;
+        let mut reader = PuffinReader::new(read_file)?;
+        let blobs = reader.footer().blobs.clone();
+        assert_eq!(blobs.len(), 2);
+
+        let read_data1 = reader.read_blob(0)?;
+        assert_eq!(read_data1, data1);
+        let read_data2 = reader.read_blob(1)?;
+        assert_eq!(read_data2, data2);
+
+        Ok(())
+    }
 }
