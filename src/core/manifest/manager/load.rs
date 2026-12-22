@@ -558,13 +558,25 @@ impl ManifestManager {
         let bytes = self.store.get(&path).await?.bytes().await?;
         let iceberg_list = crate::core::iceberg::read_manifest_list(&bytes[..])?;
 
-        let field_types: Vec<Option<serde_json::Value>> = spec
+        let field_info: Vec<Option<(String, serde_json::Value)>> = spec
             .fields
             .iter()
             .map(|pf| {
+                // Only identity partition fields hold untransformed source-column
+                // values. Non-identity transforms (`day`, `year`, `bucket`,
+                // `truncate`, ...) store transformed bounds that must not be
+                // decoded as the source type or fed to source-column pruning.
+                if !pf.transform.eq_ignore_ascii_case("identity") {
+                    return None;
+                }
                 let src = pf.source_id.or_else(|| pf.source_ids.first().copied());
                 src.and_then(|id| schema.fields.iter().find(|f| f.id == id))
-                    .map(|f| serde_json::Value::String(f.type_str.to_lowercase()))
+                    .map(|f| {
+                        (
+                            f.name.clone(),
+                            serde_json::Value::String(f.type_str.to_lowercase()),
+                        )
+                    })
             })
             .collect();
 
@@ -572,7 +584,10 @@ impl ManifestManager {
             .into_iter()
             .map(|e| {
                 let mut partition_stats: HashMap<String, ColumnStats> = HashMap::new();
-                for (i, pf) in spec.fields.iter().enumerate() {
+                for (i, _pf) in spec.fields.iter().enumerate() {
+                    let Some((ref col_name, ref ty)) = field_info[i] else {
+                        continue;
+                    };
                     let Some(summary) = e.partitions.get(i) else {
                         continue;
                     };
@@ -580,16 +595,14 @@ impl ManifestManager {
                         null_count: i64::from(summary.contains_null),
                         ..Default::default()
                     };
-                    if let Some(ty) = &field_types[i] {
-                        if let Some(b) = &summary.lower_bound {
-                            cs.min = Some(crate::core::iceberg::decode_iceberg_value(ty, b));
-                        }
-                        if let Some(b) = &summary.upper_bound {
-                            cs.max = Some(crate::core::iceberg::decode_iceberg_value(ty, b));
-                        }
+                    if let Some(b) = &summary.lower_bound {
+                        cs.min = Some(crate::core::iceberg::decode_iceberg_value(ty, b));
+                    }
+                    if let Some(b) = &summary.upper_bound {
+                        cs.max = Some(crate::core::iceberg::decode_iceberg_value(ty, b));
                     }
                     if cs.min.is_some() || cs.max.is_some() || summary.contains_null {
-                        partition_stats.insert(pf.name.clone(), cs);
+                        partition_stats.insert(col_name.clone(), cs);
                     }
                 }
                 crate::core::manifest::types::ManifestListEntry {

@@ -2530,7 +2530,7 @@ impl HnswIvfIndex {
             crate::core::puffin::read_puffin_footer_ranged(store.as_ref(), puffin_path).await?;
 
         let mut entries: Vec<(String, usize, usize)> = Vec::with_capacity(footer.blobs.len());
-        let mut codecs_by_name: HashMap<String, Option<String>> =
+        let mut codecs_by_span: HashMap<(usize, usize), Option<String>> =
             HashMap::with_capacity(footer.blobs.len());
         for (i, b) in footer.blobs.iter().enumerate() {
             let name = b
@@ -2542,14 +2542,14 @@ impl HnswIvfIndex {
                 .map_err(|_| anyhow::anyhow!("negative blob offset in {}", puffin_path))?;
             let length = usize::try_from(b.length)
                 .map_err(|_| anyhow::anyhow!("negative blob length in {}", puffin_path))?;
-            codecs_by_name.insert(name.clone(), b.compression_codec.clone());
+            codecs_by_span.insert((offset, length), b.compression_codec.clone());
             entries.push((name, offset, length));
         }
 
-        let (base_path, centroids_offset, centroids_length) =
+        let (_base_path, centroids_offset, centroids_length) =
             Self::find_centroids_entry(&entries, puffin_path, column_name)?;
-        let centroids_codec = codecs_by_name
-            .get(&format!("{base_path}.centroids.parquet"))
+        let centroids_codec = codecs_by_span
+            .get(&(centroids_offset, centroids_length))
             .and_then(|c| c.as_deref());
         let centroids_bytes = crate::core::puffin::read_puffin_blob_range(
             store.as_ref(),
@@ -2563,19 +2563,13 @@ impl HnswIvfIndex {
         let (centroids, dim, metric, quantizer, augment_m) =
             Self::parse_centroids_and_metadata(centroids_bytes)?;
         let n_lists = centroids.len();
-        let cluster_slices = Self::collect_cluster_slices(&entries, &base_path);
+        let cluster_slices = Self::collect_cluster_slices(&entries, &_base_path);
 
         let mut cluster_codecs: HashMap<usize, (Option<String>, Option<String>)> =
             HashMap::with_capacity(cluster_slices.len());
-        for &cid in cluster_slices.keys() {
-            let g_codec = codecs_by_name
-                .get(&format!("{base_path}.cluster_{cid}.hnsw.graph"))
-                .cloned()
-                .flatten();
-            let m_codec = codecs_by_name
-                .get(&format!("{base_path}.cluster_{cid}.mapping.parquet"))
-                .cloned()
-                .flatten();
+        for (&cid, &(g_slice, m_slice)) in &cluster_slices {
+            let g_codec = codecs_by_span.get(&g_slice).cloned().flatten();
+            let m_codec = codecs_by_span.get(&m_slice).cloned().flatten();
             cluster_codecs.insert(cid, (g_codec, m_codec));
         }
 

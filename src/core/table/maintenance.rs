@@ -571,11 +571,7 @@ impl Table {
         use futures::StreamExt;
         use std::collections::{HashMap, HashSet};
 
-        let want: HashSet<&str> = keys
-            .iter()
-            .map(|k| k.as_str())
-            .filter(|k| !k.is_empty())
-            .collect();
+        let want: HashSet<&str> = keys.iter().map(|k| k.as_str()).collect();
         if want.is_empty() {
             return Ok(0);
         }
@@ -602,7 +598,8 @@ impl Table {
         // Coarse statistics pruning from the key range (typed by the column).
         let candidates: Vec<crate::core::manifest::ManifestEntry> =
             if let Some((lo, hi)) = key_range_sql_literals(keys, &field) {
-                let sql = format!("{column} >= {lo} AND {column} <= {hi}");
+                let quoted_col = format!("\"{}\"", column.replace('"', "\"\""));
+                let sql = format!("{quoted_col} >= {lo} AND {quoted_col} <= {hi}");
                 match FilterExpr::parse_sql(&sql, arrow_schema).await {
                     Ok(expr) => QueryPlanner::new()
                         .prune_entries(&all_entries, Some(&expr), None)
@@ -698,6 +695,9 @@ impl Table {
                         if !eq_k.is_valid(i) || !eq_k.value(i) {
                             continue;
                         }
+                    }
+                    if col.is_null(i) {
+                        continue;
                     }
                     let k = crate::core::manifest::ManifestValue::from_array(col, i).to_string();
                     if want.contains(k.as_str()) {

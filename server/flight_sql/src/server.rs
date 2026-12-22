@@ -69,10 +69,10 @@ const MAX_SESSIONS: usize = 1024;
 /// Reclaims an idle entry before refusing, so a long-running server with many
 /// short transactions does not hit the ceiling; a server with that many *open*
 /// transactions reports the condition rather than growing without limit.
-fn session_mut<'a>(
-    sessions: &'a mut std::collections::HashMap<String, TransactionState>,
+fn session_mut(
+    sessions: &mut std::collections::HashMap<String, TransactionState>,
     key: String,
-) -> Result<&'a mut TransactionState, Status> {
+) -> Result<&mut TransactionState, Status> {
     if !sessions.contains_key(&key) && sessions.len() >= MAX_SESSIONS {
         let idle = sessions
             .iter()
@@ -512,7 +512,7 @@ fn subscribe_flight_stream(
                             }
                         };
                         // Skip the schema message: the schema was emitted once up front.
-                        let Some(fd) = fds.into_iter().skip(1).next() else {
+                        let Some(fd) = fds.into_iter().nth(1) else {
                             continue;
                         };
                         let next_limit = limit.map(|n| n.saturating_sub(1));

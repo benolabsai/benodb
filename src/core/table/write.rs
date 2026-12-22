@@ -944,7 +944,7 @@ impl Table {
     }
 
     async fn maybe_auto_build_cluster_index_async(&self) -> Result<()> {
-        if !crate::core::config::auto_cluster_index_enabled() {
+        if self.get_defer_indexes() || !crate::core::config::auto_cluster_index_enabled() {
             return Ok(());
         }
         let columns = self.indexing.index_columns.read().clone();

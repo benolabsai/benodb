@@ -383,9 +383,8 @@ fn poll_backoff_contract() {
         jitter_fraction: 0.25,
     };
     let mut rng = rand::thread_rng();
-    let mut misses = 0;
     let mut previous = Duration::ZERO;
-    for _ in 0..5 {
+    for misses in 0..5 {
         let interval = backoff_interval(&cfg, misses, &mut rng);
         let base = cfg.poll_interval * (1u32 << misses.min(16));
         let base = base.min(cfg.max_interval);
@@ -396,6 +395,5 @@ fn poll_backoff_contract() {
         );
         assert!(interval >= previous, "backoff must not shrink within a run");
         previous = interval;
-        misses += 1;
     }
 }

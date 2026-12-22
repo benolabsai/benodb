@@ -144,7 +144,7 @@ async fn write_during_compaction_completes_after_it() -> Result<()> {
     });
 
     let write_table = table.clone();
-    let committed = tokio::time::timeout(Duration::from_secs(120), async move {
+    tokio::time::timeout(Duration::from_secs(120), async move {
         write.await??;
         write_table.wait_for_background_tasks_async().await
     })
@@ -152,7 +152,6 @@ async fn write_during_compaction_completes_after_it() -> Result<()> {
     .expect("write during compaction must complete, not deadlock")?;
 
     compaction.await??;
-    let _ = committed;
 
     let batches = table.read_async(None, None, None).await?;
     let rows: usize = batches.iter().map(|b| b.num_rows()).sum();

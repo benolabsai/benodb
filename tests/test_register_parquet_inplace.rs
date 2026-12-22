@@ -72,7 +72,9 @@ async fn register_parquet_files_in_place_without_rewriting() -> Result<()> {
     std::fs::copy(&src_path, &dst_path)?;
     let before = std::fs::read(&dst_path)?;
 
-    let registered = dst.register_parquet_files_async(&[dst_rel.clone()]).await?;
+    let registered = dst
+        .register_parquet_files_async(std::slice::from_ref(&dst_rel))
+        .await?;
     assert_eq!(registered.len(), 1);
     let e = &registered[0];
     assert_eq!(e.file_path, dst_rel);
@@ -109,7 +111,7 @@ async fn register_parquet_files_in_place_without_rewriting() -> Result<()> {
 
     // Idempotent: re-registering the same path is a no-op.
     assert!(dst
-        .register_parquet_files_async(&[dst_rel.clone()])
+        .register_parquet_files_async(std::slice::from_ref(&dst_rel))
         .await?
         .is_empty());
 
