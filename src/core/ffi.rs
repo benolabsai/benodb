@@ -28,7 +28,7 @@ static RUNTIME: LazyLock<Runtime> =
 /// `tracing::error!` from the JNI entry points reaches the Trino logs instead of
 /// being silently dropped. Without this, a native failure surfaces only as a
 /// generic `... failed` message on the Java side.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(
     _vm: *mut jni::sys::JavaVM,
     _reserved: *mut std::ffi::c_void,
@@ -146,7 +146,7 @@ use arrow::array::Array; // Fix E0599
 /// pulls batches from a file-scoped session instead of re-running the whole
 /// table query per split. The handle is a `BenoDbSession`, NOT a
 /// `QuerySession`: use `readFileSessionBatch`/`closeFileSession` with it.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_openFileSession(
     env: JNIEnv,
     _class: JClass,
@@ -156,7 +156,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_openFileSession(
 }
 
 /// Trino: pull one batch from a file-scoped session.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_readFileSessionBatch(
     _env: JNIEnv,
     _class: JClass,
@@ -190,7 +190,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_readFileSessionBatc
 }
 
 /// Trino: free a file-scoped session handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_closeFileSession(
     _env: JNIEnv,
     _class: JClass,
@@ -204,7 +204,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_closeFileSession(
 }
 
 /// Spark Integration: List Data Files with Index Metadata
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_BenoDBScanBuilder_listDataFiles(
     mut env: JNIEnv,
     _class: JClass,
@@ -272,7 +272,7 @@ fn list_splits_json(uri: &str) -> String {
 }
 
 /// Spark Integration: file-level scan splits for multi-partition reads.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_BenoDBScanBuilder_listSplits(
     mut env: JNIEnv,
     _class: JClass,
@@ -294,7 +294,7 @@ pub extern "system" fn Java_com_benodb_spark_BenoDBScanBuilder_listSplits(
 }
 
 /// Trino: file-level scan splits for multi-split reads.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_listSplits(
     mut env: JNIEnv,
     _class: JClass,
@@ -343,7 +343,7 @@ fn open_session_helper(mut env: JNIEnv, path: JString) -> jlong {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_BenoDBPartitionReader_openSession(
     env: JNIEnv,
     _class: JClass,
@@ -352,7 +352,7 @@ pub extern "system" fn Java_com_benodb_spark_BenoDBPartitionReader_openSession(
     open_session_helper(env, path)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_BenoDBPartitionReader_readBatch(
     _env: JNIEnv,
     _class: JClass,
@@ -413,7 +413,7 @@ fn split_columns(raw: &str) -> Vec<String> {
 }
 
 /// Spark: add an index on `column` using the named algorithm/category.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_addIndex(
     mut env: JNIEnv,
     _class: JClass,
@@ -502,7 +502,7 @@ async fn run_build_index(uri: String, target: String) -> anyhow::Result<()> {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_buildIndex(
     mut env: JNIEnv,
     _class: JClass,
@@ -533,7 +533,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_buildIndex(
 
 /// Spark: set the table primary key to the comma-separated `columns`.
 /// Forwards to the canonical implementation above.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_setPrimaryKey(
     env: JNIEnv,
     _class: JClass,
@@ -545,7 +545,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_setPrimaryKey(
 
 /// Spark: drop the comma-separated `columns` from the table primary key.
 /// Forwards to the canonical implementation above.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_dropPrimaryKey(
     env: JNIEnv,
     _class: JClass,
@@ -560,7 +560,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_dropPrimaryKey(
 /// `index_category` is advisory only — the engine keys indexes by column, so a
 /// single column can only have one index to drop.
 /// Spark: drop the index on `column`. Forwards to the canonical implementation.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_dropIndex(
     env: JNIEnv,
     _class: JClass,
@@ -572,7 +572,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_dropIndex(
 }
 
 /// Spark: compact the table's data files. Forwards to the canonical implementation.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_compactTable(
     env: JNIEnv,
     _class: JClass,
@@ -583,7 +583,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_compactTable(
 
 /// Spark: list the table's indexes as a JSON array of index-file records.
 /// Forwards to the canonical implementation above.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_listIndexes(
     env: JNIEnv,
     _class: JClass,
@@ -593,7 +593,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_listIndexes(
 }
 
 /// Spark: rebuild global cluster index for the table.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_rebuildClusterIndex(
     env: JNIEnv,
     _class: JClass,
@@ -616,7 +616,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_rebuildClusterI
 }
 
 /// Spark: pre-warm cluster index caches for the table.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_warmupTable(
     env: JNIEnv,
     _class: JClass,
@@ -627,7 +627,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_warmupTable(
     warmup_table_impl(env, table_uri, n_probes, max_memory_gb)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_setGpuContext(
     mut env: JNIEnv,
     _class: JClass,
@@ -647,7 +647,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_setGpuContext(
     1 // true
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_setGpuContext(
     mut env: JNIEnv,
     _class: JClass,
@@ -671,7 +671,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_setGpuContext(
 /// execution (e.g. `"cuda:0,cuda:1"`). Each engine worker thread is assigned
 /// one device round-robin, so a single query spreads across GPUs. A list of 0
 /// or 1 devices is a no-op (the process-wide `setGpuContext` still applies).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_setGpuDevicePool(
     mut env: JNIEnv,
     _class: JClass,
@@ -685,7 +685,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_setGpuDevicePool(
     1 // true
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_setGpuDevicePool(
     mut env: JNIEnv,
     _class: JClass,
@@ -706,7 +706,7 @@ use arrow::array::{Float32Array, Int64Array, StructArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use std::sync::Arc;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_vectorSearch(
     mut env: JNIEnv,
     _class: JClass,
@@ -733,7 +733,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_vectorSearch(
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_vectorSearch(
     mut env: JNIEnv,
     _class: JClass,
@@ -912,7 +912,7 @@ fn vector_search_impl(
 // The implementation lives under the canonical Trino class name; Spark's
 // procedure forwards to it. Only `node_id` is exported because that is exactly
 // what the callers read (see runRegionalDriftSearch in the Spark bridge).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_regionalDriftSearch(
     env: JNIEnv,
     _class: JClass,
@@ -943,7 +943,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_regionalDriftSe
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_regionalDriftSearch(
     mut env: JNIEnv,
     _class: JClass,
@@ -1077,15 +1077,19 @@ unsafe fn import_batch(
     if array_ptr == 0 || schema_ptr == 0 {
         anyhow::bail!("null Arrow C Data Interface pointers");
     }
-    let array = std::ptr::read(array_ptr as *const FFI_ArrowArray);
-    let schema = std::ptr::read(schema_ptr as *const FFI_ArrowSchema);
-    let data = arrow::ffi::from_ffi(array, &schema)?;
+    // SAFETY: caller guarantees `array_ptr` and `schema_ptr` point to valid,
+    // owned Arrow C Data Interface structs whose ownership transfers here.
+    let data = unsafe {
+        let array = std::ptr::read(array_ptr as *const FFI_ArrowArray);
+        let schema = std::ptr::read(schema_ptr as *const FFI_ArrowSchema);
+        arrow::ffi::from_ffi(array, &schema)?
+    };
     let struct_array = StructArray::from(data);
     Ok(arrow::record_batch::RecordBatch::from(struct_array))
 }
 
 /// Trino: return the table's Arrow schema as JSON.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_getTableSchema(
     mut env: JNIEnv,
     _class: JClass,
@@ -1112,7 +1116,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_getTableSchema(
 }
 
 /// Trino: append an Arrow batch to the table and commit.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_appendBatch(
     mut env: JNIEnv,
     _class: JClass,
@@ -1158,7 +1162,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_appendBatch(
 }
 
 /// Trino: merge (upsert) an Arrow batch on the given key columns.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_mergeRows(
     mut env: JNIEnv,
     _class: JClass,
@@ -1213,7 +1217,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_mergeRows(
 }
 
 /// Trino: delete rows matching a filter.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_deleteRows(
     mut env: JNIEnv,
     _class: JClass,
@@ -1248,7 +1252,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_deleteRows(
 ///
 /// Mirrors the Spark bridge so both JVM connectors expose the same write
 /// surface; delegates to the shared implementation.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_deleteRowsBatch(
     mut env: JNIEnv,
     _class: JClass,
@@ -1504,7 +1508,7 @@ fn delete_rows_batch_impl(
 use crate::core::jni_util::{schema_from_json, schema_to_json};
 
 /// Trino: return the table's primary-key column names as a JSON array.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_getPrimaryKey(
     mut env: JNIEnv,
     _class: JClass,
@@ -1531,7 +1535,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_getPrimaryKey(
 }
 
 /// Trino: create a table from a `[{name, type, nullable}]` JSON schema.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_createTable(
     mut env: JNIEnv,
     _class: JClass,
@@ -1624,7 +1628,7 @@ where
 /// `tables_json` is a JSON object of `{ "alias": "table_uri" }`. Needed by
 /// multi-table table functions such as `graph_rag_search`, which references a
 /// document table and an edge table in one statement.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_openQueryMulti(
     mut env: JNIEnv,
     _class: JClass,
@@ -1676,7 +1680,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_openQueryMulti(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_openQuery(
     mut env: JNIEnv,
     _class: JClass,
@@ -1709,7 +1713,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_openQuery(
 }
 
 /// Trino: read the next batch from a query handle (C Data Interface export).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_readQueryBatch(
     _env: JNIEnv,
     _class: JClass,
@@ -1744,7 +1748,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_readQueryBatch(
 }
 
 /// Trino: free a query handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_closeQuery(
     _env: JNIEnv,
     _class: JClass,
@@ -1758,7 +1762,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_closeQuery(
 }
 
 /// Trino: add an index on `column` using the named algorithm/category.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_addIndex(
     mut env: JNIEnv,
     _class: JClass,
@@ -1808,7 +1812,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_addIndex(
 ///
 /// `segment_id` is the column to rebuild; `"all"`, `"null"`, or empty means
 /// "fill in every missing index file" (the offline batch build).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_buildIndex(
     mut env: JNIEnv,
     _class: JClass,
@@ -2057,7 +2061,7 @@ fn warmup_table_impl(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_rebuildClusterIndex(
     env: JNIEnv,
     _class: JClass,
@@ -2079,7 +2083,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_rebuildClusterIndex
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_warmupTable(
     env: JNIEnv,
     _class: JClass,
@@ -2090,7 +2094,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_warmupTable(
     warmup_table_impl(env, table_uri, n_probes, max_memory_gb)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_setPrimaryKey(
     env: JNIEnv,
     _class: JClass,
@@ -2100,7 +2104,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_setPrimaryKey(
     set_primary_key_impl(env, table_uri, columns)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_dropPrimaryKey(
     env: JNIEnv,
     _class: JClass,
@@ -2110,7 +2114,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_dropPrimaryKey(
     drop_primary_key_impl(env, table_uri, columns)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_dropIndex(
     env: JNIEnv,
     _class: JClass,
@@ -2121,7 +2125,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_dropIndex(
     drop_index_impl(env, table_uri, column, index_category)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_compactTable(
     env: JNIEnv,
     _class: JClass,
@@ -2130,7 +2134,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_compactTable(
     compact_table_impl(env, table_uri)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_listIndexes(
     env: JNIEnv,
     _class: JClass,
@@ -2141,7 +2145,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_listIndexes(
 
 /// Trino: run vector + BM25 retrieval, fuse with RRF, and stream the hydrated
 /// rows. The fused score is returned as `rrf_score`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_hybridSearch(
     mut env: JNIEnv,
     _class: JClass,
@@ -2267,7 +2271,7 @@ fn list_subdirs(
 }
 
 /// Trino: list the schemas (top-level directories) under the warehouse.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_listSchemas(
     mut env: JNIEnv,
     _class: JClass,
@@ -2292,7 +2296,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_listSchemas(
 }
 
 /// Trino: list the tables (sub-directories) under `<warehouse>/<schema>`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_listTables(
     mut env: JNIEnv,
     _class: JClass,
@@ -2322,7 +2326,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_listTables(
 }
 
 /// Trino: create a schema (a top-level directory under the warehouse).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_createSchema(
     mut env: JNIEnv,
     _class: JClass,
@@ -2358,7 +2362,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_createSchema(
 }
 
 /// Trino: drop a table by deleting every object under its URI.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_dropTable(
     mut env: JNIEnv,
     _class: JClass,
@@ -2403,7 +2407,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_dropTable(
 ///
 /// The connector registers this with Spark's metrics system so the host's
 /// existing Prometheus/JMX sink picks up the engine's metrics.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_gatherMetrics(
     env: JNIEnv,
     _class: JClass,
@@ -2415,7 +2419,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_gatherMetrics(
 }
 
 /// Trino: render the engine's Prometheus metrics as text.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_gatherMetrics(
     env: JNIEnv,
     _class: JClass,
@@ -2438,7 +2442,7 @@ pub extern "system" fn Java_com_benodb_trino_BenoDBJNIBridge_gatherMetrics(
 // ---------------------------------------------------------------------------
 
 /// Spark: free a partition-reader session handle (the per-file `BenoDbSession`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_BenoDBPartitionReader_closeSession(
     _env: JNIEnv,
     _class: JClass,
@@ -2451,7 +2455,7 @@ pub extern "system" fn Java_com_benodb_spark_BenoDBPartitionReader_closeSession(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_getTableSchema(
     env: JNIEnv,
     class: JClass,
@@ -2460,7 +2464,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_getTableSchema(
     Java_com_benodb_trino_BenoDBJNIBridge_getTableSchema(env, class, table_uri)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_appendBatch(
     env: JNIEnv,
     class: JClass,
@@ -2477,7 +2481,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_appendBatch(
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_mergeRows(
     env: JNIEnv,
     class: JClass,
@@ -2496,7 +2500,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_mergeRows(
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_deleteRows(
     env: JNIEnv,
     class: JClass,
@@ -2507,7 +2511,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_deleteRows(
 }
 
 /// Spark: buffer one driver-replayed batch under `token`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_stageBatch(
     mut env: JNIEnv,
     _class: JClass,
@@ -2520,7 +2524,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_stageBatch(
 }
 
 /// Spark: commit everything staged for `token` as a single snapshot.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_commitStaged(
     mut env: JNIEnv,
     _class: JClass,
@@ -2531,7 +2535,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_commitStaged(
 }
 
 /// Spark: drop a token's staged batches without writing them.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_discardStaged(
     mut env: JNIEnv,
     _class: JClass,
@@ -2541,7 +2545,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_discardStaged(
 }
 
 /// Spark: apply a JSON array of delete predicates (OR-combined per commit).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_deleteRowsBatch(
     mut env: JNIEnv,
     _class: JClass,
@@ -2564,7 +2568,7 @@ fn committed_entry_tokens() -> &'static std::sync::Mutex<std::collections::HashS
 }
 
 /// Spark: how this table wants writes performed (`"files"` or `"buffered"`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_writeMode(
     mut env: JNIEnv,
     _class: JClass,
@@ -2592,7 +2596,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_writeMode(
 
 /// Spark: write one task's batch as data files and return their manifest
 /// entries as JSON. Nothing is committed — the driver commits the entries.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_stageDataFiles(
     mut env: JNIEnv,
     _class: JClass,
@@ -2638,7 +2642,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_stageDataFiles(
 }
 
 /// Spark: commit staged manifest entries in one snapshot. Idempotent per token.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_commitStagedEntries(
     mut env: JNIEnv,
     _class: JClass,
@@ -2703,7 +2707,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_commitStagedEnt
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_getPrimaryKey(
     env: JNIEnv,
     class: JClass,
@@ -2712,7 +2716,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_getPrimaryKey(
     Java_com_benodb_trino_BenoDBJNIBridge_getPrimaryKey(env, class, table_uri)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_createTable(
     env: JNIEnv,
     class: JClass,
@@ -2722,7 +2726,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_createTable(
     Java_com_benodb_trino_BenoDBJNIBridge_createTable(env, class, table_uri, schema_json)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_openQuery(
     env: JNIEnv,
     class: JClass,
@@ -2732,7 +2736,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_openQuery(
     Java_com_benodb_trino_BenoDBJNIBridge_openQuery(env, class, table_uri, sql)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_readQueryBatch(
     env: JNIEnv,
     class: JClass,
@@ -2749,7 +2753,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_readQueryBatch(
     )
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_closeQuery(
     env: JNIEnv,
     class: JClass,
@@ -2758,7 +2762,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_closeQuery(
     Java_com_benodb_trino_BenoDBJNIBridge_closeQuery(env, class, handle)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_listSchemas(
     env: JNIEnv,
     class: JClass,
@@ -2767,7 +2771,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_listSchemas(
     Java_com_benodb_trino_BenoDBJNIBridge_listSchemas(env, class, warehouse)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_listTables(
     env: JNIEnv,
     class: JClass,
@@ -2777,7 +2781,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_listTables(
     Java_com_benodb_trino_BenoDBJNIBridge_listTables(env, class, warehouse, schema)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_createSchema(
     env: JNIEnv,
     class: JClass,
@@ -2787,7 +2791,7 @@ pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_createSchema(
     Java_com_benodb_trino_BenoDBJNIBridge_createSchema(env, class, warehouse, schema)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_benodb_spark_jni_BenoDBJNIBridge_dropTable(
     env: JNIEnv,
     class: JClass,
