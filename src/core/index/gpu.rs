@@ -474,10 +474,10 @@ impl CudaBackend {
             .query_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("CUDA query cache poisoned"))?;
-        if let Some((cached, buffer)) = cache.as_ref() {
-            if cached.as_slice() == query {
-                return Ok(Arc::clone(buffer));
-            }
+        if let Some((cached, buffer)) = cache.as_ref()
+            && cached.as_slice() == query
+        {
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.stream.clone_htod(query)?);
         *cache = Some((query.to_vec(), Arc::clone(&buffer)));
@@ -489,10 +489,10 @@ impl CudaBackend {
             .binary_query_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("CUDA binary query cache poisoned"))?;
-        if let Some((cached, buffer)) = cache.as_ref() {
-            if cached.as_slice() == query {
-                return Ok(Arc::clone(buffer));
-            }
+        if let Some((cached, buffer)) = cache.as_ref()
+            && cached.as_slice() == query
+        {
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.stream.clone_htod(query)?);
         *cache = Some((query.to_vec(), Arc::clone(&buffer)));
@@ -519,10 +519,10 @@ impl CudaBackend {
             .vector_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("CUDA vector cache poisoned"))?;
-        if let Some((cached, buffer)) = cache.as_ref() {
-            if cached.as_slice() == vectors {
-                return Ok(Arc::clone(buffer));
-            }
+        if let Some((cached, buffer)) = cache.as_ref()
+            && cached.as_slice() == vectors
+        {
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.stream.clone_htod(vectors)?);
         *cache = Some((vectors.to_vec(), Arc::clone(&buffer)));
@@ -537,10 +537,10 @@ impl CudaBackend {
             .binary_vector_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("CUDA binary vector cache poisoned"))?;
-        if let Some((cached, buffer)) = cache.as_ref() {
-            if cached.as_slice() == vectors {
-                return Ok(Arc::clone(buffer));
-            }
+        if let Some((cached, buffer)) = cache.as_ref()
+            && cached.as_slice() == vectors
+        {
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.stream.clone_htod(vectors)?);
         *cache = Some((vectors.to_vec(), Arc::clone(&buffer)));
