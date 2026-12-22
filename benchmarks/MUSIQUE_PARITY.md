@@ -160,8 +160,10 @@ GPU=1 BENCH_SCRIPT=run_musique_entity_rag.py ./benchmarks/run_musique_docker.sh 
 
 - **Embedder:** `BAAI/bge-large-en-v1.5` (1024-d), BGE retrieval instruction on
   queries only; L2-normalized, cosine index.
-- **Index:** `--mode f32` for the quality numbers; `--mode tq8` for
-  latency/throughput (costs ~10 points of recall on 1024-d).
+- **Index:** `--mode f32` for the parity numbers; `--mode tq8` is the engine
+  default 8-bit quantizer, and v0.20.2's default refine factor of 2 closes the
+  recall gap earlier tq8 runs showed on 1024-d (measured parity on the
+  open-weights track: 0.6721 tq8 against 0.6717 f32 at 2560-d).
 - **Reranker:** BGE cross-encoder for the headline; MiniLM is the faster default.
 - **Metrics:** micro Recall@5 (`hits / len(gold)`), hit-rate@5 (≥1 gold),
   all-hit@5 (all gold), precision@5.
