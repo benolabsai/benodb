@@ -30,7 +30,7 @@ pub mod tokenizer;
 pub mod turboquant;
 pub mod vector_router;
 
-pub use benoquant::{fwht, rademacher_sign, BenoQuantEncoder};
+pub use benoquant::{BenoQuantEncoder, fwht, rademacher_sign};
 pub use cluster_index::ClusterIndex;
 pub use global_centroids::{reduce_centroids, sample_vectors, train_global};
 pub use pq::PqEncoder;

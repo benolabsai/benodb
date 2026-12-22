@@ -15,12 +15,12 @@ use arrow::record_batch::RecordBatch;
 use std::sync::Arc;
 
 use super::Table;
+use crate::SegmentConfig;
 use crate::core::compaction::{CompactionOptions, Compactor};
 use crate::core::maintenance::Maintenance;
 use crate::core::manifest::ManifestManager;
 use crate::core::planner::{FilterExpr, QueryPlanner};
 use crate::core::reader::HybridReader;
-use crate::SegmentConfig;
 
 use object_store::ObjectStoreExt as _;
 use rayon::ThreadPool;
@@ -439,10 +439,10 @@ impl Table {
                         if prior_deletes.contains(row_id as u32) {
                             continue;
                         }
-                        if let Some(ref eq_k) = eq_keep {
-                            if !eq_k.is_valid(i) || !eq_k.value(i) {
-                                continue;
-                            }
+                        if let Some(ref eq_k) = eq_keep
+                            && (!eq_k.is_valid(i) || !eq_k.value(i))
+                        {
+                            continue;
                         }
                         if mask.is_valid(i) && mask.value(i) {
                             new_deletes.push(row_id as i64);
@@ -691,10 +691,10 @@ impl Table {
                     if prior_deletes.contains(row_id as u32) {
                         continue;
                     }
-                    if let Some(ref eq_k) = eq_keep {
-                        if !eq_k.is_valid(i) || !eq_k.value(i) {
-                            continue;
-                        }
+                    if let Some(ref eq_k) = eq_keep
+                        && (!eq_k.is_valid(i) || !eq_k.value(i))
+                    {
+                        continue;
                     }
                     if col.is_null(i) {
                         continue;
@@ -844,16 +844,14 @@ impl Table {
                                 manifest_list_abs
                             );
                         }
-                        if meta.format_version >= 3 {
-                            if let Some(next_id) = v3_next_row_id {
-                                if next_id > meta.next_row_id.unwrap_or(0) {
+                        if meta.format_version >= 3
+                            && let Some(next_id) = v3_next_row_id
+                                && next_id > meta.next_row_id.unwrap_or(0) {
                                     meta.next_row_id = Some(next_id);
                                     return Ok(
                                         crate::core::metadata::MetadataUpdateOutcome::Updated(meta),
                                     );
                                 }
-                            }
-                        }
                         return Ok(
                             crate::core::metadata::MetadataUpdateOutcome::AlreadyCurrent(meta),
                         );
@@ -1145,12 +1143,12 @@ impl Table {
 
         let prior_catalog_meta = if let Some((cat, ns, tbl)) = catalog_tuple {
             let loaded = cat.load_table(ns, tbl).await.ok();
-            if let Some(ref cm) = loaded {
-                if cm.snapshots.iter().any(|s| s.snapshot_id == snapshot_id) {
-                    self.indexing.cluster_indexes.write().clear();
-                    self.indexing.vector_routers.write().clear();
-                    return Ok(());
-                }
+            if let Some(ref cm) = loaded
+                && cm.snapshots.iter().any(|s| s.snapshot_id == snapshot_id)
+            {
+                self.indexing.cluster_indexes.write().clear();
+                self.indexing.vector_routers.write().clear();
+                return Ok(());
             }
             loaded
         } else {
@@ -1903,34 +1901,34 @@ impl Table {
         new_manifest.prev_version = Some(version);
         new_manifest.timestamp_ms = chrono::Utc::now().timestamp_millis();
 
-        if algorithm.is_some() {
-            if let Some(current_schema) = new_manifest.schemas.last().cloned() {
-                let mut new_fields = current_schema.fields.clone();
-                let mut schema_changed = false;
-                for field in &mut new_fields {
-                    if field.name == column {
-                        let mut next_indexes = field.indexes.clone();
-                        if crate::core::table::index_config::deduplicate_column_indexes(
-                            &mut next_indexes,
-                            &algo,
-                        ) {
-                            next_indexes.push(algo.clone());
-                        }
-                        if field.indexes != next_indexes {
-                            field.indexes = next_indexes;
-                            schema_changed = true;
-                        }
+        if algorithm.is_some()
+            && let Some(current_schema) = new_manifest.schemas.last().cloned()
+        {
+            let mut new_fields = current_schema.fields.clone();
+            let mut schema_changed = false;
+            for field in &mut new_fields {
+                if field.name == column {
+                    let mut next_indexes = field.indexes.clone();
+                    if crate::core::table::index_config::deduplicate_column_indexes(
+                        &mut next_indexes,
+                        &algo,
+                    ) {
+                        next_indexes.push(algo.clone());
+                    }
+                    if field.indexes != next_indexes {
+                        field.indexes = next_indexes;
+                        schema_changed = true;
                     }
                 }
-                if schema_changed {
-                    let next_schema_id = current_schema.schema_id + 1;
-                    new_manifest.schemas.push(crate::core::manifest::Schema {
-                        schema_id: next_schema_id,
-                        fields: new_fields,
-                        identifier_field_ids: current_schema.identifier_field_ids,
-                    });
-                    new_manifest.current_schema_id = next_schema_id;
-                }
+            }
+            if schema_changed {
+                let next_schema_id = current_schema.schema_id + 1;
+                new_manifest.schemas.push(crate::core::manifest::Schema {
+                    schema_id: next_schema_id,
+                    fields: new_fields,
+                    identifier_field_ids: current_schema.identifier_field_ids,
+                });
+                new_manifest.current_schema_id = next_schema_id;
             }
         }
 

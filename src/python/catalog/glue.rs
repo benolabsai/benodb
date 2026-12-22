@@ -3,11 +3,11 @@
 use pyo3::prelude::*;
 use std::sync::Arc;
 
-use super::super::helpers::{extract_schema, TOKIO_RUNTIME};
+use super::super::helpers::{TOKIO_RUNTIME, extract_schema};
 use super::super::table::PyTable;
 use crate::core::catalog::glue::GlueCatalogClient;
 use crate::core::catalog::rest::RestCatalogClient;
-use crate::core::catalog::{is_valid_aws_region, Catalog};
+use crate::core::catalog::{Catalog, is_valid_aws_region};
 
 /// Python wrapper for AWS Glue Catalog (native SDK or Iceberg REST mode)
 #[pyclass]

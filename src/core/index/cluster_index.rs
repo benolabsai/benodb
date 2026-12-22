@@ -39,8 +39,8 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
-use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use crate::core::reader::object_store_reader::ObjectStoreReader;
 use anyhow::{Context, Result};
@@ -59,19 +59,19 @@ use rayon::prelude::*;
 // `hnsw_ivf` defines its own L1/Hamming/Jaccard distance wrappers (the prelude
 // exports same-named types from `hnsw_rs::dist`); the graph variants are typed
 // against the `hnsw_ivf` ones, so import those explicitly to shadow the glob.
-use super::residency::{coalesce_spans, probe_span_residency, PREFETCH_MERGE_GAP};
+use super::residency::{PREFETCH_MERGE_GAP, coalesce_spans, probe_span_residency};
 use crate::core::index::hnsw_ivf::{
-    assign_to_centroids, DistHamming, DistJaccard, DistL1, HnswGraph,
+    DistHamming, DistJaccard, DistL1, HnswGraph, assign_to_centroids,
 };
 use crate::core::index::hnsw_rs::prelude::*;
 use crate::core::index::{
-    global_centroids, PreparedQuantizedQuery, Quantizer, QuantizerImpl, VectorMetric, VectorValue,
+    PreparedQuantizedQuery, Quantizer, QuantizerImpl, VectorMetric, VectorValue, global_centroids,
 };
 use crate::core::manifest::{IndexAlgorithm, ManifestEntry, TableIndexFile};
 use crate::core::puffin::{
-    PuffinReader, PuffinWriter, PUFFIN_BLOB_HNSW_IVF_CENTROIDS, PUFFIN_BLOB_VECTOR_CLUSTER_CODES,
+    PUFFIN_BLOB_HNSW_IVF_CENTROIDS, PUFFIN_BLOB_VECTOR_CLUSTER_CODES,
     PUFFIN_BLOB_VECTOR_CLUSTER_NODE_META, PUFFIN_BLOB_VECTOR_CLUSTER_SEGMENTS,
-    PUFFIN_BLOB_VECTOR_CLUSTER_SHARDS, PUFFIN_BLOB_VECTOR_HNSW_GRAPH,
+    PUFFIN_BLOB_VECTOR_CLUSTER_SHARDS, PUFFIN_BLOB_VECTOR_HNSW_GRAPH, PuffinReader, PuffinWriter,
 };
 use crate::core::reader::stats;
 use crate::core::search::ScoredResult;
@@ -889,10 +889,9 @@ fn order_centroids_by_locality(centroids: &mut [Vec<f32>]) {
         // its tail is closer to `left`'s tail than its head is.
         if let (Some(l_last), Some(r_first), Some(r_last)) =
             (left.last(), right.first(), right.last())
+            && sq_dist(l_last, r_last) < sq_dist(l_last, r_first)
         {
-            if sq_dist(l_last, r_last) < sq_dist(l_last, r_first) {
-                right.reverse();
-            }
+            right.reverse();
         }
     }
 
@@ -1175,10 +1174,10 @@ impl ClusterIndex {
 
         for entry in entries {
             let mut on_batch = |_offset: usize, vectors: &[Vec<f32>]| -> Result<()> {
-                if dim == 0 {
-                    if let Some(v) = vectors.first() {
-                        dim = v.len();
-                    }
+                if dim == 0
+                    && let Some(v) = vectors.first()
+                {
+                    dim = v.len();
                 }
                 for v in vectors {
                     if global_row.is_multiple_of(stride) {
@@ -2405,11 +2404,11 @@ impl Ord for TopKCandidate {
 fn push_top_k(heap: &mut BinaryHeap<TopKCandidate>, k: usize, cand: TopKCandidate) -> f32 {
     if heap.len() < k {
         heap.push(cand);
-    } else if let Some(worst) = heap.peek() {
-        if cand.dist < worst.dist {
-            heap.pop();
-            heap.push(cand);
-        }
+    } else if let Some(worst) = heap.peek()
+        && cand.dist < worst.dist
+    {
+        heap.pop();
+        heap.push(cand);
     }
     if heap.len() >= k {
         heap.peek().map(|c| c.dist).unwrap_or(f32::INFINITY)
@@ -2672,19 +2671,17 @@ impl ClusterIndex {
         graph_candidates: &mut Vec<ScoredResult>,
         f32_scratch: &mut Vec<f32>,
     ) {
-        if prefer_codes {
-            if let Some(codes) = self.get_codes(cluster_id) {
-                self.scan_cluster_codes(
-                    cluster_id,
-                    &codes,
-                    query,
-                    prepared_query,
-                    k,
-                    codes_heap,
-                    f32_scratch,
-                );
-                return;
-            }
+        if prefer_codes && let Some(codes) = self.get_codes(cluster_id) {
+            self.scan_cluster_codes(
+                cluster_id,
+                &codes,
+                query,
+                prepared_query,
+                k,
+                codes_heap,
+                f32_scratch,
+            );
+            return;
         }
 
         let Some(cluster) = self.get_cluster(cluster_id) else {
@@ -3560,23 +3557,21 @@ impl ClusterIndex {
                 let Some(slices) = shard.cluster_slices.get(&cluster_id) else {
                     continue;
                 };
-                if prefer_codes {
-                    if let Some(codes_range) = slices.codes {
-                        if !self.cache.contains_key(&ClusterCacheKey::Codes(cluster_id)) {
-                            per_shard.entry(shard_idx).or_default().push(codes_range);
-                        }
-                        if !selective_meta
-                            && !self
-                                .cache
-                                .contains_key(&ClusterCacheKey::NodeMeta(cluster_id))
-                        {
-                            per_shard
-                                .entry(shard_idx)
-                                .or_default()
-                                .push(slices.node_meta);
-                        }
-                        continue;
+                if prefer_codes && let Some(codes_range) = slices.codes {
+                    if !self.cache.contains_key(&ClusterCacheKey::Codes(cluster_id)) {
+                        per_shard.entry(shard_idx).or_default().push(codes_range);
                     }
+                    if !selective_meta
+                        && !self
+                            .cache
+                            .contains_key(&ClusterCacheKey::NodeMeta(cluster_id))
+                    {
+                        per_shard
+                            .entry(shard_idx)
+                            .or_default()
+                            .push(slices.node_meta);
+                    }
+                    continue;
                 }
                 if self.cache.contains_key(&ClusterCacheKey::Graph(cluster_id)) {
                     continue;
@@ -3679,7 +3674,8 @@ impl ClusterIndex {
                 virtual_address: *mut std::ffi::c_void,
                 number_of_bytes: usize,
             }
-            extern "system" {
+            // SAFETY: kernel32.dll exports these functions with the documented stdcall signatures.
+            unsafe extern "system" {
                 fn GetCurrentProcess() -> *mut std::ffi::c_void;
                 fn PrefetchVirtualMemory(
                     h_process: *mut std::ffi::c_void,
@@ -3836,10 +3832,10 @@ impl ClusterIndex {
         })?;
         if was_cached {
             stats::CLUSTER_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
-            if let CachedClusterEntry::Codes(ref c) = entry {
-                if let Some((shard_idx, off)) = c.file_origin {
-                    self.ensure_codes_resident(&c.bytes, shard_idx, off, false);
-                }
+            if let CachedClusterEntry::Codes(ref c) = entry
+                && let Some((shard_idx, off)) = c.file_origin
+            {
+                self.ensure_codes_resident(&c.bytes, shard_idx, off, false);
             }
         } else {
             stats::CLUSTER_CODES_FILLS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -4544,10 +4540,10 @@ fn group_bucket(bytes: &[u8], dim: usize) -> Result<HashMap<usize, Vec<(u32, u32
 /// `s3://bucket/...` URI from an external Iceberg manifest) to an
 /// [`object_store::path::Path`] relative to the target `ObjectStore` root.
 fn object_store_path_for(path: &str) -> object_store::path::Path {
-    if path.contains("://") {
-        if let Ok(url) = url::Url::parse(path) {
-            return object_store::path::Path::from(url.path().trim_start_matches('/'));
-        }
+    if path.contains("://")
+        && let Ok(url) = url::Url::parse(path)
+    {
+        return object_store::path::Path::from(url.path().trim_start_matches('/'));
     }
     object_store::path::Path::from(path)
 }
@@ -4781,13 +4777,13 @@ fn read_centroids_from_bytes(
                     }
                 }
                 "quantizer_config" => {
-                    if let Some(v) = &entry.value {
-                        if let Ok(mut q) = serde_json::from_str::<QuantizerImpl>(v) {
-                            if let QuantizerImpl::Pq(ref mut pq) = q {
-                                pq.init_lut();
-                            }
-                            quantizer = Some(q);
+                    if let Some(v) = &entry.value
+                        && let Ok(mut q) = serde_json::from_str::<QuantizerImpl>(v)
+                    {
+                        if let QuantizerImpl::Pq(ref mut pq) = q {
+                            pq.init_lut();
                         }
+                        quantizer = Some(q);
                     }
                 }
                 _ => {}
@@ -6012,10 +6008,12 @@ mod tests {
             .count();
         assert_eq!(graph_blobs, 0, "m=0 must omit all HNSW graph blobs");
         assert!(!idx.shards[0].cluster_slices.is_empty());
-        assert!(idx.shards[0]
-            .cluster_slices
-            .values()
-            .all(|cs| cs.graph == (0, 0) && cs.codes.is_some()));
+        assert!(
+            idx.shards[0]
+                .cluster_slices
+                .values()
+                .all(|cs| cs.graph == (0, 0) && cs.codes.is_some())
+        );
 
         let hits = idx
             .search_with_options(
@@ -6028,9 +6026,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hits.len(), 5);
-        assert!(idx
-            .get_cluster(hits[0].segment_id.parse().unwrap_or(0))
-            .is_none());
+        assert!(
+            idx.get_cluster(hits[0].segment_id.parse().unwrap_or(0))
+                .is_none()
+        );
     }
 
     /// Wrap a single blob in a minimal Puffin container for reader tests.

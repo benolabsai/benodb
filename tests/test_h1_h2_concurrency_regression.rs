@@ -8,8 +8,8 @@
 //! 3. H3: Safe error bubbling during destructive operations without corrupting manifest states.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;

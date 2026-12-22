@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, RwLock};
@@ -118,16 +118,15 @@ pub fn resolve_default_warehouse() -> String {
             .unwrap_or(false)
         || std::env::args().any(|arg| arg == "--ephemeral");
 
-    if !is_test {
-        if let Ok(w) = std::env::var("BDB_WAREHOUSE") {
-            if !w.trim().is_empty() {
-                if validate_local_path(&w, "BDB_WAREHOUSE").is_ok() {
-                    let _ = std::fs::create_dir_all(&w);
-                    return w;
-                } else {
-                    error!("Ignoring remote or non-local BDB_WAREHOUSE: {}", w);
-                }
-            }
+    if !is_test
+        && let Ok(w) = std::env::var("BDB_WAREHOUSE")
+        && !w.trim().is_empty()
+    {
+        if validate_local_path(&w, "BDB_WAREHOUSE").is_ok() {
+            let _ = std::fs::create_dir_all(&w);
+            return w;
+        } else {
+            error!("Ignoring remote or non-local BDB_WAREHOUSE: {}", w);
         }
     }
 
@@ -428,15 +427,15 @@ pub struct McpServerConfig {
 impl McpServerConfig {
     pub fn from_env() -> Self {
         let mut config = Self::default();
-        if let Ok(json_str) = std::env::var("BDB_MCP_CONFIG") {
-            if let Ok(parsed) = serde_json::from_str::<Self>(&json_str) {
-                config = parsed;
-            }
+        if let Ok(json_str) = std::env::var("BDB_MCP_CONFIG")
+            && let Ok(parsed) = serde_json::from_str::<Self>(&json_str)
+        {
+            config = parsed;
         }
-        if let Ok(w) = std::env::var("BDB_WAREHOUSE") {
-            if !w.trim().is_empty() {
-                config.warehouse = Some(w);
-            }
+        if let Ok(w) = std::env::var("BDB_WAREHOUSE")
+            && !w.trim().is_empty()
+        {
+            config.warehouse = Some(w);
         }
         if let Ok(rw) = std::env::var("BDB_READWRITE_SCHEMAS") {
             let list: Vec<String> = rw
@@ -458,10 +457,10 @@ impl McpServerConfig {
                 config.readonly_schemas = Some(list);
             }
         }
-        if let Ok(dw) = std::env::var("BDB_DEFAULT_WRITE_SCHEMA") {
-            if !dw.trim().is_empty() {
-                config.default_write_schema = Some(dw.trim().to_ascii_lowercase());
-            }
+        if let Ok(dw) = std::env::var("BDB_DEFAULT_WRITE_SCHEMA")
+            && !dw.trim().is_empty()
+        {
+            config.default_write_schema = Some(dw.trim().to_ascii_lowercase());
         }
         if let Ok(e) = std::env::var("BDB_EPHEMERAL") {
             config.ephemeral = Some(e == "1" || e.eq_ignore_ascii_case("true"));
@@ -608,41 +607,38 @@ impl McpServerConfig {
                 }
                 "--embedding-batch-size" => {
                     i += 1;
-                    if i < args.len() {
-                        if let Ok(n) = args[i].trim().parse::<usize>() {
-                            if n > 0 {
-                                config
-                                    .embedding
-                                    .get_or_insert_with(EmbeddingConfig::default)
-                                    .batch_size = n;
-                            }
-                        }
+                    if i < args.len()
+                        && let Ok(n) = args[i].trim().parse::<usize>()
+                        && n > 0
+                    {
+                        config
+                            .embedding
+                            .get_or_insert_with(EmbeddingConfig::default)
+                            .batch_size = n;
                     }
                 }
                 "--embedding-max-length" => {
                     i += 1;
-                    if i < args.len() {
-                        if let Ok(n) = args[i].trim().parse::<usize>() {
-                            if n > 0 {
-                                config
-                                    .embedding
-                                    .get_or_insert_with(EmbeddingConfig::default)
-                                    .max_length = n;
-                            }
-                        }
+                    if i < args.len()
+                        && let Ok(n) = args[i].trim().parse::<usize>()
+                        && n > 0
+                    {
+                        config
+                            .embedding
+                            .get_or_insert_with(EmbeddingConfig::default)
+                            .max_length = n;
                     }
                 }
                 "--embedding-dim" => {
                     i += 1;
-                    if i < args.len() {
-                        if let Ok(n) = args[i].trim().parse::<usize>() {
-                            if n > 0 {
-                                config
-                                    .embedding
-                                    .get_or_insert_with(EmbeddingConfig::default)
-                                    .dim = Some(n);
-                            }
-                        }
+                    if i < args.len()
+                        && let Ok(n) = args[i].trim().parse::<usize>()
+                        && n > 0
+                    {
+                        config
+                            .embedding
+                            .get_or_insert_with(EmbeddingConfig::default)
+                            .dim = Some(n);
                     }
                 }
                 "--embedding-device" => {
@@ -756,16 +752,16 @@ fn guard_schema_writes(query: &str, permissions: &SchemaPermissions) -> anyhow::
         if name.0.is_empty() {
             return Ok(());
         }
-        if name.0.len() >= 3 {
-            if let Some(cat_ident) = name.0[name.0.len() - 3].as_ident() {
-                let cat = cat_ident.value.to_ascii_lowercase();
-                if cat != "benodb" && cat != "datafusion" && cat != "default" {
-                    anyhow::bail!(
-                        "MCP write denied: writes to external catalog '{}' are prohibited (table '{}'). Only local schemas are writable",
-                        cat,
-                        name
-                    );
-                }
+        if name.0.len() >= 3
+            && let Some(cat_ident) = name.0[name.0.len() - 3].as_ident()
+        {
+            let cat = cat_ident.value.to_ascii_lowercase();
+            if cat != "benodb" && cat != "datafusion" && cat != "default" {
+                anyhow::bail!(
+                    "MCP write denied: writes to external catalog '{}' are prohibited (table '{}'). Only local schemas are writable",
+                    cat,
+                    name
+                );
             }
         }
         let schema = if name.0.len() >= 2 {
@@ -1347,17 +1343,17 @@ impl McpServer {
                 *embedder = None;
             }
         }
-        if let Some(w) = &config.warehouse {
-            if !w.trim().is_empty() {
-                let _ = std::fs::create_dir_all(w);
-                if let Ok(mut wh) = self.warehouse.write() {
-                    *wh = w.clone();
-                }
-                if let Ok(mut sess) = self.session.write() {
-                    sess.set_warehouse(Some(w.clone()));
-                }
-                self.load_warehouse_tables().await;
+        if let Some(w) = &config.warehouse
+            && !w.trim().is_empty()
+        {
+            let _ = std::fs::create_dir_all(w);
+            if let Ok(mut wh) = self.warehouse.write() {
+                *wh = w.clone();
             }
+            if let Ok(mut sess) = self.session.write() {
+                sess.set_warehouse(Some(w.clone()));
+            }
+            self.load_warehouse_tables().await;
         }
         let warehouse = self.warehouse();
         let (current_rw, current_ro, current_dw) = {
@@ -1505,8 +1501,8 @@ impl McpServer {
     /// answers `202 Accepted`, with the actual response delivered on that
     /// session's event stream. stdio remains the default transport.
     pub async fn run_sse(self: std::sync::Arc<Self>, bind: &str) -> Result<()> {
-        use axum::routing::{get, post};
         use axum::Router;
+        use axum::routing::{get, post};
 
         // Security: the SSE transport is an HTTP service. Loopback is the
         // default; a routable bind requires configured credentials so an MCP
@@ -1552,11 +1548,11 @@ impl McpServer {
             match reader.next_line().await {
                 Ok(Some(line)) => {
                     debug!("Received line: {}", line);
-                    if let Some(response) = self.handle_rpc_line(&line).await {
-                        if let Err(e) = self.send_response(response) {
-                            error!("Stdout closed or write failed, exiting loop: {}", e);
-                            break;
-                        }
+                    if let Some(response) = self.handle_rpc_line(&line).await
+                        && let Err(e) = self.send_response(response)
+                    {
+                        error!("Stdout closed or write failed, exiting loop: {}", e);
+                        break;
                     }
                 }
                 Ok(None) => {
@@ -1588,10 +1584,10 @@ impl McpServer {
         let text = String::from_utf8(buf)?;
         let mut rows = Vec::new();
         for line in text.lines() {
-            if !line.trim().is_empty() {
-                if let Ok(val) = serde_json::from_str::<Value>(line) {
-                    rows.push(val);
-                }
+            if !line.trim().is_empty()
+                && let Ok(val) = serde_json::from_str::<Value>(line)
+            {
+                rows.push(val);
             }
         }
         Ok(rows)
@@ -1720,13 +1716,13 @@ impl McpServer {
                         .unwrap_or_default(),
                 );
             }
-            if let (Some(stored_dim), Some(current_dim)) = (stored.dim, current.dim) {
-                if stored_dim != current_dim {
-                    anyhow::bail!(
-                        "embedding dimension mismatch for table '{table_name}': stored dim {stored_dim} but current model '{}' produces dim {current_dim}; refusing to mix vector spaces.",
-                        current.model
-                    );
-                }
+            if let (Some(stored_dim), Some(current_dim)) = (stored.dim, current.dim)
+                && stored_dim != current_dim
+            {
+                anyhow::bail!(
+                    "embedding dimension mismatch for table '{table_name}': stored dim {stored_dim} but current model '{}' produces dim {current_dim}; refusing to mix vector spaces.",
+                    current.model
+                );
             }
             return Ok(());
         }
@@ -1934,17 +1930,16 @@ impl McpServer {
                 return Some(vec);
             }
         }
-        if let Some(data) = json_val.get("data").and_then(|v| v.as_array()) {
-            if let Some(first) = data.first() {
-                if let Some(arr) = first.get("embedding").and_then(|v| v.as_array()) {
-                    let vec: Vec<f32> = arr
-                        .iter()
-                        .filter_map(|x| x.as_f64().map(|f| f as f32))
-                        .collect();
-                    if !vec.is_empty() {
-                        return Some(vec);
-                    }
-                }
+        if let Some(data) = json_val.get("data").and_then(|v| v.as_array())
+            && let Some(first) = data.first()
+            && let Some(arr) = first.get("embedding").and_then(|v| v.as_array())
+        {
+            let vec: Vec<f32> = arr
+                .iter()
+                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                .collect();
+            if !vec.is_empty() {
+                return Some(vec);
             }
         }
 
@@ -2052,10 +2047,10 @@ impl McpServer {
         let permissions = self.permissions_for_session(subject);
         match method {
             "initialize" => {
-                if let Some(opts) = params.get("initializationOptions") {
-                    if let Ok(cfg) = serde_json::from_value::<McpServerConfig>(opts.clone()) {
-                        self.apply_config(&cfg).await;
-                    }
+                if let Some(opts) = params.get("initializationOptions")
+                    && let Ok(cfg) = serde_json::from_value::<McpServerConfig>(opts.clone())
+                {
+                    self.apply_config(&cfg).await;
                 }
                 self.load_warehouse_tables().await;
                 let name = self
@@ -2905,8 +2900,8 @@ impl McpServer {
                                 .read()
                                 .map(|config| config.clone())
                                 .unwrap_or_default();
-                            if embedding_config.is_enabled() {
-                                if let Err(e) = self
+                            if embedding_config.is_enabled()
+                                && let Err(e) = self
                                     .validate_embedding_space(
                                         &sanitized_table,
                                         &embedding_config,
@@ -2914,12 +2909,11 @@ impl McpServer {
                                         false,
                                     )
                                     .await
-                                {
-                                    return Ok(json!({
-                                        "content": [{ "type": "text", "text": format!("{e}") }],
-                                        "isError": true
-                                    }));
-                                }
+                            {
+                                return Ok(json!({
+                                    "content": [{ "type": "text", "text": format!("{e}") }],
+                                    "isError": true
+                                }));
                             }
                         }
 
@@ -3076,19 +3070,28 @@ impl McpServer {
                                         escape_sql_literal(&target.clone().unwrap_or_default());
                                     format!(
                                         "SELECT * FROM graph_shortest_path('{}', '{}', '{}', 'auto') LIMIT {}",
-                                        sanitized_table, escape_sql_literal(&seed_str), target_str, top_k
+                                        sanitized_table,
+                                        escape_sql_literal(&seed_str),
+                                        target_str,
+                                        top_k
                                     )
                                 }
                                 "subgraph" => {
                                     format!(
                                         "SELECT * FROM graph_subgraph('{}', '{}', {}, 'auto') LIMIT {}",
-                                        sanitized_table, escape_sql_literal(&seed_str), hops, top_k
+                                        sanitized_table,
+                                        escape_sql_literal(&seed_str),
+                                        hops,
+                                        top_k
                                     )
                                 }
                                 _ => {
                                     format!(
                                         "SELECT * FROM graph_neighbors('{}', '{}', {}, 'auto') LIMIT {}",
-                                        sanitized_table, escape_sql_literal(&seed_str), hops, top_k
+                                        sanitized_table,
+                                        escape_sql_literal(&seed_str),
+                                        hops,
+                                        top_k
                                     )
                                 }
                             };
@@ -3156,8 +3159,9 @@ impl McpServer {
                                 self.fetch_embedding(content).await
                             };
                         let embedding_dim = embedding.as_ref().map(|vector| vector.len());
-                        if embedding_dim.is_some() && embedding_config.is_enabled() {
-                            if let Err(e) = self
+                        if embedding_dim.is_some()
+                            && embedding_config.is_enabled()
+                            && let Err(e) = self
                                 .validate_embedding_space(
                                     &memory_table,
                                     &embedding_config,
@@ -3165,12 +3169,11 @@ impl McpServer {
                                     true,
                                 )
                                 .await
-                            {
-                                return Ok(json!({
-                                    "content": [{ "type": "text", "text": format!("{e}") }],
-                                    "isError": true
-                                }));
-                            }
+                        {
+                            return Ok(json!({
+                                "content": [{ "type": "text", "text": format!("{e}") }],
+                                "isError": true
+                            }));
                         }
 
                         let tags_str = tags
@@ -3286,23 +3289,21 @@ impl McpServer {
                                 self.fetch_query_embedding(query).await
                             };
 
-                        if let Some(vector) = &query_vector {
-                            if embedding_config.is_enabled() {
-                                if let Err(e) = self
-                                    .validate_embedding_space(
-                                        &memory_table,
-                                        &embedding_config,
-                                        Some(vector.len()),
-                                        false,
-                                    )
-                                    .await
-                                {
-                                    return Ok(json!({
-                                        "content": [{ "type": "text", "text": format!("{e}") }],
-                                        "isError": true
-                                    }));
-                                }
-                            }
+                        if let Some(vector) = &query_vector
+                            && embedding_config.is_enabled()
+                            && let Err(e) = self
+                                .validate_embedding_space(
+                                    &memory_table,
+                                    &embedding_config,
+                                    Some(vector.len()),
+                                    false,
+                                )
+                                .await
+                        {
+                            return Ok(json!({
+                                "content": [{ "type": "text", "text": format!("{e}") }],
+                                "isError": true
+                            }));
                         }
 
                         let esc_query = query.replace('\'', "''");
@@ -3384,8 +3385,9 @@ impl McpServer {
                             .map(|config| config.clone())
                             .unwrap_or_default();
                         let mut embedding_dim: Option<usize> = None;
-                        if embed_col.is_some() && embedding_config.is_enabled() {
-                            if let Err(e) = self
+                        if embed_col.is_some()
+                            && embedding_config.is_enabled()
+                            && let Err(e) = self
                                 .validate_embedding_space(
                                     &full_table_name,
                                     &embedding_config,
@@ -3393,12 +3395,11 @@ impl McpServer {
                                     true,
                                 )
                                 .await
-                            {
-                                return Ok(json!({
-                                    "content": [{ "type": "text", "text": format!("{e}") }],
-                                    "isError": true
-                                }));
-                            }
+                        {
+                            return Ok(json!({
+                                "content": [{ "type": "text", "text": format!("{e}") }],
+                                "isError": true
+                            }));
                         }
 
                         if let Some(col) = embed_col {
@@ -3409,24 +3410,22 @@ impl McpServer {
                                 }));
                             }
                             for rec in &mut records {
-                                if let Some(obj) = rec.as_object_mut() {
-                                    if !obj.contains_key("embedding") {
-                                        if let Some(text) = obj.get(col).and_then(|v| v.as_str()) {
-                                            if let Some(vec) = self.fetch_embedding(text).await {
-                                                if embedding_dim.is_none() {
-                                                    embedding_dim = Some(vec.len());
-                                                }
-                                                let vec_str = format!(
-                                                    "[{}]",
-                                                    vec.iter()
-                                                        .map(|f| f.to_string())
-                                                        .collect::<Vec<_>>()
-                                                        .join(", ")
-                                                );
-                                                obj.insert("embedding".to_string(), json!(vec_str));
-                                            }
-                                        }
+                                if let Some(obj) = rec.as_object_mut()
+                                    && !obj.contains_key("embedding")
+                                    && let Some(text) = obj.get(col).and_then(|v| v.as_str())
+                                    && let Some(vec) = self.fetch_embedding(text).await
+                                {
+                                    if embedding_dim.is_none() {
+                                        embedding_dim = Some(vec.len());
                                     }
+                                    let vec_str = format!(
+                                        "[{}]",
+                                        vec.iter()
+                                            .map(|f| f.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    );
+                                    obj.insert("embedding".to_string(), json!(vec_str));
                                 }
                             }
                         }
@@ -3528,8 +3527,9 @@ impl McpServer {
                             .read()
                             .map(|config| config.clone())
                             .unwrap_or_default();
-                        if embed_chunks && embedding_config.is_enabled() {
-                            if let Err(e) = self
+                        if embed_chunks
+                            && embedding_config.is_enabled()
+                            && let Err(e) = self
                                 .validate_embedding_space(
                                     &full_table_name,
                                     &embedding_config,
@@ -3537,12 +3537,11 @@ impl McpServer {
                                     true,
                                 )
                                 .await
-                            {
-                                return Ok(json!({
-                                    "content": [{ "type": "text", "text": format!("{e}") }],
-                                    "isError": true
-                                }));
-                            }
+                        {
+                            return Ok(json!({
+                                "content": [{ "type": "text", "text": format!("{e}") }],
+                                "isError": true
+                            }));
                         }
 
                         let ext = p
@@ -3564,10 +3563,10 @@ impl McpServer {
                         } else if ext == "jsonl" || ext == "ndjson" {
                             let content = std::fs::read_to_string(p)?;
                             for line in content.lines() {
-                                if !line.trim().is_empty() {
-                                    if let Ok(val) = serde_json::from_str::<Value>(line) {
-                                        records.push(val);
-                                    }
+                                if !line.trim().is_empty()
+                                    && let Ok(val) = serde_json::from_str::<Value>(line)
+                                {
+                                    records.push(val);
                                 }
                             }
                         } else if ext == "pdf" {
@@ -3590,19 +3589,18 @@ impl McpServer {
                                                 "content": cur_chunk.clone(),
                                                 "format": "pdf"
                                             });
-                                            if embed_chunks {
-                                                if let Some(vec) =
+                                            if embed_chunks
+                                                && let Some(vec) =
                                                     self.fetch_embedding(&cur_chunk).await
-                                                {
-                                                    let vec_str = format!(
-                                                        "[{}]",
-                                                        vec.iter()
-                                                            .map(|f| f.to_string())
-                                                            .collect::<Vec<_>>()
-                                                            .join(", ")
-                                                    );
-                                                    rec["embedding"] = json!(vec_str);
-                                                }
+                                            {
+                                                let vec_str = format!(
+                                                    "[{}]",
+                                                    vec.iter()
+                                                        .map(|f| f.to_string())
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                );
+                                                rec["embedding"] = json!(vec_str);
                                             }
                                             records.push(rec);
                                             chunk_idx += 1;
@@ -3622,19 +3620,18 @@ impl McpServer {
                                             "content": cur_chunk.clone(),
                                             "format": "pdf"
                                         });
-                                        if embed_chunks {
-                                            if let Some(vec) =
+                                        if embed_chunks
+                                            && let Some(vec) =
                                                 self.fetch_embedding(&cur_chunk).await
-                                            {
-                                                let vec_str = format!(
-                                                    "[{}]",
-                                                    vec.iter()
-                                                        .map(|f| f.to_string())
-                                                        .collect::<Vec<_>>()
-                                                        .join(", ")
-                                                );
-                                                rec["embedding"] = json!(vec_str);
-                                            }
+                                        {
+                                            let vec_str = format!(
+                                                "[{}]",
+                                                vec.iter()
+                                                    .map(|f| f.to_string())
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            );
+                                            rec["embedding"] = json!(vec_str);
                                         }
                                         records.push(rec);
                                     }
@@ -3711,23 +3708,21 @@ impl McpServer {
                                                     }
                                                     if embed_chunks
                                                         && !row_text_buf.trim().is_empty()
-                                                    {
-                                                        if let Some(vec) = self
+                                                        && let Some(vec) = self
                                                             .fetch_embedding(row_text_buf.trim())
                                                             .await
-                                                        {
-                                                            let vec_str = format!(
-                                                                "[{}]",
-                                                                vec.iter()
-                                                                    .map(|f| f.to_string())
-                                                                    .collect::<Vec<_>>()
-                                                                    .join(", ")
-                                                            );
-                                                            row_map.insert(
-                                                                "embedding".to_string(),
-                                                                json!(vec_str),
-                                                            );
-                                                        }
+                                                    {
+                                                        let vec_str = format!(
+                                                            "[{}]",
+                                                            vec.iter()
+                                                                .map(|f| f.to_string())
+                                                                .collect::<Vec<_>>()
+                                                                .join(", ")
+                                                        );
+                                                        row_map.insert(
+                                                            "embedding".to_string(),
+                                                            json!(vec_str),
+                                                        );
                                                     }
                                                     records.push(Value::Object(row_map));
                                                 }
@@ -3765,17 +3760,17 @@ impl McpServer {
                                         "content": data_uri,
                                         "size_bytes": img_bytes.len(),
                                     });
-                                    if embed_chunks {
-                                        if let Some(vec) = self.fetch_image_embedding(&b64).await {
-                                            let vec_str = format!(
-                                                "[{}]",
-                                                vec.iter()
-                                                    .map(|f| f.to_string())
-                                                    .collect::<Vec<_>>()
-                                                    .join(", ")
-                                            );
-                                            rec["embedding"] = json!(vec_str);
-                                        }
+                                    if embed_chunks
+                                        && let Some(vec) = self.fetch_image_embedding(&b64).await
+                                    {
+                                        let vec_str = format!(
+                                            "[{}]",
+                                            vec.iter()
+                                                .map(|f| f.to_string())
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        );
+                                        rec["embedding"] = json!(vec_str);
                                     }
                                     records.push(rec);
                                 }
@@ -3841,21 +3836,19 @@ impl McpServer {
                                                 None
                                             };
 
-                                            if let Some(txt) = text_to_embed {
-                                                if !txt.trim().is_empty() {
-                                                    if let Some(vec) =
-                                                        self.fetch_embedding(txt.trim()).await
-                                                    {
-                                                        let vec_str = format!(
-                                                            "[{}]",
-                                                            vec.iter()
-                                                                .map(|f| f.to_string())
-                                                                .collect::<Vec<_>>()
-                                                                .join(", ")
-                                                        );
-                                                        rec["embedding"] = json!(vec_str);
-                                                    }
-                                                }
+                                            if let Some(txt) = text_to_embed
+                                                && !txt.trim().is_empty()
+                                                && let Some(vec) =
+                                                    self.fetch_embedding(txt.trim()).await
+                                            {
+                                                let vec_str = format!(
+                                                    "[{}]",
+                                                    vec.iter()
+                                                        .map(|f| f.to_string())
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                );
+                                                rec["embedding"] = json!(vec_str);
                                             }
                                         }
                                     }
@@ -3886,17 +3879,17 @@ impl McpServer {
                                         "end_line": line_idx,
                                         "content": cur_chunk.clone()
                                     });
-                                    if embed_chunks {
-                                        if let Some(vec) = self.fetch_embedding(&cur_chunk).await {
-                                            let vec_str = format!(
-                                                "[{}]",
-                                                vec.iter()
-                                                    .map(|f| f.to_string())
-                                                    .collect::<Vec<_>>()
-                                                    .join(", ")
-                                            );
-                                            rec["embedding"] = json!(vec_str);
-                                        }
+                                    if embed_chunks
+                                        && let Some(vec) = self.fetch_embedding(&cur_chunk).await
+                                    {
+                                        let vec_str = format!(
+                                            "[{}]",
+                                            vec.iter()
+                                                .map(|f| f.to_string())
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        );
+                                        rec["embedding"] = json!(vec_str);
                                     }
                                     records.push(rec);
                                     chunk_idx += 1;
@@ -3915,17 +3908,17 @@ impl McpServer {
                                     "end_line": lines.len(),
                                     "content": cur_chunk.clone()
                                 });
-                                if embed_chunks {
-                                    if let Some(vec) = self.fetch_embedding(&cur_chunk).await {
-                                        let vec_str = format!(
-                                            "[{}]",
-                                            vec.iter()
-                                                .map(|f| f.to_string())
-                                                .collect::<Vec<_>>()
-                                                .join(", ")
-                                        );
-                                        rec["embedding"] = json!(vec_str);
-                                    }
+                                if embed_chunks
+                                    && let Some(vec) = self.fetch_embedding(&cur_chunk).await
+                                {
+                                    let vec_str = format!(
+                                        "[{}]",
+                                        vec.iter()
+                                            .map(|f| f.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    );
+                                    rec["embedding"] = json!(vec_str);
                                 }
                                 records.push(rec);
                             }
@@ -4332,10 +4325,12 @@ mod tests {
             res.get("isError").is_none(),
             "graph UDAF must run via MCP without casts: {res}"
         );
-        assert!(!res["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .is_empty());
+        assert!(
+            !res["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+        );
 
         // R5: trailing semicolon + line comments are tolerated via MCP too.
         let res2 = server
@@ -4598,9 +4593,11 @@ mod tests {
             .unwrap();
         let resources = res["resources"].as_array().unwrap();
         println!("Resources: {:?}", resources);
-        assert!(resources
-            .iter()
-            .any(|r| r["name"].as_str().unwrap().contains("resource_test")));
+        assert!(
+            resources
+                .iter()
+                .any(|r| r["name"].as_str().unwrap().contains("resource_test"))
+        );
 
         let res = server
             .handle_request(
@@ -5020,10 +5017,12 @@ mod tests {
             .handle_request("non_existent_method_xyz", json!({}))
             .await;
         assert!(bad_method_res.is_err());
-        assert!(bad_method_res
-            .unwrap_err()
-            .to_string()
-            .contains("Method not found"));
+        assert!(
+            bad_method_res
+                .unwrap_err()
+                .to_string()
+                .contains("Method not found")
+        );
 
         // 2. Tool calls with completely invalid arguments should return clean errors
         let bad_tool_res = server
@@ -5143,10 +5142,12 @@ mod tests {
             .await
             .unwrap();
         assert!(ok_res.get("isError").is_none());
-        assert!(ok_res["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("1337"));
+        assert!(
+            ok_res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("1337")
+        );
     }
 
     #[test]
@@ -5994,10 +5995,12 @@ id,title,author,comment
             .await
             .unwrap();
         assert!(q_res.get("isError").is_none());
-        assert!(q_res["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("125000"));
+        assert!(
+            q_res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("125000")
+        );
 
         // 4. Writes to locked read-only schemas are rejected
         let bad_write = server
@@ -6865,7 +6868,10 @@ mod scratch_session_tests {
         let dir = tempfile::tempdir().unwrap();
         let server = server_with_warehouse(dir.path());
 
-        // Alice's unqualified scratch write lands in scratch_alice.
+        let alice_schema = scratch_schema_for_subject("alice");
+        let bob_schema = scratch_schema_for_subject("bob");
+
+        // Alice's unqualified scratch write lands in Alice's isolated schema.
         let res = server
             .handle_request_for_session(
                 Some("alice"),
@@ -6878,22 +6884,22 @@ mod scratch_session_tests {
             .await
             .unwrap();
         assert!(res.get("isError").is_none(), "alice create failed: {res}");
-        let tools = server.session().list_tables_in_schema("scratch_alice");
+        let tools = server.session().list_tables_in_schema(&alice_schema);
         assert!(
             tools.iter().any(|t| t == "notes"),
-            "expected scratch_alice.notes, got {tools:?}"
+            "expected {alice_schema}.notes, got {tools:?}"
         );
         assert_eq!(
             server
                 .permissions_for_session(Some("alice"))
                 .default_write_schema,
-            "scratch_alice"
+            alice_schema
         );
         assert_eq!(
             server
                 .permissions_for_session(Some("bob"))
                 .default_write_schema,
-            "scratch_bob"
+            bob_schema
         );
 
         // Bob cannot write to Alice's namespace.
@@ -6903,7 +6909,7 @@ mod scratch_session_tests {
                 "tools/call",
                 json!({
                     "name": "execute_sql",
-                    "arguments": { "query": "INSERT INTO scratch_alice.notes VALUES (1, 'x')" }
+                    "arguments": { "query": format!("INSERT INTO {alice_schema}.notes VALUES (1, 'x')") }
                 }),
             )
             .await
@@ -6927,7 +6933,7 @@ mod scratch_session_tests {
             .await
             .unwrap();
         assert!(bob.get("isError").is_none(), "bob create failed: {bob}");
-        let bob_tables = server.session().list_tables_in_schema("scratch_bob");
+        let bob_tables = server.session().list_tables_in_schema(&bob_schema);
         assert!(
             bob_tables.iter().any(|t| t == "notes"),
             "got {bob_tables:?}"
@@ -6967,11 +6973,14 @@ mod scratch_session_tests {
             )
             .await
             .unwrap();
-        assert!(server
-            .session()
-            .list_tables_in_schema("scratch_carol")
-            .iter()
-            .any(|t| t == "ephemeral"));
+        let carol_schema = scratch_schema_for_subject("carol");
+        assert!(
+            server
+                .session()
+                .list_tables_in_schema(&carol_schema)
+                .iter()
+                .any(|t| t == "ephemeral")
+        );
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let _ = server
@@ -6983,7 +6992,7 @@ mod scratch_session_tests {
             .await
             .unwrap();
 
-        let left = server.session().list_tables_in_schema("scratch_carol");
+        let left = server.session().list_tables_in_schema(&carol_schema);
         assert!(
             !left.iter().any(|t| t == "ephemeral"),
             "expired scratch table must be dropped, got {left:?}"

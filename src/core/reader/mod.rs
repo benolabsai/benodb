@@ -3,7 +3,7 @@
 use crate::SegmentConfig;
 use anyhow::Result;
 use object_store::ObjectStoreExt as _;
-use object_store::{path::Path, ObjectStore};
+use object_store::{ObjectStore, path::Path};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::file::metadata::ParquetMetaData;
 use std::sync::Arc;

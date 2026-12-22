@@ -23,24 +23,24 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use arrow::array::{Array, FixedSizeListArray, Float64Array, Int32Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Float32Type, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::index::VectorValue;
 use benodb::core::manifest::{IndexAlgorithm, ManifestManager};
 use benodb::core::metadata::TableMetadata;
 use benodb::core::table::builder::TableBuilder;
 use benodb::core::table::{VectorSearchParams, WalDurability};
-use benodb::Table;
 use futures::stream::BoxStream;
+use object_store::ObjectStoreExt as _;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjPath;
-use object_store::ObjectStoreExt as _;
 use object_store::{
     GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
@@ -105,11 +105,7 @@ impl Lcg {
         self.0 >> 33
     }
     fn below(&mut self, n: u64) -> u64 {
-        if n == 0 {
-            0
-        } else {
-            self.next() % n
-        }
+        if n == 0 { 0 } else { self.next() % n }
     }
 }
 

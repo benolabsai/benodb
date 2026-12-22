@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_glue::{
-    types::Column, types::StorageDescriptor, types::TableInput, Client as GlueClient,
+    Client as GlueClient, types::Column, types::StorageDescriptor, types::TableInput,
 };
 use std::collections::HashMap;
 
@@ -66,13 +66,13 @@ impl GlueCatalogClient {
         }
 
         let resp = get_req.send().await.map_err(|e| {
-            if let aws_sdk_glue::error::SdkError::ServiceError(ref se) = e {
-                if se.err().is_entity_not_found_exception() {
-                    return catalog_not_found_error(
-                        "glue",
-                        format!("Glue table '{namespace}.{table_name}' not found"),
-                    );
-                }
+            if let aws_sdk_glue::error::SdkError::ServiceError(ref se) = e
+                && se.err().is_entity_not_found_exception()
+            {
+                return catalog_not_found_error(
+                    "glue",
+                    format!("Glue table '{namespace}.{table_name}' not found"),
+                );
             }
             // `SdkError::ServiceError`'s Display is just "service error"; Debug
             // carries the modeled error code and message.
@@ -346,13 +346,13 @@ impl Catalog for GlueCatalogClient {
             |e: aws_sdk_glue::error::SdkError<
                 aws_sdk_glue::operation::create_table::CreateTableError,
             >| {
-                if let aws_sdk_glue::error::SdkError::ServiceError(ref se) = e {
-                    if se.err().is_already_exists_exception() {
-                        return catalog_conflict_error(
-                            "glue",
-                            format!("Glue table '{namespace}.{table_name}' already exists"),
-                        );
-                    }
+                if let aws_sdk_glue::error::SdkError::ServiceError(ref se) = e
+                    && se.err().is_already_exists_exception()
+                {
+                    return catalog_conflict_error(
+                        "glue",
+                        format!("Glue table '{namespace}.{table_name}' already exists"),
+                    );
                 }
                 anyhow::anyhow!("Failed to create Glue table: {e:?}")
             },
@@ -408,13 +408,13 @@ impl Catalog for GlueCatalogClient {
             }
 
             let resp = req.send().await.map_err(|e| {
-                if let aws_sdk_glue::error::SdkError::ServiceError(ref se) = e {
-                    if se.err().is_entity_not_found_exception() {
-                        return catalog_not_found_error(
-                            "glue",
-                            format!("Glue database '{namespace}' not found"),
-                        );
-                    }
+                if let aws_sdk_glue::error::SdkError::ServiceError(ref se) = e
+                    && se.err().is_entity_not_found_exception()
+                {
+                    return catalog_not_found_error(
+                        "glue",
+                        format!("Glue database '{namespace}' not found"),
+                    );
                 }
                 anyhow!("Failed to list Glue tables in '{namespace}': {e}")
             })?;
@@ -448,13 +448,13 @@ impl Catalog for GlueCatalogClient {
             |e: aws_sdk_glue::error::SdkError<
                 aws_sdk_glue::operation::get_table::GetTableError,
             >| {
-                if let aws_sdk_glue::error::SdkError::ServiceError(ref se) = e {
-                    if se.err().is_entity_not_found_exception() {
-                        return catalog_not_found_error(
-                            "glue",
-                            format!("Glue table '{namespace}.{table_name}' not found"),
-                        );
-                    }
+                if let aws_sdk_glue::error::SdkError::ServiceError(ref se) = e
+                    && se.err().is_entity_not_found_exception()
+                {
+                    return catalog_not_found_error(
+                        "glue",
+                        format!("Glue table '{namespace}.{table_name}' not found"),
+                    );
                 }
                 anyhow::anyhow!("Failed to get Glue table: {e:?}")
             },

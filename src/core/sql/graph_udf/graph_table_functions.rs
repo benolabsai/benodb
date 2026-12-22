@@ -50,8 +50,8 @@ use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::scalar::ScalarValue;
 
-use crate::core::sql::graph_udf::graph_view::{parse_graph_mode, GraphMode, GraphView};
 use crate::core::sql::BenoDbTableProvider;
+use crate::core::sql::graph_udf::graph_view::{GraphMode, GraphView, parse_graph_mode};
 use crate::core::table::Table;
 
 /// Hop cap for the path-finding functions, which need the regional subgraph to
@@ -675,12 +675,11 @@ pub(crate) async fn resolve_table(state: &SessionState, name: &str) -> Result<Ar
     let list = state.catalog_list();
 
     // Direct lookup.
-    if let Some(cat) = list.catalog(catalog) {
-        if let Some(sch) = cat.schema(schema) {
-            if let Some(provider) = sch.table(table).await? {
-                return downcast_table(provider, name);
-            }
-        }
+    if let Some(cat) = list.catalog(catalog)
+        && let Some(sch) = cat.schema(schema)
+        && let Some(provider) = sch.table(table).await?
+    {
+        return downcast_table(provider, name);
     }
 
     // Fallback: search every catalog/schema for the table name.

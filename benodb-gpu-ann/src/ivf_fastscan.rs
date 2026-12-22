@@ -2,7 +2,7 @@
 // Licensed under MIT OR Apache-2.0.
 
 use crate::backend::{ComputeContext, GpuBackend};
-use crate::fastscan::{FastScanCodebook, FASTSCAN_BLOCK_SIZE};
+use crate::fastscan::{FASTSCAN_BLOCK_SIZE, FastScanCodebook};
 use crate::ivf_flat::SearchResult;
 use crate::kmeans::train_kmeans;
 use crate::metric::Metric;
@@ -227,21 +227,21 @@ impl IvfFastScanIndex {
                     }
 
                     let id = ids[local_idx];
-                    if let Some(f) = filter {
-                        if !f.contains(id as u32) {
-                            continue;
-                        }
+                    if let Some(f) = filter
+                        && !f.contains(id as u32)
+                    {
+                        continue;
                     }
 
                     let dist = min_dist_sum + (dist_int as f32) * scale;
 
                     if heap.len() < k {
                         heap.push(SearchResult { id, distance: dist });
-                    } else if let Some(top) = heap.peek() {
-                        if dist < top.distance {
-                            heap.pop();
-                            heap.push(SearchResult { id, distance: dist });
-                        }
+                    } else if let Some(top) = heap.peek()
+                        && dist < top.distance
+                    {
+                        heap.pop();
+                        heap.push(SearchResult { id, distance: dist });
                     }
                 }
             }

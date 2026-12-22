@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};

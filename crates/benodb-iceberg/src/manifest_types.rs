@@ -1621,7 +1621,10 @@ impl PartitionSpec {
                 }
 
                 if cols.is_empty() {
-                    anyhow::bail!("Cannot find source column for partition field '{}'. Ensure the column exists in the batch or is named correctly.", field.name);
+                    anyhow::bail!(
+                        "Cannot find source column for partition field '{}'. Ensure the column exists in the batch or is named correctly.",
+                        field.name
+                    );
                 }
 
                 // Apply the declared transform to the raw source arrays. The

@@ -3,13 +3,13 @@
 mod gpu_test_helpers;
 use anyhow::Result;
 use benodb::core::index::gpu::{
-    compute_distance, set_thread_gpu_context, ComputeBackend, ComputeContext,
+    ComputeBackend, ComputeContext, compute_distance, set_thread_gpu_context,
 };
 use rand::Rng;
 
 fn generate_random_vectors(n: usize, dim: usize) -> Vec<f32> {
     let mut rng = rand::thread_rng();
-    (0..n * dim).map(|_| rng.gen::<f32>()).collect()
+    (0..n * dim).map(|_| rng.r#gen::<f32>()).collect()
 }
 
 fn assert_parity(

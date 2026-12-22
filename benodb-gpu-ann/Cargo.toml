@@ -1,7 +1,7 @@
 [package]
 name = "benodb-gpu-ann"
 version = "0.2.0"
-edition = "2021"
+edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Richard Albright and BenoDB Contributors"]
 description = "Universal GPU-accelerated vector indexing & ANN search for Rust (CUDA, Apple Metal, WGPU/Vulkan)"

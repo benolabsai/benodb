@@ -17,8 +17,8 @@ use std::sync::Arc;
 use arrow::array::{FixedSizeListArray, Int32Array};
 use arrow::datatypes::{DataType, Field, Float32Type, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::index::gpu::{set_thread_gpu_context, ComputeBackend, ComputeContext};
 use benodb::core::index::VectorValue;
+use benodb::core::index::gpu::{ComputeBackend, ComputeContext, set_thread_gpu_context};
 use benodb::core::manifest::IndexAlgorithm;
 use benodb::core::table::{Table, VectorSearchParams};
 use tempfile::tempdir;
@@ -59,10 +59,10 @@ async fn vector_topk(table: &Table, q: Vec<f32>, k: usize) -> anyhow::Result<Vec
     let out = table.read_async(None, Some(vec![params]), None).await?;
     let mut ids = Vec::new();
     for b in &out {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                ids.extend(arr.iter().flatten());
-            }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            ids.extend(arr.iter().flatten());
         }
     }
     Ok(ids)

@@ -19,8 +19,8 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::index::distance;
 use crate::core::index::VectorMetric;
+use crate::core::index::distance;
 
 /// Record describing a cluster centroid associated with a specific segment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,11 +120,11 @@ fn push_bounded(heap: &mut BinaryHeap<Candidate>, k: usize, cand: Candidate) {
     }
     if heap.len() < k {
         heap.push(cand);
-    } else if let Some(worst) = heap.peek() {
-        if cand.dist < worst.dist {
-            heap.pop();
-            heap.push(cand);
-        }
+    } else if let Some(worst) = heap.peek()
+        && cand.dist < worst.dist
+    {
+        heap.pop();
+        heap.push(cand);
     }
 }
 

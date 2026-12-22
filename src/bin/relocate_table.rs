@@ -31,12 +31,12 @@
 //! catalog implementations, exactly as the engine does.
 
 use anyhow::{Context, Result};
-use benodb::core::catalog::{create_catalog_async, CatalogType};
+use benodb::core::catalog::{CatalogType, create_catalog_async};
 use benodb::core::manifest::ManifestManager;
 use benodb::core::storage::create_object_store;
-use object_store::path::Path;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
+use object_store::path::Path;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -116,12 +116,11 @@ async fn latest_metadata_version(store: &Arc<dyn ObjectStore>) -> Result<Option<
     while let Some(meta) = stream.next().await {
         let meta = meta?;
         let name = meta.location.filename().unwrap_or_default().to_string();
-        if let Some(rest) = name.strip_prefix('v') {
-            if let Some(num) = rest.strip_suffix(".metadata.json") {
-                if let Ok(v) = num.parse::<u64>() {
-                    max = Some(max.map_or(v, |m: u64| m.max(v)));
-                }
-            }
+        if let Some(rest) = name.strip_prefix('v')
+            && let Some(num) = rest.strip_suffix(".metadata.json")
+            && let Ok(v) = num.parse::<u64>()
+        {
+            max = Some(max.map_or(v, |m: u64| m.max(v)));
         }
     }
     Ok(max)

@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::core::iceberg::IcebergManifestObject;
 use crate::core::manifest::types::{DeleteFile, ManifestEntry, PartitionSpec, Schema, SchemaField};
-use crate::core::table_format::{link_delete_files, TableFormat, TableSnapshot};
+use crate::core::table_format::{TableFormat, TableSnapshot, link_delete_files};
 use object_store::ObjectStoreExt as _;
 
 /// Read-side translator for Apache Iceberg tables (format versions 1-3).
@@ -160,11 +160,12 @@ impl TableFormat for IcebergFormat {
         // field `i`. An empty tuple or a length mismatch yields no values,
         // matching the historical conversion behavior.
         let mut values = HashMap::new();
-        if let serde_json::Value::Array(items) = raw_partition {
-            if !items.is_empty() && spec.fields.len() == items.len() {
-                for (i, field) in spec.fields.iter().enumerate() {
-                    values.insert(field.name.clone(), items[i].clone());
-                }
+        if let serde_json::Value::Array(items) = raw_partition
+            && !items.is_empty()
+            && spec.fields.len() == items.len()
+        {
+            for (i, field) in spec.fields.iter().enumerate() {
+                values.insert(field.name.clone(), items[i].clone());
             }
         }
         Ok(values)

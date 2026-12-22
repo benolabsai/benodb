@@ -8,10 +8,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
+use benodb::core::table::Table;
 use benodb::core::table::commit_group::{
     commit_group, load_commit_group, load_latest_commit_group,
 };
-use benodb::core::table::Table;
 use tempfile::tempdir;
 
 fn schema() -> Arc<Schema> {

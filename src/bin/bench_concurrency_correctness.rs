@@ -14,16 +14,16 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
 use arrow::array::{Int32Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::table::builder::TableBuilder;
 use benodb::Table;
+use benodb::core::table::builder::TableBuilder;
 use tempfile::tempdir;
 
 fn make_batch(start: i32, n: i32) -> RecordBatch {
@@ -46,10 +46,10 @@ async fn read_all_ids(table: &Table) -> Result<Vec<i32>> {
     let batches = table.read_async(None, None, None).await?;
     let mut ids = Vec::new();
     for b in &batches {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                ids.extend(arr.iter().flatten());
-            }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            ids.extend(arr.iter().flatten());
         }
     }
     Ok(ids)
@@ -638,6 +638,8 @@ async fn main() -> Result<()> {
         serde_json::to_string_pretty(&results)?,
     )?;
 
-    println!("\nWrote concurrency correctness report to benchmarks/results/production_concurrency_correctness.md");
+    println!(
+        "\nWrote concurrency correctness report to benchmarks/results/production_concurrency_correctness.md"
+    );
     Ok(())
 }

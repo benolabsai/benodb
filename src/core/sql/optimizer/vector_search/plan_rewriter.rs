@@ -81,7 +81,9 @@ pub fn build_optimized_plan(
 
     // ROW GROUP SKIPPING: Statistics-based row group skipping (Iceberg v0.4.0+)
     if search_config.skip_row_groups {
-        tracing::debug!("VectorSearchOptimizer: Row group skipping enabled - will skip groups outside predicate range");
+        tracing::debug!(
+            "VectorSearchOptimizer: Row group skipping enabled - will skip groups outside predicate range"
+        );
     }
 
     // Construct optimized scan (use unprojected `base_schema` so projection indices stay valid)

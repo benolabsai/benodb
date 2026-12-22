@@ -8,9 +8,9 @@
 
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use axum::Json;
 use serde_json::Value;
 
 use crate::handlers::{es_response, search};

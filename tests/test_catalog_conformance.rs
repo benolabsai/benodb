@@ -16,8 +16,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use arrow::array::{Array, Int32Array, StringArray};
@@ -29,6 +29,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use benodb::Table;
 use benodb::core::catalog::common::{
     apply_table_updates, catalog_conflict_error, catalog_not_found_error,
     ensure_storage_table_initialized, extract_metadata_location_from_updates,
@@ -39,13 +40,12 @@ use benodb::core::catalog::memory::MemoryCatalogClient;
 use benodb::core::catalog::nessie::NessieClient;
 use benodb::core::catalog::rest::RestCatalogClient;
 use benodb::core::catalog::unity::UnityCatalogClient;
-use benodb::core::catalog::{create_catalog_async, Catalog, CatalogType};
+use benodb::core::catalog::{Catalog, CatalogType, create_catalog_async};
 use benodb::core::error::BenoDbError;
 use benodb::core::metadata::TableMetadata;
 use benodb::core::sql::session::BenoDbSession;
-use benodb::core::table::builder::TableBuilder;
 use benodb::core::table::WalDurability;
-use benodb::Table;
+use benodb::core::table::builder::TableBuilder;
 use parking_lot::Mutex;
 use tempfile::tempdir;
 
@@ -369,9 +369,11 @@ async fn memory_catalog_concurrent_writers_409_convergence() -> Result<()> {
 
     let meta = catalog_seed.load_table("race", "events").await?;
     assert_eq!(meta.snapshots.len(), writers * rounds);
-    assert!(catalog_seed
-        .metadata_location("race", "events")
-        .is_some_and(|loc| loc.contains("/metadata/v")));
+    assert!(
+        catalog_seed
+            .metadata_location("race", "events")
+            .is_some_and(|loc| loc.contains("/metadata/v"))
+    );
 
     Ok(())
 }
@@ -513,10 +515,12 @@ async fn jdbc_sqlite_file_conformance_and_concurrent_cas() -> Result<()> {
         ids.len(),
         writers * rounds
     );
-    assert!(client_a
-        .metadata_location("concurrent", "events")
-        .await?
-        .is_some_and(|loc| loc.contains("/metadata/v")));
+    assert!(
+        client_a
+            .metadata_location("concurrent", "events")
+            .await?
+            .is_some_and(|loc| loc.contains("/metadata/v"))
+    );
 
     Ok(())
 }
@@ -1436,10 +1440,10 @@ async fn mock_unity_patch_table(
     };
     let incoming_prev = body["properties"]["previous_metadata_location"].as_str();
     let current_meta = tbl["properties"]["metadata_location"].as_str();
-    if let (Some(prev), Some(curr)) = (incoming_prev, current_meta) {
-        if prev != curr {
-            return StatusCode::CONFLICT.into_response();
-        }
+    if let (Some(prev), Some(curr)) = (incoming_prev, current_meta)
+        && prev != curr
+    {
+        return StatusCode::CONFLICT.into_response();
     }
     tbl["properties"] = body["properties"].clone();
     (StatusCode::OK, Json(tbl.clone())).into_response()
@@ -1743,17 +1747,17 @@ async fn mock_nessie_drop_branch(
     let Some(curr) = guard.get(name) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if let Some(eh) = expected_hash {
-        if curr != eh {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "errorCode": "REFERENCE_CONFLICT",
-                    "message": "ReferenceConflictException: stale branch hash"
-                })),
-            )
-                .into_response();
-        }
+    if let Some(eh) = expected_hash
+        && curr != eh
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "errorCode": "REFERENCE_CONFLICT",
+                "message": "ReferenceConflictException: stale branch hash"
+            })),
+        )
+            .into_response();
     }
     guard.remove(name);
     StatusCode::NO_CONTENT.into_response()

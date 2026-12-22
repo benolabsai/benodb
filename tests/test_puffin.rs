@@ -49,8 +49,8 @@ fn test_puffin_write_read() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn test_puffin_compound_index_writer_reader() -> Result<(), Box<dyn std::error::Error>> {
     use benodb::core::puffin::{
-        PuffinIndexReader, PuffinIndexWriter, PUFFIN_BLOB_INDEX_ROARING, PUFFIN_BLOB_LEXICAL_BM25,
-        PUFFIN_BLOB_VECTOR_HNSW_GRAPH,
+        PUFFIN_BLOB_INDEX_ROARING, PUFFIN_BLOB_LEXICAL_BM25, PUFFIN_BLOB_VECTOR_HNSW_GRAPH,
+        PuffinIndexReader, PuffinIndexWriter,
     };
     use sha2::{Digest, Sha256};
 
@@ -165,9 +165,9 @@ async fn test_puffin_hybrid_segment_writer_and_reader() -> Result<(), Box<dyn st
     use arrow::array::{Int32Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
+    use benodb::SegmentConfig;
     use benodb::core::reader::HybridReader;
     use benodb::core::segment::HybridSegmentWriter;
-    use benodb::SegmentConfig;
     use std::sync::Arc;
 
     let tmp_dir = tempfile::tempdir()?;
@@ -257,9 +257,11 @@ async fn test_puffin_hybrid_segment_writer_and_reader() -> Result<(), Box<dyn st
         .expect("title inverted index should be recorded in manifest");
 
     assert_eq!(puffin_entry.format_version, 2);
-    assert!(puffin_entry
-        .file_path
-        .ends_with(&format!("{}.puffin", segment_id)));
+    assert!(
+        puffin_entry
+            .file_path
+            .ends_with(&format!("{}.puffin", segment_id))
+    );
     assert!(puffin_entry.blob_offset.is_some());
     assert!(puffin_entry.blob_length.is_some());
     assert!(puffin_entry.index_checksum.is_some());
@@ -294,8 +296,8 @@ async fn test_puffin_hnsw_ivf_lazy_loading_and_fuzz() -> Result<(), Box<dyn std:
     use benodb::core::index::{VectorMetric, VectorValue};
     use benodb::core::manifest::IndexAlgorithm;
     use benodb::core::puffin::{
-        PuffinIndexWriter, PUFFIN_BLOB_HNSW_CLUSTER_GRAPH, PUFFIN_BLOB_HNSW_CLUSTER_MAPPING,
-        PUFFIN_BLOB_HNSW_IVF_CENTROIDS,
+        PUFFIN_BLOB_HNSW_CLUSTER_GRAPH, PUFFIN_BLOB_HNSW_CLUSTER_MAPPING,
+        PUFFIN_BLOB_HNSW_IVF_CENTROIDS, PuffinIndexWriter,
     };
     use object_store::local::LocalFileSystem;
     use rand::Rng;

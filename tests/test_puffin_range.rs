@@ -7,12 +7,12 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use object_store::memory::InMemory;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
+use object_store::memory::InMemory;
 
 use benodb::core::puffin::{
-    read_puffin_blob_by_type_ranged, PuffinWriter, PUFFIN_BLOB_HNSW_IVF_CENTROIDS,
+    PUFFIN_BLOB_HNSW_IVF_CENTROIDS, PuffinWriter, read_puffin_blob_by_type_ranged,
 };
 use benodb::core::reader::stats::ReaderCounters;
 

@@ -223,14 +223,16 @@ struct BufferOwner {
 /// owns the whole `DLManagedTensor` allocation, so one deleter call must
 /// release all of it.
 unsafe extern "C" fn dlpack_deleter(tensor: *mut DLManagedTensor) {
-    if tensor.is_null() {
-        return;
+    unsafe {
+        if tensor.is_null() {
+            return;
+        }
+        let ctx = (*tensor).manager_ctx;
+        if !ctx.is_null() {
+            drop(Box::from_raw(ctx as *mut BufferOwner));
+        }
+        drop(Box::from_raw(tensor));
     }
-    let ctx = (*tensor).manager_ctx;
-    if !ctx.is_null() {
-        drop(Box::from_raw(ctx as *mut BufferOwner));
-    }
-    drop(Box::from_raw(tensor));
 }
 
 /// Validate a shape against a buffer of `dtype` and return the element count.
@@ -447,17 +449,18 @@ impl Drop for ImportedDlPackTensor {
 unsafe fn validate_import(
     raw: *const DLManagedTensor,
 ) -> Result<(usize, DlPackDType), anyhow::Error> {
-    if raw.is_null() {
-        anyhow::bail!("cannot import a null DLPack tensor");
-    }
-    let t = &(*raw).dl_tensor;
-    if t.device.device_type != DLDeviceType::DlCpu as i32 {
-        anyhow::bail!(
-            "DLPack import supports CPU tensors only, got device type {}",
-            t.device.device_type
-        );
-    }
-    let dtype = DlPackDType::from_descriptor(t.dtype.code, t.dtype.bits, t.dtype.lanes)
+    unsafe {
+        if raw.is_null() {
+            anyhow::bail!("cannot import a null DLPack tensor");
+        }
+        let t = &(*raw).dl_tensor;
+        if t.device.device_type != DLDeviceType::DlCpu as i32 {
+            anyhow::bail!(
+                "DLPack import supports CPU tensors only, got device type {}",
+                t.device.device_type
+            );
+        }
+        let dtype = DlPackDType::from_descriptor(t.dtype.code, t.dtype.bits, t.dtype.lanes)
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "DLPack import supports float32, float16, int64, and uint8 with one lane; got code {} bits {} lanes {}",
@@ -466,56 +469,57 @@ unsafe fn validate_import(
                 t.dtype.lanes
             )
         })?;
-    if t.ndim < 0 {
-        anyhow::bail!("DLPack tensor has negative ndim ({})", t.ndim);
-    }
-    let dims: &[i64] = if t.ndim == 0 {
-        &[]
-    } else {
-        if t.shape.is_null() {
-            anyhow::bail!("DLPack tensor has ndim {} but a null shape", t.ndim);
+        if t.ndim < 0 {
+            anyhow::bail!("DLPack tensor has negative ndim ({})", t.ndim);
         }
-        std::slice::from_raw_parts(t.shape, t.ndim as usize)
-    };
-    for (i, d) in dims.iter().enumerate() {
-        if *d < 0 {
-            anyhow::bail!("DLPack shape dimension {i} is negative ({d})");
-        }
-    }
-    let numel: usize = dims
-        .iter()
-        .try_fold(1usize, |acc, d| acc.checked_mul(*d as usize))
-        .ok_or_else(|| anyhow::anyhow!("DLPack shape {dims:?} overflows usize"))?;
-    if numel == 0 {
-        // An empty tensor may carry a null data pointer; the view is empty.
-        return Ok((0, dtype));
-    }
-    if t.data.is_null() {
-        anyhow::bail!("DLPack tensor holds {numel} elements but a null data pointer");
-    }
-    if t.byte_offset != 0 {
-        anyhow::bail!(
-            "DLPack import does not support a nonzero byte_offset ({})",
-            t.byte_offset
-        );
-    }
-    if !(t.data as usize).is_multiple_of(dtype.align()) {
-        anyhow::bail!("DLPack tensor data pointer is not aligned for {dtype:?}");
-    }
-    if !t.strides.is_null() {
-        // Accept only compact row-major strides; anything else requires a
-        // copy, and the zero copy import does not copy.
-        let strides: &[i64] = std::slice::from_raw_parts(t.strides, t.ndim as usize);
-        for (i, s) in strides.iter().enumerate() {
-            let expected: i64 = dims[i + 1..].iter().product();
-            if *s != expected {
-                anyhow::bail!(
-                    "DLPack tensor strides are not compact row-major (stride {i} is {s}, expected {expected}); a non-compact import would require a copy"
-                );
+        let dims: &[i64] = if t.ndim == 0 {
+            &[]
+        } else {
+            if t.shape.is_null() {
+                anyhow::bail!("DLPack tensor has ndim {} but a null shape", t.ndim);
+            }
+            std::slice::from_raw_parts(t.shape, t.ndim as usize)
+        };
+        for (i, d) in dims.iter().enumerate() {
+            if *d < 0 {
+                anyhow::bail!("DLPack shape dimension {i} is negative ({d})");
             }
         }
+        let numel: usize = dims
+            .iter()
+            .try_fold(1usize, |acc, d| acc.checked_mul(*d as usize))
+            .ok_or_else(|| anyhow::anyhow!("DLPack shape {dims:?} overflows usize"))?;
+        if numel == 0 {
+            // An empty tensor may carry a null data pointer; the view is empty.
+            return Ok((0, dtype));
+        }
+        if t.data.is_null() {
+            anyhow::bail!("DLPack tensor holds {numel} elements but a null data pointer");
+        }
+        if t.byte_offset != 0 {
+            anyhow::bail!(
+                "DLPack import does not support a nonzero byte_offset ({})",
+                t.byte_offset
+            );
+        }
+        if !(t.data as usize).is_multiple_of(dtype.align()) {
+            anyhow::bail!("DLPack tensor data pointer is not aligned for {dtype:?}");
+        }
+        if !t.strides.is_null() {
+            // Accept only compact row-major strides; anything else requires a
+            // copy, and the zero copy import does not copy.
+            let strides: &[i64] = std::slice::from_raw_parts(t.strides, t.ndim as usize);
+            for (i, s) in strides.iter().enumerate() {
+                let expected: i64 = dims[i + 1..].iter().product();
+                if *s != expected {
+                    anyhow::bail!(
+                        "DLPack tensor strides are not compact row-major (stride {i} is {s}, expected {expected}); a non-compact import would require a copy"
+                    );
+                }
+            }
+        }
+        Ok((numel, dtype))
     }
-    Ok((numel, dtype))
 }
 
 /// Import a foreign DLPack tensor as a validated, read only view.
@@ -532,8 +536,10 @@ unsafe fn validate_import(
 pub unsafe fn import_tensor(
     raw: *mut DLManagedTensor,
 ) -> Result<ImportedDlPackTensor, anyhow::Error> {
-    let (numel, dtype) = validate_import(raw)?;
-    Ok(ImportedDlPackTensor { raw, numel, dtype })
+    unsafe {
+        let (numel, dtype) = validate_import(raw)?;
+        Ok(ImportedDlPackTensor { raw, numel, dtype })
+    }
 }
 
 /// Import a foreign DLPack tensor and require it to be float32.
@@ -546,11 +552,13 @@ pub unsafe fn import_tensor(
 pub unsafe fn import_f32_tensor(
     raw: *mut DLManagedTensor,
 ) -> Result<ImportedDlPackTensor, anyhow::Error> {
-    let guard = import_tensor(raw)?;
-    if guard.dtype() != DlPackDType::F32 {
-        anyhow::bail!("import_f32_tensor received {:?}", guard.dtype());
+    unsafe {
+        let guard = import_tensor(raw)?;
+        if guard.dtype() != DlPackDType::F32 {
+            anyhow::bail!("import_f32_tensor received {:?}", guard.dtype());
+        }
+        Ok(guard)
     }
-    Ok(guard)
 }
 
 /// Import a tensor this module exported, as a safe round trip.
@@ -577,9 +585,11 @@ pub fn import_exported_tensor(
 /// producer whose deleter frees `manager_ctx` and the descriptor), and no
 /// view of it may be alive.
 pub unsafe fn consume_exported_tensor(tensor: Box<DLManagedTensor>) {
-    let raw = Box::into_raw(tensor);
-    if let Some(deleter) = (*raw).deleter {
-        deleter(raw);
+    unsafe {
+        let raw = Box::into_raw(tensor);
+        if let Some(deleter) = (*raw).deleter {
+            deleter(raw);
+        }
     }
 }
 
@@ -649,9 +659,11 @@ mod tests {
         ($count:ident, $deleter:ident) => {
             static $count: AtomicUsize = AtomicUsize::new(0);
             unsafe extern "C" fn $deleter(tensor: *mut DLManagedTensor) {
-                $count.fetch_add(1, Ordering::SeqCst);
-                if !tensor.is_null() {
-                    drop(Box::from_raw(tensor));
+                unsafe {
+                    $count.fetch_add(1, Ordering::SeqCst);
+                    if !tensor.is_null() {
+                        drop(Box::from_raw(tensor));
+                    }
                 }
             }
         };
@@ -688,8 +700,10 @@ mod tests {
     /// A plain freeing deleter for the rejection tests, which never observe
     /// the count.
     unsafe extern "C" fn freeing_deleter(tensor: *mut DLManagedTensor) {
-        if !tensor.is_null() {
-            drop(Box::from_raw(tensor));
+        unsafe {
+            if !tensor.is_null() {
+                drop(Box::from_raw(tensor));
+            }
         }
     }
 

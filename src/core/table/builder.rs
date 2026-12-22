@@ -87,10 +87,10 @@ pub(crate) fn recover_wal_state(
 
     // 2. Compute widest merged schema across all recovered batches
     let mut merged = clean_wal_metadata(&schema_val);
-    if merged.fields().is_empty() {
-        if let Some(first) = batches.first() {
-            merged = clean_wal_metadata(first.schema().as_ref());
-        }
+    if merged.fields().is_empty()
+        && let Some(first) = batches.first()
+    {
+        merged = clean_wal_metadata(first.schema().as_ref());
     }
 
     for batch in &batches {
@@ -131,38 +131,37 @@ pub(crate) fn recover_wal_state(
     });
 
     let mut mem_index = None;
-    if let Some(ref col_name) = col_name {
-        if let Some(first) = aligned_buffer.first() {
-            if let Some(col) = first.column_by_name(col_name) {
-                let dim = if let Some(fsl) = col
-                    .as_any()
-                    .downcast_ref::<arrow::array::FixedSizeListArray>()
-                {
-                    Some(fsl.value_length() as usize)
-                } else if let Some(list) = col.as_any().downcast_ref::<arrow::array::ListArray>() {
-                    (0..list.len()).find_map(|i| {
-                        if list.is_null(i) {
-                            None
-                        } else {
-                            list.value(i)
-                                .as_any()
-                                .downcast_ref::<arrow::array::Float32Array>()
-                                .map(|v| v.len())
-                        }
-                    })
-                } else {
+    if let Some(ref col_name) = col_name
+        && let Some(first) = aligned_buffer.first()
+        && let Some(col) = first.column_by_name(col_name)
+    {
+        let dim = if let Some(fsl) = col
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeListArray>()
+        {
+            Some(fsl.value_length() as usize)
+        } else if let Some(list) = col.as_any().downcast_ref::<arrow::array::ListArray>() {
+            (0..list.len()).find_map(|i| {
+                if list.is_null(i) {
                     None
-                };
-
-                if let Some(d) = dim {
-                    let mut idx = InMemoryVectorIndex::new(d);
-                    for batch in &aligned_buffer {
-                        let _ = idx.insert_batch(batch, col_name, total_rows);
-                        total_rows += batch.num_rows();
-                    }
-                    mem_index = Some(idx);
+                } else {
+                    list.value(i)
+                        .as_any()
+                        .downcast_ref::<arrow::array::Float32Array>()
+                        .map(|v| v.len())
                 }
+            })
+        } else {
+            None
+        };
+
+        if let Some(d) = dim {
+            let mut idx = InMemoryVectorIndex::new(d);
+            for batch in &aligned_buffer {
+                let _ = idx.insert_batch(batch, col_name, total_rows);
+                total_rows += batch.num_rows();
             }
+            mem_index = Some(idx);
         }
     }
 
@@ -703,10 +702,9 @@ impl TableBuilder {
         {
             if let Ok(root) =
                 crate::core::table::detached::upstream_data_store_uri(&catalog.upstream_table_uri)
+                && let Ok(data_store) = crate::core::storage::create_object_store(&root)
             {
-                if let Ok(data_store) = crate::core::storage::create_object_store(&root) {
-                    table.data_store = Some(data_store);
-                }
+                table.data_store = Some(data_store);
             }
             table
                 .read_only

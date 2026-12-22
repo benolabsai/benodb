@@ -23,13 +23,13 @@ use std::collections::HashMap;
     not(all(target_os = "windows", target_arch = "aarch64")),
     feature = "cuda"
 ))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 #[cfg(all(
     not(target_os = "macos"),
     not(all(target_os = "windows", target_arch = "aarch64")),
     feature = "cuda"
 ))]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(all(
     not(target_os = "macos"),
@@ -474,10 +474,10 @@ impl CudaBackend {
             .query_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("CUDA query cache poisoned"))?;
-        if let Some((cached, buffer)) = cache.as_ref() {
-            if cached.as_slice() == query {
-                return Ok(Arc::clone(buffer));
-            }
+        if let Some((cached, buffer)) = cache.as_ref()
+            && cached.as_slice() == query
+        {
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.stream.clone_htod(query)?);
         *cache = Some((query.to_vec(), Arc::clone(&buffer)));
@@ -489,10 +489,10 @@ impl CudaBackend {
             .binary_query_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("CUDA binary query cache poisoned"))?;
-        if let Some((cached, buffer)) = cache.as_ref() {
-            if cached.as_slice() == query {
-                return Ok(Arc::clone(buffer));
-            }
+        if let Some((cached, buffer)) = cache.as_ref()
+            && cached.as_slice() == query
+        {
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.stream.clone_htod(query)?);
         *cache = Some((query.to_vec(), Arc::clone(&buffer)));
@@ -519,10 +519,10 @@ impl CudaBackend {
             .vector_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("CUDA vector cache poisoned"))?;
-        if let Some((cached, buffer)) = cache.as_ref() {
-            if cached.as_slice() == vectors {
-                return Ok(Arc::clone(buffer));
-            }
+        if let Some((cached, buffer)) = cache.as_ref()
+            && cached.as_slice() == vectors
+        {
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.stream.clone_htod(vectors)?);
         *cache = Some((vectors.to_vec(), Arc::clone(&buffer)));
@@ -537,10 +537,10 @@ impl CudaBackend {
             .binary_vector_cache
             .lock()
             .map_err(|_| anyhow::anyhow!("CUDA binary vector cache poisoned"))?;
-        if let Some((cached, buffer)) = cache.as_ref() {
-            if cached.as_slice() == vectors {
-                return Ok(Arc::clone(buffer));
-            }
+        if let Some((cached, buffer)) = cache.as_ref()
+            && cached.as_slice() == vectors
+        {
+            return Ok(Arc::clone(buffer));
         }
         let buffer = Arc::new(self.stream.clone_htod(vectors)?);
         *cache = Some((vectors.to_vec(), Arc::clone(&buffer)));
@@ -2093,12 +2093,12 @@ pub fn compute_binary_distance(
     if n < threshold && context.backend != ComputeBackend::Cpu {
         return compute_binary_cpu(query, vectors, dim_bytes, metric);
     }
-    if let Some(imp) = &context.implementation {
-        if let Ok(out) = imp.compute_binary_distance(query, vectors, dim_bytes, metric) {
-            return Ok(out);
-        }
-        // Backend has no packed kernel -> fall through to CPU.
+    if let Some(imp) = &context.implementation
+        && let Ok(out) = imp.compute_binary_distance(query, vectors, dim_bytes, metric)
+    {
+        return Ok(out);
     }
+    // Backend has no packed kernel -> fall through to CPU.
     compute_binary_cpu(query, vectors, dim_bytes, metric)
 }
 
@@ -2542,10 +2542,11 @@ mod tests {
         }
         // Make nvrtc discoverable: the environment, or a repo-local venv (local
         // dev). Skip cleanly if neither is available.
-        if crate::core::index::nvrtc::resolve_nvrtc().is_none() {
-            if let Some(p) = crate::core::index::nvrtc::dev_repo_venv_nvrtc() {
-                std::env::set_var("BDB_NVRTC_PATH", &p);
-            }
+        if crate::core::index::nvrtc::resolve_nvrtc().is_none()
+            && let Some(p) = crate::core::index::nvrtc::dev_repo_venv_nvrtc()
+        {
+            // SAFETY: test-only env var setup before spawning CUDA driver init.
+            unsafe { std::env::set_var("BDB_NVRTC_PATH", &p) };
         }
         if crate::core::index::nvrtc::resolve_nvrtc().is_none() {
             return;
@@ -2598,10 +2599,11 @@ mod tests {
         {
             // Under `cargo test` the interpreter's site-packages isn't reported,
             // so point the resolver at a repo-local venv if one exists.
-            if crate::core::index::nvrtc::resolve_nvrtc().is_none() {
-                if let Some(p) = crate::core::index::nvrtc::dev_repo_venv_nvrtc() {
-                    std::env::set_var("BDB_NVRTC_PATH", &p);
-                }
+            if crate::core::index::nvrtc::resolve_nvrtc().is_none()
+                && let Some(p) = crate::core::index::nvrtc::dev_repo_venv_nvrtc()
+            {
+                // SAFETY: test-only env var setup before spawning CUDA driver init.
+                unsafe { std::env::set_var("BDB_NVRTC_PATH", &p) };
             }
             if let Ok(b) = CudaBackend::new(0) {
                 out.push(("cuda", Arc::new(b)));
@@ -2623,19 +2625,15 @@ mod tests {
     fn random_vectors(n: usize, dim: usize, seed: u64, binary: bool) -> (Vec<f32>, Vec<f32>) {
         use rand::{Rng, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let gen = |rng: &mut rand::rngs::StdRng| {
+        let r#gen = |rng: &mut rand::rngs::StdRng| {
             if binary {
-                if rng.gen_bool(0.5) {
-                    1.0
-                } else {
-                    0.0
-                }
+                if rng.gen_bool(0.5) { 1.0 } else { 0.0 }
             } else {
                 rng.gen_range(-1.0f32..1.0f32)
             }
         };
-        let query: Vec<f32> = (0..dim).map(|_| gen(&mut rng)).collect();
-        let vectors: Vec<f32> = (0..n * dim).map(|_| gen(&mut rng)).collect();
+        let query: Vec<f32> = (0..dim).map(|_| r#gen(&mut rng)).collect();
+        let vectors: Vec<f32> = (0..n * dim).map(|_| r#gen(&mut rng)).collect();
         (query, vectors)
     }
 
@@ -2738,8 +2736,8 @@ mod tests {
     fn random_packed(n: usize, dim_bytes: usize, seed: u64) -> (Vec<u8>, Vec<u8>) {
         use rand::{Rng, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let query: Vec<u8> = (0..dim_bytes).map(|_| rng.gen()).collect();
-        let vectors: Vec<u8> = (0..n * dim_bytes).map(|_| rng.gen()).collect();
+        let query: Vec<u8> = (0..dim_bytes).map(|_| rng.r#gen()).collect();
+        let vectors: Vec<u8> = (0..n * dim_bytes).map(|_| rng.r#gen()).collect();
         (query, vectors)
     }
 

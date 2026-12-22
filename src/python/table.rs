@@ -36,20 +36,23 @@ unsafe extern "C" fn dlpack_capsule_destructor(capsule: *mut pyo3::ffi::PyObject
     if capsule.is_null() {
         return;
     }
-    let name = pyo3::ffi::PyCapsule_GetName(capsule);
-    if name.is_null() {
-        return;
-    }
-    if CStr::from_ptr(name).to_bytes() != b"dltensor" {
-        return;
-    }
-    let tensor =
-        pyo3::ffi::PyCapsule_GetPointer(capsule, name) as *mut crate::core::dlpack::DLManagedTensor;
-    if tensor.is_null() {
-        return;
-    }
-    if let Some(deleter) = (*tensor).deleter {
-        deleter(tensor);
+    // SAFETY: CPython passes a valid PyCapsule object to its destructor.
+    unsafe {
+        let name = pyo3::ffi::PyCapsule_GetName(capsule);
+        if name.is_null() {
+            return;
+        }
+        if CStr::from_ptr(name).to_bytes() != b"dltensor" {
+            return;
+        }
+        let tensor = pyo3::ffi::PyCapsule_GetPointer(capsule, name)
+            as *mut crate::core::dlpack::DLManagedTensor;
+        if tensor.is_null() {
+            return;
+        }
+        if let Some(deleter) = (*tensor).deleter {
+            deleter(tensor);
+        }
     }
 }
 
@@ -561,7 +564,7 @@ impl PyTable {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "Unsupported quantization type: {}. Use 'tq8', 'sq8', 'tq4', or 'pq'.",
                     type_
-                )))
+                )));
             }
         };
 
@@ -853,7 +856,7 @@ impl PyTable {
         filter: Option<String>,
         columns: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
-        use crate::core::dlpack::{export_buffer, DlPackDType};
+        use crate::core::dlpack::{DlPackDType, export_buffer};
 
         let column_refs: Option<Vec<&str>> = columns
             .as_ref()
@@ -1006,31 +1009,31 @@ impl PyTable {
             };
             let mut params = VectorSearchParams::new(&column, vec_val, k);
 
-            if let Ok(Some(metric_obj)) = vf.get_item("metric") {
-                if let Ok(metric_str) = metric_obj.extract::<String>() {
-                    params = params.with_metric(parse_metric(&metric_str)?);
-                }
+            if let Ok(Some(metric_obj)) = vf.get_item("metric")
+                && let Ok(metric_str) = metric_obj.extract::<String>()
+            {
+                params = params.with_metric(parse_metric(&metric_str)?);
             }
 
             // Parse optional ef_search parameter (for HNSW)
-            if let Ok(Some(ef_obj)) = vf.get_item("ef_search") {
-                if let Ok(ef_search) = ef_obj.extract::<usize>() {
-                    params = params.with_ef_search(ef_search);
-                }
+            if let Ok(Some(ef_obj)) = vf.get_item("ef_search")
+                && let Ok(ef_search) = ef_obj.extract::<usize>()
+            {
+                params = params.with_ef_search(ef_search);
             }
 
             // Parse optional probes parameter (for IVF)
-            if let Ok(Some(probes_obj)) = vf.get_item("probes") {
-                if let Ok(probes) = probes_obj.extract::<usize>() {
-                    params = params.with_probes(probes);
-                }
+            if let Ok(Some(probes_obj)) = vf.get_item("probes")
+                && let Ok(probes) = probes_obj.extract::<usize>()
+            {
+                params = params.with_probes(probes);
             }
 
             // Parse optional use_mmap parameter
-            if let Ok(Some(mmap_obj)) = vf.get_item("use_mmap") {
-                if let Ok(use_mmap) = mmap_obj.extract::<bool>() {
-                    params.use_mmap = use_mmap;
-                }
+            if let Ok(Some(mmap_obj)) = vf.get_item("use_mmap")
+                && let Ok(use_mmap) = mmap_obj.extract::<bool>()
+            {
+                params.use_mmap = use_mmap;
             }
 
             // Parse optional refine_factor / oversample parameter for two-stage exact rescoring
@@ -1038,10 +1041,10 @@ impl PyTable {
                 if let Ok(refine_factor) = refine_obj.extract::<usize>() {
                     params = params.with_refine_factor(refine_factor);
                 }
-            } else if let Ok(Some(oversample_obj)) = vf.get_item("oversample") {
-                if let Ok(oversample) = oversample_obj.extract::<usize>() {
-                    params = params.with_refine_factor(oversample);
-                }
+            } else if let Ok(Some(oversample_obj)) = vf.get_item("oversample")
+                && let Ok(oversample) = oversample_obj.extract::<usize>()
+            {
+                params = params.with_refine_factor(oversample);
             }
 
             let rrf_k = if let Ok(Some(rrf_obj)) = vf.get_item("rrf_k") {
@@ -1954,7 +1957,10 @@ impl PyTable {
         // Auto-detect the edge endpoint columns (source/src/… , target/dst/…)
         // rather than assuming `source`/`target`.
         let (src, tgt) = edge_endpoint_columns(&self.table);
-        let query = format!("SELECT unnest(graph_pagerank(arrow_cast({src}, 'UInt64'), arrow_cast({tgt}, 'UInt64'), arrow_cast({}, 'Float64'), arrow_cast({}, 'UInt32'))) FROM t", damping, iterations);
+        let query = format!(
+            "SELECT unnest(graph_pagerank(arrow_cast({src}, 'UInt64'), arrow_cast({tgt}, 'UInt64'), arrow_cast({}, 'Float64'), arrow_cast({}, 'UInt32'))) FROM t",
+            damping, iterations
+        );
         self.execute_sql(py, query)
     }
 
@@ -2142,7 +2148,10 @@ impl PyTable {
 
     fn shortest_path(&self, py: Python<'_>, start_node: u64, end_node: u64) -> PyResult<Py<PyAny>> {
         let (src, tgt) = edge_endpoint_columns(&self.table);
-        let query = format!("SELECT unnest(graph_shortest_path(arrow_cast({src}, 'UInt64'), arrow_cast({tgt}, 'UInt64'), arrow_cast({}, 'UInt64'), arrow_cast({}, 'UInt64'))) AS node FROM t", start_node, end_node);
+        let query = format!(
+            "SELECT unnest(graph_shortest_path(arrow_cast({src}, 'UInt64'), arrow_cast({tgt}, 'UInt64'), arrow_cast({}, 'UInt64'), arrow_cast({}, 'UInt64'))) AS node FROM t",
+            start_node, end_node
+        );
         self.execute_sql(py, query)
     }
 
@@ -2291,7 +2300,7 @@ impl PyTable {
             other => {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
                     "unknown drift mode '{other}' (expected auto|in_memory|out_of_core|cached)"
-                )))
+                )));
             }
         };
         let rt = self.table.runtime();
@@ -2994,7 +3003,10 @@ impl PyTable {
         node1: u64,
         node2: u64,
     ) -> PyResult<Py<PyAny>> {
-        let query = format!("SELECT graph_preferential_attachment(arrow_cast(source, 'UInt64'), arrow_cast(target, 'UInt64'), arrow_cast({}, 'UInt64'), arrow_cast({}, 'UInt64')) AS score FROM t", node1, node2);
+        let query = format!(
+            "SELECT graph_preferential_attachment(arrow_cast(source, 'UInt64'), arrow_cast(target, 'UInt64'), arrow_cast({}, 'UInt64'), arrow_cast({}, 'UInt64')) AS score FROM t",
+            node1, node2
+        );
         self.execute_sql(py, query)
     }
 
@@ -3747,31 +3759,31 @@ impl PyTable {
             let mut params = VectorSearchParams::new(&column, vec_val, k);
 
             // Parse optional metric parameter
-            if let Ok(Some(metric_obj)) = vf.get_item("metric") {
-                if let Ok(metric_str) = metric_obj.extract::<String>() {
-                    params = params.with_metric(parse_metric(&metric_str)?);
-                }
+            if let Ok(Some(metric_obj)) = vf.get_item("metric")
+                && let Ok(metric_str) = metric_obj.extract::<String>()
+            {
+                params = params.with_metric(parse_metric(&metric_str)?);
             }
 
             // Parse optional ef_search parameter (for HNSW)
-            if let Ok(Some(ef_obj)) = vf.get_item("ef_search") {
-                if let Ok(ef_search) = ef_obj.extract::<usize>() {
-                    params = params.with_ef_search(ef_search);
-                }
+            if let Ok(Some(ef_obj)) = vf.get_item("ef_search")
+                && let Ok(ef_search) = ef_obj.extract::<usize>()
+            {
+                params = params.with_ef_search(ef_search);
             }
 
             // Parse optional probes parameter (for IVF)
-            if let Ok(Some(probes_obj)) = vf.get_item("probes") {
-                if let Ok(probes) = probes_obj.extract::<usize>() {
-                    params = params.with_probes(probes);
-                }
+            if let Ok(Some(probes_obj)) = vf.get_item("probes")
+                && let Ok(probes) = probes_obj.extract::<usize>()
+            {
+                params = params.with_probes(probes);
             }
 
             // Parse optional use_mmap parameter
-            if let Ok(Some(mmap_obj)) = vf.get_item("use_mmap") {
-                if let Ok(use_mmap) = mmap_obj.extract::<bool>() {
-                    params.use_mmap = use_mmap;
-                }
+            if let Ok(Some(mmap_obj)) = vf.get_item("use_mmap")
+                && let Ok(use_mmap) = mmap_obj.extract::<bool>()
+            {
+                params.use_mmap = use_mmap;
             }
 
             // Parse optional refine_factor / oversample parameter for two-stage exact rescoring
@@ -3779,10 +3791,10 @@ impl PyTable {
                 if let Ok(refine_factor) = refine_obj.extract::<usize>() {
                     params = params.with_refine_factor(refine_factor);
                 }
-            } else if let Ok(Some(oversample_obj)) = vf.get_item("oversample") {
-                if let Ok(oversample) = oversample_obj.extract::<usize>() {
-                    params = params.with_refine_factor(oversample);
-                }
+            } else if let Ok(Some(oversample_obj)) = vf.get_item("oversample")
+                && let Ok(oversample) = oversample_obj.extract::<usize>()
+            {
+                params = params.with_refine_factor(oversample);
             }
 
             Some(params)
@@ -3814,32 +3826,31 @@ impl PyTable {
         max_degree: Option<usize>,
         max_nodes: Option<usize>,
     ) -> Result<Vec<u64>, String> {
-        if let Some(col) = graph_column {
-            if let Some(forward) = crate::python::helpers::load_multi_csr(&self.table, col)
+        if let Some(col) = graph_column
+            && let Some(forward) = crate::python::helpers::load_multi_csr(&self.table, col)
                 .map_err(|e| e.to_string())?
-            {
-                let reverse = if directed {
-                    None
-                } else {
-                    match other_endpoint_column(&self.table, col) {
-                        Some(other_col) => {
-                            crate::python::helpers::load_multi_csr(&self.table, &other_col)
-                                .map_err(|e| e.to_string())?
-                        }
-                        None => None,
+        {
+            let reverse = if directed {
+                None
+            } else {
+                match other_endpoint_column(&self.table, col) {
+                    Some(other_col) => {
+                        crate::python::helpers::load_multi_csr(&self.table, &other_col)
+                            .map_err(|e| e.to_string())?
                     }
-                };
-                if directed || reverse.is_some() {
-                    return Ok(crate::python::helpers::csr_bfs_visited(
-                        &forward,
-                        reverse.as_ref(),
-                        seeds,
-                        hops,
-                        directed,
-                        max_degree,
-                        max_nodes,
-                    ));
+                    None => None,
                 }
+            };
+            if directed || reverse.is_some() {
+                return Ok(crate::python::helpers::csr_bfs_visited(
+                    &forward,
+                    reverse.as_ref(),
+                    seeds,
+                    hops,
+                    directed,
+                    max_degree,
+                    max_nodes,
+                ));
             }
         }
 
@@ -4067,25 +4078,25 @@ impl PyTable {
             let batches = df.collect().await.map_err(|e| e.to_string())?;
 
             let mut final_batches = Vec::new();
-            if !batches.is_empty() && batches[0].num_columns() == 1 {
-                if let arrow::datatypes::DataType::Struct(fields) = batches[0].column(0).data_type()
-                {
-                    let new_fields: Vec<Arc<arrow::datatypes::Field>> = fields.to_vec();
-                    schema = Arc::new(arrow::datatypes::Schema::new(new_fields.clone()));
+            if !batches.is_empty()
+                && batches[0].num_columns() == 1
+                && let arrow::datatypes::DataType::Struct(fields) = batches[0].column(0).data_type()
+            {
+                let new_fields: Vec<Arc<arrow::datatypes::Field>> = fields.to_vec();
+                schema = Arc::new(arrow::datatypes::Schema::new(new_fields.clone()));
 
-                    for b in &batches {
-                        if let Some(struct_arr) = b
-                            .column(0)
-                            .as_any()
-                            .downcast_ref::<arrow::array::StructArray>()
-                        {
-                            let mut cols = Vec::new();
-                            for i in 0..new_fields.len() {
-                                cols.push(struct_arr.column(i).clone());
-                            }
-                            if let Ok(unpacked) = RecordBatch::try_new(schema.clone(), cols) {
-                                final_batches.push(unpacked);
-                            }
+                for b in &batches {
+                    if let Some(struct_arr) = b
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow::array::StructArray>()
+                    {
+                        let mut cols = Vec::new();
+                        for i in 0..new_fields.len() {
+                            cols.push(struct_arr.column(i).clone());
+                        }
+                        if let Ok(unpacked) = RecordBatch::try_new(schema.clone(), cols) {
+                            final_batches.push(unpacked);
                         }
                     }
                 }

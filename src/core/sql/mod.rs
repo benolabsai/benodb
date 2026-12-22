@@ -200,12 +200,12 @@ fn extract_or_ranges(expr: &Expr) -> Option<(String, Vec<RangeBound>)> {
     use datafusion::logical_expr::Operator as Op;
 
     fn collect(e: &Expr, out: &mut Vec<RangeBound>) -> Option<String> {
-        if let Expr::BinaryExpr(b) = e {
-            if b.op == Op::Or {
-                let l = collect(&b.left, out)?;
-                let r = collect(&b.right, out)?;
-                return if l == r { Some(l) } else { None };
-            }
+        if let Expr::BinaryExpr(b) = e
+            && b.op == Op::Or
+        {
+            let l = collect(&b.left, out)?;
+            let r = collect(&b.right, out)?;
+            return if l == r { Some(l) } else { None };
         }
         let (col, r) = expr_to_range(e)?;
         out.push(r);
@@ -369,13 +369,12 @@ impl TableProvider for BenoDbTableProvider {
             let mut kept = Vec::with_capacity(before);
             for segment in segments {
                 let mut matched = true;
-                if let Ok(reader) = self.table.segment_reader(&segment) {
-                    if let Ok(Some(bm)) =
+                if let Ok(reader) = self.table.segment_reader(&segment)
+                    && let Ok(Some(bm)) =
                         crate::core::table::Table::pk_match_bitmap(&reader, pf).await
-                    {
-                        let deleted = reader.load_merged_deletes().await.unwrap_or_default();
-                        matched = !(bm - deleted).is_empty();
-                    }
+                {
+                    let deleted = reader.load_merged_deletes().await.unwrap_or_default();
+                    matched = !(bm - deleted).is_empty();
                 }
                 if matched {
                     kept.push(segment);
@@ -395,60 +394,57 @@ impl TableProvider for BenoDbTableProvider {
         // already post-filters this correctly; here we additionally use the
         // column's index to skip segments whose values cannot match *any*
         // disjunct, so they are never read.
-        if let Some((col, ranges)) = filters.iter().find_map(extract_or_ranges) {
-            if indexed_cols.contains(&col) {
-                let before = segments.len();
-                let mut kept = Vec::with_capacity(before);
-                for segment in segments {
-                    let mut matched = true;
-                    if let Ok(reader) = self.table.segment_reader(&segment) {
-                        let mut union: Option<RoaringBitmap> = None;
-                        let mut prunable = true;
-                        for r in &ranges {
-                            let qf = QueryFilter {
-                                column: col.clone(),
-                                min: r.min.clone(),
-                                min_inclusive: r.min_inclusive,
-                                max: r.max.clone(),
-                                max_inclusive: r.max_inclusive,
-                                values: None,
-                                negated: false,
-                            };
-                            match reader.get_scalar_filter_bitmap(&qf).await {
-                                Ok(Some(bm)) => {
-                                    union = Some(match union {
-                                        Some(u) => u | bm,
-                                        None => bm,
-                                    });
-                                }
-                                // No index for this column (or a read error):
-                                // we cannot prune safely, so keep the segment.
-                                _ => {
-                                    prunable = false;
-                                    break;
-                                }
+        if let Some((col, ranges)) = filters.iter().find_map(extract_or_ranges)
+            && indexed_cols.contains(&col)
+        {
+            let before = segments.len();
+            let mut kept = Vec::with_capacity(before);
+            for segment in segments {
+                let mut matched = true;
+                if let Ok(reader) = self.table.segment_reader(&segment) {
+                    let mut union: Option<RoaringBitmap> = None;
+                    let mut prunable = true;
+                    for r in &ranges {
+                        let qf = QueryFilter {
+                            column: col.clone(),
+                            min: r.min.clone(),
+                            min_inclusive: r.min_inclusive,
+                            max: r.max.clone(),
+                            max_inclusive: r.max_inclusive,
+                            values: None,
+                            negated: false,
+                        };
+                        match reader.get_scalar_filter_bitmap(&qf).await {
+                            Ok(Some(bm)) => {
+                                union = Some(match union {
+                                    Some(u) => u | bm,
+                                    None => bm,
+                                });
                             }
-                        }
-                        if prunable {
-                            if let Some(u) = union {
-                                let deleted =
-                                    reader.load_merged_deletes().await.unwrap_or_default();
-                                matched = !(u - deleted).is_empty();
+                            // No index for this column (or a read error):
+                            // we cannot prune safely, so keep the segment.
+                            _ => {
+                                prunable = false;
+                                break;
                             }
                         }
                     }
-                    if matched {
-                        kept.push(segment);
+                    if prunable && let Some(u) = union {
+                        let deleted = reader.load_merged_deletes().await.unwrap_or_default();
+                        matched = !(u - deleted).is_empty();
                     }
                 }
-                tracing::info!(
-                    "SQL Scan: OR-range pushdown on '{}' pruned {}/{} segment(s)",
-                    col,
-                    before - kept.len(),
-                    before
-                );
-                segments = kept;
+                if matched {
+                    kept.push(segment);
+                }
             }
+            tracing::info!(
+                "SQL Scan: OR-range pushdown on '{}' pruned {}/{} segment(s)",
+                col,
+                before - kept.len(),
+                before
+            );
+            segments = kept;
         }
 
         // A keyword pushdown's equality on a BM25-indexed column is a *query*,
@@ -726,13 +722,12 @@ impl TableProvider for BenoDbTableProvider {
                         }
                     } else if let (Some(lit), Some(col)) =
                         (unwrap_lit_sql(&binary.left), unwrap_col_name(&binary.right))
+                        && let Some(op) = flipped_op(binary.op)
                     {
-                        if let Some(op) = flipped_op(binary.op) {
-                            return vec![(
-                                col.clone(),
-                                format!("{} {} {}", format_col_ident(&col), op, lit),
-                            )];
-                        }
+                        return vec![(
+                            col.clone(),
+                            format!("{} {} {}", format_col_ident(&col), op, lit),
+                        )];
                     }
                     Vec::new()
                 }
@@ -984,23 +979,23 @@ impl TableProvider for BenoDbTableProvider {
         Ok(filters
             .iter()
             .map(|f| {
-                if let Expr::BinaryExpr(b) = f {
-                    if b.op == datafusion::logical_expr::Operator::Eq {
-                        let col_opt = if unwrap_col(&b.left).is_some() && has_str_lit(&b.right) {
-                            unwrap_col(&b.left)
-                        } else if unwrap_col(&b.right).is_some() && has_str_lit(&b.left) {
-                            unwrap_col(&b.right)
-                        } else {
-                            None
-                        };
-                        if let Some(col_name) = col_opt {
-                            let has_bm25 = index_configs
-                                .get(col_name)
-                                .map(|cfg| cfg.tokenizer.is_some())
-                                .unwrap_or(false);
-                            if has_bm25 {
-                                return TableProviderFilterPushDown::Exact;
-                            }
+                if let Expr::BinaryExpr(b) = f
+                    && b.op == datafusion::logical_expr::Operator::Eq
+                {
+                    let col_opt = if unwrap_col(&b.left).is_some() && has_str_lit(&b.right) {
+                        unwrap_col(&b.left)
+                    } else if unwrap_col(&b.right).is_some() && has_str_lit(&b.left) {
+                        unwrap_col(&b.right)
+                    } else {
+                        None
+                    };
+                    if let Some(col_name) = col_opt {
+                        let has_bm25 = index_configs
+                            .get(col_name)
+                            .map(|cfg| cfg.tokenizer.is_some())
+                            .unwrap_or(false);
+                        if has_bm25 {
+                            return TableProviderFilterPushDown::Exact;
                         }
                     }
                 }

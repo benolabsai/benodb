@@ -110,9 +110,11 @@ mod tests {
         // reset, these tests only run meaningfully in a fixed order; the
         // production entry point reads the env var once, which is the
         // contract under test.
-        std::env::set_var("BDB_RESIDENCY_ALLOWLIST", tokens);
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("BDB_RESIDENCY_ALLOWLIST", tokens) };
         f();
-        std::env::remove_var("BDB_RESIDENCY_ALLOWLIST");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::remove_var("BDB_RESIDENCY_ALLOWLIST") };
     }
 
     #[test]

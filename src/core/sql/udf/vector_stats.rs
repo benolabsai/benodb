@@ -159,7 +159,7 @@ fn check_dims(current: usize, incoming: usize) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 macro_rules! elementwise_extreme_udf {
-    ($udf:ident, $acc:ident, $name:expr, $pick:expr) => {
+    ($udf:ident, $acc:ident, $name:expr_2021, $pick:expr_2021) => {
         #[derive(Debug)]
         pub struct $udf {
             signature: Signature,
@@ -621,10 +621,10 @@ impl Accumulator for VectorMedianAccumulator {
     }
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         if let Some(flat) = merge_values(states, 0)? {
-            if let Some(first) = self.rows.first() {
-                if !flat.is_empty() {
-                    check_dims(first.len(), flat.len())?;
-                }
+            if let Some(first) = self.rows.first()
+                && !flat.is_empty()
+            {
+                check_dims(first.len(), flat.len())?;
             }
             self.rows.push(flat);
         }

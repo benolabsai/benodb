@@ -33,7 +33,7 @@ fn parse_size(s: &str) -> Result<u64, String> {
             return Err(format!(
                 "Unknown unit in size: {}. Use B, KB, MB, GB, or TB.",
                 unit_str
-            ))
+            ));
         }
     };
 

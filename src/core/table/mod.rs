@@ -73,6 +73,7 @@ mod tests;
 
 pub use crate::core::planner::VectorSearchParams;
 
+use crate::SegmentConfig;
 use crate::core::manifest::{
     ManifestManager, NullOrder, PartitionSpec, SortDirection, SortField, SortOrder,
 };
@@ -81,7 +82,6 @@ use crate::core::query::QueryConfig;
 use crate::core::reader::HybridReader;
 use crate::core::storage::create_object_store;
 use crate::core::wal::WriteAheadLog;
-use crate::SegmentConfig;
 use arrow::datatypes::{Schema, SchemaRef};
 
 /// Live tables' background-task queues, drained at process exit so a running
@@ -1096,21 +1096,20 @@ impl Table {
             // field here made this fallback unreachable, so a manifest without
             // `schemas` fell straight through to the path-inference sweep below.
             // Ask the tiered accessor for the entries instead.
-            if let Ok((_manifest, entries, _)) = manifest_manager.load_latest_full().await {
-                if let Some(entry) = entries.first() {
-                    let rel_parquet =
-                        crate::core::segment::relativize_against(_uri, &entry.file_path);
-                    let segment_id = crate::core::segment::segment_id_from_path(&rel_parquet);
-                    let config = SegmentConfig::new("", segment_id).with_parquet_path(rel_parquet);
-                    let reader = HybridReader::new(config, store.clone(), _uri);
-                    if let Ok(mut s) = reader
-                        .stream_all(None as Option<arrow::datatypes::SchemaRef>)
-                        .await
-                    {
-                        use futures::StreamExt;
-                        if let Some(Ok(batch)) = s.next().await {
-                            return batch.schema();
-                        }
+            if let Ok((_manifest, entries, _)) = manifest_manager.load_latest_full().await
+                && let Some(entry) = entries.first()
+            {
+                let rel_parquet = crate::core::segment::relativize_against(_uri, &entry.file_path);
+                let segment_id = crate::core::segment::segment_id_from_path(&rel_parquet);
+                let config = SegmentConfig::new("", segment_id).with_parquet_path(rel_parquet);
+                let reader = HybridReader::new(config, store.clone(), _uri);
+                if let Ok(mut s) = reader
+                    .stream_all(None as Option<arrow::datatypes::SchemaRef>)
+                    .await
+                {
+                    use futures::StreamExt;
+                    if let Some(Ok(batch)) = s.next().await {
+                        return batch.schema();
                     }
                 }
             }
@@ -1152,10 +1151,9 @@ impl Table {
             if let Ok(mut s) = reader
                 .stream_all(None as Option<arrow::datatypes::SchemaRef>)
                 .await
+                && let Some(Ok(batch)) = s.next().await
             {
-                if let Some(Ok(batch)) = s.next().await {
-                    return batch.schema();
-                }
+                return batch.schema();
             }
         }
         Arc::new(Schema::empty())

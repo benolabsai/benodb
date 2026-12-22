@@ -21,9 +21,9 @@ use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
 // -- Re-exports from distance --
 
 pub use distance::{
+    CosineDistUDF, HammingDistUDF, IPDistUDF, JaccardDistUDF, L1DistUDF, L2DistUDF,
     dense_to_sparse, sparse_cosine_distance, sparse_inner_product_distance, sparse_l2_distance,
-    sparse_to_dense, CosineDistUDF, HammingDistUDF, IPDistUDF, JaccardDistUDF, L1DistUDF,
-    L2DistUDF,
+    sparse_to_dense,
 };
 
 // -- Re-exports from transform --
@@ -50,7 +50,7 @@ pub use text::{Bm25ScoreUDF, TfIdfUDF};
 
 // -- Re-exports from sparse --
 
-pub use sparse::{sparsevec_dims, sparsevec_nnz, SparseToVectorUDF, VectorToSparseUDF};
+pub use sparse::{SparseToVectorUDF, VectorToSparseUDF, sparsevec_dims, sparsevec_nnz};
 
 // -- Re-exports from json --
 

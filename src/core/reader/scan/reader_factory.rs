@@ -108,32 +108,33 @@ impl HybridReader {
     ) -> Result<(Arc<ArrowReaderMetadata>, usize)> {
         let pq_path_str = pq_path.to_string();
         let cache_key = format!("{}/{}", self.cache_root(), pq_path_str);
-        if let Some((meta, size)) = crate::core::cache::PARQUET_META_CACHE
+        match crate::core::cache::PARQUET_META_CACHE
             .get_with_metrics(&cache_key, "parquet_meta")
             .await
         {
-            Ok((meta, size))
-        } else {
-            let object_meta = store.head(pq_path).await.with_context(|| {
+            Some((meta, size)) => Ok((meta, size)),
+            _ => {
+                let object_meta = store.head(pq_path).await.with_context(|| {
                 format!(
                     "Failed to get segment metadata for segment '{}' (missing or unreadable in the object store; if a writer was killed mid-batch, run table.repair() to drop dangling entries)",
                     pq_path
                 )
             })?;
-            let size = object_meta.size as usize;
-            // Reuse the path we asked for, not `object_meta.location`: a
-            // prefixed store (object_store 0.13's `PrefixStore`) returns the
-            // full prefixed location from `head`, and passing it back would
-            // apply the prefix twice and 404.
-            let mut reader = ObjectStoreReader::new(store.clone(), pq_path.clone());
-            let options = ArrowReaderOptions::new()
-                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
-            let arrow_meta = ArrowReaderMetadata::load_async(&mut reader, options).await?;
-            let meta = Arc::new(arrow_meta);
-            crate::core::cache::PARQUET_META_CACHE
-                .insert(cache_key, (meta.clone(), size))
-                .await;
-            Ok((meta, size))
+                let size = object_meta.size as usize;
+                // Reuse the path we asked for, not `object_meta.location`: a
+                // prefixed store (object_store 0.13's `PrefixStore`) returns the
+                // full prefixed location from `head`, and passing it back would
+                // apply the prefix twice and 404.
+                let mut reader = ObjectStoreReader::new(store.clone(), pq_path.clone());
+                let options = ArrowReaderOptions::new()
+                    .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+                let arrow_meta = ArrowReaderMetadata::load_async(&mut reader, options).await?;
+                let meta = Arc::new(arrow_meta);
+                crate::core::cache::PARQUET_META_CACHE
+                    .insert(cache_key, (meta.clone(), size))
+                    .await;
+                Ok((meta, size))
+            }
         }
     }
 }

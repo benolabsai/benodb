@@ -8,16 +8,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::fluent::TableQuery;
-use crate::core::index::gpu::get_thread_gpu_context;
 use crate::core::index::VectorValue;
+use crate::core::index::gpu::get_thread_gpu_context;
 use crate::core::manifest::{IndexAlgorithm, IndexFile, ManifestEntry};
 use crate::core::planner::{FilterExpr, QueryFilter, QueryPlanner, VectorSearchParams};
 use crate::core::query::{QueryConfig, VectorSearchRequest};
 use arrow::datatypes::Schema;
 use roaring::RoaringBitmap;
 
-use super::primary_key::PrimaryKeyFilter;
 use super::Table;
+use super::primary_key::PrimaryKeyFilter;
 use crate::core::search::{HybridSearchCoordinator, KeywordSearchParams, ScoredResult};
 use futures::stream::BoxStream;
 use object_store::ObjectStoreExt as _;
@@ -281,8 +281,8 @@ impl Table {
 
     #[tracing::instrument(skip(self))]
     pub async fn sql(&self, query: &str) -> Result<Vec<RecordBatch>> {
-        use crate::core::sql::optimizer::VectorSearchConfig;
         use crate::core::sql::BenoDbTableProvider;
+        use crate::core::sql::optimizer::VectorSearchConfig;
         use datafusion::prelude::{SessionConfig, SessionContext};
 
         // Apply any `/*+ ... */` optimizer hints to the session configuration
@@ -324,8 +324,8 @@ impl Table {
         tables: Vec<(String, String)>,
         query: &str,
     ) -> Result<Vec<RecordBatch>> {
-        use crate::core::sql::optimizer::VectorSearchConfig;
         use crate::core::sql::BenoDbTableProvider;
+        use crate::core::sql::optimizer::VectorSearchConfig;
         use datafusion::prelude::{SessionConfig, SessionContext};
 
         if tables.is_empty() {
@@ -668,15 +668,16 @@ impl Table {
                 _ => "HNSW-IVF Cluster Index",
             };
             for vs in vss {
-                if expr.is_none() && !has_deletes {
-                    if let Some(tidx) = manifest.table_indexes.iter().find(|t| {
+                if expr.is_none()
+                    && !has_deletes
+                    && let Some(tidx) = manifest.table_indexes.iter().find(|t| {
                         t.index_category == "vector"
                             && t.column_name == vs.column.as_str()
                             && t.is_valid_base_for(&current_segments)
-                    }) {
-                        access_mode = algo_label(&tidx.algorithm);
-                        break;
-                    }
+                    })
+                {
+                    access_mode = algo_label(&tidx.algorithm);
+                    break;
                 }
                 if let Some(f) = pruned_entries
                     .iter()
@@ -904,59 +905,55 @@ impl Table {
         // deletes) or in the read-time derived per-entry view.
         let has_deletes = !manifest.delete_files.is_empty()
             || all_entries.iter().any(|e| !e.delete_files.is_empty());
-        if !has_deletes && expr.is_none() && staging_snap.is_none() && active_snap.0.is_empty() {
-            if let Some(ref vps) = vector_filters {
-                if vps.len() == 1 {
-                    let vp = &vps[0];
-                    if let crate::core::index::VectorValue::Float32(q) = &vp.query {
-                        if let Ok(Some(index)) = self
-                            .ensure_cluster_index_for(&vp.column, &manifest, &all_entries, version)
-                            .await
-                        {
-                            let probes = vp
-                                .probes
-                                .unwrap_or_else(|| default_probes(index.centroids.len()));
-                            let scored = self
-                                .search_cluster_index_with_rerank(
-                                    &index,
-                                    &vp.column,
-                                    q,
-                                    vp.k,
-                                    probes,
-                                    vp.ef_search,
-                                    vp.refine_factor,
-                                    vp.use_mmap,
-                                    &all_entries,
-                                    iceberg_schema.clone(),
-                                    config.clone(),
-                                )
-                                .await?;
+        if !has_deletes
+            && expr.is_none()
+            && staging_snap.is_none()
+            && active_snap.0.is_empty()
+            && let Some(ref vps) = vector_filters
+            && vps.len() == 1
+        {
+            let vp = &vps[0];
+            if let crate::core::index::VectorValue::Float32(q) = &vp.query
+                && let Ok(Some(index)) = self
+                    .ensure_cluster_index_for(&vp.column, &manifest, &all_entries, version)
+                    .await
+            {
+                let probes = vp
+                    .probes
+                    .unwrap_or_else(|| default_probes(index.centroids.len()));
+                let scored = self
+                    .search_cluster_index_with_rerank(
+                        &index,
+                        &vp.column,
+                        q,
+                        vp.k,
+                        probes,
+                        vp.ef_search,
+                        vp.refine_factor,
+                        vp.use_mmap,
+                        &all_entries,
+                        iceberg_schema.clone(),
+                        config.clone(),
+                    )
+                    .await?;
 
-                            let effective_refine = vp.refine_factor.unwrap_or_else(|| {
-                                index
-                                    .quantizer
-                                    .as_ref()
-                                    .map_or(1, |q| q.default_refine_factor())
-                            });
-                            tracing::info!(
-                                column = %vp.column,
-                                probes = probes,
-                                refine_factor = effective_refine,
-                                hits = scored.len(),
-                                "cluster_index: served query from the table-level artifact"
-                            );
-                            let results = self
-                                .fetch_results_by_id_with_entries(
-                                    scored,
-                                    columns,
-                                    &manifest,
-                                    &all_entries,
-                                )
-                                .await?;
-                            return Ok(futures::stream::iter(results.into_iter().map(Ok)).boxed());
-                        }
-                    }
-                }
+                let effective_refine = vp.refine_factor.unwrap_or_else(|| {
+                    index
+                        .quantizer
+                        .as_ref()
+                        .map_or(1, |q| q.default_refine_factor())
+                });
+                tracing::info!(
+                    column = %vp.column,
+                    probes = probes,
+                    refine_factor = effective_refine,
+                    hits = scored.len(),
+                    "cluster_index: served query from the table-level artifact"
+                );
+                let results = self
+                    .fetch_results_by_id_with_entries(scored, columns, &manifest, &all_entries)
+                    .await?;
+                return Ok(futures::stream::iter(results.into_iter().map(Ok)).boxed());
             }
         }
 
@@ -979,45 +976,43 @@ impl Table {
 
         // If vector filters are present, evaluate table-level vector routing
         // constrained to the surviving post-filter segments.
-        if !entries_after_filter.is_empty() {
-            if let Some(ref mut vps) = vector_filters {
-                let allowed_seg_ids: HashSet<String> = entries_after_filter
-                    .iter()
-                    .map(|e| crate::core::segment::segment_id_from_path(&e.file_path).to_string())
-                    .collect();
+        if !entries_after_filter.is_empty()
+            && let Some(ref mut vps) = vector_filters
+        {
+            let allowed_seg_ids: HashSet<String> = entries_after_filter
+                .iter()
+                .map(|e| crate::core::segment::segment_id_from_path(&e.file_path).to_string())
+                .collect();
 
-                for vp in vps.iter_mut() {
-                    if vp.candidate_segments.is_none() {
-                        if let Ok(Some(router)) = self.ensure_vector_router(&vp.column).await {
-                            let probes = vp.probes.unwrap_or_else(|| default_probes(router.len()));
-                            let plan = match &vp.query {
-                                crate::core::index::VectorValue::Float32(q_f32) => Some(
-                                    router.route_allowed(q_f32, probes, Some(&allowed_seg_ids)),
-                                ),
-                                _ => None,
-                            };
-                            if let Some(plan) = plan {
-                                if !plan.candidate_segments.is_empty() {
-                                    tracing::info!(
-                                        column = %vp.column,
-                                        probes = probes,
-                                        candidates = plan.candidate_segments.len(),
-                                        "vector_router: routed query across allowed partition centroids"
-                                    );
-                                    let routed: std::collections::HashSet<String> = router
-                                        .segment_indices
-                                        .iter()
-                                        .map(|(seg, _)| seg.clone())
-                                        .filter(|seg| allowed_seg_ids.contains(seg))
-                                        .collect();
-                                    vp.candidate_segments =
-                                        Some(std::sync::Arc::new(plan.candidate_segments));
-                                    vp.routed_segments = Some(std::sync::Arc::new(routed));
-                                    vp.targeted_clusters =
-                                        Some(std::sync::Arc::new(plan.segment_clusters));
-                                }
-                            }
+            for vp in vps.iter_mut() {
+                if vp.candidate_segments.is_none()
+                    && let Ok(Some(router)) = self.ensure_vector_router(&vp.column).await
+                {
+                    let probes = vp.probes.unwrap_or_else(|| default_probes(router.len()));
+                    let plan = match &vp.query {
+                        crate::core::index::VectorValue::Float32(q_f32) => {
+                            Some(router.route_allowed(q_f32, probes, Some(&allowed_seg_ids)))
                         }
+                        _ => None,
+                    };
+                    if let Some(plan) = plan
+                        && !plan.candidate_segments.is_empty()
+                    {
+                        tracing::info!(
+                            column = %vp.column,
+                            probes = probes,
+                            candidates = plan.candidate_segments.len(),
+                            "vector_router: routed query across allowed partition centroids"
+                        );
+                        let routed: std::collections::HashSet<String> = router
+                            .segment_indices
+                            .iter()
+                            .map(|(seg, _)| seg.clone())
+                            .filter(|seg| allowed_seg_ids.contains(seg))
+                            .collect();
+                        vp.candidate_segments = Some(std::sync::Arc::new(plan.candidate_segments));
+                        vp.routed_segments = Some(std::sync::Arc::new(routed));
+                        vp.targeted_clusters = Some(std::sync::Arc::new(plan.segment_clusters));
                     }
                 }
             }
@@ -1039,7 +1034,7 @@ impl Table {
         // If we have both a vector filter AND a single text filter targeting a BM25/Inverted indexed column,
         // we switch to the Hybrid Coordinator path. If there are multiple filter columns or non-BM25 conditions,
         // we must stay on the standard SQL pushdown + vector search path.
-        if let (Some(ref vs_params_list), Some(ref e)) = (&vector_filters, &expr) {
+        if let (Some(vs_params_list), Some(e)) = (&vector_filters, &expr) {
             let manifest = self.manifest().await?;
             let filtered_cols = e.get_referenced_columns();
 
@@ -1078,10 +1073,10 @@ impl Table {
                     let mut terms = Vec::new();
                     for f in conditions {
                         if f.column == target_col {
-                            if let Some(v) = &f.min {
-                                if let Some(s) = v.as_str() {
-                                    terms.push(s.to_string());
-                                }
+                            if let Some(v) = &f.min
+                                && let Some(s) = v.as_str()
+                            {
+                                terms.push(s.to_string());
                             }
                             if let Some(vals) = &f.values {
                                 for v in vals {
@@ -1157,29 +1152,29 @@ impl Table {
 
             // 2. Search Memory (linearizable snapshot of Staging PendingCommit + Active pending_writes)
             let table_schema = self.arrow_schema();
-            if let Some((ref staging_batches, Some(ref staging_idx))) = staging_snap {
-                if let Some(dist_batch) = search_memory_buffer_batches(
+            if let Some((ref staging_batches, Some(ref staging_idx))) = staging_snap
+                && let Some(dist_batch) = search_memory_buffer_batches(
                     staging_batches,
                     staging_idx,
                     vs_params_list,
                     expr.as_ref(),
                     columns,
                     &table_schema,
-                )? {
-                    results.push(("write_buffer_staging".to_string(), dist_batch));
-                }
+                )?
+            {
+                results.push(("write_buffer_staging".to_string(), dist_batch));
             }
-            if let (ref active_batches, Some(ref active_idx)) = active_snap {
-                if let Some(dist_batch) = search_memory_buffer_batches(
+            if let (ref active_batches, Some(ref active_idx)) = active_snap
+                && let Some(dist_batch) = search_memory_buffer_batches(
                     active_batches,
                     active_idx,
                     vs_params_list,
                     expr.as_ref(),
                     columns,
                     &table_schema,
-                )? {
-                    results.push(("write_buffer".to_string(), dist_batch));
-                }
+                )?
+            {
+                results.push(("write_buffer".to_string(), dist_batch));
             }
 
             let mut expected_fields: Vec<std::sync::Arc<arrow::datatypes::Field>> =
@@ -1335,19 +1330,19 @@ impl Table {
                 if let Some(ref e) = expr_arc {
                     let planner = QueryPlanner::new();
                     for batch in aligned_buffer.iter() {
-                        if let Ok(filtered) = planner.filter_expr(batch, e) {
-                            if filtered.num_rows() > 0 {
-                                let out_batch = if let Some(cols) = columns {
-                                    let indices: Vec<usize> = cols
-                                        .iter()
-                                        .filter_map(|name| filtered.schema().index_of(name).ok())
-                                        .collect();
-                                    filtered.project(&indices).unwrap_or(filtered)
-                                } else {
-                                    filtered
-                                };
-                                mem_batches.push(Ok(out_batch));
-                            }
+                        if let Ok(filtered) = planner.filter_expr(batch, e)
+                            && filtered.num_rows() > 0
+                        {
+                            let out_batch = if let Some(cols) = columns {
+                                let indices: Vec<usize> = cols
+                                    .iter()
+                                    .filter_map(|name| filtered.schema().index_of(name).ok())
+                                    .collect();
+                                filtered.project(&indices).unwrap_or(filtered)
+                            } else {
+                                filtered
+                            };
+                            mem_batches.push(Ok(out_batch));
                         }
                     }
                 } else {
@@ -1410,17 +1405,12 @@ impl Table {
         let (manifest, all_entries, version) = manifest_manager.load_latest_full().await?;
 
         // Single-column PK: a plain IN list is already index-accelerated.
-        if pk_filter.columns.len() == 1 {
-            if let Some(qf) = pk_filter.to_query_filter() {
-                return self
-                    .read_filter_with_config_async(
-                        vec![qf],
-                        None,
-                        columns,
-                        self.query_config.clone(),
-                    )
-                    .await;
-            }
+        if pk_filter.columns.len() == 1
+            && let Some(qf) = pk_filter.to_query_filter()
+        {
+            return self
+                .read_filter_with_config_async(vec![qf], None, columns, self.query_config.clone())
+                .await;
         }
 
         let expr = FilterExpr::DataFusion(pk_filter.to_expr());
@@ -1432,12 +1422,12 @@ impl Table {
         for (entry, _) in candidates {
             // Index-assisted segment skip: when the PK columns carry inverted
             // indexes and no row matches, don't read the segment at all.
-            if let Ok(reader) = self.segment_reader(&entry) {
-                if let Ok(Some(bm)) = Self::pk_match_bitmap(&reader, pk_filter).await {
-                    let deleted = reader.load_merged_deletes().await.unwrap_or_default();
-                    if (bm - deleted).is_empty() {
-                        continue;
-                    }
+            if let Ok(reader) = self.segment_reader(&entry)
+                && let Ok(Some(bm)) = Self::pk_match_bitmap(&reader, pk_filter).await
+            {
+                let deleted = reader.load_merged_deletes().await.unwrap_or_default();
+                if (bm - deleted).is_empty() {
+                    continue;
                 }
             }
 
@@ -1589,14 +1579,13 @@ impl Table {
         // the filter is re-applied below.
         if !index_used {
             let json_preds = expr.json_path_predicates();
-            if !json_preds.is_empty() {
-                if let Ok(Some(indexed_batches)) = reader
+            if !json_preds.is_empty()
+                && let Ok(Some(indexed_batches)) = reader
                     .query_json_path_first(&json_preds, read_schema.clone())
                     .await
-                {
-                    batches = indexed_batches;
-                    index_used = true;
-                }
+            {
+                batches = indexed_batches;
+                index_used = true;
             }
         }
 
@@ -1620,20 +1609,19 @@ impl Table {
                         );
                         return Ok(vec![]);
                     }
-                } else if let (Some(min), Some(max)) = (&filter.min, &filter.max) {
-                    if min == max
-                        && !reader
-                            .check_bloom_filter(&filter.column, min)
-                            .await
-                            .unwrap_or(true)
-                    {
-                        tracing::debug!(
-                            "Bloom Filter Pruned segment: {} for col: {}",
-                            segment_id,
-                            filter.column
-                        );
-                        return Ok(vec![]);
-                    }
+                } else if let (Some(min), Some(max)) = (&filter.min, &filter.max)
+                    && min == max
+                    && !reader
+                        .check_bloom_filter(&filter.column, min)
+                        .await
+                        .unwrap_or(true)
+                {
+                    tracing::debug!(
+                        "Bloom Filter Pruned segment: {} for col: {}",
+                        segment_id,
+                        filter.column
+                    );
+                    return Ok(vec![]);
                 }
             }
 
@@ -2039,23 +2027,22 @@ impl Table {
                 self.manifest_manager().load_latest_full_arc().await?;
             let has_deletes = !manifest.delete_files.is_empty()
                 || all_entries.iter().any(|e| !e.delete_files.is_empty());
-            if !has_deletes {
-                if let Ok(Some(index)) = self
+            if !has_deletes
+                && let Ok(Some(index)) = self
                     .ensure_cluster_index_for(column, &manifest, &all_entries, version)
                     .await
-                {
-                    let iceberg_schema = manifest
-                        .schemas
-                        .iter()
-                        .find(|s| s.schema_id == manifest.current_schema_id)
-                        .or_else(|| manifest.schemas.last())
-                        .cloned();
-                    fast = Some(BatchFastPath {
-                        index,
-                        entries: all_entries,
-                        iceberg_schema,
-                    });
-                }
+            {
+                let iceberg_schema = manifest
+                    .schemas
+                    .iter()
+                    .find(|s| s.schema_id == manifest.current_schema_id)
+                    .or_else(|| manifest.schemas.last())
+                    .cloned();
+                fast = Some(BatchFastPath {
+                    index,
+                    entries: all_entries,
+                    iceberg_schema,
+                });
             }
         }
         let fast = &fast;
@@ -2152,36 +2139,35 @@ impl Table {
         // staging clause in `read_expr_stream_async` has no counterpart here.
         let has_deletes = !manifest.delete_files.is_empty()
             || all_entries.iter().any(|e| !e.delete_files.is_empty());
-        if filter.is_none() && !has_deletes {
-            if let crate::core::index::VectorValue::Float32(q) = &params.query {
-                if let Ok(Some(index)) = self
-                    .ensure_cluster_index_for(&params.column, &manifest, &all_entries, version)
-                    .await
-                {
-                    let probes = params
-                        .probes
-                        .unwrap_or_else(|| default_probes(index.centroids.len()));
-                    let scored = self
-                        .search_cluster_index_with_rerank(
-                            &index,
-                            &params.column,
-                            q,
-                            params.k,
-                            probes,
-                            params.ef_search,
-                            params.refine_factor,
-                            params.use_mmap,
-                            &all_entries,
-                            iceberg_schema,
-                            self.query_config.clone(),
-                        )
-                        .await?;
+        if filter.is_none()
+            && !has_deletes
+            && let crate::core::index::VectorValue::Float32(q) = &params.query
+            && let Ok(Some(index)) = self
+                .ensure_cluster_index_for(&params.column, &manifest, &all_entries, version)
+                .await
+        {
+            let probes = params
+                .probes
+                .unwrap_or_else(|| default_probes(index.centroids.len()));
+            let scored = self
+                .search_cluster_index_with_rerank(
+                    &index,
+                    &params.column,
+                    q,
+                    params.k,
+                    probes,
+                    params.ef_search,
+                    params.refine_factor,
+                    params.use_mmap,
+                    &all_entries,
+                    iceberg_schema,
+                    self.query_config.clone(),
+                )
+                .await?;
 
-                    crate::telemetry::metrics::SEARCH_LATENCY_SECONDS
-                        .observe(start_time.elapsed().as_secs_f64());
-                    return Ok(scored);
-                }
-            }
+            crate::telemetry::metrics::SEARCH_LATENCY_SECONDS
+                .observe(start_time.elapsed().as_secs_f64());
+            return Ok(scored);
         }
 
         let planner = QueryPlanner::new();
@@ -2204,24 +2190,24 @@ impl Table {
             .map(|e| crate::core::segment::segment_id_from_path(&e.file_path).to_string())
             .collect();
 
-        if params.candidate_segments.is_none() {
-            if let Ok(Some(router)) = self.ensure_vector_router(&params.column).await {
-                let probes = params
-                    .probes
-                    .unwrap_or_else(|| default_probes(router.len()));
-                if let crate::core::index::VectorValue::Float32(q_f32) = &params.query {
-                    let plan = router.route_allowed(q_f32, probes, Some(&allowed_seg_ids));
-                    if !plan.candidate_segments.is_empty() {
-                        let routed: HashSet<String> = router
-                            .segment_indices
-                            .iter()
-                            .map(|(seg, _)| seg.clone())
-                            .filter(|seg| allowed_seg_ids.contains(seg))
-                            .collect();
-                        params.candidate_segments = Some(Arc::new(plan.candidate_segments));
-                        params.routed_segments = Some(Arc::new(routed));
-                        params.targeted_clusters = Some(Arc::new(plan.segment_clusters));
-                    }
+        if params.candidate_segments.is_none()
+            && let Ok(Some(router)) = self.ensure_vector_router(&params.column).await
+        {
+            let probes = params
+                .probes
+                .unwrap_or_else(|| default_probes(router.len()));
+            if let crate::core::index::VectorValue::Float32(q_f32) = &params.query {
+                let plan = router.route_allowed(q_f32, probes, Some(&allowed_seg_ids));
+                if !plan.candidate_segments.is_empty() {
+                    let routed: HashSet<String> = router
+                        .segment_indices
+                        .iter()
+                        .map(|(seg, _)| seg.clone())
+                        .filter(|seg| allowed_seg_ids.contains(seg))
+                        .collect();
+                    params.candidate_segments = Some(Arc::new(plan.candidate_segments));
+                    params.routed_segments = Some(Arc::new(routed));
+                    params.targeted_clusters = Some(Arc::new(plan.segment_clusters));
                 }
             }
         }
@@ -2755,7 +2741,12 @@ impl Table {
 
                 let actual_checksum = format!("{:x}", hasher.finalize());
                 if &actual_checksum != expected_checksum {
-                    anyhow::bail!("Data integrity validation failed for segment {}: expected checksum {}, but got {}", file_path, expected_checksum, actual_checksum);
+                    anyhow::bail!(
+                        "Data integrity validation failed for segment {}: expected checksum {}, but got {}",
+                        file_path,
+                        expected_checksum,
+                        actual_checksum
+                    );
                 }
             }
         }

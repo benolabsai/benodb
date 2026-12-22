@@ -15,8 +15,8 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::ExecutionPlan;
 use datafusion::physical_plan::joins::HashJoinExec;
 
-use crate::core::sql::physical_plan::index_join::BenoDbIndexJoinExec;
 use crate::core::sql::physical_plan::BenoDbExec;
+use crate::core::sql::physical_plan::index_join::BenoDbIndexJoinExec;
 
 #[derive(Debug, Default)]
 pub struct IndexJoinOptimizerRule {}

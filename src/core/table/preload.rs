@@ -412,7 +412,7 @@ impl Table {
                     probes_run: 0,
                     clusters_warmed: 0,
                     duration_ms: t0.elapsed().as_millis(),
-                })
+                });
             }
         };
 
@@ -490,11 +490,7 @@ impl Table {
                 };
                 let total_bytes = {
                     let c = ci.total_codes_bytes();
-                    if c > 0 {
-                        c
-                    } else {
-                        ci.total_shard_bytes()
-                    }
+                    if c > 0 { c } else { ci.total_shard_bytes() }
                 };
                 let per_cluster = total_bytes.checked_div(n_centroids as u64).unwrap_or(0);
                 let budget_clusters = match (max_memory_bytes, per_cluster) {
@@ -879,10 +875,10 @@ impl Table {
             // Fall back to the blob length only if the container cannot be
             // stat'ed, so a failed HEAD degrades to the old behaviour rather
             // than disabling the budget entirely.
-            if let Some(len) = idx.blob_length {
-                if len > 0 {
-                    return len as u64;
-                }
+            if let Some(len) = idx.blob_length
+                && len > 0
+            {
+                return len as u64;
             }
             return 0;
         }

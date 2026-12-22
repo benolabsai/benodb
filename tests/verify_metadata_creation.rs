@@ -2,8 +2,8 @@
 
 use arrow::datatypes::{DataType, Field, Schema};
 use benodb::core::table::Table;
-use object_store::path::Path;
 use object_store::ObjectStoreExt as _;
+use object_store::path::Path;
 use std::sync::Arc;
 
 #[tokio::test]

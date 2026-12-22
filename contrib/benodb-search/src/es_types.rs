@@ -2,9 +2,9 @@
 
 //! ES-style JSON types shared across handlers.
 
+use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use benodb::BenoDbError;
 use serde::Serialize;
 use serde_json::Value;

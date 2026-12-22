@@ -162,15 +162,15 @@ impl HybridReader {
             };
 
             for i in 0..rows_to_process {
-                if let Some(ref eq_k) = eq_keep {
-                    if !eq_k.is_valid(i) || !eq_k.value(i) {
-                        continue;
-                    }
+                if let Some(ref eq_k) = eq_keep
+                    && (!eq_k.is_valid(i) || !eq_k.value(i))
+                {
+                    continue;
                 }
-                if let Some(ref m) = filter_mask {
-                    if !m.is_valid(i) || !m.value(i) {
-                        continue;
-                    }
+                if let Some(ref m) = filter_mask
+                    && (!m.is_valid(i) || !m.value(i))
+                {
+                    continue;
                 }
                 surviving.insert(row_ids[current_offset + i]);
             }

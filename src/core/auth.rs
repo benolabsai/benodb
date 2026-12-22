@@ -173,13 +173,13 @@ impl AuthConfig {
     /// Verify a bearer token (API key or JWT). Returns the claims on success.
     pub fn verify(&self, token: &str) -> Result<AuthClaims, String> {
         // API key first (constant-time).
-        if let Some(expected) = &self.api_key {
-            if expected.as_bytes().ct_eq(token.as_bytes()).into() {
-                return Ok(AuthClaims {
-                    subject: "api-key".to_string(),
-                    roles: vec!["admin".to_string()],
-                });
-            }
+        if let Some(expected) = &self.api_key
+            && expected.as_bytes().ct_eq(token.as_bytes()).into()
+        {
+            return Ok(AuthClaims {
+                subject: "api-key".to_string(),
+                roles: vec!["admin".to_string()],
+            });
         }
         // JWT.
         if self.jwt_secret.is_some() || self.jwt_public_key.is_some() {
@@ -272,10 +272,9 @@ impl AuthConfig {
             .get("nbf")
             .and_then(|v| v.as_f64().or_else(|| v.as_u64().map(|u| u as f64)))
             .map(|f| f as u64)
+            && now < nbf
         {
-            if now < nbf {
-                return Err("JWT not yet valid".to_string());
-            }
+            return Err("JWT not yet valid".to_string());
         }
         if let Some(expected) = &self.jwt_issuer {
             let iss = claims.get("iss").and_then(|v| v.as_str()).unwrap_or("");
@@ -310,7 +309,7 @@ fn verify_hs256(secret: &[u8], signing_input: &[u8], signature: &[u8]) -> Result
 
 /// RSA PKCS#1 v1.5 SHA-256 verification using a PEM public key.
 fn verify_rs256(pem: &[u8], signing_input: &[u8], signature: &[u8]) -> Result<(), String> {
-    use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
+    use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
     let der = pem_to_pkcs1_der(pem)?;
     let key = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, der);
     key.verify(signing_input, signature)

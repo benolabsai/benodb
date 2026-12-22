@@ -94,7 +94,7 @@ pub fn init_metrics_exporter() -> anyhow::Result<()> {
                 }
             };
             rt.block_on(async move {
-                use axum::{routing::get, Router};
+                use axum::{Router, routing::get};
                 let app = Router::new()
                     .route("/metrics", get(|| async { render_metrics() }))
                     .route("/health", get(|| async { "ok" }))
@@ -117,6 +117,8 @@ pub fn init_metrics_exporter() -> anyhow::Result<()> {
 pub fn init_metrics_exporter() -> anyhow::Result<()> {
     // Even without the scrape endpoint, an OTLP endpoint can be pushed to.
     crate::telemetry::otlp::spawn_pusher();
-    tracing::debug!("Metrics exporter is disabled. Enable the `observability` feature to start Prometheus metrics.");
+    tracing::debug!(
+        "Metrics exporter is disabled. Enable the `observability` feature to start Prometheus metrics."
+    );
     Ok(())
 }

@@ -429,7 +429,9 @@ impl BenoDbSession {
                     || err_str.contains("create index")
                     || (err_str.contains("Unsupported") && err_str.contains("Index"))
                 {
-                    anyhow::bail!("CREATE INDEX is not supported directly in session.sql(). Use table.add_index(col, algo) for embedded tables, or execute DDL via Flight SQL / Trino.");
+                    anyhow::bail!(
+                        "CREATE INDEX is not supported directly in session.sql(). Use table.add_index(col, algo) for embedded tables, or execute DDL via Flight SQL / Trino."
+                    );
                 }
                 return Err(e.into());
             }
@@ -509,7 +511,9 @@ pub fn sanitize_sql_query(query: &str) -> Result<String> {
 
     let final_query = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
     if final_query.contains(';') {
-        anyhow::bail!("SQL query contains disallowed multiple statements (';'). Use single-statement queries.");
+        anyhow::bail!(
+            "SQL query contains disallowed multiple statements (';'). Use single-statement queries."
+        );
     }
     Ok(final_query.to_string())
 }

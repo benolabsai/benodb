@@ -15,9 +15,9 @@
 use arrow::array::{FixedSizeListArray, Int64Array};
 use arrow::datatypes::{DataType, Field, Float32Type, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::manifest::IndexAlgorithm;
 use benodb::core::table::VectorSearchParams;
-use benodb::Table;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
@@ -267,10 +267,10 @@ async fn maintenance_churn_soak() {
             .expect("vector query");
         let mut returned_ids: Vec<i64> = Vec::new();
         for batch in &hits {
-            if let Some(column) = batch.column_by_name("id") {
-                if let Some(ids) = column.as_any().downcast_ref::<Int64Array>() {
-                    returned_ids.extend(ids.values().iter().copied());
-                }
+            if let Some(column) = batch.column_by_name("id")
+                && let Some(ids) = column.as_any().downcast_ref::<Int64Array>()
+            {
+                returned_ids.extend(ids.values().iter().copied());
             }
         }
         assert!(

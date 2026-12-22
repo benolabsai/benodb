@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
-use apache_avro::{types::Value as AvroValue, Schema as AvroSchema, Writer};
+use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
 use arrow::array::{FixedSizeListArray, Float32Array, Int32Array};
 use arrow::record_batch::RecordBatch;
 use benodb::Table;

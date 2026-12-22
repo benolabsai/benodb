@@ -26,10 +26,10 @@ impl CatalogConfig {
 
     pub fn load_default() -> Result<Self> {
         // 1. Check environment variable
-        if let Ok(path) = std::env::var("BDB_CONFIG") {
-            if fs::metadata(&path).is_ok() {
-                return Self::load_from_file(&path);
-            }
+        if let Ok(path) = std::env::var("BDB_CONFIG")
+            && fs::metadata(&path).is_ok()
+        {
+            return Self::load_from_file(&path);
         }
 
         // 2. Check current directory
@@ -49,6 +49,8 @@ impl CatalogConfig {
         }
 
         // 4. Fallback/Error
-        anyhow::bail!("No configuration file found. Checked ENV 'BDB_CONFIG', ./benodb.toml, and ~/.benodb/config.toml")
+        anyhow::bail!(
+            "No configuration file found. Checked ENV 'BDB_CONFIG', ./benodb.toml, and ~/.benodb/config.toml"
+        )
     }
 }

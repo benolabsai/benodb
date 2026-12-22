@@ -145,10 +145,10 @@ impl IvfIndex {
                     q_vec
                 };
                 for (vec, row_id) in list {
-                    if let Some(f) = filter {
-                        if !f.contains(*row_id as u32) {
-                            continue;
-                        }
+                    if let Some(f) = filter
+                        && !f.contains(*row_id as u32)
+                    {
+                        continue;
                     }
                     candidates.push((*row_id, l2_distance_squared(q_to_use, vec)));
                 }
@@ -361,7 +361,7 @@ pub fn simple_kmeans_with_seed(
                 centroids.push(vectors[idx].clone());
                 continue;
             }
-            let mut target = rng.gen::<f64>() * total;
+            let mut target = rng.r#gen::<f64>() * total;
             let mut chosen = training_indices.len() - 1;
             for (i, &d) in min_d2.iter().enumerate() {
                 target -= d as f64;
@@ -394,14 +394,13 @@ pub fn simple_kmeans_with_seed(
             dim,
             k,
             max_iters,
-        ) {
-            if trained_centroids.len() == k * dim && trained_labels.len() == sample_size {
-                let final_cents: Vec<Vec<f32>> =
-                    trained_centroids.chunks(dim).map(|c| c.to_vec()).collect();
-                let final_labels: Vec<usize> =
-                    trained_labels.into_iter().map(|x| x as usize).collect();
-                return Ok((final_cents, final_labels));
-            }
+        ) && trained_centroids.len() == k * dim
+            && trained_labels.len() == sample_size
+        {
+            let final_cents: Vec<Vec<f32>> =
+                trained_centroids.chunks(dim).map(|c| c.to_vec()).collect();
+            let final_labels: Vec<usize> = trained_labels.into_iter().map(|x| x as usize).collect();
+            return Ok((final_cents, final_labels));
         }
     }
 

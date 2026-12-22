@@ -2,11 +2,11 @@
 #![allow(dead_code)]
 
 use arrow::array::{
-    Array, BinaryArray, ListArray, StructArray, UInt32Array, UInt64Array, UInt8Array,
+    Array, BinaryArray, ListArray, StructArray, UInt8Array, UInt32Array, UInt64Array,
 };
 use arrow::buffer::Buffer;
 use arrow::record_batch::RecordBatch;
-use arrow_ipc::reader::{read_footer_length, FileDecoder};
+use arrow_ipc::reader::{FileDecoder, read_footer_length};
 use arrow_ipc::{convert::fb_to_schema, root_as_footer};
 use std::sync::Arc;
 
@@ -402,10 +402,10 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         });
 
         let mut entry_valid = true;
-        if let Some(f) = filter {
-            if !f.contains(self.data_id_array.value(entry_point) as u32) {
-                entry_valid = false;
-            }
+        if let Some(f) = filter
+            && !f.contains(self.data_id_array.value(entry_point) as u32)
+        {
+            entry_valid = false;
         }
         if entry_valid {
             return_points.push(Candidate {
@@ -416,10 +416,11 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
 
         while let Some(c) = candidate_points.pop() {
             work.nodes += 1;
-            if let Some(f) = return_points.peek() {
-                if return_points.len() >= ef && -(c.dist) > f.dist {
-                    break;
-                }
+            if let Some(f) = return_points.peek()
+                && return_points.len() >= ef
+                && -(c.dist) > f.dist
+            {
+                break;
             }
 
             self.with_neighbors(c.idx, layer, |neighbors| {
@@ -440,10 +441,10 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
                         };
 
                         let mut enters_return = is_promising;
-                        if let Some(f) = filter {
-                            if !f.contains(self.data_id_array.value(e_idx) as u32) {
-                                enters_return = false;
-                            }
+                        if let Some(f) = filter
+                            && !f.contains(self.data_id_array.value(e_idx) as u32)
+                        {
+                            enters_return = false;
                         }
 
                         if is_promising || enters_return {

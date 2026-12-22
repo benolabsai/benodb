@@ -15,12 +15,12 @@ use std::sync::Arc;
 use anyhow::Result;
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
-use benodb::core::iceberg::{read_manifest, read_manifest_list, IcebergManifestEntry};
-use benodb::core::storage::create_object_store;
 use benodb::Table;
-use object_store::path::Path as ObjPath;
+use benodb::core::iceberg::{IcebergManifestEntry, read_manifest, read_manifest_list};
+use benodb::core::storage::create_object_store;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
+use object_store::path::Path as ObjPath;
 use tempfile::tempdir;
 
 fn schema() -> Arc<Schema> {
@@ -41,14 +41,12 @@ fn latest_metadata(dir: &std::path::Path) -> Result<serde_json::Value> {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        if let Some(rest) = name.strip_prefix('v') {
-            if let Some(num) = rest.strip_suffix(".metadata.json") {
-                if let Ok(v) = num.parse::<u64>() {
-                    if best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true) {
-                        best = Some((v, path));
-                    }
-                }
-            }
+        if let Some(rest) = name.strip_prefix('v')
+            && let Some(num) = rest.strip_suffix(".metadata.json")
+            && let Ok(v) = num.parse::<u64>()
+            && best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true)
+        {
+            best = Some((v, path));
         }
     }
     let (_, path) = best.ok_or_else(|| anyhow::anyhow!("no metadata json found"))?;

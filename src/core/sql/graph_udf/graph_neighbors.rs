@@ -2,7 +2,7 @@
 #![allow(unused_imports, unused_mut, unused_variables, dead_code)]
 
 use crate::core::sql::graph_udf::graph_view::{
-    extract_scalar_u32, extract_scalar_u64, GraphAccumulatorBase,
+    GraphAccumulatorBase, extract_scalar_u32, extract_scalar_u64,
 };
 use arrow::array::{Array, ArrayRef, Float64Array, UInt32Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Fields};
@@ -109,17 +109,16 @@ impl Accumulator for GraphNeighborsAccumulator {
         let node_idx = 4;
         let hops_idx = 5;
 
-        if states.len() > node_idx {
-            if let Some(val) = extract_scalar_u64(&states[node_idx], 0) {
-                self.node = Some(val);
-            }
+        if states.len() > node_idx
+            && let Some(val) = extract_scalar_u64(&states[node_idx], 0)
+        {
+            self.node = Some(val);
         }
-        if states.len() > hops_idx {
-            if let Some(val) = extract_scalar_u32(&states[hops_idx], 0) {
-                if self.hops.is_none() {
-                    self.hops = Some(val);
-                }
-            }
+        if states.len() > hops_idx
+            && let Some(val) = extract_scalar_u32(&states[hops_idx], 0)
+            && self.hops.is_none()
+        {
+            self.hops = Some(val);
         }
 
         Ok(())
@@ -168,15 +167,17 @@ impl Accumulator for GraphNeighborsAccumulator {
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         self.base.update_edge_batch(values, Some(4), Some(5))?;
-        if values.len() > 2 && !values[2].is_empty() {
-            if let Some(val) = extract_scalar_u64(&values[2], 0) {
-                self.node = Some(val);
-            }
+        if values.len() > 2
+            && !values[2].is_empty()
+            && let Some(val) = extract_scalar_u64(&values[2], 0)
+        {
+            self.node = Some(val);
         }
-        if values.len() > 3 && !values[3].is_empty() {
-            if let Some(val) = extract_scalar_u32(&values[3], 0) {
-                self.hops = Some(val);
-            }
+        if values.len() > 3
+            && !values[3].is_empty()
+            && let Some(val) = extract_scalar_u32(&values[3], 0)
+        {
+            self.hops = Some(val);
         }
 
         Ok(())

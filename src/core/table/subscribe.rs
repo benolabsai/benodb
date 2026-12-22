@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;

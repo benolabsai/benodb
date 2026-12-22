@@ -12,16 +12,16 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
-use axum::Router;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use benodb_search::handlers::{
     bulk, cluster, docs, graph_search, indices, mapping, metrics, permissions, search, snapshots,
 };
-use benodb_search::state::{resolve_catalog, resolve_storage_uri, AppState};
+use benodb_search::state::{AppState, resolve_catalog, resolve_storage_uri};
 
 // Heap profiling is opt-in (`--features dhat-heap`). As a global allocator,
 // `dhat::Alloc` conflicts with the jemalloc global allocator that the
@@ -146,28 +146,27 @@ async fn main() {
 
     // Optional NRT convenience: periodically flush every index so newly
     // written documents become searchable without an explicit `_refresh`.
-    if let Ok(secs) = std::env::var("BDB_SEARCH_AUTO_REFRESH_SECS") {
-        if let Ok(secs) = secs.parse::<u64>() {
-            if secs > 0 {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(secs));
-                    ticker.tick().await; // first tick completes immediately
-                    loop {
-                        ticker.tick().await;
-                        let indexes = state.list_indexes().await.unwrap_or_default();
-                        for index in indexes {
-                            if let Err(e) =
-                                benodb_search::handlers::docs::refresh_core(&state, &index).await
-                            {
-                                tracing::warn!(index, error = %e, "auto-refresh failed for index");
-                            }
-                        }
+    if let Ok(secs) = std::env::var("BDB_SEARCH_AUTO_REFRESH_SECS")
+        && let Ok(secs) = secs.parse::<u64>()
+        && secs > 0
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(secs));
+            ticker.tick().await; // first tick completes immediately
+            loop {
+                ticker.tick().await;
+                let indexes = state.list_indexes().await.unwrap_or_default();
+                for index in indexes {
+                    if let Err(e) =
+                        benodb_search::handlers::docs::refresh_core(&state, &index).await
+                    {
+                        tracing::warn!(index, error = %e, "auto-refresh failed for index");
                     }
-                });
-                tracing::info!(secs, "auto-refresh enabled");
+                }
             }
-        }
+        });
+        tracing::info!(secs, "auto-refresh enabled");
     }
 
     let app = Router::new()
@@ -314,7 +313,9 @@ async fn main() {
     let qdrant_bind = std::env::var("BDB_QDRANT_BIND").unwrap_or_else(|_| bind.clone());
     let is_loopback = |b: &str| b == "127.0.0.1" || b == "::1" || b == "localhost";
     if (!is_loopback(&bind) || !is_loopback(&qdrant_bind)) && !auth.enabled() {
-        tracing::error!("Network-exposed bind address without authentication credentials! Set BDB_API_KEY or JWT config.");
+        tracing::error!(
+            "Network-exposed bind address without authentication credentials! Set BDB_API_KEY or JWT config."
+        );
         std::process::exit(1);
     }
 

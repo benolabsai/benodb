@@ -25,11 +25,7 @@ fn first_string(batches: &[RecordBatch]) -> Option<String> {
 fn first_bool(batches: &[RecordBatch]) -> Option<bool> {
     let b = batches.first()?;
     let s = b.column(0).as_any().downcast_ref::<BooleanArray>()?;
-    if s.is_null(0) {
-        None
-    } else {
-        Some(s.value(0))
-    }
+    if s.is_null(0) { None } else { Some(s.value(0)) }
 }
 
 fn first_list(batches: &[RecordBatch]) -> Option<Vec<String>> {

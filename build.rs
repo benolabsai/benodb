@@ -31,26 +31,24 @@ fn get_git_version() -> String {
     if let Ok(output) = Command::new("git")
         .args(["describe", "--tags", "--abbrev=0"])
         .output()
+        && output.status.success()
     {
-        if output.status.success() {
-            let tag = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            // Remove 'v' prefix if present (e.g., v0.1.2 -> 0.1.2)
-            if let Some(stripped) = tag.strip_prefix('v') {
-                return stripped.to_string();
-            }
-            return tag;
+        let tag = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        // Remove 'v' prefix if present (e.g., v0.1.2 -> 0.1.2)
+        if let Some(stripped) = tag.strip_prefix('v') {
+            return stripped.to_string();
         }
+        return tag;
     }
 
     // Fall back to getting current commit hash
     if let Ok(output) = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
         .output()
+        && output.status.success()
     {
-        if output.status.success() {
-            let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            return format!("{}-{}", env!("CARGO_PKG_VERSION"), hash);
-        }
+        let hash = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return format!("{}-{}", env!("CARGO_PKG_VERSION"), hash);
     }
 
     // Final fallback to Cargo.toml version

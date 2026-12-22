@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use crate::core::sql::graph_udf::graph_view::{extract_scalar_u64, GraphAccumulatorBase};
+use crate::core::sql::graph_udf::graph_view::{GraphAccumulatorBase, extract_scalar_u64};
 use ahash::AHashMap as HashMap;
 use arrow::array::{Array, ArrayRef, ListBuilder, UInt64Builder};
 use arrow::datatypes::{DataType, Field};
@@ -101,30 +101,32 @@ impl Accumulator for AllShortestPathsAccumulator {
         let start_idx = states.len().saturating_sub(2).max(4);
         let end_idx = states.len().saturating_sub(1).max(5);
 
-        if states.len() > start_idx {
-            if let Some(val) = extract_scalar_u64(&states[start_idx], 0) {
-                self.start = Some(val);
-            }
+        if states.len() > start_idx
+            && let Some(val) = extract_scalar_u64(&states[start_idx], 0)
+        {
+            self.start = Some(val);
         }
-        if states.len() > end_idx {
-            if let Some(val) = extract_scalar_u64(&states[end_idx], 0) {
-                self.end = Some(val);
-            }
+        if states.len() > end_idx
+            && let Some(val) = extract_scalar_u64(&states[end_idx], 0)
+        {
+            self.end = Some(val);
         }
         Ok(())
     }
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         self.base.update_edge_batch(values, Some(4), Some(5))?;
-        if values.len() > 2 && !values[2].is_empty() {
-            if let Some(val) = extract_scalar_u64(&values[2], 0) {
-                self.start = Some(val);
-            }
+        if values.len() > 2
+            && !values[2].is_empty()
+            && let Some(val) = extract_scalar_u64(&values[2], 0)
+        {
+            self.start = Some(val);
         }
-        if values.len() > 3 && !values[3].is_empty() {
-            if let Some(val) = extract_scalar_u64(&values[3], 0) {
-                self.end = Some(val);
-            }
+        if values.len() > 3
+            && !values[3].is_empty()
+            && let Some(val) = extract_scalar_u64(&values[3], 0)
+        {
+            self.end = Some(val);
         }
         Ok(())
     }
@@ -171,10 +173,10 @@ impl Accumulator for AllShortestPathsAccumulator {
                             dist.insert(n, alt);
                             prev.insert(n, vec![curr]);
                             do_push = true;
-                        } else if dist[&n] == alt {
-                            if let Some(p) = prev.get_mut(&n) {
-                                p.push(curr);
-                            }
+                        } else if dist[&n] == alt
+                            && let Some(p) = prev.get_mut(&n)
+                        {
+                            p.push(curr);
                         }
                         if do_push {
                             q.push_back(n);

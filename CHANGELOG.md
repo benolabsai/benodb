@@ -1,5 +1,71 @@
 ## [0.20.2] - 2026-12-22
 
+### Rust Edition 2024
+
+- Migrated all 6 workspace crates (`benodb`, `benodb-iceberg`, `benodb-gpu-ann`,
+  `benodb-flight`, `benodb-search`, `benodb-mcp`) from `edition = "2021"` to
+  `edition = "2024"` (MSRV remains `1.100.0`).
+- Applied `cargo fix --edition`, collapsed nested `if let` blocks into Rust
+  2024 `let` chains, and fixed 2 hardcoded MCP scratch-schema test assertions
+  to use `scratch_schema_for_subject(...)`.
+
+### Security, correctness, and Iceberg lineage fixes (#196)
+
+- **Manifest pruning (`src/core/manifest/manager/load.rs`)**:
+  `load_manifest_list_decoded` now only decodes and prunes `identity` partition
+  fields (keyed by source column name), preventing transformed bounds (`day`,
+  `year`, `bucket`, `truncate`) from causing false manifest pruning.
+- **MCP tenant isolation (`contrib/benodb-mcp/src/server.rs`)**:
+  `scratch_schema_for_subject` appends a 12-hex-char SHA-256 suffix of the raw
+  trimmed subject so distinct subjects that sanitize alike cannot collide;
+  `default_scratch_ttl()` now logs a warning on unparseable
+  `BDB_MCP_SCRATCH_TTL_SECS` and keeps the 24h default (`"0"` explicitly
+  disables expiration).
+- **Path traversal (`src/core/table/stage.rs`)**:
+  `register_parquet_files_async` explicitly rejects relative `..` components
+  and propagates `Path::parse` errors instead of falling back to `Path::from`.
+- **Keyset delete (`src/core/table/maintenance.rs`)**:
+  `delete_by_keys_async` skips SQL `NULL` rows before string comparison (so
+  `"null"` cannot delete `NULL` rows), keeps literal `""` keys, and quotes the
+  column name in its coarse-prune SQL.
+- **Bulk-load deferral (`src/core/table/write.rs`)**:
+  `maybe_auto_build_cluster_index_async` returns early when `defer_indexes` is
+  set so bulk loads do not trigger a mid-load cluster-index build.
+- **CUDA vector cache (`src/core/index/gpu.rs`)**:
+  Caps `CudaBackend` cached vector batches at `MAX_CACHED_VECTOR_BYTES` (64 MiB)
+  to bound host+device memory.
+- **Iceberg lineage counts (`benodb-iceberg`, `manifest/manager/commit.rs`)**:
+  Added `ManifestChunk` and tracked `added` vs `existing` file/row counts
+  separately in `ManifestListEntry` to match entry lineage (`status = 0`).
+- **Commit-group CAS (`src/core/table/commit_group.rs`)**:
+  Uses conditional `PutMode::Create` / `PutMode::Update` for `LATEST.json`
+  (falling back to unconditional PUT only on `NotImplemented`/`NotSupported`).
+- **Puffin codec map (`src/core/index/hnsw_ivf.rs`)**:
+  Keyed `load_lazy_from_store` codecs by `(offset, length)` span instead of raw
+  `filename`.
+- **Workspace clippy cleanup**: cleared all remaining warnings across
+  `benodb-flight` and integration tests (`test_delta_crawler`,
+  `test_embedded_concurrency`, `test_register_parquet_inplace`,
+  `test_storage_stall`).
+
+### Ranged Puffin reads on object stores (#194, #195)
+
+- Added `read_puffin_footer_ranged`, `read_puffin_blob_range`, and
+  `read_puffin_blob_by_type_ranged` in `src/core/puffin.rs`, charging every
+  ranged GET to `CLUSTER_RANGE_GETS` / `CLUSTER_RANGE_BYTES`.
+- `HnswIvfIndex::load_centroids_from_puffin` uses ranged GETs on remote object
+  stores instead of downloading the whole container (local stores keep `mmap`).
+- `HnswIvfIndex::load_from_puffin` now uses a range-backed `LazyPuffinBlobs`
+  (`PuffinBlobSource::Remote`) on remote object stores — fetching only the
+  footer trailer, footer payload, and centroids blob at load time (3 ranged
+  GETs), then hydrating only the probed clusters' graph and mapping blobs via
+  `HnswIvfIndex::hydrate_clusters` before `search_hnsw_ivf`.
+- Added `tests/test_puffin_range.rs` verifying GET/byte counts, cache reuse,
+  and exact top-1 search; fixed `clippy::items_after_test_module` in
+  `src/core/puffin.rs`; serialized the global staging-dir leak check in
+  `tests/test_embedded_concurrency.rs` with `STAGING_GATE` to fix the parallel
+  `llvm-cov` flake.
+
 ### 8-bit quantizers default to a refine factor of 2
 
 `QuantizerImpl::default_refine_factor` now returns 2 for the 8-bit quantizers
@@ -8,6 +74,7 @@ per precision in `BENCHMARK_REPORT.md` §9. A search that passes no explicit
 `refine_factor` now reranks 2k candidates from Parquet: 1M SIFT TQ8 cluster
 search at default probes moves from recall 0.9778 @ 320 qps to **0.9994 @
 255 qps**; glove-100 1.18M reaches 0.9812 @ 129 qps (was ~0.908 at rf=1).
+
 ### Automatic table-level cluster index for large tables (BDB_AUTO_CLUSTER_INDEX)
 
 A vector-indexed table above `BDB_AUTO_CLUSTER_MIN_ROWS` rows (default
@@ -37,6 +104,17 @@ did, reset with the existing `bdb.reset_reader_stats()` before a measured pass:
   rerank and the unquantized cluster fallback).
 
 Documented in `docs/BENCHMARKING.md` §"Query work counters".
+
+### Shared residency probing, throttling harness, and benchmarks
+
+- Extracted shared `MmapOwner`, `mincore` residency-probe helpers, and one
+  `BDB_INDEX_RESIDENCY_PROBE` gate in `src/core/index/residency.rs`, applied
+  across cluster index, `hnsw_ivf` mmaps, and CSR graph mappings.
+- Added the HTTP-aware object-store throttle proxy, shared `ThrottledStore`
+  in `core::testing`, WAL part upload retry in `bench_throttling`, and
+  `tests/test_storage_stall.rs`.
+- Added the cluster-index benchmark harness (`run_cluster.py`) and
+  documentation, plus the 1M CPU `gist-960-euclidean` competitor result.
 
 ## [0.20.1] - 2026-12-21
 

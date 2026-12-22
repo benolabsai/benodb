@@ -5,10 +5,10 @@ use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 use std::sync::Arc;
 
+use crate::SegmentConfig;
 use crate::core::error::BenoDbError;
 use crate::core::manifest::ManifestManager;
 use crate::telemetry::metrics::INGEST_ROWS_TOTAL;
-use crate::SegmentConfig;
 
 use super::{CommitPhase, PendingCommit, PendingIndexBuild, PendingWrite, Table};
 use crate::core::index::memory::InMemoryVectorIndex;
@@ -673,12 +673,15 @@ impl Table {
         // using the potential EVOLVED schema.
         for batch in &batches {
             for field in target_schema.fields() {
-                if !field.is_nullable() {
-                    if let Some(col) = batch.column_by_name(field.name()) {
-                        if col.null_count() > 0 {
-                            return Err(anyhow::anyhow!("Null constraint violation: column '{}' is NOT NULL but batch contains {} nulls", field.name(), col.null_count()));
-                        }
-                    }
+                if !field.is_nullable()
+                    && let Some(col) = batch.column_by_name(field.name())
+                    && col.null_count() > 0
+                {
+                    return Err(anyhow::anyhow!(
+                        "Null constraint violation: column '{}' is NOT NULL but batch contains {} nulls",
+                        field.name(),
+                        col.null_count()
+                    ));
                 }
             }
         }
@@ -733,21 +736,22 @@ impl Table {
         // Only use explicitly configured index columns — do NOT auto-detect by column name.
         // Auto-detecting "embedding" caused silent 15s HNSW builds on every write.
         let mut target_col = self.indexing.index_columns.read().first().cloned();
-        if target_col.is_none() && self.indexing.index_all {
-            if let Some(first) = batches.first() {
-                target_col = first
-                    .schema()
-                    .fields()
-                    .iter()
-                    .find(|f| {
-                        matches!(
-                            f.data_type(),
-                            arrow::datatypes::DataType::List(_)
-                                | arrow::datatypes::DataType::FixedSizeList(_, _)
-                        )
-                    })
-                    .map(|f| f.name().clone());
-            }
+        if target_col.is_none()
+            && self.indexing.index_all
+            && let Some(first) = batches.first()
+        {
+            target_col = first
+                .schema()
+                .fields()
+                .iter()
+                .find(|f| {
+                    matches!(
+                        f.data_type(),
+                        arrow::datatypes::DataType::List(_)
+                            | arrow::datatypes::DataType::FixedSizeList(_, _)
+                    )
+                })
+                .map(|f| f.name().clone());
         }
 
         // 1. Vector extraction task — validated and prepared BEFORE appending to the WAL
@@ -1093,17 +1097,17 @@ impl Table {
         // force-reload the newly committed manifest instead of serving stale indexes.
         {
             let mut pc_guard = self.commit_buffer.pending_commit.lock();
-            if let Some(pc) = pc_guard.as_mut() {
-                if pc.id == commit_id {
-                    pc.phase = CommitPhase::ManifestCommitted;
-                    pc.frozen_memory_index = None;
-                    pc.segment_entries = staged.segment_entries;
-                    pc.v3_row_id_base = staged.v3_row_id_base;
-                    pc.added_rows_total = staged.added_rows_total;
-                    pc.committed_manifest = Some(staged.new_manifest);
-                    pc.should_update_schema = staged.should_update_schema;
-                    pc.pending_builds = staged.pending_builds;
-                }
+            if let Some(pc) = pc_guard.as_mut()
+                && pc.id == commit_id
+            {
+                pc.phase = CommitPhase::ManifestCommitted;
+                pc.frozen_memory_index = None;
+                pc.segment_entries = staged.segment_entries;
+                pc.v3_row_id_base = staged.v3_row_id_base;
+                pc.added_rows_total = staged.added_rows_total;
+                pc.committed_manifest = Some(staged.new_manifest);
+                pc.should_update_schema = staged.should_update_schema;
+                pc.pending_builds = staged.pending_builds;
             }
         }
         {
@@ -1139,46 +1143,49 @@ impl Table {
                 .is_some_and(|pc| pc.id == expected_id && pc.phase == CommitPhase::Staging);
             if !matches_staging {
                 false
-            } else if let Some(pc) = pc_guard.take() {
-                let mut restored: Vec<PendingWrite> = pc
-                    .batches
-                    .into_iter()
-                    .zip(pc.wal_tx_ids)
-                    .zip(pc.epochs)
-                    .map(|((batch, tx_id), epoch)| PendingWrite {
-                        batch,
-                        tx_id,
-                        epoch,
-                    })
-                    .collect();
-                let current_pending = std::mem::take(&mut *pending);
-                restored.extend(current_pending);
-                *pending = restored;
-
-                let current_idx = idx_guard.take();
-                match (pc.frozen_memory_index, current_idx) {
-                    (Some(mut frozen), Some(current)) => {
-                        if let Err(e) = frozen.extend_from(&current) {
-                            tracing::warn!(
-                                "Failed to merge concurrent memory_index during staging rollback: {}",
-                                e
-                            );
-                        }
-                        *idx_guard = Some(frozen);
-                    }
-                    (Some(frozen), None) => {
-                        *idx_guard = Some(frozen);
-                    }
-                    (None, Some(current)) => {
-                        *idx_guard = Some(current);
-                    }
-                    (None, None) => {
-                        *idx_guard = None;
-                    }
-                }
-                true
             } else {
-                false
+                match pc_guard.take() {
+                    Some(pc) => {
+                        let mut restored: Vec<PendingWrite> = pc
+                            .batches
+                            .into_iter()
+                            .zip(pc.wal_tx_ids)
+                            .zip(pc.epochs)
+                            .map(|((batch, tx_id), epoch)| PendingWrite {
+                                batch,
+                                tx_id,
+                                epoch,
+                            })
+                            .collect();
+                        let current_pending = std::mem::take(&mut *pending);
+                        restored.extend(current_pending);
+                        *pending = restored;
+
+                        let current_idx = idx_guard.take();
+                        match (pc.frozen_memory_index, current_idx) {
+                            (Some(mut frozen), Some(current)) => {
+                                if let Err(e) = frozen.extend_from(&current) {
+                                    tracing::warn!(
+                                        "Failed to merge concurrent memory_index during staging rollback: {}",
+                                        e
+                                    );
+                                }
+                                *idx_guard = Some(frozen);
+                            }
+                            (Some(frozen), None) => {
+                                *idx_guard = Some(frozen);
+                            }
+                            (None, Some(current)) => {
+                                *idx_guard = Some(current);
+                            }
+                            (None, None) => {
+                                *idx_guard = None;
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                }
             }
         };
 
@@ -1530,10 +1537,15 @@ impl Table {
                         if let Some(first) = list.into_iter().next() {
                             res.push(first);
                         }
-                    } else if let Ok(merged) = arrow::compute::concat_batches(&schema, &list) {
-                        res.push(merged);
                     } else {
-                        res.extend(list);
+                        match arrow::compute::concat_batches(&schema, &list) {
+                            Ok(merged) => {
+                                res.push(merged);
+                            }
+                            _ => {
+                                res.extend(list);
+                            }
+                        }
                     }
                 }
                 res
@@ -1605,11 +1617,14 @@ impl Table {
                         }
                     } else {
                         let schema = list[0].schema();
-                        if let Ok(merged) = arrow::compute::concat_batches(&schema, &list) {
-                            res.push((pv, merged));
-                        } else {
-                            for b in list {
-                                res.push((pv.clone(), b));
+                        match arrow::compute::concat_batches(&schema, &list) {
+                            Ok(merged) => {
+                                res.push((pv, merged));
+                            }
+                            _ => {
+                                for b in list {
+                                    res.push((pv.clone(), b));
+                                }
                             }
                         }
                     }
@@ -1837,10 +1852,10 @@ impl Table {
                 {
                     let cfgs = self.indexing.index_configs.read();
                     for field in &mut manifest_schema.fields {
-                        if let Some(cfg) = cfgs.get(&field.name) {
-                            if !cfg.algorithms.is_empty() {
-                                field.indexes = cfg.algorithms.clone();
-                            }
+                        if let Some(cfg) = cfgs.get(&field.name)
+                            && !cfg.algorithms.is_empty()
+                        {
+                            field.indexes = cfg.algorithms.clone();
                         }
                     }
                 }
@@ -1941,25 +1956,24 @@ impl Table {
 
             let added_rows_total: i64 = all_new_entries.iter().map(|e| e.record_count).sum();
 
-            if !pk_cols.is_empty() {
-                if let Err(e) = self
+            if !pk_cols.is_empty()
+                && let Err(e) = self
                     .validate_staged_entries_primary_keys(
                         &all_new_entries,
                         &pk_cols,
                         Some(commit_id),
                     )
                     .await
-                {
-                    self.cleanup_staged_segment_files(&all_new_entries).await;
-                    return Err(e);
-                }
+            {
+                self.cleanup_staged_segment_files(&all_new_entries).await;
+                return Err(e);
             }
 
-            if let Some(ref guard) = _cross_process_guard {
-                if let Err(e) = guard.verify_valid().await {
-                    self.cleanup_staged_segment_files(&all_new_entries).await;
-                    return Err(e);
-                }
+            if let Some(ref guard) = _cross_process_guard
+                && let Err(e) = guard.verify_valid().await
+            {
+                self.cleanup_staged_segment_files(&all_new_entries).await;
+                return Err(e);
             }
 
             // WS2 crash boundary: immediately before the atomic manifest publish point.

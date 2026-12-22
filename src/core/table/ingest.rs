@@ -16,14 +16,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::SegmentConfig;
 use crate::core::manifest::{CommitMetadata, ManifestEntry, ManifestManager};
 use crate::core::segment::HybridSegmentWriter;
+use crate::core::table::Table;
 use crate::core::table::coordinator::{
     ClaimOutcome, ObjectStoreCoordinator, WorkCoordinator, WorkUnit,
 };
 use crate::core::table::state::ColumnIndexConfig;
-use crate::core::table::Table;
-use crate::SegmentConfig;
 use object_store::ObjectStoreExt as _;
 
 /// Sidecar (relative to the table root) recording completed work units.

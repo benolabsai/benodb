@@ -22,11 +22,11 @@ use anyhow::Result;
 use arrow::array::Int32Array;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::table::builder::TableBuilder;
 use benodb::core::testing::ThrottledStore;
-use benodb::Table;
-use object_store::memory::InMemory;
 use object_store::ObjectStore;
+use object_store::memory::InMemory;
 use tempfile::tempdir;
 
 // ---------------------------------------------------------------------------
@@ -65,10 +65,10 @@ async fn read_all_ids(table: &Table) -> Result<Vec<i32>> {
     let batches = table.read_async(None, None, None).await?;
     let mut ids = Vec::new();
     for b in &batches {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                ids.extend(arr.iter().flatten());
-            }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            ids.extend(arr.iter().flatten());
         }
     }
     Ok(ids)
@@ -352,7 +352,11 @@ async fn main() -> Result<()> {
             res.delta_read_p99_ms,
             res.harness_retries_503,
             res.engine_occ_retries,
-            if res.content_verified { "100% Match" } else { "FAIL" },
+            if res.content_verified {
+                "100% Match"
+            } else {
+                "FAIL"
+            },
             res.status
         );
         results.push(res);

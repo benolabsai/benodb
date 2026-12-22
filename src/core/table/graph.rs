@@ -163,39 +163,42 @@ impl Table {
                                 let edges_str = format!("{}.graph_v2.csr.edges", idx.file_path);
                                 let dict_str = format!("{}.graph_v2.csr.dict", idx.file_path);
 
-                                if let (Ok(offsets_mmap), Ok(edges_mmap), Ok(dict_mmap)) = (
+                                match (
                                     cache.get_mmap(&offsets_str).await,
                                     cache.get_mmap(&edges_str).await,
                                     cache.get_mmap(&dict_str).await,
                                 ) {
-                                    match MmapCsrGraph::try_from_mmaps(
-                                        offsets_mmap,
-                                        edges_mmap,
-                                        dict_mmap,
-                                    ) {
-                                        Ok(graph) => {
-                                            col_segments
-                                                .entry(col.to_string())
-                                                .or_default()
-                                                .push(graph);
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                column = %col,
-                                                file = %idx.file_path,
-                                                error = %e,
-                                                "failed to validate loose CSR sidecars; \
-                                                 falling back to a relational scan"
-                                            );
+                                    (Ok(offsets_mmap), Ok(edges_mmap), Ok(dict_mmap)) => {
+                                        match MmapCsrGraph::try_from_mmaps(
+                                            offsets_mmap,
+                                            edges_mmap,
+                                            dict_mmap,
+                                        ) {
+                                            Ok(graph) => {
+                                                col_segments
+                                                    .entry(col.to_string())
+                                                    .or_default()
+                                                    .push(graph);
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    column = %col,
+                                                    file = %idx.file_path,
+                                                    error = %e,
+                                                    "failed to validate loose CSR sidecars; \
+                                                     falling back to a relational scan"
+                                                );
+                                            }
                                         }
                                     }
-                                } else {
-                                    tracing::warn!(
-                                        column = %col,
-                                        file = %idx.file_path,
-                                        "failed to mmap loose CSR sidecars; \
-                                         falling back to a relational scan"
-                                    );
+                                    _ => {
+                                        tracing::warn!(
+                                            column = %col,
+                                            file = %idx.file_path,
+                                            "failed to mmap loose CSR sidecars; \
+                                             falling back to a relational scan"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -346,59 +349,59 @@ impl Table {
         }
 
         // Fast path: CSR index if available and no relation filtering is requested
-        if options.allowed_relations.is_none() {
-            if let Some(ref col) = options.graph_column {
-                let rev_col = format!("{col}_rev");
-                // A reverse CSR is registered either under `{col}_rev` or, for an
-                // edge table declared with `table_type = 'edge'`
-                // (`ensure_edge_indexes`), under the target endpoint column.
-                // Accept both so an undirected traversal actually takes the CSR
-                // fast path for edge tables (#4).
-                let endpoint_target = if options.directed {
-                    None
-                } else {
-                    let (_, tgt) = self
-                        .resolve_endpoint_columns(
-                            options.source_column.as_deref(),
-                            options.target_column.as_deref(),
-                        )
-                        .await;
-                    (tgt != *col).then_some(tgt)
-                };
-                let mut cols_to_load: Vec<&str> = vec![col.as_str()];
-                if !options.directed {
-                    cols_to_load.push(rev_col.as_str());
-                    if let Some(ref tgt) = endpoint_target {
-                        cols_to_load.push(tgt.as_str());
-                    }
+        if options.allowed_relations.is_none()
+            && let Some(ref col) = options.graph_column
+        {
+            let rev_col = format!("{col}_rev");
+            // A reverse CSR is registered either under `{col}_rev` or, for an
+            // edge table declared with `table_type = 'edge'`
+            // (`ensure_edge_indexes`), under the target endpoint column.
+            // Accept both so an undirected traversal actually takes the CSR
+            // fast path for edge tables (#4).
+            let endpoint_target = if options.directed {
+                None
+            } else {
+                let (_, tgt) = self
+                    .resolve_endpoint_columns(
+                        options.source_column.as_deref(),
+                        options.target_column.as_deref(),
+                    )
+                    .await;
+                (tgt != *col).then_some(tgt)
+            };
+            let mut cols_to_load: Vec<&str> = vec![col.as_str()];
+            if !options.directed {
+                cols_to_load.push(rev_col.as_str());
+                if let Some(ref tgt) = endpoint_target {
+                    cols_to_load.push(tgt.as_str());
                 }
+            }
 
-                let mut indices = self
-                    .load_graph_indices(&cols_to_load)
-                    .await
-                    .unwrap_or_default();
-                if let Some(forward) = indices.remove(col) {
-                    let reverse = if !options.directed {
-                        indices.remove(&rev_col).or_else(|| {
-                            endpoint_target.as_ref().and_then(|tgt| indices.remove(tgt))
-                        })
-                    } else {
-                        None
-                    };
+            let mut indices = self
+                .load_graph_indices(&cols_to_load)
+                .await
+                .unwrap_or_default();
+            if let Some(forward) = indices.remove(col) {
+                let reverse = if !options.directed {
+                    indices
+                        .remove(&rev_col)
+                        .or_else(|| endpoint_target.as_ref().and_then(|tgt| indices.remove(tgt)))
+                } else {
+                    None
+                };
 
-                    // If undirected traversal was requested but no reverse CSR exists,
-                    // fall through to relational path so traversal is complete.
-                    if options.directed || reverse.is_some() {
-                        return Ok(csr_bfs_visited(
-                            &forward,
-                            reverse.as_ref(),
-                            &options.seeds,
-                            options.hops,
-                            options.directed,
-                            options.max_degree,
-                            options.max_nodes,
-                        ));
-                    }
+                // If undirected traversal was requested but no reverse CSR exists,
+                // fall through to relational path so traversal is complete.
+                if options.directed || reverse.is_some() {
+                    return Ok(csr_bfs_visited(
+                        &forward,
+                        reverse.as_ref(),
+                        &options.seeds,
+                        options.hops,
+                        options.directed,
+                        options.max_degree,
+                        options.max_nodes,
+                    ));
                 }
             }
         }
@@ -502,10 +505,10 @@ impl Table {
             }
 
             if let Some(neighbors) = adj.get(&node) {
-                if let Some(limit) = options.max_degree {
-                    if neighbors.len() > limit {
-                        continue;
-                    }
+                if let Some(limit) = options.max_degree
+                    && neighbors.len() > limit
+                {
+                    continue;
                 }
 
                 for &nbr in neighbors {
@@ -1044,36 +1047,39 @@ impl Table {
         let mut edges = HashSet::new();
         let col_to_check = graph_column.unwrap_or(src_col_name.as_str());
 
-        if let Ok(Some(forward)) = self.load_graph_index(col_to_check).await {
-            for &u in &node_set {
-                for v in forward.get_neighbors(u) {
-                    if node_set.contains(&v) {
-                        edges.insert((u, v));
+        match self.load_graph_index(col_to_check).await {
+            Ok(Some(forward)) => {
+                for &u in &node_set {
+                    for v in forward.get_neighbors(u) {
+                        if node_set.contains(&v) {
+                            edges.insert((u, v));
+                        }
                     }
                 }
             }
-        } else {
-            let batches = self.read_async(None, None, None).await?;
+            _ => {
+                let batches = self.read_async(None, None, None).await?;
 
-            for batch in &batches {
-                let b_schema = batch.schema();
-                let src_idx = match b_schema.index_of(&src_col_name) {
-                    Ok(i) => i,
-                    Err(_) => continue,
-                };
-                let tgt_idx = match b_schema.index_of(&tgt_col_name) {
-                    Ok(i) => i,
-                    Err(_) => continue,
-                };
+                for batch in &batches {
+                    let b_schema = batch.schema();
+                    let src_idx = match b_schema.index_of(&src_col_name) {
+                        Ok(i) => i,
+                        Err(_) => continue,
+                    };
+                    let tgt_idx = match b_schema.index_of(&tgt_col_name) {
+                        Ok(i) => i,
+                        Err(_) => continue,
+                    };
 
-                let sources = extract_u64_values(batch.column(src_idx).as_ref());
-                let targets = extract_u64_values(batch.column(tgt_idx).as_ref());
+                    let sources = extract_u64_values(batch.column(src_idx).as_ref());
+                    let targets = extract_u64_values(batch.column(tgt_idx).as_ref());
 
-                for i in 0..batch.num_rows() {
-                    if let (Some(Some(s)), Some(Some(t))) =
-                        (sources.get(i).copied(), targets.get(i).copied())
-                    {
-                        if node_set.contains(&s) && node_set.contains(&t) {
+                    for i in 0..batch.num_rows() {
+                        if let (Some(Some(s)), Some(Some(t))) =
+                            (sources.get(i).copied(), targets.get(i).copied())
+                            && node_set.contains(&s)
+                            && node_set.contains(&t)
+                        {
                             edges.insert((s, t));
                         }
                     }
@@ -1120,7 +1126,7 @@ impl Table {
         seeds: &[u64],
         hops: u32,
     ) -> Result<crate::core::sql::graph_udf::graph_view::GraphMode> {
-        use crate::core::sql::graph_udf::graph_view::{graph_memory_budget_bytes, GraphMode};
+        use crate::core::sql::graph_udf::graph_view::{GraphMode, graph_memory_budget_bytes};
         match mode {
             GraphMode::Auto => {
                 let est = self.estimate_regional_subgraph_bytes(seeds, hops).await?;
@@ -1145,7 +1151,7 @@ impl Table {
         graph_column: Option<&str>,
     ) -> Result<Box<dyn crate::core::sql::graph_udf::graph_view::GraphView>> {
         use crate::core::sql::graph_udf::graph_view::{
-            graph_memory_budget_bytes, CachingGraph, GraphMode,
+            CachingGraph, GraphMode, graph_memory_budget_bytes,
         };
         let col = graph_column.unwrap_or("source");
         match mode {
@@ -1293,7 +1299,7 @@ impl Table {
         mode: crate::core::sql::graph_udf::graph_view::GraphMode,
     ) -> Result<crate::core::sql::graph_udf::drift_search::DriftSearchResult> {
         use crate::core::sql::graph_udf::drift_search::{
-            execute_drift_search, DriftSearchParams, HeuristicFollowUpGenerator,
+            DriftSearchParams, HeuristicFollowUpGenerator, execute_drift_search,
         };
 
         // `graph_view` already restricts every mode to the regional node set, so
@@ -1416,10 +1422,8 @@ pub fn csr_bfs_visited(
             }
             if let Some(limit) = max_degree {
                 let mut degree = forward.get_degree(node);
-                if !directed {
-                    if let Some(rev) = reverse {
-                        degree += rev.get_degree(node);
-                    }
+                if !directed && let Some(rev) = reverse {
+                    degree += rev.get_degree(node);
                 }
                 if degree > limit {
                     continue;
@@ -1433,15 +1437,13 @@ pub fn csr_bfs_visited(
                     next.push(n);
                 }
             }
-            if !directed {
-                if let Some(rev) = reverse {
-                    for n in rev.get_neighbors(node) {
-                        if budget_exhausted(&visited) {
-                            break;
-                        }
-                        if visited.insert(n) {
-                            next.push(n);
-                        }
+            if !directed && let Some(rev) = reverse {
+                for n in rev.get_neighbors(node) {
+                    if budget_exhausted(&visited) {
+                        break;
+                    }
+                    if visited.insert(n) {
+                        next.push(n);
                     }
                 }
             }

@@ -17,13 +17,13 @@ use benodb::core::manifest::{
 };
 use benodb::core::metadata::TableMetadata;
 use benodb::core::table::{
-    drain_background_tasks, ClaimOutcome, IngestOptions, MergeMode, ObjectStoreCoordinator, Table,
-    WorkCoordinator, WorkUnit,
+    ClaimOutcome, IngestOptions, MergeMode, ObjectStoreCoordinator, Table, WorkCoordinator,
+    WorkUnit, drain_background_tasks,
 };
-use object_store::path::Path as ObjPath;
 use object_store::ObjectStoreExt as _;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use object_store::path::Path as ObjPath;
 use parquet::arrow::ArrowWriter;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

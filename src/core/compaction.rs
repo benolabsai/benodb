@@ -1,16 +1,16 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
+use crate::SegmentConfig;
 use crate::core::manifest::ManifestManager;
 use crate::core::reader::HybridReader;
 use crate::core::segment::HybridSegmentWriter;
 use crate::core::storage::create_object_store;
 use crate::telemetry::metrics::COMPACTION_DURATION_SECONDS;
-use crate::SegmentConfig;
 use anyhow::{Context, Result};
 use futures::StreamExt;
-use object_store::path::Path;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
+use object_store::path::Path;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::fs;
@@ -803,7 +803,8 @@ mod tests {
         // GC-vs-writer grace period (default 60s) would protect the just-written
         // files, so disable it for the test. This is the only vacuum test in the
         // lib, so the process-global env var is safe here.
-        std::env::set_var("BDB_VACUUM_MIN_FILE_AGE_SECS", "0");
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("BDB_VACUUM_MIN_FILE_AGE_SECS", "0") };
 
         let temp_dir = tempfile::tempdir()?;
         let uri = format!("file://{}", temp_dir.path().to_str().unwrap());

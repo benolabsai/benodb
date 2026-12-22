@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use arrow::array::{
-    BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, Int32Array, Int8Array,
+    BinaryArray, BooleanArray, Decimal128Array, DictionaryArray, Int8Array, Int32Array,
     StringArray, Time32MillisecondArray,
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};

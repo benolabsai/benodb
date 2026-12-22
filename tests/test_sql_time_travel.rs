@@ -105,10 +105,12 @@ async fn sql_as_of_and_at_snapshot_read_old_versions() -> Result<()> {
 
     // Unknown table / unknown snapshot version fail loudly.
     assert!(session.sql("SELECT * FROM nope AS OF 1").await.is_err());
-    assert!(session
-        .sql(&format!("SELECT * FROM t AS OF {}", v2 + 1000))
-        .await
-        .is_err());
+    assert!(
+        session
+            .sql(&format!("SELECT * FROM t AS OF {}", v2 + 1000))
+            .await
+            .is_err()
+    );
 
     Ok(())
 }

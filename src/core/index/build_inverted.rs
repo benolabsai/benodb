@@ -446,34 +446,34 @@ impl crate::core::segment::HybridSegmentWriter {
                         }
                     })
                 });
-                if let Some(paths) = json_paths {
-                    if !paths.is_empty() {
-                        let mut batch_postings = BTreeMap::new();
-                        let mut covered = Vec::new();
-                        crate::core::index::json_path::accumulate_json_path_postings(
-                            col_array,
-                            &paths,
-                            row_offset,
-                            &mut batch_postings,
-                            &mut covered,
-                        )?;
-                        let mut jp_lock = self.json_path_data.lock();
-                        let entry = jp_lock.entry(col_name.to_string()).or_default();
-                        for (key, mut rows) in batch_postings {
-                            entry.0.entry(key).or_default().append(&mut rows);
-                        }
-                        for p in covered {
-                            if !entry.1.iter().any(|existing| existing == &p) {
-                                entry.1.push(p);
-                            }
-                        }
-                        tracing::info!(
-                            "  Buffered JSON-path postings for column '{}' ({} paths, offset={})",
-                            col_name,
-                            paths.len(),
-                            row_offset
-                        );
+                if let Some(paths) = json_paths
+                    && !paths.is_empty()
+                {
+                    let mut batch_postings = BTreeMap::new();
+                    let mut covered = Vec::new();
+                    crate::core::index::json_path::accumulate_json_path_postings(
+                        col_array,
+                        &paths,
+                        row_offset,
+                        &mut batch_postings,
+                        &mut covered,
+                    )?;
+                    let mut jp_lock = self.json_path_data.lock();
+                    let entry = jp_lock.entry(col_name.to_string()).or_default();
+                    for (key, mut rows) in batch_postings {
+                        entry.0.entry(key).or_default().append(&mut rows);
                     }
+                    for p in covered {
+                        if !entry.1.iter().any(|existing| existing == &p) {
+                            entry.1.push(p);
+                        }
+                    }
+                    tracing::info!(
+                        "  Buffered JSON-path postings for column '{}' ({} paths, offset={})",
+                        col_name,
+                        paths.len(),
+                        row_offset
+                    );
                 }
 
                 tracing::info!(

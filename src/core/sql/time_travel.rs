@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use std::sync::{Arc, OnceLock};
 
-use super::session::BenoDbSession;
 use super::BenoDbTableProvider;
+use super::session::BenoDbSession;
 
 /// `<ident>[.<ident>] AS OF <digits>` or `... AT SNAPSHOT <digits>`.
 fn time_travel_re() -> Result<&'static Regex> {

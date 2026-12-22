@@ -2,8 +2,8 @@
 
 use crate::core::storage::create_object_store;
 use anyhow::Result;
-use object_store::path::Path;
 use object_store::ObjectStoreExt as _;
+use object_store::path::Path;
 use object_store::{ObjectStore, PutMode, PutOptions, UpdateVersion};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -70,22 +70,22 @@ impl CatalogPolicy {
             return false;
         }
         // 2. Explicit readonly schemas strictly veto
-        if let Some(ref ro) = self.readonly_schemas {
-            if ro.iter().any(|r| r.eq_ignore_ascii_case(&s)) {
-                return false;
-            }
+        if let Some(ref ro) = self.readonly_schemas
+            && ro.iter().any(|r| r.eq_ignore_ascii_case(&s))
+        {
+            return false;
         }
         // 3. Explicit immutable schemas strictly veto
-        if let Some(ref imm) = self.immutable_schemas {
-            if imm.iter().any(|r| r.eq_ignore_ascii_case(&s)) {
-                return false;
-            }
+        if let Some(ref imm) = self.immutable_schemas
+            && imm.iter().any(|r| r.eq_ignore_ascii_case(&s))
+        {
+            return false;
         }
         // 3b. Explicit no-access schemas are never writable
-        if let Some(ref na) = self.no_access_schemas {
-            if na.iter().any(|r| r.eq_ignore_ascii_case(&s)) {
-                return false;
-            }
+        if let Some(ref na) = self.no_access_schemas
+            && na.iter().any(|r| r.eq_ignore_ascii_case(&s))
+        {
+            return false;
         }
         // 4. Must be explicitly allowed in readwrite_schemas
         if let Some(ref rw) = self.readwrite_schemas {
@@ -487,10 +487,10 @@ pub fn resolve_permissions_for_untrusted_connector(
                 .default_write_schema
                 .clone()
                 .or_else(|| {
-                    if let Some(ref dw) = client_default_write {
-                        if final_rw.contains(&dw.to_ascii_lowercase()) {
-                            return Some(dw.clone());
-                        }
+                    if let Some(ref dw) = client_default_write
+                        && final_rw.contains(&dw.to_ascii_lowercase())
+                    {
+                        return Some(dw.clone());
                     }
                     final_rw.first().cloned()
                 })

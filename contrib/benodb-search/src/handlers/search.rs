@@ -13,14 +13,14 @@ use std::time::Instant;
 
 use arrow::array::{
     Array, BooleanArray, Date32Array, Date64Array, FixedSizeListArray, Float32Array, Float64Array,
-    Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, ListArray, RecordBatch,
-    StringArray, StructArray, TimestampMicrosecondArray, UInt16Array, UInt32Array, UInt64Array,
-    UInt8Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, ListArray, RecordBatch,
+    StringArray, StructArray, TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 use arrow::datatypes::DataType;
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use benodb::core::index::VectorValue;
 use benodb::core::planner::{FilterExpr, QueryPlanner};
 use benodb::core::search::{HybridSearchCoordinator, KeywordSearchParams, ScoredResult};
@@ -33,8 +33,8 @@ use crate::es_types::{
 };
 use crate::handlers::docs::ID_COLUMN;
 use crate::state::AppState;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 use super::es_response;
@@ -45,12 +45,11 @@ pub async fn search(
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
     Json(mut body): Json<Value>,
 ) -> Response {
-    if let Some(scroll) = params.get("scroll") {
-        if let Some(obj) = body.as_object_mut() {
-            if !obj.contains_key("scroll") {
-                obj.insert("scroll".to_string(), Value::String(scroll.clone()));
-            }
-        }
+    if let Some(scroll) = params.get("scroll")
+        && let Some(obj) = body.as_object_mut()
+        && !obj.contains_key("scroll")
+    {
+        obj.insert("scroll".to_string(), Value::String(scroll.clone()));
     }
     es_response(search_core(&state, &index, &body).await)
 }
@@ -415,10 +414,10 @@ fn parse_request(body: &Value) -> Result<SearchRequest, BenoDbError> {
     if let Some(source) = obj.get("_source").or_else(|| obj.get("source")) {
         req.source = Some(parse_source(source)?);
     }
-    if let Some(k) = obj.get("rrf_k").and_then(Value::as_f64) {
-        if k > 0.0 {
-            req.rrf_k = Some(k as f32);
-        }
+    if let Some(k) = obj.get("rrf_k").and_then(Value::as_f64)
+        && k > 0.0
+    {
+        req.rrf_k = Some(k as f32);
     }
     if let Some(aggs) = obj.get("aggs").or_else(|| obj.get("aggregations")) {
         if !aggs.is_object() {
@@ -538,10 +537,10 @@ fn parse_request(body: &Value) -> Result<SearchRequest, BenoDbError> {
         }
     }
     // ES 8-style top-level `knn`; a `query` object containing `knn` wins.
-    if req.vector.is_none() {
-        if let Some(knn) = obj.get("knn") {
-            req.vector = Some(parse_knn(knn)?);
-        }
+    if req.vector.is_none()
+        && let Some(knn) = obj.get("knn")
+    {
+        req.vector = Some(parse_knn(knn)?);
     }
 
     if req.scroll.is_some() && req.sort.is_none() {
@@ -891,10 +890,10 @@ fn parse_knn(spec: &Value) -> Result<VectorSearchParams, BenoDbError> {
         return Err(bad_request("knn: 'k' must be greater than 0"));
     }
     let mut params = VectorSearchParams::new(&field, VectorValue::Float32(values), k);
-    if let Some(nc) = m.get("num_candidates").and_then(Value::as_u64) {
-        if nc > 0 {
-            params = params.with_ef_search(nc as usize);
-        }
+    if let Some(nc) = m.get("num_candidates").and_then(Value::as_u64)
+        && nc > 0
+    {
+        params = params.with_ef_search(nc as usize);
     }
     Ok(params)
 }
@@ -1472,15 +1471,15 @@ fn bool_to_sql(value: &Value, ctx: &str) -> Result<String, BenoDbError> {
             parts.push(format!("NOT ({})", clause_to_sql(clause, ctx)?));
         }
     }
-    if let Some(arr) = m.get("should").and_then(Value::as_array) {
-        if !arr.is_empty() {
-            let mut should_parts = Vec::new();
-            for clause in arr {
-                should_parts.push(clause_to_sql(clause, ctx)?);
-            }
-            if !should_parts.is_empty() {
-                parts.push(format!("({})", should_parts.join(" OR ")));
-            }
+    if let Some(arr) = m.get("should").and_then(Value::as_array)
+        && !arr.is_empty()
+    {
+        let mut should_parts = Vec::new();
+        for clause in arr {
+            should_parts.push(clause_to_sql(clause, ctx)?);
+        }
+        if !should_parts.is_empty() {
+            parts.push(format!("({})", should_parts.join(" OR ")));
         }
     }
     if parts.is_empty() {
@@ -1572,17 +1571,15 @@ async fn resolve_nested_array_query(
                     }
                     if let Ok(mini_batch) =
                         RecordBatch::try_new(struct_schema.clone(), struct_arr.columns().to_vec())
+                        && let Ok(mask) = planner.evaluate_expr(&mini_batch, &filter_expr)
+                        && mask.true_count() > 0
                     {
-                        if let Ok(mask) = planner.evaluate_expr(&mini_batch, &filter_expr) {
-                            if mask.true_count() > 0 {
-                                let doc_id = if let Some(id_col) = id_col {
-                                    id_col.value(row_idx).to_string()
-                                } else {
-                                    format!("0:{row_idx}")
-                                };
-                                matching_ids.push(Value::String(doc_id));
-                            }
-                        }
+                        let doc_id = if let Some(id_col) = id_col {
+                            id_col.value(row_idx).to_string()
+                        } else {
+                            format!("0:{row_idx}")
+                        };
+                        matching_ids.push(Value::String(doc_id));
                     }
                 }
             }
@@ -1800,38 +1797,38 @@ async fn resolve_relation_queries_inner(
                     }));
                 }
 
-                if let Some(edge_idx) = edge_index {
-                    if state.index_exists(edge_idx).await {
-                        let edge_table = state.open_or_create(edge_idx, &None).await?;
-                        let parent_seeds: Vec<u64> = parent_ids
-                            .iter()
-                            .filter_map(|s| s.parse::<u64>().ok())
+                if let Some(edge_idx) = edge_index
+                    && state.index_exists(edge_idx).await
+                {
+                    let edge_table = state.open_or_create(edge_idx, &None).await?;
+                    let parent_seeds: Vec<u64> = parent_ids
+                        .iter()
+                        .filter_map(|s| s.parse::<u64>().ok())
+                        .collect();
+                    if !parent_seeds.is_empty() {
+                        let options = GraphNeighborhoodOptions {
+                            seeds: parent_seeds,
+                            hops: 1,
+                            directed: true,
+                            ..Default::default()
+                        };
+                        let children = edge_table
+                            .graph_neighborhood(&options)
+                            .await
+                            .unwrap_or_default();
+                        let child_ids_json: Vec<Value> = children
+                            .into_iter()
+                            .map(|c| Value::String(c.to_string()))
                             .collect();
-                        if !parent_seeds.is_empty() {
-                            let options = GraphNeighborhoodOptions {
-                                seeds: parent_seeds,
-                                hops: 1,
-                                directed: true,
-                                ..Default::default()
-                            };
-                            let children = edge_table
-                                .graph_neighborhood(&options)
-                                .await
-                                .unwrap_or_default();
-                            let child_ids_json: Vec<Value> = children
-                                .into_iter()
-                                .map(|c| Value::String(c.to_string()))
-                                .collect();
-                            return Ok(if child_ids_json.is_empty() {
-                                serde_json::json!({
-                                    "term": { "_id": "__bdb_no_match__" }
-                                })
-                            } else {
-                                serde_json::json!({
-                                    "terms": { "_id": child_ids_json }
-                                })
-                            });
-                        }
+                        return Ok(if child_ids_json.is_empty() {
+                            serde_json::json!({
+                                "term": { "_id": "__bdb_no_match__" }
+                            })
+                        } else {
+                            serde_json::json!({
+                                "terms": { "_id": child_ids_json }
+                            })
+                        });
                     }
                 }
 
@@ -1839,23 +1836,24 @@ async fn resolve_relation_queries_inner(
                     if let Some(pf) = spec_obj.get("parent_field").and_then(Value::as_str) {
                         pf.to_string()
                     } else if state.index_exists(target_index).await {
-                        if let Ok(target_table) = state.open_or_create(target_index, &None).await {
-                            let schema = target_table.arrow_schema();
-                            let singular = parent_type.strip_suffix('s').unwrap_or(parent_type);
-                            let candidate_fields = [
-                                "parent_id",
-                                "_parent",
-                                "parent",
-                                &format!("{parent_type}_id"),
-                                &format!("{singular}_id"),
-                            ];
-                            candidate_fields
-                                .iter()
-                                .find(|&&f| schema.field_with_name(f).is_ok())
-                                .unwrap_or(&"parent_id")
-                                .to_string()
-                        } else {
-                            "parent_id".to_string()
+                        match state.open_or_create(target_index, &None).await {
+                            Ok(target_table) => {
+                                let schema = target_table.arrow_schema();
+                                let singular = parent_type.strip_suffix('s').unwrap_or(parent_type);
+                                let candidate_fields = [
+                                    "parent_id",
+                                    "_parent",
+                                    "parent",
+                                    &format!("{parent_type}_id"),
+                                    &format!("{singular}_id"),
+                                ];
+                                candidate_fields
+                                    .iter()
+                                    .find(|&&f| schema.field_with_name(f).is_ok())
+                                    .unwrap_or(&"parent_id")
+                                    .to_string()
+                            }
+                            _ => "parent_id".to_string(),
                         }
                     } else {
                         "parent_id".to_string()
@@ -2061,11 +2059,7 @@ pub async fn search_core(
                         let va = get_json_path(&a.source, &sc.field);
                         let vb = get_json_path(&b.source, &sc.field);
                         let c = compare_json_values(va, vb);
-                        if sc.descending {
-                            c.reverse()
-                        } else {
-                            c
-                        }
+                        if sc.descending { c.reverse() } else { c }
                     };
                     if cmp != Ordering::Equal {
                         return cmp;
@@ -2170,10 +2164,10 @@ pub async fn search_core(
             .unwrap_or_default()
             .as_secs();
         let mut next_body = body.clone();
-        if let Some(sa) = next_search_after {
-            if let Some(b_obj) = next_body.as_object_mut() {
-                b_obj.insert("search_after".to_string(), Value::Array(sa));
-            }
+        if let Some(sa) = next_search_after
+            && let Some(b_obj) = next_body.as_object_mut()
+        {
+            b_obj.insert("search_after".to_string(), Value::Array(sa));
         }
         let token = ScrollToken {
             index: index.to_string(),
@@ -2269,10 +2263,10 @@ pub async fn execute_scroll(
     }
 
     let mut body = token.body.clone();
-    if let Some(s) = scroll_override {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("scroll".to_string(), Value::String(s.to_string()));
-        }
+    if let Some(s) = scroll_override
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("scroll".to_string(), Value::String(s.to_string()));
     }
 
     search_core(state, &token.index, &body).await
@@ -2386,10 +2380,10 @@ fn row_to_json(
         if name == ID_COLUMN || (c == num - 1 && hide_trailing) {
             continue;
         }
-        if let Some(sf) = source {
-            if !sf.keep(name) {
-                continue;
-            }
+        if let Some(sf) = source
+            && !sf.keep(name)
+        {
+            continue;
         }
         let col = batch.column(c);
         obj.insert(name.clone(), value_to_json(col, i));
@@ -4269,10 +4263,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp_phrase.hits.total.value, 1);
-        assert!(resp_phrase.hits.hits[0].source["title"]
-            .as_str()
-            .unwrap()
-            .contains("Italian"));
+        assert!(
+            resp_phrase.hits.hits[0].source["title"]
+                .as_str()
+                .unwrap()
+                .contains("Italian")
+        );
 
         // 3. query_string with range and wildcard
         let resp_range = search_core(
@@ -4307,10 +4303,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp_simple.hits.total.value, 1);
-        assert!(resp_simple.hits.hits[0].source["title"]
-            .as_str()
-            .unwrap()
-            .contains("pasta"));
+        assert!(
+            resp_simple.hits.hits[0].source["title"]
+                .as_str()
+                .unwrap()
+                .contains("pasta")
+        );
 
         // 5. query_string inside bool.must
         let resp_bool = search_core(

@@ -6,14 +6,14 @@ use arrow::array::Array;
 use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
-use object_store::{path::Path, ObjectMeta};
+use object_store::{ObjectMeta, path::Path};
+use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
 };
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
-use parquet::arrow::ProjectionMask;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use roaring::RoaringBitmap;
@@ -108,7 +108,10 @@ impl HybridReader {
                                 if let Some(space_pos) = rest.find(' ') {
                                     if let Ok(expected_len) = rest[..space_pos].parse::<usize>() {
                                         if expected_len <= data.len() {
-                                            tracing::debug!("Retrying Bloom Filter parse with truncated length: {}", expected_len);
+                                            tracing::debug!(
+                                                "Retrying Bloom Filter parse with truncated length: {}",
+                                                expected_len
+                                            );
                                             Sbbf::from_bytes(&data[..expected_len])?
                                         } else {
                                             return Err(e.into());
@@ -283,22 +286,23 @@ impl HybridReader {
                     Some(prev) => prev & bm,
                     None => bm,
                 });
-                if let Some(ref bm) = intersected_bm {
-                    if bm.is_empty() {
-                        return Ok(false);
-                    }
+                if let Some(ref bm) = intersected_bm
+                    && bm.is_empty()
+                {
+                    return Ok(false);
                 }
             } else {
                 all_exact = false;
             }
         }
 
-        if any_index && all_exact {
-            if let Some(bm) = intersected_bm {
-                let deleted = self.load_merged_deletes().await?;
-                let alive = bm - deleted;
-                return Ok(!alive.is_empty());
-            }
+        if any_index
+            && all_exact
+            && let Some(bm) = intersected_bm
+        {
+            let deleted = self.load_merged_deletes().await?;
+            let alive = bm - deleted;
+            return Ok(!alive.is_empty());
         }
 
         // 3. Fallback: Full Scan (projecting PK columns; stream_all already applies position & equality deletes)
@@ -503,71 +507,72 @@ impl HybridReader {
                     (analyzer, source_type)
                 };
 
-            let batches = if let Some(cached) = crate::core::cache::INVERTED_INDEX_CACHE
+            let batches = match crate::core::cache::INVERTED_INDEX_CACHE
                 .get_with_metrics(&cache_key, "inverted_index")
                 .await
             {
-                // Repopulate analyzer/source_type metadata if ANALYZER_META_CACHE evicted independently.
-                if crate::core::cache::ANALYZER_META_CACHE
-                    .get(&cache_key)
-                    .await
-                    .is_none()
-                    || crate::core::cache::ANALYZER_META_CACHE
-                        .get(&source_type_key)
+                Some(cached) => {
+                    // Repopulate analyzer/source_type metadata if ANALYZER_META_CACHE evicted independently.
+                    if (crate::core::cache::ANALYZER_META_CACHE
+                        .get(&cache_key)
                         .await
                         .is_none()
-                {
-                    if let Ok(inv_bytes) = load_inv_bytes().await {
-                        if let Ok(builder) =
+                        || crate::core::cache::ANALYZER_META_CACHE
+                            .get(&source_type_key)
+                            .await
+                            .is_none())
+                        && let Ok(inv_bytes) = load_inv_bytes().await
+                        && let Ok(builder) =
                             parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
                                 Bytes::from(inv_bytes),
                             )
-                        {
-                            let (analyzer, source_type) = extract_inv_metadata(builder.metadata());
-                            crate::core::cache::ANALYZER_META_CACHE
-                                .insert(cache_key.clone(), analyzer)
-                                .await;
-                            crate::core::cache::ANALYZER_META_CACHE
-                                .insert(source_type_key.clone(), source_type)
-                                .await;
-                        }
+                    {
+                        let (analyzer, source_type) = extract_inv_metadata(builder.metadata());
+                        crate::core::cache::ANALYZER_META_CACHE
+                            .insert(cache_key.clone(), analyzer)
+                            .await;
+                        crate::core::cache::ANALYZER_META_CACHE
+                            .insert(source_type_key.clone(), source_type)
+                            .await;
                     }
+                    cached.as_ref().clone()
                 }
-                cached.as_ref().clone()
-            } else {
-                let inv_bytes = match load_inv_bytes().await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        if e.to_string().contains("not found") || e.to_string().contains("404") {
-                            return Ok(None);
+                _ => {
+                    let inv_bytes = match load_inv_bytes().await {
+                        Ok(b) => b,
+                        Err(e) => {
+                            if e.to_string().contains("not found") || e.to_string().contains("404")
+                            {
+                                return Ok(None);
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
+                    };
+
+                    let builder =
+                        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                            Bytes::from(inv_bytes),
+                        )?;
+
+                    let (analyzer, source_type) = extract_inv_metadata(builder.metadata());
+                    crate::core::cache::ANALYZER_META_CACHE
+                        .insert(cache_key.clone(), analyzer)
+                        .await;
+                    crate::core::cache::ANALYZER_META_CACHE
+                        .insert(source_type_key.clone(), source_type)
+                        .await;
+
+                    let reader = builder.build()?;
+                    let mut decoded = Vec::new();
+                    for batch_result in reader {
+                        decoded.push(batch_result?);
                     }
-                };
 
-                let builder =
-                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                        Bytes::from(inv_bytes),
-                    )?;
-
-                let (analyzer, source_type) = extract_inv_metadata(builder.metadata());
-                crate::core::cache::ANALYZER_META_CACHE
-                    .insert(cache_key.clone(), analyzer)
-                    .await;
-                crate::core::cache::ANALYZER_META_CACHE
-                    .insert(source_type_key.clone(), source_type)
-                    .await;
-
-                let reader = builder.build()?;
-                let mut decoded = Vec::new();
-                for batch_result in reader {
-                    decoded.push(batch_result?);
+                    crate::core::cache::INVERTED_INDEX_CACHE
+                        .insert(cache_key.clone(), Arc::new(decoded.clone()))
+                        .await;
+                    decoded
                 }
-
-                crate::core::cache::INVERTED_INDEX_CACHE
-                    .insert(cache_key.clone(), Arc::new(decoded.clone()))
-                    .await;
-                decoded
             };
 
             let analyzer = crate::core::cache::ANALYZER_META_CACHE
@@ -961,61 +966,68 @@ impl HybridReader {
         let pq_path_str = pq_path.to_string();
         let meta_cache_key = format!("{}/{}", self.cache_root(), pq_path_str);
 
-        let mut builder = if let Some((meta, size)) = crate::core::cache::PARQUET_META_CACHE
+        let mut builder = match crate::core::cache::PARQUET_META_CACHE
             .get_with_metrics(&meta_cache_key, "parquet_meta")
             .await
         {
-            // Cache Hit
-            let object_meta = ObjectMeta {
-                location: pq_path.clone(),
-                last_modified: Utc::now(),
-                size: size as u64,
-                e_tag: None,
-                version: None,
-            };
-            let reader = ObjectStoreReader::new(data_store.clone(), object_meta.location);
+            Some((meta, size)) => {
+                // Cache Hit
+                let object_meta = ObjectMeta {
+                    location: pq_path.clone(),
+                    last_modified: Utc::now(),
+                    size: size as u64,
+                    e_tag: None,
+                    version: None,
+                };
+                let reader = ObjectStoreReader::new(data_store.clone(), object_meta.location);
 
-            let arrow_meta = (*meta).clone();
-            ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta)
-        } else {
-            let head_res = if let Some(s) = self.config.file_size {
-                Ok((None, s as usize))
-            } else {
-                data_store.head(&pq_path).await.map(|m| {
-                    let s = m.size as usize;
-                    (Some(m), s)
-                })
-            };
+                let arrow_meta = (*meta).clone();
+                ParquetRecordBatchStreamBuilder::new_with_metadata(reader, arrow_meta)
+            }
+            _ => {
+                let head_res = if let Some(s) = self.config.file_size {
+                    Ok((None, s as usize))
+                } else {
+                    data_store.head(&pq_path).await.map(|m| {
+                        let s = m.size as usize;
+                        (Some(m), s)
+                    })
+                };
 
-            let (m_opt, size) = match head_res {
-                Ok(pair) => pair,
-                Err(e) if e.to_string().contains("not found") || e.to_string().contains("404") => {
-                    return Ok(vec![]); // Segment missing
-                }
-                Err(e) => return Err(e.into()),
-            };
+                let (m_opt, size) = match head_res {
+                    Ok(pair) => pair,
+                    Err(e)
+                        if e.to_string().contains("not found") || e.to_string().contains("404") =>
+                    {
+                        return Ok(vec![]); // Segment missing
+                    }
+                    Err(e) => return Err(e.into()),
+                };
 
-            let location = if let Some(m) = &m_opt {
-                m.location.clone()
-            } else {
-                pq_path.clone()
-            };
-            let mut reader = ObjectStoreReader::new(data_store.clone(), location.clone());
-            let options = ArrowReaderOptions::new()
-                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
-            let arrow_meta = match ArrowReaderMetadata::load_async(&mut reader, options).await {
-                Ok(m) => m,
-                Err(e) if e.to_string().contains("not found") || e.to_string().contains("404") => {
-                    return Ok(vec![]);
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let meta = Arc::new(arrow_meta);
-            crate::core::cache::PARQUET_META_CACHE
-                .insert(meta_cache_key, (meta.clone(), size))
-                .await;
-            let reader = ObjectStoreReader::new(data_store, location);
-            ParquetRecordBatchStreamBuilder::new_with_metadata(reader, (*meta).clone())
+                let location = if let Some(m) = &m_opt {
+                    m.location.clone()
+                } else {
+                    pq_path.clone()
+                };
+                let mut reader = ObjectStoreReader::new(data_store.clone(), location.clone());
+                let options = ArrowReaderOptions::new()
+                    .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional);
+                let arrow_meta = match ArrowReaderMetadata::load_async(&mut reader, options).await {
+                    Ok(m) => m,
+                    Err(e)
+                        if e.to_string().contains("not found") || e.to_string().contains("404") =>
+                    {
+                        return Ok(vec![]);
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let meta = Arc::new(arrow_meta);
+                crate::core::cache::PARQUET_META_CACHE
+                    .insert(meta_cache_key, (meta.clone(), size))
+                    .await;
+                let reader = ObjectStoreReader::new(data_store, location);
+                ParquetRecordBatchStreamBuilder::new_with_metadata(reader, (*meta).clone())
+            }
         };
 
         builder = builder.with_batch_size(65536);
@@ -1033,10 +1045,10 @@ impl HybridReader {
                 .collect();
             for del in &equality_deletes {
                 for column in &del.columns {
-                    if let Ok(idx) = file_arrow_schema.index_of(column) {
-                        if !column_indices.contains(&idx) {
-                            column_indices.push(idx);
-                        }
+                    if let Ok(idx) = file_arrow_schema.index_of(column)
+                        && !column_indices.contains(&idx)
+                    {
+                        column_indices.push(idx);
                     }
                 }
             }
@@ -1292,13 +1304,12 @@ impl HybridReader {
                         && f.min == f.max
                         && f.min_inclusive
                         && f.max_inclusive
+                        && let Some(ref min_val) = f.min
                     {
-                        if let Some(ref min_val) = f.min {
-                            matched_indices.push(i);
-                            values.push(min_val.clone());
-                            found = true;
-                            break;
-                        }
+                        matched_indices.push(i);
+                        values.push(min_val.clone());
+                        found = true;
+                        break;
                     }
                 }
                 if !found {
@@ -1357,12 +1368,11 @@ fn json_to_date32_day(value: &serde_json::Value) -> Option<i32> {
     if let Some(i) = value.as_i64() {
         return i32::try_from(i).ok();
     }
-    if let Some(s) = value.as_str() {
-        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            if let Some(epoch) = chrono::NaiveDate::from_ymd_opt(1970, 1, 1) {
-                return i32::try_from((d - epoch).num_days()).ok();
-            }
-        }
+    if let Some(s) = value.as_str()
+        && let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        && let Some(epoch) = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+    {
+        return i32::try_from((d - epoch).num_days()).ok();
     }
     None
 }
@@ -1386,10 +1396,10 @@ fn json_to_ts_day(value: &serde_json::Value) -> Option<i32> {
                     .ok();
             }
         }
-        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            if let Some(epoch) = chrono::NaiveDate::from_ymd_opt(1970, 1, 1) {
-                return i32::try_from((d - epoch).num_days()).ok();
-            }
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            && let Some(epoch) = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+        {
+            return i32::try_from((d - epoch).num_days()).ok();
         }
     }
     None
@@ -1813,29 +1823,35 @@ fn evaluate_ord_filter<'a, T: Ord>(
     parse: impl Fn(&'a serde_json::Value) -> Option<T>,
 ) -> bool {
     if let Some(ref min_val) = filter.min {
-        if let Some(bound) = parse(min_val) {
-            if if filter.min_inclusive {
-                key < bound
-            } else {
-                key <= bound
-            } {
-                return false;
+        match parse(min_val) {
+            Some(bound) => {
+                if if filter.min_inclusive {
+                    key < bound
+                } else {
+                    key <= bound
+                } {
+                    return false;
+                }
             }
-        } else {
-            *key_check_exact = false;
+            _ => {
+                *key_check_exact = false;
+            }
         }
     }
     if let Some(ref max_val) = filter.max {
-        if let Some(bound) = parse(max_val) {
-            if if filter.max_inclusive {
-                key > bound
-            } else {
-                key >= bound
-            } {
-                return false;
+        match parse(max_val) {
+            Some(bound) => {
+                if if filter.max_inclusive {
+                    key > bound
+                } else {
+                    key >= bound
+                } {
+                    return false;
+                }
             }
-        } else {
-            *key_check_exact = false;
+            _ => {
+                *key_check_exact = false;
+            }
         }
     }
     if let Some(ref values) = filter.values {
@@ -1952,19 +1968,17 @@ fn evaluate_inverted_key(
         let key_day = arr.value(i);
         if is_timestamp_day {
             *key_check_exact = false;
-            if let Some(ref min_val) = filter.min {
-                if let Some(min_day) = json_to_ts_day(min_val) {
-                    if key_day < min_day {
-                        return Ok(false);
-                    }
-                }
+            if let Some(ref min_val) = filter.min
+                && let Some(min_day) = json_to_ts_day(min_val)
+                && key_day < min_day
+            {
+                return Ok(false);
             }
-            if let Some(ref max_val) = filter.max {
-                if let Some(max_day) = json_to_ts_day(max_val) {
-                    if key_day > max_day {
-                        return Ok(false);
-                    }
-                }
+            if let Some(ref max_val) = filter.max
+                && let Some(max_day) = json_to_ts_day(max_val)
+                && key_day > max_day
+            {
+                return Ok(false);
             }
             if let Some(ref values) = filter.values {
                 let mut matched = false;
@@ -2105,10 +2119,10 @@ fn evaluate_inverted_key(
 #[cfg(test)]
 mod intersection_tests {
     use super::*;
-    use crate::core::manifest::IndexAlgorithm;
-    use crate::core::planner::{FilterExpr, QueryFilter};
     use crate::SegmentConfig;
     use crate::Table;
+    use crate::core::manifest::IndexAlgorithm;
+    use crate::core::planner::{FilterExpr, QueryFilter};
     use arrow::array::{Int32Array, StringArray};
     use arrow::record_batch::RecordBatch;
     use roaring::RoaringBitmap;

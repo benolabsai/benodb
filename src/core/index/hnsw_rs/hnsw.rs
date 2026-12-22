@@ -16,15 +16,15 @@ use std::cmp::Ordering;
 
 use parking_lot::{RwLock, RwLockReadGuard};
 use rayon::prelude::*;
-use std::sync::mpsc::channel;
 use std::sync::Arc;
+use std::sync::mpsc::channel;
 
 use std::any::type_name;
 
 use hashbrown::HashMap;
-use std::collections::binary_heap::BinaryHeap;
 #[allow(unused)]
 use std::collections::HashSet;
+use std::collections::binary_heap::BinaryHeap;
 
 // use log::debug;
 use log::trace;
@@ -573,7 +573,7 @@ impl<T: Clone + Send + Sync> PointIndexation<T> {
             log::trace!("definitive pushing of point {:?}", p_id);
             points_by_layer_ref[p_id.0 as usize].push(Arc::clone(&new_point));
         } // close write lock on points_by_layer
-          //
+        //
         let nb_point;
         {
             let mut lock_nb_point = self.nb_point.write();
@@ -633,11 +633,11 @@ impl<T: Clone + Send + Sync> PointIndexation<T> {
     /// returns the size of data vector in graph if any, else return 0
     pub fn get_data_dimension(&self) -> usize {
         let ep = self.entry_point.read();
-        let dim = match ep.as_ref() {
+
+        match ep.as_ref() {
             Some(point) => point.get_v().len(),
             None => 0,
-        };
-        dim
+        }
     }
 
     /// returns (**by cloning**) the data inside a point given it PointId, or None if PointId is not coherent.  
@@ -934,8 +934,10 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
     // parameters variations on the algorithm but not general use.
     #[allow(unused)]
     fn set_scale_modification(&mut self, scale_modification: f64) {
-        println!("\n scale modification factor {:?}, scale value : {:?} (factor must be between 0.5 and 2.)", 
-                    scale_modification, self.layer_indexed_points.layer_g.scale);
+        println!(
+            "\n scale modification factor {:?}, scale value : {:?} (factor must be between 0.5 and 2.)",
+            scale_modification, self.layer_indexed_points.layer_g.scale
+        );
         //
         if (0.5..=2.).contains(&scale_modification) {
             self.layer_indexed_points
@@ -1001,9 +1003,7 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
         //
         trace!(
             "entering search_layer with entry_point_id {:?} layer : {:?} ef {:?} ",
-            entry_point.p_id,
-            layer,
-            ef
+            entry_point.p_id, layer, ef
         );
         //
         // here we allocate a binary_heap on values not on reference beccause we want to return
@@ -1037,10 +1037,10 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
         )));
         // Only return entry point if it matches the filter!
         let mut entry_is_valid = true;
-        if let Some(f) = filter {
-            if !f.contains(entry_point.origin_id as u32) {
-                entry_is_valid = false;
-            }
+        if let Some(f) = filter
+            && !f.contains(entry_point.origin_id as u32)
+        {
+            entry_is_valid = false;
         }
         if entry_is_valid {
             return_points.push(Arc::new(PointWithOrder::new(
@@ -1067,8 +1067,14 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
                 if return_points.len() >= ef && -(c.dist_to_ref) > f_pt.dist_to_ref {
                     // this comparison requires that we are sure that distances compared are distances to the same point :
                     // This is the case we compare distance to point passed as arg.
-                    log::trace!("fast return from search_layer, nb points : {:?} \n \t c {:?} \n \t f {:?} dists: {:?}  {:?}", 
-                                    return_points.len(), c.point_ref.p_id, f_pt.point_ref.p_id, -(c.dist_to_ref), f_pt.dist_to_ref);
+                    log::trace!(
+                        "fast return from search_layer, nb points : {:?} \n \t c {:?} \n \t f {:?} dists: {:?}  {:?}",
+                        return_points.len(),
+                        c.point_ref.p_id,
+                        f_pt.point_ref.p_id,
+                        -(c.dist_to_ref),
+                        f_pt.dist_to_ref
+                    );
                     return return_points;
                 }
             }
@@ -1101,17 +1107,17 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
                             enters_return = false;
                         } else if return_points.len() < ef {
                             enters_return = true;
-                        } else if let Some(f_pt) = return_points.peek() {
-                            if e_dist_to_p < f_pt.dist_to_ref {
-                                enters_return = true;
-                            }
+                        } else if let Some(f_pt) = return_points.peek()
+                            && e_dist_to_p < f_pt.dist_to_ref
+                        {
+                            enters_return = true;
                         }
                     } else if return_points.len() < ef {
                         enters_return = true;
-                    } else if let Some(f_pt) = return_points.peek() {
-                        if e_dist_to_p < f_pt.dist_to_ref {
-                            enters_return = true;
-                        }
+                    } else if let Some(f_pt) = return_points.peek()
+                        && e_dist_to_p < f_pt.dist_to_ref
+                    {
+                        enters_return = true;
                     }
 
                     // For exploring, we use the graph traversal logic!
@@ -1144,7 +1150,7 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
                 }
             } // end of for on neighbours_c
         } // end of while in candidates
-          //
+        //
         trace!(
             "return from search_layer, nb points : {:?}",
             return_points.len()
@@ -1229,22 +1235,25 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
             // the heap conversion is useless beccause of the preceding test.
             // sorted_points = from_positive_binaryheap_to_negative_binary_heap(&mut sorted_points);
             //
-            if let Some(ep) = sorted_points.pop() {
-                // useful for projecting lower layer to upper layer. keep track of points encountered.
-                if new_point.neighbours.read()[l as usize].len()
-                    < self.get_max_nb_connection() as usize
-                {
-                    new_point.neighbours.write()[l as usize].push(Arc::clone(&ep));
+            match sorted_points.pop() {
+                Some(ep) => {
+                    // useful for projecting lower layer to upper layer. keep track of points encountered.
+                    if new_point.neighbours.read()[l as usize].len()
+                        < self.get_max_nb_connection() as usize
+                    {
+                        new_point.neighbours.write()[l as usize].push(Arc::clone(&ep));
+                    }
+                    // get the lowest distance point
+                    let tmp_dist = self.dist_f.eval(data, &ep.point_ref.v);
+                    if tmp_dist < dist_to_entry {
+                        enter_point_copy = Some(Arc::clone(&ep.point_ref));
+                        dist_to_entry = tmp_dist;
+                    }
                 }
-                // get the lowest distance point
-                let tmp_dist = self.dist_f.eval(data, &ep.point_ref.v);
-                if tmp_dist < dist_to_entry {
-                    enter_point_copy = Some(Arc::clone(&ep.point_ref));
-                    dist_to_entry = tmp_dist;
+                _ => {
+                    // this layer is not yet filled
+                    log::trace!("layer still empty  {} : got null list", l);
                 }
-            } else {
-                // this layer is not yet filled
-                log::trace!("layer still empty  {} : got null list", l);
             }
         }
         // now enter_point_id_copy contains id of nearest
@@ -1297,10 +1306,10 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
                 }
             }
         } // for l
-          //
-          // new_point has been inserted at the beginning in table
-          // so that we can call reverse_update_neighborhoodwe consitently
-          // now reverse update of neighbours.
+        //
+        // new_point has been inserted at the beginning in table
+        // so that we can call reverse_update_neighborhoodwe consitently
+        // now reverse update of neighbours.
         self.reverse_update_neighborhood_simple(Arc::clone(&new_point));
         //
         self.layer_indexed_points.check_entry_point(&new_point);
@@ -1447,7 +1456,7 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
                 candidates.push(Arc::new(PointWithOrder::new(p_point, -dist_topoint)));
             }
         } // end if extend_candidates
-          //
+        //
         let mut discarded_points = BinaryHeap::<Arc<PointWithOrder<T>>>::new();
         while !candidates.is_empty() && neighbours_vec.len() < nb_neighbours_asked {
             // compare distances of e to data. we do not need to recompute dists!
@@ -1880,7 +1889,7 @@ mod tests {
                 break;
             }
         } // end while
-          //
+        //
         assert_eq!(nb_dumped, nbcolumn);
     } // end of test_iter_point
 

@@ -4,10 +4,10 @@ use anyhow::Result;
 use arrow::array::{FixedSizeListArray, Float32Array, Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::index::VectorMetric;
 use benodb::core::manifest::{PartitionField, PartitionSpec};
 use benodb::core::table::VectorSearchParams;
-use benodb::Table;
 use std::sync::Arc;
 
 async fn clear_caches() {

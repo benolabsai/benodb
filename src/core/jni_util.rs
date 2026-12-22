@@ -66,13 +66,13 @@ pub fn arrow_type_from_str(s: &str) -> DataType {
     }
     if s.starts_with("FixedSizeList(") && s.ends_with(')') {
         let inner = &s[14..s.len() - 1];
-        if let Some((element, size)) = inner.rsplit_once(", ") {
-            if let Ok(dimension) = size.parse::<i32>() {
-                return DataType::FixedSizeList(
-                    Arc::new(Field::new("item", arrow_type_from_str(element), true)),
-                    dimension,
-                );
-            }
+        if let Some((element, size)) = inner.rsplit_once(", ")
+            && let Ok(dimension) = size.parse::<i32>()
+        {
+            return DataType::FixedSizeList(
+                Arc::new(Field::new("item", arrow_type_from_str(element), true)),
+                dimension,
+            );
         }
     }
     if s.starts_with("Struct(") && s.ends_with(")") {

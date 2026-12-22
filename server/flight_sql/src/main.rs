@@ -88,7 +88,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind = std::env::var("BDB_FLIGHT_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
     let is_loopback = |b: &str| b == "127.0.0.1" || b == "::1" || b == "localhost";
     if !is_loopback(&bind) && !auth.enabled() {
-        tracing::error!("Network-exposed bind address without authentication credentials! Set BDB_API_KEY or JWT config.");
+        tracing::error!(
+            "Network-exposed bind address without authentication credentials! Set BDB_API_KEY or JWT config."
+        );
         std::process::exit(1);
     }
 
@@ -105,15 +107,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serve_with_shutdown(addr, async {
             #[cfg(unix)]
             {
-                if let Ok(mut sigterm) =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = sigterm.recv() => {}
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(mut sigterm) => {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = sigterm.recv() => {}
+                        }
                     }
-                } else {
-                    tokio::signal::ctrl_c().await.ok();
+                    _ => {
+                        tokio::signal::ctrl_c().await.ok();
+                    }
                 }
             }
             #[cfg(not(unix))]
@@ -167,7 +170,7 @@ impl tonic::service::Interceptor for AuthInterceptor {
 fn spawn_observability_server() {
     let addr = benodb::core::telemetry::metrics_addr();
     tokio::spawn(async move {
-        use axum::{routing::get, Router};
+        use axum::{Router, routing::get};
         let app = Router::new()
             .route(
                 "/metrics",

@@ -3,10 +3,10 @@
 use pyo3::prelude::*;
 use std::sync::Arc;
 
-use super::super::helpers::{extract_schema, TOKIO_RUNTIME};
+use super::super::helpers::{TOKIO_RUNTIME, extract_schema};
 use super::super::table::PyTable;
-use crate::core::catalog::hive::HiveMetastoreClient;
 use crate::core::catalog::Catalog;
+use crate::core::catalog::hive::HiveMetastoreClient;
 
 /// Python wrapper for Hive Metastore Catalog
 #[pyclass]

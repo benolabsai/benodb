@@ -10,10 +10,10 @@
 use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::manifest::IndexAlgorithm;
-use benodb::core::puffin::{PuffinReader, PuffinWriter, PUFFIN_BLOB_LEXICAL_BM25};
-use benodb::core::search::KeywordSearchParams;
 use benodb::Table;
+use benodb::core::manifest::IndexAlgorithm;
+use benodb::core::puffin::{PUFFIN_BLOB_LEXICAL_BM25, PuffinReader, PuffinWriter};
+use benodb::core::search::KeywordSearchParams;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -93,8 +93,8 @@ fn inv_columns_from_bytes(bytes: &[u8]) -> Vec<String> {
 /// Rewrite a 3-column inverted index as the legacy 2-column layout, preserving
 /// the `analyzer` footer metadata (as real legacy files do).
 fn downgrade_to_two_columns(bytes: &[u8]) -> Vec<u8> {
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
         .expect("reader");

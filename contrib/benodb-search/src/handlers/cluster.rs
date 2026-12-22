@@ -3,16 +3,16 @@
 //! Cluster-level endpoints: `GET /`, `GET /_health`, `GET /_cluster/health`,
 //! `GET /_cluster/stats`, and `GET /_cat/indices`.
 
+use axum::Json;
 use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::response::Response;
-use axum::Json;
 use std::sync::Arc;
 
 use super::es_response;
+use crate::TAGLINE;
 use crate::es_types::{ClusterHealth, ClusterInfo, VersionInfo};
 use crate::state::AppState;
-use crate::TAGLINE;
 
 /// `GET /` — cluster root info (ES 7.10 shape).
 pub async fn cluster_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -94,11 +94,11 @@ pub async fn cluster_stats(State(state): State<Arc<AppState>>) -> Response {
     let mut total_docs: u64 = 0;
     let mut total_size: u64 = 0;
     for index in &indexes {
-        if let Ok(table) = state.open_light(index).await {
-            if let Ok(stats) = table.get_table_statistics_async().await {
-                total_docs += stats.row_count;
-                total_size += stats.total_size_bytes;
-            }
+        if let Ok(table) = state.open_light(index).await
+            && let Ok(stats) = table.get_table_statistics_async().await
+        {
+            total_docs += stats.row_count;
+            total_size += stats.total_size_bytes;
         }
     }
     let body = serde_json::json!({
@@ -433,9 +433,11 @@ mod tests {
         let fb_json: serde_json::Value = serde_json::from_slice(&fb_bytes).unwrap();
         assert_eq!(fb_json["status"], 400);
         assert_eq!(fb_json["error"]["type"], "illegal_argument_exception");
-        assert!(fb_json["error"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("No handler found for uri [/_plugins/_custom_unknown] and method [POST]"));
+        assert!(
+            fb_json["error"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("No handler found for uri [/_plugins/_custom_unknown] and method [POST]")
+        );
     }
 }

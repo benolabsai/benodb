@@ -9,7 +9,7 @@
 //! `match_phrase`, `range`, `prefix`, `wildcard`).
 
 use benodb::BenoDbError;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone)]
 pub struct QueryStringOptions {
@@ -593,15 +593,15 @@ fn expr_to_value(expr: Expr) -> Value {
                 bool_map.insert("must_not".to_string(), Value::Array(must_not));
             }
 
-            if bool_map.len() == 1 {
-                if let Some(Value::Array(mut arr)) = bool_map.remove("must") {
-                    if arr.len() == 1 {
-                        if let Some(single) = arr.pop() {
-                            return single;
-                        }
-                    }
-                    bool_map.insert("must".to_string(), Value::Array(arr));
+            if bool_map.len() == 1
+                && let Some(Value::Array(mut arr)) = bool_map.remove("must")
+            {
+                if arr.len() == 1
+                    && let Some(single) = arr.pop()
+                {
+                    return single;
                 }
+                bool_map.insert("must".to_string(), Value::Array(arr));
             }
             json!({ "bool": Value::Object(bool_map) })
         }

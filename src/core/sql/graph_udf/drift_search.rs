@@ -26,8 +26,8 @@ use std::sync::Arc;
 // The graph-view abstraction (trait, mode, in-memory + caching impls, budget)
 // lives in `graph_view` so every graph algorithm shares it.
 pub use super::graph_view::{
-    estimate_subgraph_bytes, graph_memory_budget_bytes, load_graph_view, parse_graph_mode,
-    CachingGraph, GraphAccumulatorBase, GraphMode, GraphView, SimpleGraph,
+    CachingGraph, GraphAccumulatorBase, GraphMode, GraphView, SimpleGraph, estimate_subgraph_bytes,
+    graph_memory_budget_bytes, load_graph_view, parse_graph_mode,
 };
 
 /// Read a `u64` from any integer-typed array at `index`, if valid.
@@ -133,10 +133,10 @@ impl DriftQueryState {
             },
         );
 
-        if let Some(pid) = parent_id {
-            if let Some(parent) = self.actions.get_mut(&pid) {
-                parent.children.push(id);
-            }
+        if let Some(pid) = parent_id
+            && let Some(parent) = self.actions.get_mut(&pid)
+        {
+            parent.children.push(id);
         }
 
         id
@@ -166,7 +166,7 @@ impl DriftQueryState {
 pub trait DriftFollowUpGenerator {
     /// Generate initial primer actions from the query and top communities.
     fn generate_primer(&self, query: &str, top_communities: &[u64])
-        -> Vec<(String, f64, Vec<u64>)>;
+    -> Vec<(String, f64, Vec<u64>)>;
 
     /// Generate follow-up actions from the newly discovered nodes in an epoch.
     fn generate_follow_ups(
@@ -639,12 +639,13 @@ impl Accumulator for DriftSearchAccumulator {
         // Columns 0, 1 = source, target; 5, 6 = graph_uri, mode
         self.base.update_edge_batch(values, Some(5), Some(6))?;
 
-        if values.len() > 2 && !values[2].is_empty() && self.query.is_none() {
-            if let Some(q_arr) = values[2].as_any().downcast_ref::<StringArray>() {
-                if q_arr.is_valid(0) {
-                    self.query = Some(q_arr.value(0).to_string());
-                }
-            }
+        if values.len() > 2
+            && !values[2].is_empty()
+            && self.query.is_none()
+            && let Some(q_arr) = values[2].as_any().downcast_ref::<StringArray>()
+            && q_arr.is_valid(0)
+        {
+            self.query = Some(q_arr.value(0).to_string());
         }
 
         if values.len() > 3 && !values[3].is_empty() && self.top_communities.is_none() {
@@ -663,38 +664,41 @@ impl Accumulator for DriftSearchAccumulator {
         //               [4]=query, [5]=top_communities, [6]=n_depth
         self.base.merge_edge_state(states, Some(2), Some(3))?;
 
-        if states.len() > 4 && self.query.is_none() {
-            if let Some(q_arr) = states[4].as_any().downcast_ref::<StringArray>() {
-                for i in 0..q_arr.len() {
-                    if q_arr.is_valid(i) {
-                        self.query = Some(q_arr.value(i).to_string());
+        if states.len() > 4
+            && self.query.is_none()
+            && let Some(q_arr) = states[4].as_any().downcast_ref::<StringArray>()
+        {
+            for i in 0..q_arr.len() {
+                if q_arr.is_valid(i) {
+                    self.query = Some(q_arr.value(i).to_string());
+                    break;
+                }
+            }
+        }
+
+        if states.len() > 5
+            && self.top_communities.is_none()
+            && let Some(list_arr) = states[5].as_any().downcast_ref::<ListArray>()
+        {
+            for i in 0..list_arr.len() {
+                if list_arr.is_valid(i) {
+                    let inner = list_arr.value(i);
+                    if let Some(u64_inner) = inner.as_any().downcast_ref::<UInt64Array>() {
+                        self.top_communities = Some(u64_inner.values().to_vec());
                         break;
                     }
                 }
             }
         }
 
-        if states.len() > 5 && self.top_communities.is_none() {
-            if let Some(list_arr) = states[5].as_any().downcast_ref::<ListArray>() {
-                for i in 0..list_arr.len() {
-                    if list_arr.is_valid(i) {
-                        let inner = list_arr.value(i);
-                        if let Some(u64_inner) = inner.as_any().downcast_ref::<UInt64Array>() {
-                            self.top_communities = Some(u64_inner.values().to_vec());
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if states.len() > 6 && self.n_depth.is_none() {
-            if let Some(depth_arr) = states[6].as_any().downcast_ref::<UInt32Array>() {
-                for i in 0..depth_arr.len() {
-                    if depth_arr.is_valid(i) {
-                        self.n_depth = Some(depth_arr.value(i));
-                        break;
-                    }
+        if states.len() > 6
+            && self.n_depth.is_none()
+            && let Some(depth_arr) = states[6].as_any().downcast_ref::<UInt32Array>()
+        {
+            for i in 0..depth_arr.len() {
+                if depth_arr.is_valid(i) {
+                    self.n_depth = Some(depth_arr.value(i));
+                    break;
                 }
             }
         }
@@ -877,12 +881,13 @@ impl Accumulator for RegionalDriftAccumulator {
         // Columns 0, 1 = source, target; 6, 7 = graph_uri, mode
         self.base.update_edge_batch(values, Some(6), Some(7))?;
 
-        if values.len() > 2 && !values[2].is_empty() && self.query.is_none() {
-            if let Some(q_arr) = values[2].as_any().downcast_ref::<StringArray>() {
-                if q_arr.is_valid(0) {
-                    self.query = Some(q_arr.value(0).to_string());
-                }
-            }
+        if values.len() > 2
+            && !values[2].is_empty()
+            && self.query.is_none()
+            && let Some(q_arr) = values[2].as_any().downcast_ref::<StringArray>()
+            && q_arr.is_valid(0)
+        {
+            self.query = Some(q_arr.value(0).to_string());
         }
 
         if values.len() > 3 && !values[3].is_empty() && self.seeds.is_none() {
@@ -905,49 +910,53 @@ impl Accumulator for RegionalDriftAccumulator {
         //               [4]=query, [5]=seeds, [6]=hops, [7]=n_depth
         self.base.merge_edge_state(states, Some(2), Some(3))?;
 
-        if states.len() > 4 && self.query.is_none() {
-            if let Some(q_arr) = states[4].as_any().downcast_ref::<StringArray>() {
-                for i in 0..q_arr.len() {
-                    if q_arr.is_valid(i) {
-                        self.query = Some(q_arr.value(i).to_string());
+        if states.len() > 4
+            && self.query.is_none()
+            && let Some(q_arr) = states[4].as_any().downcast_ref::<StringArray>()
+        {
+            for i in 0..q_arr.len() {
+                if q_arr.is_valid(i) {
+                    self.query = Some(q_arr.value(i).to_string());
+                    break;
+                }
+            }
+        }
+
+        if states.len() > 5
+            && self.seeds.is_none()
+            && let Some(list_arr) = states[5].as_any().downcast_ref::<ListArray>()
+        {
+            for i in 0..list_arr.len() {
+                if list_arr.is_valid(i) {
+                    let inner = list_arr.value(i);
+                    if let Some(u64_inner) = inner.as_any().downcast_ref::<UInt64Array>() {
+                        self.seeds = Some(u64_inner.values().to_vec());
                         break;
                     }
                 }
             }
         }
 
-        if states.len() > 5 && self.seeds.is_none() {
-            if let Some(list_arr) = states[5].as_any().downcast_ref::<ListArray>() {
-                for i in 0..list_arr.len() {
-                    if list_arr.is_valid(i) {
-                        let inner = list_arr.value(i);
-                        if let Some(u64_inner) = inner.as_any().downcast_ref::<UInt64Array>() {
-                            self.seeds = Some(u64_inner.values().to_vec());
-                            break;
-                        }
-                    }
+        if states.len() > 6
+            && self.hops.is_none()
+            && let Some(arr) = states[6].as_any().downcast_ref::<UInt32Array>()
+        {
+            for i in 0..arr.len() {
+                if arr.is_valid(i) {
+                    self.hops = Some(arr.value(i));
+                    break;
                 }
             }
         }
 
-        if states.len() > 6 && self.hops.is_none() {
-            if let Some(arr) = states[6].as_any().downcast_ref::<UInt32Array>() {
-                for i in 0..arr.len() {
-                    if arr.is_valid(i) {
-                        self.hops = Some(arr.value(i));
-                        break;
-                    }
-                }
-            }
-        }
-
-        if states.len() > 7 && self.n_depth.is_none() {
-            if let Some(arr) = states[7].as_any().downcast_ref::<UInt32Array>() {
-                for i in 0..arr.len() {
-                    if arr.is_valid(i) {
-                        self.n_depth = Some(arr.value(i));
-                        break;
-                    }
+        if states.len() > 7
+            && self.n_depth.is_none()
+            && let Some(arr) = states[7].as_any().downcast_ref::<UInt32Array>()
+        {
+            for i in 0..arr.len() {
+                if arr.is_valid(i) {
+                    self.n_depth = Some(arr.value(i));
+                    break;
                 }
             }
         }

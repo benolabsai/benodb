@@ -81,11 +81,11 @@ async fn build(uri: String, indexed: bool) -> anyhow::Result<Table> {
 fn ids_of(batches: &[RecordBatch]) -> HashSet<i32> {
     let mut out = HashSet::new();
     for b in batches {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                for i in 0..arr.len() {
-                    out.insert(arr.value(i));
-                }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            for i in 0..arr.len() {
+                out.insert(arr.value(i));
             }
         }
     }

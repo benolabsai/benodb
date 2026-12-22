@@ -9,14 +9,14 @@ use anyhow::Result;
 use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use benodb::core::table_format::{backoff_interval, poll_upstream, CrawlerConfig, PollOutcome};
 use benodb::Table;
+use benodb::core::table_format::{CrawlerConfig, PollOutcome, backoff_interval, poll_upstream};
 use object_store::ObjectStore;
 use parquet::arrow::ArrowWriter;
 use std::collections::BTreeSet;
 use std::path::Path as StdPath;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 fn arrow_schema() -> SchemaRef {
@@ -273,9 +273,11 @@ async fn poll_upstream_reports_quiet_and_imported() -> Result<()> {
     };
 
     // No log at all: the poll for version 1 is quiet.
-    assert!(poll_upstream(&format, &store, 0, Vec::new())
-        .await?
-        .is_none());
+    assert!(
+        poll_upstream(&format, &store, 0, Vec::new())
+            .await?
+            .is_none()
+    );
 
     // Write version 0 and version 1; polling from 0 finds the new commit.
     let size0 = write_data_file(upstream.path(), "part-0.parquet", 0, 10)?;
@@ -303,9 +305,11 @@ async fn poll_upstream_reports_quiet_and_imported() -> Result<()> {
     assert_eq!(version, 1);
     assert_eq!(entries.len(), 1, "only version 1's add replays");
     // Version 2 does not exist: quiet again.
-    assert!(poll_upstream(&format, &store, 1, Vec::new())
-        .await?
-        .is_none());
+    assert!(
+        poll_upstream(&format, &store, 1, Vec::new())
+            .await?
+            .is_none()
+    );
     Ok(())
 }
 
@@ -338,14 +342,16 @@ async fn poll_never_lists_the_bucket() -> Result<()> {
     };
 
     // Several polls: quiet, hit, quiet. Zero list calls across all of them.
-    assert!(poll_upstream(
-        &format,
-        &(counting.clone() as Arc<dyn ObjectStore>),
-        0,
-        Vec::new()
-    )
-    .await?
-    .is_none());
+    assert!(
+        poll_upstream(
+            &format,
+            &(counting.clone() as Arc<dyn ObjectStore>),
+            0,
+            Vec::new()
+        )
+        .await?
+        .is_none()
+    );
     let size1 = write_data_file(upstream.path(), "part-1.parquet", 10, 20)?;
     write_commit(
         upstream.path(),
@@ -360,14 +366,16 @@ async fn poll_never_lists_the_bucket() -> Result<()> {
     )
     .await?
     .expect("hit");
-    assert!(poll_upstream(
-        &format,
-        &(counting.clone() as Arc<dyn ObjectStore>),
-        1,
-        Vec::new()
-    )
-    .await?
-    .is_none());
+    assert!(
+        poll_upstream(
+            &format,
+            &(counting.clone() as Arc<dyn ObjectStore>),
+            1,
+            Vec::new()
+        )
+        .await?
+        .is_none()
+    );
 
     assert_eq!(counting.lists(), 0, "polls must never list the bucket");
     Ok(())

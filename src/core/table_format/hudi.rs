@@ -28,7 +28,7 @@
 //! completed instants whose timestamp is at or before the pinned version
 //! (the instant's `yyyyMMddHHmmss` value as an integer).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 #[cfg(feature = "hudi")]
 use hudi_core::config::read_options::ReadOptions;
@@ -208,10 +208,10 @@ impl HudiFormat {
     /// File with the vendored Java `HoodieCommitMetadata.avsc` writer schema
     /// (table v8+ / layout v2); both decode to the same shape.
     fn commit_metadata_json(bytes: &[u8]) -> Result<serde_json::Value> {
-        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) {
-            if json.is_object() {
-                return Ok(json);
-            }
+        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes)
+            && json.is_object()
+        {
+            return Ok(json);
         }
         // Avro OCF: decode the first record and convert it to JSON.
         let mut reader = apache_avro::Reader::new(std::io::Cursor::new(bytes))

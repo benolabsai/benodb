@@ -1,7 +1,7 @@
 [package]
 name = "benodb"
 version.workspace = true
-edition = "2021"
+edition = "2024"
 # Declared MSRV, kept in step with `rust-toolchain.toml` and the
 # `dtolnay/rust-toolchain@<version>` pins in `.github/workflows/`. Without this,
 # the supported compiler is implied by a pin file rather than stated, and a

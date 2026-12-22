@@ -1,7 +1,7 @@
 [package]
 name = "benodb-search"
 version.workspace = true
-edition = "2021"
+edition = "2024"
 license = "MIT AND Apache-2.0"
 authors = ["Richard Albright and BenoDB Contributors"]
 description = "BenoDB Search - OpenSearch/ES 7.10-compatible REST API over BenoDB"

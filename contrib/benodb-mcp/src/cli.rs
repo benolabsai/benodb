@@ -18,7 +18,7 @@
 //! `none` are all first class, and `--embedding-provider`, `--embedding-url`,
 //! `--embedding-api-key`, and the `BDB_EMBEDDING_*` variables all feed it.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use arrow::array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, Int64Builder, StringBuilder,
 };
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::embedding::{EmbeddingConfig, EmbeddingProvider, LocalEmbedder};
-use crate::server::{resolve_default_warehouse, validate_local_path, McpServerConfig};
+use crate::server::{McpServerConfig, resolve_default_warehouse, validate_local_path};
 
 /// Default extensions ingested from a repository.
 const DEFAULT_EXTENSIONS: &[&str] = &[
@@ -926,10 +926,10 @@ fn read_json_objects(path: &Path) -> Result<Vec<serde_json::Value>> {
 fn string_field(value: &serde_json::Value, names: &[&str]) -> Option<String> {
     for name in names {
         if let Some(found) = value.get(*name) {
-            if let Some(text) = found.as_str() {
-                if !text.is_empty() {
-                    return Some(text.to_string());
-                }
+            if let Some(text) = found.as_str()
+                && !text.is_empty()
+            {
+                return Some(text.to_string());
             }
             if let Some(number) = found.as_i64() {
                 return Some(number.to_string());
@@ -1092,13 +1092,13 @@ async fn ingest_session(cmd: &Cmd) -> Result<()> {
         if session_id.is_empty() {
             session_id = string_field(&value, &["sessionId", "session_id"]).unwrap_or_default();
         }
-        if project.is_empty() {
-            if let Some(cwd) = string_field(&value, &["cwd"]) {
-                project = Path::new(&cwd)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or(cwd);
-            }
+        if project.is_empty()
+            && let Some(cwd) = string_field(&value, &["cwd"])
+        {
+            project = Path::new(&cwd)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or(cwd);
         }
         if started.is_empty() {
             started = string_field(&value, &["timestamp", "ts"]).unwrap_or_default();
@@ -1116,11 +1116,11 @@ async fn ingest_session(cmd: &Cmd) -> Result<()> {
             }
         } else if role == "assistant" {
             let reply = text_blocks(message);
-            if let Some((_, answer)) = pending.as_mut() {
-                if !reply.trim().is_empty() {
-                    answer.push_str(&reply);
-                    answer.push('\n');
-                }
+            if let Some((_, answer)) = pending.as_mut()
+                && !reply.trim().is_empty()
+            {
+                answer.push_str(&reply);
+                answer.push('\n');
             }
         }
     }

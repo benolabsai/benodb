@@ -13,12 +13,12 @@ pub mod protocol;
 pub mod server;
 
 pub use benodb::core::catalog::{
-    get_catalog_policy, lock_catalog_read_only, resolve_permissions_for_untrusted_connector,
-    set_catalog_policy, set_catalog_schema_access, CatalogPolicy, CATALOG_POLICY_FILE,
-    IMMUTABLE_SYSTEM_SCHEMAS,
+    CATALOG_POLICY_FILE, CatalogPolicy, IMMUTABLE_SYSTEM_SCHEMAS, get_catalog_policy,
+    lock_catalog_read_only, resolve_permissions_for_untrusted_connector, set_catalog_policy,
+    set_catalog_schema_access,
 };
 pub use protocol::{JsonRpcRequest, JsonRpcResponse};
 pub use server::{
-    resolve_default_warehouse, validate_local_path, CustomSchemaResolver, McpExtension, McpServer,
-    McpServerConfig, SchemaPermissions, SCRATCH_SCHEMA,
+    CustomSchemaResolver, McpExtension, McpServer, McpServerConfig, SCRATCH_SCHEMA,
+    SchemaPermissions, resolve_default_warehouse, validate_local_path,
 };

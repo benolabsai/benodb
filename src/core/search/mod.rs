@@ -81,11 +81,11 @@ impl HybridSearchCoordinator {
             return Ok(Vec::new());
         }
 
-        if ranked_lists.len() == 1 {
-            if let Some(mut list) = ranked_lists.pop() {
-                list.truncate(limit);
-                return Ok(list);
-            }
+        if ranked_lists.len() == 1
+            && let Some(mut list) = ranked_lists.pop()
+        {
+            list.truncate(limit);
+            return Ok(list);
         }
 
         if let Some(k) = rrf_k {

@@ -19,7 +19,7 @@
 //! only governs *when* the overlay is refreshed, never whether a stale index may
 //! be trusted.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -182,10 +182,10 @@ pub(crate) async fn resolve_iceberg_metadata_uri(
             .filename()
             .map(|s| s.to_string())
             .unwrap_or_default();
-        if let Some(version) = parse_metadata_version(&name) {
-            if best.as_ref().map(|(v, _)| version > *v).unwrap_or(true) {
-                best = Some((version, name));
-            }
+        if let Some(version) = parse_metadata_version(&name)
+            && best.as_ref().map(|(v, _)| version > *v).unwrap_or(true)
+        {
+            best = Some((version, name));
         }
     }
 

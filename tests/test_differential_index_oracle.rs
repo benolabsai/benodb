@@ -85,11 +85,11 @@ async fn assert_scalar_matches_full_scan(
 fn ids_of(batches: &[RecordBatch]) -> HashSet<i32> {
     let mut out = HashSet::new();
     for b in batches {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                for i in 0..arr.len() {
-                    out.insert(arr.value(i));
-                }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            for i in 0..arr.len() {
+                out.insert(arr.value(i));
             }
         }
     }
@@ -169,12 +169,12 @@ async fn build_vector_table(
 fn top_ids(batches: &[RecordBatch], k: usize) -> Vec<i32> {
     let mut out = Vec::new();
     for b in batches {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                for i in 0..arr.len() {
-                    if out.len() < k {
-                        out.push(arr.value(i));
-                    }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            for i in 0..arr.len() {
+                if out.len() < k {
+                    out.push(arr.value(i));
                 }
             }
         }

@@ -39,9 +39,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use benodb::Table;
 use benodb::core::index::{VectorMetric, VectorValue};
 use benodb::core::planner::VectorSearchParams;
-use benodb::Table;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -745,10 +745,10 @@ fn points_to_docs(points: &[PointStruct]) -> Vec<Value> {
                     for (name, vd) in map {
                         doc.insert(name.clone(), vector_data_to_json(vd));
                     }
-                    if !doc.contains_key("vector") {
-                        if let Some(first) = map.get("vector").or_else(|| map.values().next()) {
-                            doc.insert("vector".to_string(), vector_data_to_json(first));
-                        }
+                    if !doc.contains_key("vector")
+                        && let Some(first) = map.get("vector").or_else(|| map.values().next())
+                    {
+                        doc.insert("vector".to_string(), vector_data_to_json(first));
                     }
                 }
             }
@@ -1317,10 +1317,10 @@ pub async fn get_collection(
 
     let mut vector_size = meta.size;
     let schema = table.arrow_schema();
-    if let Ok(field) = schema.field_with_name("vector") {
-        if let DataType::FixedSizeList(_, size) = field.data_type() {
-            vector_size = *size as usize;
-        }
+    if let Ok(field) = schema.field_with_name("vector")
+        && let DataType::FixedSizeList(_, size) = field.data_type()
+    {
+        vector_size = *size as usize;
     }
 
     let count = match count_points(&state, &collection_name, None).await {
@@ -1692,141 +1692,139 @@ pub async fn query_points(
     let limit = req.limit.unwrap_or(10).max(1);
 
     // If prefetch queries are provided
-    if let Some(prefetches) = &req.prefetch {
-        if !prefetches.is_empty() {
-            let mut leg_results: Vec<Vec<ScoredPoint>> = Vec::new();
-            let force_vector = WithVector::Bool(true);
+    if let Some(prefetches) = &req.prefetch
+        && !prefetches.is_empty()
+    {
+        let mut leg_results: Vec<Vec<ScoredPoint>> = Vec::new();
+        let force_vector = WithVector::Bool(true);
 
-            for pf in prefetches {
-                let leg_limit = pf.limit.unwrap_or(limit * 2);
-                let leg_filter = pf.filter.as_ref().or(req.filter.as_ref());
-                let pts = match pf.query.as_ref().and_then(|q| q.vector()) {
-                    Some(vec) => {
-                        search_core(
-                            &state,
-                            &collection_name,
-                            vec.clone(),
-                            leg_filter,
-                            Some(leg_limit),
-                            None,
-                            req.with_payload.as_ref(),
-                            Some(&force_vector),
-                            None,
-                        )
-                        .await
-                    }
-                    None => scroll_core(
+        for pf in prefetches {
+            let leg_limit = pf.limit.unwrap_or(limit * 2);
+            let leg_filter = pf.filter.as_ref().or(req.filter.as_ref());
+            let pts = match pf.query.as_ref().and_then(|q| q.vector()) {
+                Some(vec) => {
+                    search_core(
                         &state,
                         &collection_name,
+                        vec.clone(),
                         leg_filter,
                         Some(leg_limit),
                         None,
                         req.with_payload.as_ref(),
                         Some(&force_vector),
+                        None,
                     )
                     .await
-                    .map(|s| {
-                        s.points
-                            .into_iter()
-                            .map(|p| ScoredPoint {
-                                id: p.id,
-                                version: 0,
-                                score: 0.0,
-                                payload: p.payload,
-                                vector: p.vector,
-                            })
-                            .collect()
-                    }),
-                };
-                if let Ok(points) = pts {
-                    leg_results.push(points);
+                }
+                None => scroll_core(
+                    &state,
+                    &collection_name,
+                    leg_filter,
+                    Some(leg_limit),
+                    None,
+                    req.with_payload.as_ref(),
+                    Some(&force_vector),
+                )
+                .await
+                .map(|s| {
+                    s.points
+                        .into_iter()
+                        .map(|p| ScoredPoint {
+                            id: p.id,
+                            version: 0,
+                            score: 0.0,
+                            payload: p.payload,
+                            vector: p.vector,
+                        })
+                        .collect()
+                }),
+            };
+            if let Ok(points) = pts {
+                leg_results.push(points);
+            }
+        }
+
+        // Check if main query is fusion or absent
+        let is_fusion = req.query.as_ref().is_some_and(|q| q.is_fusion())
+            || (req.query.is_none() && leg_results.len() > 1);
+
+        if is_fusion {
+            // RRF fusion across prefetch legs
+            let mut rrf_scores: HashMap<String, (f32, ScoredPoint)> = HashMap::new();
+            for leg in &leg_results {
+                for (rank, point) in leg.iter().enumerate() {
+                    let id = point.id.as_string();
+                    let rrf_weight = 1.0 / (60.0 + (rank + 1) as f32);
+                    let entry = rrf_scores.entry(id).or_insert_with(|| (0.0, point.clone()));
+                    entry.0 += rrf_weight;
                 }
             }
+            let mut fused: Vec<ScoredPoint> = rrf_scores
+                .into_values()
+                .map(|(score, mut point)| {
+                    point.score = score;
+                    point
+                })
+                .collect();
+            fused.sort_by(|a, b| b.score.total_cmp(&a.score));
+            fused.truncate(limit);
 
-            // Check if main query is fusion or absent
-            let is_fusion = req.query.as_ref().is_some_and(|q| q.is_fusion())
-                || (req.query.is_none() && leg_results.len() > 1);
-
-            if is_fusion {
-                // RRF fusion across prefetch legs
-                let mut rrf_scores: HashMap<String, (f32, ScoredPoint)> = HashMap::new();
-                for leg in &leg_results {
-                    for (rank, point) in leg.iter().enumerate() {
-                        let id = point.id.as_string();
-                        let rrf_weight = 1.0 / (60.0 + (rank + 1) as f32);
-                        let entry = rrf_scores.entry(id).or_insert_with(|| (0.0, point.clone()));
-                        entry.0 += rrf_weight;
-                    }
+            let want_vector = req
+                .with_vector
+                .as_ref()
+                .map(|w| w.enabled())
+                .unwrap_or(false);
+            if !want_vector {
+                for p in fused.iter_mut() {
+                    p.vector = None;
                 }
-                let mut fused: Vec<ScoredPoint> = rrf_scores
-                    .into_values()
-                    .map(|(score, mut point)| {
-                        point.score = score;
-                        point
-                    })
-                    .collect();
-                fused.sort_by(|a, b| b.score.total_cmp(&a.score));
-                fused.truncate(limit);
-
-                let want_vector = req
-                    .with_vector
-                    .as_ref()
-                    .map(|w| w.enabled())
-                    .unwrap_or(false);
-                if !want_vector {
-                    for p in fused.iter_mut() {
-                        p.vector = None;
-                    }
-                }
-                return ok(QueryResult { points: fused }, start);
-            } else if let Some(query_vec) = req.query.as_ref().and_then(|q| q.vector()) {
-                // Rescore candidate pool against query_vec
-                let meta = load_meta_or_default(&state, &collection_name).await;
-                let metric = metric_for(&meta.distance);
-                let mut candidate_map: HashMap<String, ScoredPoint> = HashMap::new();
-                for leg in leg_results {
-                    for p in leg {
-                        candidate_map.entry(p.id.as_string()).or_insert(p);
-                    }
-                }
-                let mut rescored: Vec<ScoredPoint> = candidate_map
-                    .into_values()
-                    .filter_map(|mut p| {
-                        let v = p.vector.as_ref().and_then(vector_output_to_data)?;
-                        p.score = match (&v, &query_vec) {
-                            (VectorData::Sparse(s1), VectorData::Sparse(s2)) => {
-                                sparse_vec_dot(s1, s2)
-                            }
-                            (VectorData::Dense(d1), VectorData::Dense(d2)) => {
-                                to_qdrant_score(vector_dist(d1, d2, metric), &meta.distance)
-                            }
-                            _ => 0.0,
-                        };
-                        Some(p)
-                    })
-                    .collect();
-                let hib = match query_vec {
-                    VectorData::Sparse(_) => true,
-                    VectorData::Dense(_) => higher_is_better(&meta.distance),
-                };
-                if hib {
-                    rescored.sort_by(|a, b| b.score.total_cmp(&a.score));
-                } else {
-                    rescored.sort_by(|a, b| a.score.total_cmp(&b.score));
-                }
-                rescored.truncate(limit);
-                let want_vector = req
-                    .with_vector
-                    .as_ref()
-                    .map(|w| w.enabled())
-                    .unwrap_or(false);
-                if !want_vector {
-                    for p in rescored.iter_mut() {
-                        p.vector = None;
-                    }
-                }
-                return ok(QueryResult { points: rescored }, start);
             }
+            return ok(QueryResult { points: fused }, start);
+        } else if let Some(query_vec) = req.query.as_ref().and_then(|q| q.vector()) {
+            // Rescore candidate pool against query_vec
+            let meta = load_meta_or_default(&state, &collection_name).await;
+            let metric = metric_for(&meta.distance);
+            let mut candidate_map: HashMap<String, ScoredPoint> = HashMap::new();
+            for leg in leg_results {
+                for p in leg {
+                    candidate_map.entry(p.id.as_string()).or_insert(p);
+                }
+            }
+            let mut rescored: Vec<ScoredPoint> = candidate_map
+                .into_values()
+                .filter_map(|mut p| {
+                    let v = p.vector.as_ref().and_then(vector_output_to_data)?;
+                    p.score = match (&v, &query_vec) {
+                        (VectorData::Sparse(s1), VectorData::Sparse(s2)) => sparse_vec_dot(s1, s2),
+                        (VectorData::Dense(d1), VectorData::Dense(d2)) => {
+                            to_qdrant_score(vector_dist(d1, d2, metric), &meta.distance)
+                        }
+                        _ => 0.0,
+                    };
+                    Some(p)
+                })
+                .collect();
+            let hib = match query_vec {
+                VectorData::Sparse(_) => true,
+                VectorData::Dense(_) => higher_is_better(&meta.distance),
+            };
+            if hib {
+                rescored.sort_by(|a, b| b.score.total_cmp(&a.score));
+            } else {
+                rescored.sort_by(|a, b| a.score.total_cmp(&b.score));
+            }
+            rescored.truncate(limit);
+            let want_vector = req
+                .with_vector
+                .as_ref()
+                .map(|w| w.enabled())
+                .unwrap_or(false);
+            if !want_vector {
+                for p in rescored.iter_mut() {
+                    p.vector = None;
+                }
+            }
+            return ok(QueryResult { points: rescored }, start);
         }
     }
 
@@ -2049,22 +2047,22 @@ pub async fn recommend_points(
     for x in query.iter_mut() {
         *x /= req.positive.len() as f32;
     }
-    if let Some(neg) = &req.negative {
-        if !neg.is_empty() {
-            let mut nq = vec![0.0f32; dim];
-            for v in neg {
-                if let Some(dv) = v.dense() {
-                    for (i, x) in dv.iter().enumerate() {
-                        nq[i] += x;
-                    }
+    if let Some(neg) = &req.negative
+        && !neg.is_empty()
+    {
+        let mut nq = vec![0.0f32; dim];
+        for v in neg {
+            if let Some(dv) = v.dense() {
+                for (i, x) in dv.iter().enumerate() {
+                    nq[i] += x;
                 }
             }
-            for x in nq.iter_mut() {
-                *x /= neg.len() as f32;
-            }
-            for i in 0..dim {
-                query[i] -= nq[i];
-            }
+        }
+        for x in nq.iter_mut() {
+            *x /= neg.len() as f32;
+        }
+        for i in 0..dim {
+            query[i] -= nq[i];
         }
     }
     match search_core(
@@ -2121,17 +2119,16 @@ pub async fn discover_points(
         Ok(r) => r,
         Err(e) => return qerr(e, start),
     };
-    if let Some(ctx) = &req.context {
-        if !ctx.is_empty() {
-            results.retain(|p| {
-                let Some(v) = p.vector.as_ref().and_then(|vo| vo.dense()) else {
-                    return true;
-                };
-                ctx.iter().all(|c| {
-                    vector_dist(v, &c.positive, metric) <= vector_dist(v, &c.negative, metric)
-                })
-            });
-        }
+    if let Some(ctx) = &req.context
+        && !ctx.is_empty()
+    {
+        results.retain(|p| {
+            let Some(v) = p.vector.as_ref().and_then(|vo| vo.dense()) else {
+                return true;
+            };
+            ctx.iter()
+                .all(|c| vector_dist(v, &c.positive, metric) <= vector_dist(v, &c.negative, metric))
+        });
     }
     results.truncate(limit);
     if !want_vector {

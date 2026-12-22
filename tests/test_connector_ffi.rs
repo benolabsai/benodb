@@ -4,8 +4,8 @@
 use arrow::array::{Int32Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::ffi::BenoDbSession;
 use benodb::Table;
+use benodb::core::ffi::BenoDbSession;
 use std::path::Path;
 use std::sync::Arc;
 

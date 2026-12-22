@@ -380,12 +380,11 @@ pub fn indexed_paths(bytes: &[u8]) -> Result<Vec<String>> {
         .context("Failed to open JSON-path index")?;
     if let Some(kv) = builder.metadata().file_metadata().key_value_metadata() {
         for e in kv {
-            if e.key == "json_paths" {
-                if let Some(v) = &e.value {
-                    if let Ok(list) = serde_json::from_str::<Vec<String>>(v) {
-                        return Ok(list);
-                    }
-                }
+            if e.key == "json_paths"
+                && let Some(v) = &e.value
+                && let Ok(list) = serde_json::from_str::<Vec<String>>(v)
+            {
+                return Ok(list);
             }
         }
     }

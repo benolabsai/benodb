@@ -21,14 +21,14 @@ use std::sync::Arc;
 use arrow::array::{FixedSizeListArray, Int32Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Float32Type, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::index::VectorValue;
 use benodb::core::manifest::{IndexAlgorithm, ManifestManager};
 use benodb::core::storage::create_object_store;
 use benodb::core::table::VectorSearchParams;
-use benodb::Table;
-use object_store::path::Path as ObjPath;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt as _;
+use object_store::path::Path as ObjPath;
 use tempfile::tempdir;
 
 const DIM: usize = 8;
@@ -294,10 +294,10 @@ async fn deleted_row_is_not_a_vector_search_candidate() -> anyhow::Result<()> {
 
     let mut ids = Vec::new();
     for b in &out {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                ids.extend(arr.iter().flatten());
-            }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            ids.extend(arr.iter().flatten());
         }
     }
     assert!(

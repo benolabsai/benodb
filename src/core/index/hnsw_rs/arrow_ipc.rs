@@ -1,6 +1,6 @@
 use arrow::array::{
-    BinaryBuilder, Float32Builder, ListBuilder, StructBuilder, UInt32Builder, UInt64Builder,
-    UInt8Builder,
+    BinaryBuilder, Float32Builder, ListBuilder, StructBuilder, UInt8Builder, UInt32Builder,
+    UInt64Builder,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ipc::writer::FileWriter;

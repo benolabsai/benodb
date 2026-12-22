@@ -27,11 +27,11 @@
 
 use anyhow::Result;
 use object_store::ObjectStoreExt as _;
-use object_store::{path::Path, ObjectStore, PutMode, PutOptions, UpdateVersion};
+use object_store::{ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -323,19 +323,14 @@ impl LockGuard {
             | Err(object_store::Error::NotSupported { .. }) => {
                 // Fallback for stores lacking conditional update (e.g. local FS).
                 // Re-verify ownership, write the short-lived marker, then delete.
-                if let Ok(check_res) = store.get(&path).await {
-                    if let Ok(check_bytes) = check_res.bytes().await {
-                        if let Ok(check_payload) =
-                            serde_json::from_slice::<LockPayload>(&check_bytes)
-                        {
-                            if check_payload.owner == owner
-                                && check_payload.generation == generation
-                                && store.put(&path, marker_bytes.into()).await.is_ok()
-                            {
-                                let _ = store.delete(&path).await;
-                            }
-                        }
-                    }
+                if let Ok(check_res) = store.get(&path).await
+                    && let Ok(check_bytes) = check_res.bytes().await
+                    && let Ok(check_payload) = serde_json::from_slice::<LockPayload>(&check_bytes)
+                    && check_payload.owner == owner
+                    && check_payload.generation == generation
+                    && store.put(&path, marker_bytes.into()).await.is_ok()
+                {
+                    let _ = store.delete(&path).await;
                 }
             }
             Err(e) => {
@@ -423,7 +418,10 @@ impl FileBasedLock {
                                 current_payload.generation.saturating_add(1),
                             )
                         } else {
-                            tracing::warn!("Unparseable lock payload at {}. Treating as active (fail-closed) to preserve mutual exclusion.", self.path);
+                            tracing::warn!(
+                                "Unparseable lock payload at {}. Treating as active (fail-closed) to preserve mutual exclusion.",
+                                self.path
+                            );
                             (false, 1)
                         };
 
@@ -452,7 +450,9 @@ impl FileBasedLock {
                                 Ok(_) => return Ok(Some(self.spawn_heartbeat(next_generation))),
                                 Err(object_store::Error::NotImplemented { .. })
                                 | Err(object_store::Error::NotSupported { .. }) => {
-                                    tracing::warn!("Lock steal using non-atomic fallback (TOCTOU risk). Consider using S3/GCS/Azure for production locking.");
+                                    tracing::warn!(
+                                        "Lock steal using non-atomic fallback (TOCTOU risk). Consider using S3/GCS/Azure for production locking."
+                                    );
                                     let _ = self.store.delete(&self.path).await;
                                     let jitter = rand::random::<u64>() % 50;
                                     tokio::time::sleep(std::time::Duration::from_millis(jitter))
@@ -464,7 +464,7 @@ impl FileBasedLock {
                                         .await
                                     {
                                         Ok(_) => {
-                                            return Ok(Some(self.spawn_heartbeat(next_generation)))
+                                            return Ok(Some(self.spawn_heartbeat(next_generation)));
                                         }
                                         Err(_) => return Ok(None),
                                     }
@@ -825,10 +825,12 @@ mod tests {
         // 3. Worker A checks validity and gets fenced out
         let verify_res = guard_a.verify_valid().await;
         assert!(verify_res.is_err(), "Worker A must be fenced out");
-        assert!(verify_res
-            .unwrap_err()
-            .to_string()
-            .contains("Lease fencing violation"));
+        assert!(
+            verify_res
+                .unwrap_err()
+                .to_string()
+                .contains("Lease fencing violation")
+        );
 
         // 4. Worker B is valid
         assert!(guard_b.verify_valid().await.is_ok());

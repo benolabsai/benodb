@@ -17,7 +17,7 @@
 // and layer (u8) and rank_in_layer:i32.
 // In the data file the point dump consist in the triplet: (MAGICDATAP, origin_id , array of values.)
 //
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 use std::io;
 
@@ -599,7 +599,7 @@ fn load_point_indexation<
                 let n_pwo = PointWithOrder::<T>::new(n_point, n.distance);
                 point.neighbours.write()[l].push(Arc::new(n_pwo));
             } // end of for n
-              //  must sort
+            //  must sort
             point.neighbours.write()[l].sort_unstable();
         } // end of for l
         nbp += 1;
@@ -607,9 +607,9 @@ fn load_point_indexation<
             log::debug!("reloading nb_points neighbourhood completed : {}", nbp);
         }
     } // end loop in neighbourhood_map
-      //
-      // get id of entry_point
-      // load entry point
+    //
+    // get id of entry_point
+    // load entry point
     log::info!(
         "\n end of layer loading, allocating PointIndexation, nb points loaded {:?}",
         nb_points_loaded
@@ -660,10 +660,8 @@ fn load_point_indexation<
 //
 //
 
-impl<
-        T: Serialize + DeserializeOwned + Clone + Sized + Send + Sync,
-        D: Distance<T> + Send + Sync,
-    > HnswIO for Hnsw<T, D>
+impl<T: Serialize + DeserializeOwned + Clone + Sized + Send + Sync, D: Distance<T> + Send + Sync>
+    HnswIO for Hnsw<T, D>
 {
     /// The dump method for hnsw.  
     /// - graphout is a BufWriter dedicated to the dump of the graph part of Hnsw

@@ -415,7 +415,7 @@ fn initialize_centroids(
         let chosen_idx = if !total.is_finite() || total <= 0.0 {
             sample_indices[rng.gen_range(0..sample_indices.len())]
         } else {
-            let mut target = rng.gen::<f64>() * total;
+            let mut target = rng.r#gen::<f64>() * total;
             let mut picked = sample_indices[sample_indices.len() - 1];
             for (i, &d) in min_d2.iter().enumerate() {
                 target -= d as f64;
@@ -458,16 +458,14 @@ fn revive_dead_clusters(
         if candidates.is_empty() {
             candidates = (0..k).filter(|&c| usage[c] > threshold).collect();
         }
-        if candidates.is_empty() {
-            if let Some((best_c, _)) = usage
+        if candidates.is_empty()
+            && let Some((best_c, _)) = usage
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            {
-                if usage[best_c] > 0.0 {
-                    candidates.push(best_c);
-                }
-            }
+            && usage[best_c] > 0.0
+        {
+            candidates.push(best_c);
         }
         if candidates.is_empty() {
             break;
@@ -475,7 +473,7 @@ fn revive_dead_clusters(
 
         let total_mass: f64 = candidates.iter().map(|&c| usage[c] as f64).sum();
         let donor = if total_mass > 0.0 {
-            let mut target = rng.gen::<f64>() * total_mass;
+            let mut target = rng.r#gen::<f64>() * total_mass;
             let mut picked = candidates[0];
             for &c in &candidates {
                 target -= usage[c] as f64;

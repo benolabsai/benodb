@@ -13,11 +13,7 @@ pub fn rademacher_sign(i: usize) -> f32 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
     x ^= x >> 31;
-    if (x & 1) == 0 {
-        1.0
-    } else {
-        -1.0
-    }
+    if (x & 1) == 0 { 1.0 } else { -1.0 }
 }
 
 /// Converts an f32 scalar into a 2-byte IEEE 754-2008 binary16 (f16) in little-endian order.
@@ -650,63 +646,65 @@ fn raw_sq_threshold_for(cal_thresh: f32, factor: f32) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn l2_sq_f32_u8_avx2(q_scaled: &[f32], code: &[u8]) -> f32 {
-    use std::arch::x86_64::*;
-    let len = code.len();
-    debug_assert!(q_scaled.len() >= len);
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
-    let mut sum2 = _mm256_setzero_ps();
-    let mut sum3 = _mm256_setzero_ps();
-    let mut i = 0usize;
-    let q_ptr = q_scaled.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::x86_64::*;
+        let len = code.len();
+        debug_assert!(q_scaled.len() >= len);
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
+        let mut sum2 = _mm256_setzero_ps();
+        let mut sum3 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        let q_ptr = q_scaled.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 32 <= len {
-        let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i) as *const __m128i
-        )));
-        let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i)), c0);
-        sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+        while i + 32 <= len {
+            let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i) as *const __m128i
+            )));
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i)), c0);
+            sum0 = _mm256_fmadd_ps(d0, d0, sum0);
 
-        let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i + 8) as *const __m128i
-        )));
-        let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + 8)), c1);
-        sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+            let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i + 8) as *const __m128i
+            )));
+            let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + 8)), c1);
+            sum1 = _mm256_fmadd_ps(d1, d1, sum1);
 
-        let c2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i + 16) as *const __m128i
-        )));
-        let d2 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + 16)), c2);
-        sum2 = _mm256_fmadd_ps(d2, d2, sum2);
+            let c2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i + 16) as *const __m128i
+            )));
+            let d2 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + 16)), c2);
+            sum2 = _mm256_fmadd_ps(d2, d2, sum2);
 
-        let c3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i + 24) as *const __m128i
-        )));
-        let d3 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + 24)), c3);
-        sum3 = _mm256_fmadd_ps(d3, d3, sum3);
+            let c3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i + 24) as *const __m128i
+            )));
+            let d3 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + 24)), c3);
+            sum3 = _mm256_fmadd_ps(d3, d3, sum3);
 
-        i += 32;
+            i += 32;
+        }
+
+        while i + 8 <= len {
+            let c = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i) as *const __m128i
+            )));
+            let d = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i)), c);
+            sum0 = _mm256_fmadd_ps(d, d, sum0);
+            i += 8;
+        }
+
+        let paired = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+        let mut total = hsum256_ps(paired);
+
+        while i < len {
+            let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32);
+            total += d * d;
+            i += 1;
+        }
+        total
     }
-
-    while i + 8 <= len {
-        let c = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i) as *const __m128i
-        )));
-        let d = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i)), c);
-        sum0 = _mm256_fmadd_ps(d, d, sum0);
-        i += 8;
-    }
-
-    let paired = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
-    let mut total = hsum256_ps(paired);
-
-    while i < len {
-        let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32);
-        total += d * d;
-        i += 1;
-    }
-    total
 }
 
 /// Feature-tagged driver for [`PreparedBenoQuantQuery::scan_l2_u8_codes`].
@@ -734,18 +732,20 @@ unsafe fn scan_l2_u8_codes_avx2<F>(
 ) where
     F: FnMut(usize, f32) -> f32,
 {
-    let mut threshold = initial_threshold;
-    let mut raw_sq_threshold = raw_sq_threshold_for(threshold, factor);
-    for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-        // SAFETY: `chunks_exact(code_len)` yields exactly `code_len >= count`
-        // bytes, and the caller sliced `q_scaled` to `count`.
-        let code = code.get_unchecked(..count);
-        let raw_sq = l2_sq_f32_u8_avx2(q_scaled, code);
-        if raw_sq <= raw_sq_threshold {
-            let dist = (raw_sq * factor).max(0.0).sqrt();
-            if dist.is_finite() && dist < threshold {
-                threshold = on_hit(local_id, dist);
-                raw_sq_threshold = raw_sq_threshold_for(threshold, factor);
+    unsafe {
+        let mut threshold = initial_threshold;
+        let mut raw_sq_threshold = raw_sq_threshold_for(threshold, factor);
+        for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
+            // SAFETY: `chunks_exact(code_len)` yields exactly `code_len >= count`
+            // bytes, and the caller sliced `q_scaled` to `count`.
+            let code = code.get_unchecked(..count);
+            let raw_sq = l2_sq_f32_u8_avx2(q_scaled, code);
+            if raw_sq <= raw_sq_threshold {
+                let dist = (raw_sq * factor).max(0.0).sqrt();
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id, dist);
+                    raw_sq_threshold = raw_sq_threshold_for(threshold, factor);
+                }
             }
         }
     }
@@ -766,26 +766,28 @@ unsafe fn scan_l2_u8_scaled_codes_avx2<F>(
 ) where
     F: FnMut(usize, f32) -> f32,
 {
-    let mut threshold = initial_threshold;
-    let mut raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
-    for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-        // SAFETY: `chunks_exact(code_len)` yields exactly `code_len` bytes, and
-        // the caller derived `count` from the padded dimension so `count + 2`
-        // (payload plus the f16 scalar) fits inside `code_len`.
-        let (payload, alpha) = split_u8_code(code.get_unchecked(..code_len), count);
-        let step = alpha * inv_scale;
-        let base = alpha * offset;
-        let raw_sq = l2_sq_f32_u8_scaled_avx2(
-            rotated_query.get_unchecked(..count),
-            payload.get_unchecked(..count),
-            step,
-            base,
-        );
-        if raw_sq <= raw_sq_threshold {
-            let dist = (raw_sq * inv_n).max(0.0).sqrt();
-            if dist.is_finite() && dist < threshold {
-                threshold = on_hit(local_id, dist);
-                raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+    unsafe {
+        let mut threshold = initial_threshold;
+        let mut raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+        for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
+            // SAFETY: `chunks_exact(code_len)` yields exactly `code_len` bytes, and
+            // the caller derived `count` from the padded dimension so `count + 2`
+            // (payload plus the f16 scalar) fits inside `code_len`.
+            let (payload, alpha) = split_u8_code(code.get_unchecked(..code_len), count);
+            let step = alpha * inv_scale;
+            let base = alpha * offset;
+            let raw_sq = l2_sq_f32_u8_scaled_avx2(
+                rotated_query.get_unchecked(..count),
+                payload.get_unchecked(..count),
+                step,
+                base,
+            );
+            if raw_sq <= raw_sq_threshold {
+                let dist = (raw_sq * inv_n).max(0.0).sqrt();
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id, dist);
+                    raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+                }
             }
         }
     }
@@ -829,49 +831,51 @@ unsafe fn l2_sq_f32_u8_scaled_avx2(
     step: f32,
     base: f32,
 ) -> f32 {
-    use std::arch::x86_64::*;
-    let len = code.len().min(rotated_query.len());
-    let step_v = _mm256_set1_ps(step);
-    let base_v = _mm256_set1_ps(base);
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
-    let mut sum2 = _mm256_setzero_ps();
-    let mut sum3 = _mm256_setzero_ps();
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = code.as_ptr();
-    let mut i = 0usize;
+    unsafe {
+        use std::arch::x86_64::*;
+        let len = code.len().min(rotated_query.len());
+        let step_v = _mm256_set1_ps(step);
+        let base_v = _mm256_set1_ps(base);
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
+        let mut sum2 = _mm256_setzero_ps();
+        let mut sum3 = _mm256_setzero_ps();
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = code.as_ptr();
+        let mut i = 0usize;
 
-    macro_rules! step8 {
-        ($offset:expr, $acc:ident) => {{
-            let raw = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                c_ptr.add(i + $offset) as *const __m128i,
-            )));
-            let dec = _mm256_fmadd_ps(raw, step_v, base_v);
-            let d = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + $offset)), dec);
-            $acc = _mm256_fmadd_ps(d, d, $acc);
-        }};
-    }
+        macro_rules! step8 {
+            ($offset:expr_2021, $acc:ident) => {{
+                let raw = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    c_ptr.add(i + $offset) as *const __m128i,
+                )));
+                let dec = _mm256_fmadd_ps(raw, step_v, base_v);
+                let d = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + $offset)), dec);
+                $acc = _mm256_fmadd_ps(d, d, $acc);
+            }};
+        }
 
-    while i + 32 <= len {
-        step8!(0, sum0);
-        step8!(8, sum1);
-        step8!(16, sum2);
-        step8!(24, sum3);
-        i += 32;
-    }
-    while i + 8 <= len {
-        step8!(0, sum0);
-        i += 8;
-    }
+        while i + 32 <= len {
+            step8!(0, sum0);
+            step8!(8, sum1);
+            step8!(16, sum2);
+            step8!(24, sum3);
+            i += 32;
+        }
+        while i + 8 <= len {
+            step8!(0, sum0);
+            i += 8;
+        }
 
-    let paired = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
-    let mut total = hsum256_ps(paired);
-    while i < len {
-        let d = *q_ptr.add(i) - ((*c_ptr.add(i) as f32) * step + base);
-        total += d * d;
-        i += 1;
+        let paired = _mm256_add_ps(_mm256_add_ps(sum0, sum1), _mm256_add_ps(sum2, sum3));
+        let mut total = hsum256_ps(paired);
+        while i < len {
+            let d = *q_ptr.add(i) - ((*c_ptr.add(i) as f32) * step + base);
+            total += d * d;
+            i += 1;
+        }
+        total
     }
-    total
 }
 
 /// ARM64 NEON squared L2 distance over pre-scaled query and 8-bit codes.
@@ -880,36 +884,38 @@ unsafe fn l2_sq_f32_u8_scaled_avx2(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn l2_sq_f32_u8_neon(q_scaled: &[f32], code: &[u8]) -> f32 {
-    use std::arch::aarch64::*;
-    let len = q_scaled.len().min(code.len());
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = q_scaled.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let len = q_scaled.len().min(code.len());
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = q_scaled.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= len {
-        let c8 = vld1_u8(c_ptr.add(i));
-        let c16 = vmovl_u8(c8);
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+        while i + 8 <= len {
+            let c8 = vld1_u8(c_ptr.add(i));
+            let c16 = vmovl_u8(c8);
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
 
-        let d0 = vsubq_f32(vld1q_f32(q_ptr.add(i)), c0);
-        sum0 = vfmaq_f32(sum0, d0, d0);
+            let d0 = vsubq_f32(vld1q_f32(q_ptr.add(i)), c0);
+            sum0 = vfmaq_f32(sum0, d0, d0);
 
-        let d1 = vsubq_f32(vld1q_f32(q_ptr.add(i + 4)), c1);
-        sum1 = vfmaq_f32(sum1, d1, d1);
+            let d1 = vsubq_f32(vld1q_f32(q_ptr.add(i + 4)), c1);
+            sum1 = vfmaq_f32(sum1, d1, d1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
+        while i < len {
+            let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32);
+            total += d * d;
+            i += 1;
+        }
+        total
     }
-
-    let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
-    while i < len {
-        let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32);
-        total += d * d;
-        i += 1;
-    }
-    total
 }
 
 /// ARM64 NEON variant of [`l2_sq_f32_u8_scaled_scalar`]: 8-bit codes decoded
@@ -922,39 +928,41 @@ unsafe fn l2_sq_f32_u8_scaled_neon(
     step: f32,
     base: f32,
 ) -> f32 {
-    use std::arch::aarch64::*;
-    let len = rotated_query.len().min(code.len());
-    let step_v = vdupq_n_f32(step);
-    let base_v = vdupq_n_f32(base);
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let len = rotated_query.len().min(code.len());
+        let step_v = vdupq_n_f32(step);
+        let base_v = vdupq_n_f32(base);
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= len {
-        let c8 = vld1_u8(c_ptr.add(i));
-        let c16 = vmovl_u8(c8);
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let dec0 = vfmaq_f32(base_v, c0, step_v);
-        let d0 = vsubq_f32(vld1q_f32(q_ptr.add(i)), dec0);
-        sum0 = vfmaq_f32(sum0, d0, d0);
+        while i + 8 <= len {
+            let c8 = vld1_u8(c_ptr.add(i));
+            let c16 = vmovl_u8(c8);
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let dec0 = vfmaq_f32(base_v, c0, step_v);
+            let d0 = vsubq_f32(vld1q_f32(q_ptr.add(i)), dec0);
+            sum0 = vfmaq_f32(sum0, d0, d0);
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let dec1 = vfmaq_f32(base_v, c1, step_v);
-        let d1 = vsubq_f32(vld1q_f32(q_ptr.add(i + 4)), dec1);
-        sum1 = vfmaq_f32(sum1, d1, d1);
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let dec1 = vfmaq_f32(base_v, c1, step_v);
+            let d1 = vsubq_f32(vld1q_f32(q_ptr.add(i + 4)), dec1);
+            sum1 = vfmaq_f32(sum1, d1, d1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
+        while i < len {
+            let d = *q_ptr.add(i) - ((*c_ptr.add(i) as f32) * step + base);
+            total += d * d;
+            i += 1;
+        }
+        total
     }
-
-    let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
-    while i < len {
-        let d = *q_ptr.add(i) - ((*c_ptr.add(i) as f32) * step + base);
-        total += d * d;
-        i += 1;
-    }
-    total
 }
 
 /// ARM64 NEON dot product and decoded squared norm for 8-bit BenoQuant codes.
@@ -966,45 +974,47 @@ unsafe fn dot_norm_f32_u8_neon(
     inv_scale: f32,
     offset: f32,
 ) -> (f32, f32) {
-    use std::arch::aarch64::*;
-    let len = rotated_query.len().min(code.len());
-    let inv_scale_v = vdupq_n_f32(inv_scale);
-    let offset_v = vdupq_n_f32(offset);
-    let mut dot0 = vdupq_n_f32(0.0);
-    let mut dot1 = vdupq_n_f32(0.0);
-    let mut norm0 = vdupq_n_f32(0.0);
-    let mut norm1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let len = rotated_query.len().min(code.len());
+        let inv_scale_v = vdupq_n_f32(inv_scale);
+        let offset_v = vdupq_n_f32(offset);
+        let mut dot0 = vdupq_n_f32(0.0);
+        let mut dot1 = vdupq_n_f32(0.0);
+        let mut norm0 = vdupq_n_f32(0.0);
+        let mut norm1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= len {
-        let c8 = vld1_u8(c_ptr.add(i));
-        let c16 = vmovl_u8(c8);
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let dec0 = vfmaq_f32(offset_v, c0, inv_scale_v);
-        let q0 = vld1q_f32(q_ptr.add(i));
-        dot0 = vfmaq_f32(dot0, q0, dec0);
-        norm0 = vfmaq_f32(norm0, dec0, dec0);
+        while i + 8 <= len {
+            let c8 = vld1_u8(c_ptr.add(i));
+            let c16 = vmovl_u8(c8);
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let dec0 = vfmaq_f32(offset_v, c0, inv_scale_v);
+            let q0 = vld1q_f32(q_ptr.add(i));
+            dot0 = vfmaq_f32(dot0, q0, dec0);
+            norm0 = vfmaq_f32(norm0, dec0, dec0);
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let dec1 = vfmaq_f32(offset_v, c1, inv_scale_v);
-        let q1 = vld1q_f32(q_ptr.add(i + 4));
-        dot1 = vfmaq_f32(dot1, q1, dec1);
-        norm1 = vfmaq_f32(norm1, dec1, dec1);
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let dec1 = vfmaq_f32(offset_v, c1, inv_scale_v);
+            let q1 = vld1q_f32(q_ptr.add(i + 4));
+            dot1 = vfmaq_f32(dot1, q1, dec1);
+            norm1 = vfmaq_f32(norm1, dec1, dec1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
+        let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
+        while i < len {
+            let dec = (*c_ptr.add(i) as f32) * inv_scale + offset;
+            dot += *q_ptr.add(i) * dec;
+            v_norm_sq += dec * dec;
+            i += 1;
+        }
+        (dot, v_norm_sq)
     }
-
-    let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
-    let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
-    while i < len {
-        let dec = (*c_ptr.add(i) as f32) * inv_scale + offset;
-        dot += *q_ptr.add(i) * dec;
-        v_norm_sq += dec * dec;
-        i += 1;
-    }
-    (dot, v_norm_sq)
 }
 
 /// ARM64 NEON squared L2 distance in rotated space for 4-bit nibble-packed
@@ -1018,72 +1028,74 @@ unsafe fn l2_sq_f32_u4_neon(
     step: f32,
     base: f32,
 ) -> f32 {
-    use std::arch::aarch64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let step_v = vdupq_n_f32(step);
-    let base_v = vdupq_n_f32(base);
-    let mask_0f = vdup_n_u8(0x0F);
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut sum2 = vdupq_n_f32(0.0);
-    let mut sum3 = vdupq_n_f32(0.0);
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let step_v = vdupq_n_f32(step);
+        let base_v = vdupq_n_f32(base);
+        let mask_0f = vdup_n_u8(0x0F);
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut sum2 = vdupq_n_f32(0.0);
+        let mut sum3 = vdupq_n_f32(0.0);
 
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = vld1_u8(c_ptr.add(byte_i));
-        let lo = vand_u8(packed, mask_0f);
-        let hi = vshr_n_u8::<4>(packed);
-        let first8 = vzip1_u8(lo, hi);
-        let next8 = vzip2_u8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = vld1_u8(c_ptr.add(byte_i));
+            let lo = vand_u8(packed, mask_0f);
+            let hi = vshr_n_u8::<4>(packed);
+            let first8 = vzip1_u8(lo, hi);
+            let next8 = vzip2_u8(lo, hi);
 
-        let f16 = vmovl_u8(first8);
-        let v0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16)));
-        let dec0 = vfmaq_f32(base_v, v0, step_v);
-        let d0 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i)), dec0);
-        sum0 = vfmaq_f32(sum0, d0, d0);
+            let f16 = vmovl_u8(first8);
+            let v0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16)));
+            let dec0 = vfmaq_f32(base_v, v0, step_v);
+            let d0 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i)), dec0);
+            sum0 = vfmaq_f32(sum0, d0, d0);
 
-        let v1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16)));
-        let dec1 = vfmaq_f32(base_v, v1, step_v);
-        let d1 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 4)), dec1);
-        sum1 = vfmaq_f32(sum1, d1, d1);
+            let v1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16)));
+            let dec1 = vfmaq_f32(base_v, v1, step_v);
+            let d1 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 4)), dec1);
+            sum1 = vfmaq_f32(sum1, d1, d1);
 
-        let n16 = vmovl_u8(next8);
-        let v2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16)));
-        let dec2 = vfmaq_f32(base_v, v2, step_v);
-        let d2 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 8)), dec2);
-        sum2 = vfmaq_f32(sum2, d2, d2);
+            let n16 = vmovl_u8(next8);
+            let v2 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16)));
+            let dec2 = vfmaq_f32(base_v, v2, step_v);
+            let d2 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 8)), dec2);
+            sum2 = vfmaq_f32(sum2, d2, d2);
 
-        let v3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16)));
-        let dec3 = vfmaq_f32(base_v, v3, step_v);
-        let d3 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 12)), dec3);
-        sum3 = vfmaq_f32(sum3, d3, d3);
+            let v3 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16)));
+            let dec3 = vfmaq_f32(base_v, v3, step_v);
+            let d3 = vsubq_f32(vld1q_f32(q_ptr.add(dim_i + 12)), dec3);
+            sum3 = vfmaq_f32(sum3, d3, d3);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut total = vaddvq_f32(vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3)));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = ((b & 0x0F) as f32) * step + base;
-        let diff_low = *q_ptr.add(dim_i) - dec_low;
-        total += diff_low * diff_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
-            let diff_high = *q_ptr.add(dim_i) - dec_high;
-            total += diff_high * diff_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut total = vaddvq_f32(vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3)));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = ((b & 0x0F) as f32) * step + base;
+            let diff_low = *q_ptr.add(dim_i) - dec_low;
+            total += diff_low * diff_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
+                let diff_high = *q_ptr.add(dim_i) - dec_high;
+                total += diff_high * diff_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        total
     }
-    total
 }
 
 /// ARM64 NEON dot product and decoded squared norm for 4-bit nibble-packed
@@ -1096,69 +1108,71 @@ unsafe fn dot_norm_f32_u4_neon(
     step: f32,
     base: f32,
 ) -> (f32, f32) {
-    use std::arch::aarch64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let step_v = vdupq_n_f32(step);
-    let base_v = vdupq_n_f32(base);
-    let mask_0f = vdup_n_u8(0x0F);
-    let mut dot0 = vdupq_n_f32(0.0);
-    let mut dot1 = vdupq_n_f32(0.0);
-    let mut norm0 = vdupq_n_f32(0.0);
-    let mut norm1 = vdupq_n_f32(0.0);
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let step_v = vdupq_n_f32(step);
+        let base_v = vdupq_n_f32(base);
+        let mask_0f = vdup_n_u8(0x0F);
+        let mut dot0 = vdupq_n_f32(0.0);
+        let mut dot1 = vdupq_n_f32(0.0);
+        let mut norm0 = vdupq_n_f32(0.0);
+        let mut norm1 = vdupq_n_f32(0.0);
 
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = vld1_u8(c_ptr.add(byte_i));
-        let lo = vand_u8(packed, mask_0f);
-        let hi = vshr_n_u8::<4>(packed);
-        let first8 = vzip1_u8(lo, hi);
-        let next8 = vzip2_u8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = vld1_u8(c_ptr.add(byte_i));
+            let lo = vand_u8(packed, mask_0f);
+            let hi = vshr_n_u8::<4>(packed);
+            let first8 = vzip1_u8(lo, hi);
+            let next8 = vzip2_u8(lo, hi);
 
-        let f16 = vmovl_u8(first8);
-        let dec0 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16))), step_v);
-        dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(dim_i)), dec0);
-        norm0 = vfmaq_f32(norm0, dec0, dec0);
+            let f16 = vmovl_u8(first8);
+            let dec0 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16))), step_v);
+            dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(dim_i)), dec0);
+            norm0 = vfmaq_f32(norm0, dec0, dec0);
 
-        let dec1 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16))), step_v);
-        dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(dim_i + 4)), dec1);
-        norm1 = vfmaq_f32(norm1, dec1, dec1);
+            let dec1 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16))), step_v);
+            dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(dim_i + 4)), dec1);
+            norm1 = vfmaq_f32(norm1, dec1, dec1);
 
-        let n16 = vmovl_u8(next8);
-        let dec2 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16))), step_v);
-        dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(dim_i + 8)), dec2);
-        norm0 = vfmaq_f32(norm0, dec2, dec2);
+            let n16 = vmovl_u8(next8);
+            let dec2 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16))), step_v);
+            dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(dim_i + 8)), dec2);
+            norm0 = vfmaq_f32(norm0, dec2, dec2);
 
-        let dec3 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16))), step_v);
-        dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(dim_i + 12)), dec3);
-        norm1 = vfmaq_f32(norm1, dec3, dec3);
+            let dec3 = vfmaq_f32(base_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16))), step_v);
+            dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(dim_i + 12)), dec3);
+            norm1 = vfmaq_f32(norm1, dec3, dec3);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
-    let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = ((b & 0x0F) as f32) * step + base;
-        dot += *q_ptr.add(dim_i) * dec_low;
-        v_norm_sq += dec_low * dec_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
-            dot += *q_ptr.add(dim_i) * dec_high;
-            v_norm_sq += dec_high * dec_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
+        let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = ((b & 0x0F) as f32) * step + base;
+            dot += *q_ptr.add(dim_i) * dec_low;
+            v_norm_sq += dec_low * dec_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
+                dot += *q_ptr.add(dim_i) * dec_high;
+                v_norm_sq += dec_high * dec_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        (dot, v_norm_sq)
     }
-    (dot, v_norm_sq)
 }
 
 /// AVX2+FMA horizontal sum of an 8-lane `f32` register.
@@ -1166,10 +1180,12 @@ unsafe fn dot_norm_f32_u4_neon(
 #[target_feature(enable = "avx2")]
 #[inline]
 pub(crate) unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
-    use std::arch::x86_64::*;
-    let mut lanes = [0.0f32; 8];
-    _mm256_storeu_ps(lanes.as_mut_ptr(), v);
-    lanes.iter().sum()
+    unsafe {
+        use std::arch::x86_64::*;
+        let mut lanes = [0.0f32; 8];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), v);
+        lanes.iter().sum()
+    }
 }
 
 /// AVX2+FMA dot product and decoded squared norm for 8-bit BenoQuant codes.
@@ -1181,48 +1197,50 @@ unsafe fn dot_norm_f32_u8_avx2(
     inv_scale: f32,
     offset: f32,
 ) -> (f32, f32) {
-    use std::arch::x86_64::*;
-    let len = rotated_query.len().min(code.len());
-    let inv_scale_v = _mm256_set1_ps(inv_scale);
-    let offset_v = _mm256_set1_ps(offset);
-    let mut dot0 = _mm256_setzero_ps();
-    let mut dot1 = _mm256_setzero_ps();
-    let mut norm0 = _mm256_setzero_ps();
-    let mut norm1 = _mm256_setzero_ps();
-    let mut i = 0usize;
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::x86_64::*;
+        let len = rotated_query.len().min(code.len());
+        let inv_scale_v = _mm256_set1_ps(inv_scale);
+        let offset_v = _mm256_set1_ps(offset);
+        let mut dot0 = _mm256_setzero_ps();
+        let mut dot1 = _mm256_setzero_ps();
+        let mut norm0 = _mm256_setzero_ps();
+        let mut norm1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 16 <= len {
-        let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i) as *const __m128i
-        )));
-        let dec0 = _mm256_fmadd_ps(c0, inv_scale_v, offset_v);
-        let q0 = _mm256_loadu_ps(q_ptr.add(i));
-        dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
-        norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
+        while i + 16 <= len {
+            let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i) as *const __m128i
+            )));
+            let dec0 = _mm256_fmadd_ps(c0, inv_scale_v, offset_v);
+            let q0 = _mm256_loadu_ps(q_ptr.add(i));
+            dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
+            norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
 
-        let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i + 8) as *const __m128i
-        )));
-        let dec1 = _mm256_fmadd_ps(c1, inv_scale_v, offset_v);
-        let q1 = _mm256_loadu_ps(q_ptr.add(i + 8));
-        dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
-        norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
+            let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i + 8) as *const __m128i
+            )));
+            let dec1 = _mm256_fmadd_ps(c1, inv_scale_v, offset_v);
+            let q1 = _mm256_loadu_ps(q_ptr.add(i + 8));
+            dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
+            norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
 
-        i += 16;
+            i += 16;
+        }
+
+        let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
+        let mut v_norm_sq = hsum256_ps(_mm256_add_ps(norm0, norm1));
+
+        while i < len {
+            let dec = (*c_ptr.add(i) as f32) * inv_scale + offset;
+            dot += *q_ptr.add(i) * dec;
+            v_norm_sq += dec * dec;
+            i += 1;
+        }
+        (dot, v_norm_sq)
     }
-
-    let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
-    let mut v_norm_sq = hsum256_ps(_mm256_add_ps(norm0, norm1));
-
-    while i < len {
-        let dec = (*c_ptr.add(i) as f32) * inv_scale + offset;
-        dot += *q_ptr.add(i) * dec;
-        v_norm_sq += dec * dec;
-        i += 1;
-    }
-    (dot, v_norm_sq)
 }
 
 /// AVX2+FMA squared L2 distance in rotated space for 4-bit nibble-packed
@@ -1236,58 +1254,60 @@ unsafe fn l2_sq_f32_u4_avx2(
     step: f32,
     base: f32,
 ) -> f32 {
-    use std::arch::x86_64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let step_v = _mm256_set1_ps(step);
-    let base_v = _mm256_set1_ps(base);
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let step_v = _mm256_set1_ps(step);
+        let base_v = _mm256_set1_ps(base);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
 
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
-        let lo = _mm_and_si128(packed, mask_0f);
-        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
-        let interleaved = _mm_unpacklo_epi8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+            let lo = _mm_and_si128(packed, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+            let interleaved = _mm_unpacklo_epi8(lo, hi);
 
-        let v0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(interleaved));
-        let dec0 = _mm256_fmadd_ps(v0, step_v, base_v);
-        let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i)), dec0);
-        sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+            let v0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(interleaved));
+            let dec0 = _mm256_fmadd_ps(v0, step_v, base_v);
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i)), dec0);
+            sum0 = _mm256_fmadd_ps(d0, d0, sum0);
 
-        let hi64 = _mm_srli_si128::<8>(interleaved);
-        let v1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi64));
-        let dec1 = _mm256_fmadd_ps(v1, step_v, base_v);
-        let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i + 8)), dec1);
-        sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+            let hi64 = _mm_srli_si128::<8>(interleaved);
+            let v1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi64));
+            let dec1 = _mm256_fmadd_ps(v1, step_v, base_v);
+            let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i + 8)), dec1);
+            sum1 = _mm256_fmadd_ps(d1, d1, sum1);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = ((b & 0x0F) as f32) * step + base;
-        let diff_low = *q_ptr.add(dim_i) - dec_low;
-        total += diff_low * diff_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
-            let diff_high = *q_ptr.add(dim_i) - dec_high;
-            total += diff_high * diff_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = ((b & 0x0F) as f32) * step + base;
+            let diff_low = *q_ptr.add(dim_i) - dec_low;
+            total += diff_low * diff_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
+                let diff_high = *q_ptr.add(dim_i) - dec_high;
+                total += diff_high * diff_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        total
     }
-    total
 }
 
 /// AVX2+FMA dot product and decoded squared norm for 4-bit nibble-packed
@@ -1300,63 +1320,65 @@ unsafe fn dot_norm_f32_u4_avx2(
     step: f32,
     base: f32,
 ) -> (f32, f32) {
-    use std::arch::x86_64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let step_v = _mm256_set1_ps(step);
-    let base_v = _mm256_set1_ps(base);
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mut dot0 = _mm256_setzero_ps();
-    let mut dot1 = _mm256_setzero_ps();
-    let mut norm0 = _mm256_setzero_ps();
-    let mut norm1 = _mm256_setzero_ps();
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let step_v = _mm256_set1_ps(step);
+        let base_v = _mm256_set1_ps(base);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut dot0 = _mm256_setzero_ps();
+        let mut dot1 = _mm256_setzero_ps();
+        let mut norm0 = _mm256_setzero_ps();
+        let mut norm1 = _mm256_setzero_ps();
 
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
-        let lo = _mm_and_si128(packed, mask_0f);
-        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
-        let interleaved = _mm_unpacklo_epi8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+            let lo = _mm_and_si128(packed, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+            let interleaved = _mm_unpacklo_epi8(lo, hi);
 
-        let v0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(interleaved));
-        let dec0 = _mm256_fmadd_ps(v0, step_v, base_v);
-        let q0 = _mm256_loadu_ps(q_ptr.add(dim_i));
-        dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
-        norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
+            let v0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(interleaved));
+            let dec0 = _mm256_fmadd_ps(v0, step_v, base_v);
+            let q0 = _mm256_loadu_ps(q_ptr.add(dim_i));
+            dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
+            norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
 
-        let hi64 = _mm_srli_si128::<8>(interleaved);
-        let v1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi64));
-        let dec1 = _mm256_fmadd_ps(v1, step_v, base_v);
-        let q1 = _mm256_loadu_ps(q_ptr.add(dim_i + 8));
-        dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
-        norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
+            let hi64 = _mm_srli_si128::<8>(interleaved);
+            let v1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi64));
+            let dec1 = _mm256_fmadd_ps(v1, step_v, base_v);
+            let q1 = _mm256_loadu_ps(q_ptr.add(dim_i + 8));
+            dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
+            norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
-    let mut v_norm_sq = hsum256_ps(_mm256_add_ps(norm0, norm1));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = ((b & 0x0F) as f32) * step + base;
-        dot += *q_ptr.add(dim_i) * dec_low;
-        v_norm_sq += dec_low * dec_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
-            dot += *q_ptr.add(dim_i) * dec_high;
-            v_norm_sq += dec_high * dec_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
+        let mut v_norm_sq = hsum256_ps(_mm256_add_ps(norm0, norm1));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = ((b & 0x0F) as f32) * step + base;
+            dot += *q_ptr.add(dim_i) * dec_low;
+            v_norm_sq += dec_low * dec_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high = (((b >> 4) & 0x0F) as f32) * step + base;
+                dot += *q_ptr.add(dim_i) * dec_high;
+                v_norm_sq += dec_high * dec_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        (dot, v_norm_sq)
     }
-    (dot, v_norm_sq)
 }
 
 /// Squared L2 in rotated space for 4-bit codes that index a fitted 16 level
@@ -1428,14 +1450,16 @@ pub(crate) unsafe fn permute16_ps(
     levels: &[f32],
     idx: std::arch::x86_64::__m256i,
 ) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
-    let lo = _mm256_loadu_ps(levels.as_ptr());
-    let hi = _mm256_loadu_ps(levels.as_ptr().add(8));
-    let high_mask = _mm256_cmpgt_epi32(idx, _mm256_set1_epi32(7));
-    let lane = _mm256_and_si256(idx, _mm256_set1_epi32(7));
-    let a = _mm256_permutevar8x32_ps(lo, lane);
-    let b = _mm256_permutevar8x32_ps(hi, lane);
-    _mm256_blendv_ps(a, b, _mm256_castsi256_ps(high_mask))
+    unsafe {
+        use std::arch::x86_64::*;
+        let lo = _mm256_loadu_ps(levels.as_ptr());
+        let hi = _mm256_loadu_ps(levels.as_ptr().add(8));
+        let high_mask = _mm256_cmpgt_epi32(idx, _mm256_set1_epi32(7));
+        let lane = _mm256_and_si256(idx, _mm256_set1_epi32(7));
+        let a = _mm256_permutevar8x32_ps(lo, lane);
+        let b = _mm256_permutevar8x32_ps(hi, lane);
+        _mm256_blendv_ps(a, b, _mm256_castsi256_ps(high_mask))
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1446,56 +1470,58 @@ unsafe fn l2_sq_f32_u4_levels_avx2(
     levels: &[f32],
     alpha: f32,
 ) -> f32 {
-    use std::arch::x86_64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let alpha_v = _mm256_set1_ps(alpha);
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let alpha_v = _mm256_set1_ps(alpha);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
-        let lo = _mm_and_si128(packed, mask_0f);
-        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
-        let interleaved = _mm_unpacklo_epi8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+            let lo = _mm_and_si128(packed, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+            let interleaved = _mm_unpacklo_epi8(lo, hi);
 
-        let idx0 = _mm256_cvtepu8_epi32(interleaved);
-        let dec0 = _mm256_mul_ps(permute16_ps(levels, idx0), alpha_v);
-        let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i)), dec0);
-        sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+            let idx0 = _mm256_cvtepu8_epi32(interleaved);
+            let dec0 = _mm256_mul_ps(permute16_ps(levels, idx0), alpha_v);
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i)), dec0);
+            sum0 = _mm256_fmadd_ps(d0, d0, sum0);
 
-        let hi64 = _mm_srli_si128::<8>(interleaved);
-        let idx1 = _mm256_cvtepu8_epi32(hi64);
-        let dec1 = _mm256_mul_ps(permute16_ps(levels, idx1), alpha_v);
-        let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i + 8)), dec1);
-        sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+            let hi64 = _mm_srli_si128::<8>(interleaved);
+            let idx1 = _mm256_cvtepu8_epi32(hi64);
+            let dec1 = _mm256_mul_ps(permute16_ps(levels, idx1), alpha_v);
+            let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i + 8)), dec1);
+            sum1 = _mm256_fmadd_ps(d1, d1, sum1);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = levels[(b & 0x0F) as usize] * alpha;
-        let diff_low = *q_ptr.add(dim_i) - dec_low;
-        total += diff_low * diff_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high = levels[((b >> 4) & 0x0F) as usize] * alpha;
-            let diff_high = *q_ptr.add(dim_i) - dec_high;
-            total += diff_high * diff_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = levels[(b & 0x0F) as usize] * alpha;
+            let diff_low = *q_ptr.add(dim_i) - dec_low;
+            total += diff_low * diff_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high = levels[((b >> 4) & 0x0F) as usize] * alpha;
+                let diff_high = *q_ptr.add(dim_i) - dec_high;
+                total += diff_high * diff_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        total
     }
-    total
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1506,62 +1532,64 @@ unsafe fn dot_norm_f32_u4_levels_avx2(
     levels: &[f32],
     alpha: f32,
 ) -> (f32, f32) {
-    use std::arch::x86_64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let alpha_v = _mm256_set1_ps(alpha);
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mut dot0 = _mm256_setzero_ps();
-    let mut dot1 = _mm256_setzero_ps();
-    let mut norm0 = _mm256_setzero_ps();
-    let mut norm1 = _mm256_setzero_ps();
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let alpha_v = _mm256_set1_ps(alpha);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut dot0 = _mm256_setzero_ps();
+        let mut dot1 = _mm256_setzero_ps();
+        let mut norm0 = _mm256_setzero_ps();
+        let mut norm1 = _mm256_setzero_ps();
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
-        let lo = _mm_and_si128(packed, mask_0f);
-        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
-        let interleaved = _mm_unpacklo_epi8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+            let lo = _mm_and_si128(packed, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+            let interleaved = _mm_unpacklo_epi8(lo, hi);
 
-        let dec0 = _mm256_mul_ps(
-            permute16_ps(levels, _mm256_cvtepu8_epi32(interleaved)),
-            alpha_v,
-        );
-        let q0 = _mm256_loadu_ps(q_ptr.add(dim_i));
-        dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
-        norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
+            let dec0 = _mm256_mul_ps(
+                permute16_ps(levels, _mm256_cvtepu8_epi32(interleaved)),
+                alpha_v,
+            );
+            let q0 = _mm256_loadu_ps(q_ptr.add(dim_i));
+            dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
+            norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
 
-        let hi64 = _mm_srli_si128::<8>(interleaved);
-        let dec1 = _mm256_mul_ps(permute16_ps(levels, _mm256_cvtepu8_epi32(hi64)), alpha_v);
-        let q1 = _mm256_loadu_ps(q_ptr.add(dim_i + 8));
-        dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
-        norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
+            let hi64 = _mm_srli_si128::<8>(interleaved);
+            let dec1 = _mm256_mul_ps(permute16_ps(levels, _mm256_cvtepu8_epi32(hi64)), alpha_v);
+            let q1 = _mm256_loadu_ps(q_ptr.add(dim_i + 8));
+            dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
+            norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
-    let mut norm = hsum256_ps(_mm256_add_ps(norm0, norm1));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = levels[(b & 0x0F) as usize] * alpha;
-        dot += *q_ptr.add(dim_i) * dec_low;
-        norm += dec_low * dec_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high = levels[((b >> 4) & 0x0F) as usize] * alpha;
-            dot += *q_ptr.add(dim_i) * dec_high;
-            norm += dec_high * dec_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
+        let mut norm = hsum256_ps(_mm256_add_ps(norm0, norm1));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = levels[(b & 0x0F) as usize] * alpha;
+            dot += *q_ptr.add(dim_i) * dec_low;
+            norm += dec_low * dec_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high = levels[((b >> 4) & 0x0F) as usize] * alpha;
+                dot += *q_ptr.add(dim_i) * dec_high;
+                norm += dec_high * dec_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        (dot, norm)
     }
-    (dot, norm)
 }
 
 /// Squared L2 for calibrated 4-bit codes: the decoded value is
@@ -1638,71 +1666,73 @@ unsafe fn l2_sq_f32_u4_calibrated_avx2(
     shift: &[f32],
     scale: &[f32],
 ) -> f32 {
-    use std::arch::x86_64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let alpha_v = _mm256_set1_ps(alpha);
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let alpha_v = _mm256_set1_ps(alpha);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
-        let lo = _mm_and_si128(packed, mask_0f);
-        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
-        let interleaved = _mm_unpacklo_epi8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+            let lo = _mm_and_si128(packed, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+            let interleaved = _mm_unpacklo_epi8(lo, hi);
 
-        let level0 = permute16_ps(levels, _mm256_cvtepu8_epi32(interleaved));
-        let dec0 = _mm256_mul_ps(
-            _mm256_fmadd_ps(
-                level0,
-                _mm256_loadu_ps(scale.as_ptr().add(dim_i)),
-                _mm256_loadu_ps(shift.as_ptr().add(dim_i)),
-            ),
-            alpha_v,
-        );
-        let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i)), dec0);
-        sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+            let level0 = permute16_ps(levels, _mm256_cvtepu8_epi32(interleaved));
+            let dec0 = _mm256_mul_ps(
+                _mm256_fmadd_ps(
+                    level0,
+                    _mm256_loadu_ps(scale.as_ptr().add(dim_i)),
+                    _mm256_loadu_ps(shift.as_ptr().add(dim_i)),
+                ),
+                alpha_v,
+            );
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i)), dec0);
+            sum0 = _mm256_fmadd_ps(d0, d0, sum0);
 
-        let hi64 = _mm_srli_si128::<8>(interleaved);
-        let level1 = permute16_ps(levels, _mm256_cvtepu8_epi32(hi64));
-        let dec1 = _mm256_mul_ps(
-            _mm256_fmadd_ps(
-                level1,
-                _mm256_loadu_ps(scale.as_ptr().add(dim_i + 8)),
-                _mm256_loadu_ps(shift.as_ptr().add(dim_i + 8)),
-            ),
-            alpha_v,
-        );
-        let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i + 8)), dec1);
-        sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+            let hi64 = _mm_srli_si128::<8>(interleaved);
+            let level1 = permute16_ps(levels, _mm256_cvtepu8_epi32(hi64));
+            let dec1 = _mm256_mul_ps(
+                _mm256_fmadd_ps(
+                    level1,
+                    _mm256_loadu_ps(scale.as_ptr().add(dim_i + 8)),
+                    _mm256_loadu_ps(shift.as_ptr().add(dim_i + 8)),
+                ),
+                alpha_v,
+            );
+            let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(dim_i + 8)), dec1);
+            sum1 = _mm256_fmadd_ps(d1, d1, sum1);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = alpha * (levels[(b & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
-        let diff_low = *q_ptr.add(dim_i) - dec_low;
-        total += diff_low * diff_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high =
-                alpha * (levels[((b >> 4) & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
-            let diff_high = *q_ptr.add(dim_i) - dec_high;
-            total += diff_high * diff_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = alpha * (levels[(b & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
+            let diff_low = *q_ptr.add(dim_i) - dec_low;
+            total += diff_low * diff_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high =
+                    alpha * (levels[((b >> 4) & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
+                let diff_high = *q_ptr.add(dim_i) - dec_high;
+                total += diff_high * diff_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        total
     }
-    total
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1715,74 +1745,76 @@ unsafe fn dot_norm_f32_u4_calibrated_avx2(
     shift: &[f32],
     scale: &[f32],
 ) -> (f32, f32) {
-    use std::arch::x86_64::*;
-    let n = rotated_query
-        .len()
-        .min(nibble_bytes.len().saturating_mul(2));
-    let alpha_v = _mm256_set1_ps(alpha);
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mut dot0 = _mm256_setzero_ps();
-    let mut dot1 = _mm256_setzero_ps();
-    let mut norm0 = _mm256_setzero_ps();
-    let mut norm1 = _mm256_setzero_ps();
-    let q_ptr = rotated_query.as_ptr();
-    let c_ptr = nibble_bytes.as_ptr();
-    let mut byte_i = 0usize;
-    let mut dim_i = 0usize;
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = rotated_query
+            .len()
+            .min(nibble_bytes.len().saturating_mul(2));
+        let alpha_v = _mm256_set1_ps(alpha);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut dot0 = _mm256_setzero_ps();
+        let mut dot1 = _mm256_setzero_ps();
+        let mut norm0 = _mm256_setzero_ps();
+        let mut norm1 = _mm256_setzero_ps();
+        let q_ptr = rotated_query.as_ptr();
+        let c_ptr = nibble_bytes.as_ptr();
+        let mut byte_i = 0usize;
+        let mut dim_i = 0usize;
 
-    while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
-        let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
-        let lo = _mm_and_si128(packed, mask_0f);
-        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
-        let interleaved = _mm_unpacklo_epi8(lo, hi);
+        while dim_i + 16 <= n && byte_i + 8 <= nibble_bytes.len() {
+            let packed = _mm_loadl_epi64(c_ptr.add(byte_i) as *const __m128i);
+            let lo = _mm_and_si128(packed, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+            let interleaved = _mm_unpacklo_epi8(lo, hi);
 
-        let dec0 = _mm256_mul_ps(
-            _mm256_fmadd_ps(
-                permute16_ps(levels, _mm256_cvtepu8_epi32(interleaved)),
-                _mm256_loadu_ps(scale.as_ptr().add(dim_i)),
-                _mm256_loadu_ps(shift.as_ptr().add(dim_i)),
-            ),
-            alpha_v,
-        );
-        let q0 = _mm256_loadu_ps(q_ptr.add(dim_i));
-        dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
-        norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
+            let dec0 = _mm256_mul_ps(
+                _mm256_fmadd_ps(
+                    permute16_ps(levels, _mm256_cvtepu8_epi32(interleaved)),
+                    _mm256_loadu_ps(scale.as_ptr().add(dim_i)),
+                    _mm256_loadu_ps(shift.as_ptr().add(dim_i)),
+                ),
+                alpha_v,
+            );
+            let q0 = _mm256_loadu_ps(q_ptr.add(dim_i));
+            dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
+            norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
 
-        let hi64 = _mm_srli_si128::<8>(interleaved);
-        let dec1 = _mm256_mul_ps(
-            _mm256_fmadd_ps(
-                permute16_ps(levels, _mm256_cvtepu8_epi32(hi64)),
-                _mm256_loadu_ps(scale.as_ptr().add(dim_i + 8)),
-                _mm256_loadu_ps(shift.as_ptr().add(dim_i + 8)),
-            ),
-            alpha_v,
-        );
-        let q1 = _mm256_loadu_ps(q_ptr.add(dim_i + 8));
-        dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
-        norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
+            let hi64 = _mm_srli_si128::<8>(interleaved);
+            let dec1 = _mm256_mul_ps(
+                _mm256_fmadd_ps(
+                    permute16_ps(levels, _mm256_cvtepu8_epi32(hi64)),
+                    _mm256_loadu_ps(scale.as_ptr().add(dim_i + 8)),
+                    _mm256_loadu_ps(shift.as_ptr().add(dim_i + 8)),
+                ),
+                alpha_v,
+            );
+            let q1 = _mm256_loadu_ps(q_ptr.add(dim_i + 8));
+            dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
+            norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
 
-        byte_i += 8;
-        dim_i += 16;
-    }
-
-    let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
-    let mut norm = hsum256_ps(_mm256_add_ps(norm0, norm1));
-    while dim_i < n && byte_i < nibble_bytes.len() {
-        let b = *c_ptr.add(byte_i);
-        let dec_low = alpha * (levels[(b & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
-        dot += *q_ptr.add(dim_i) * dec_low;
-        norm += dec_low * dec_low;
-        dim_i += 1;
-        if dim_i < n {
-            let dec_high =
-                alpha * (levels[((b >> 4) & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
-            dot += *q_ptr.add(dim_i) * dec_high;
-            norm += dec_high * dec_high;
-            dim_i += 1;
+            byte_i += 8;
+            dim_i += 16;
         }
-        byte_i += 1;
+
+        let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
+        let mut norm = hsum256_ps(_mm256_add_ps(norm0, norm1));
+        while dim_i < n && byte_i < nibble_bytes.len() {
+            let b = *c_ptr.add(byte_i);
+            let dec_low = alpha * (levels[(b & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
+            dot += *q_ptr.add(dim_i) * dec_low;
+            norm += dec_low * dec_low;
+            dim_i += 1;
+            if dim_i < n {
+                let dec_high =
+                    alpha * (levels[((b >> 4) & 0x0F) as usize] * scale[dim_i] + shift[dim_i]);
+                dot += *q_ptr.add(dim_i) * dec_high;
+                norm += dec_high * dec_high;
+                dim_i += 1;
+            }
+            byte_i += 1;
+        }
+        (dot, norm)
     }
-    (dot, norm)
 }
 
 #[inline]
@@ -4047,39 +4079,41 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn l2_sq_f32_u8_avx2_two_chain(q_scaled: &[f32], code: &[u8]) -> f32 {
-        use std::arch::x86_64::*;
-        let len = q_scaled.len().min(code.len());
-        let mut sum0 = _mm256_setzero_ps();
-        let mut sum1 = _mm256_setzero_ps();
-        let mut i = 0usize;
-        let q_ptr = q_scaled.as_ptr();
-        let c_ptr = code.as_ptr();
+        unsafe {
+            use std::arch::x86_64::*;
+            let len = q_scaled.len().min(code.len());
+            let mut sum0 = _mm256_setzero_ps();
+            let mut sum1 = _mm256_setzero_ps();
+            let mut i = 0usize;
+            let q_ptr = q_scaled.as_ptr();
+            let c_ptr = code.as_ptr();
 
-        while i + 16 <= len {
-            let c0 = _mm_loadl_epi64(c_ptr.add(i) as *const __m128i);
-            let c0_f32 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c0));
-            let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i)), c0_f32);
-            sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+            while i + 16 <= len {
+                let c0 = _mm_loadl_epi64(c_ptr.add(i) as *const __m128i);
+                let c0_f32 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c0));
+                let d0 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i)), c0_f32);
+                sum0 = _mm256_fmadd_ps(d0, d0, sum0);
 
-            let c1 = _mm_loadl_epi64(c_ptr.add(i + 8) as *const __m128i);
-            let c1_f32 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c1));
-            let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + 8)), c1_f32);
-            sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+                let c1 = _mm_loadl_epi64(c_ptr.add(i + 8) as *const __m128i);
+                let c1_f32 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(c1));
+                let d1 = _mm256_sub_ps(_mm256_loadu_ps(q_ptr.add(i + 8)), c1_f32);
+                sum1 = _mm256_fmadd_ps(d1, d1, sum1);
 
-            i += 16;
+                i += 16;
+            }
+
+            let sum = _mm256_add_ps(sum0, sum1);
+            let mut lanes = [0.0f32; 8];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), sum);
+            let mut total: f32 = lanes.iter().sum();
+
+            while i < len {
+                let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32);
+                total += d * d;
+                i += 1;
+            }
+            total
         }
-
-        let sum = _mm256_add_ps(sum0, sum1);
-        let mut lanes = [0.0f32; 8];
-        _mm256_storeu_ps(lanes.as_mut_ptr(), sum);
-        let mut total: f32 = lanes.iter().sum();
-
-        while i < len {
-            let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32);
-            total += d * d;
-            i += 1;
-        }
-        total
     }
 
     /// Timing diagnostic for the u8 L2 scan kernel. All arms evaluate the same

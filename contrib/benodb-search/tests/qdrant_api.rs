@@ -13,7 +13,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use benodb_search::handlers::qdrant;
 use benodb_search::state::AppState;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 struct Harness {
@@ -734,10 +734,12 @@ async fn recommend_best_score_and_query_prefetch_fusion() {
         .call("GET", "/collections/demo/unmapped_route", None)
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(val["status"]["error"]
-        .as_str()
-        .expect("error")
-        .contains("No route for URI"));
+    assert!(
+        val["status"]["error"]
+            .as_str()
+            .expect("error")
+            .contains("No route for URI")
+    );
     assert!(val["time"].is_number());
 }
 

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use crate::core::sql::graph_udf::graph_view::{
-    extract_scalar_f64, extract_scalar_u32, extract_u64_list, GraphAccumulatorBase,
+    GraphAccumulatorBase, extract_scalar_f64, extract_scalar_u32, extract_u64_list,
 };
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, ListArray, ListBuilder, StructBuilder,
@@ -166,50 +166,54 @@ impl Accumulator for PersonalizedPageRankAccumulator {
             self.seeds = parsed_seeds;
         }
 
-        if values.len() > 3 && !values[3].is_empty() {
-            if let Some(val) = extract_scalar_f64(&values[3], 0) {
-                self.damping = val;
-            }
+        if values.len() > 3
+            && !values[3].is_empty()
+            && let Some(val) = extract_scalar_f64(&values[3], 0)
+        {
+            self.damping = val;
         }
 
-        if values.len() > 4 && !values[4].is_empty() {
-            if let Some(val) = extract_scalar_u32(&values[4], 0) {
-                self.iterations = val;
-            }
+        if values.len() > 4
+            && !values[4].is_empty()
+            && let Some(val) = extract_scalar_u32(&values[4], 0)
+        {
+            self.iterations = val;
         }
 
-        if values.len() > 5 && !values[5].is_empty() {
-            if let Some(arr) = values[5].as_any().downcast_ref::<BooleanArray>() {
-                if arr.is_valid(0) {
-                    self.directed = arr.value(0);
+        if values.len() > 5
+            && !values[5].is_empty()
+            && let Some(arr) = values[5].as_any().downcast_ref::<BooleanArray>()
+            && arr.is_valid(0)
+        {
+            self.directed = arr.value(0);
+        }
+
+        if values.len() > 6
+            && !values[6].is_empty()
+            && let Some(weights_list) = values[6].as_any().downcast_ref::<ListArray>()
+            && weights_list.len() > 0
+            && weights_list.is_valid(0)
+        {
+            let list_values = weights_list.value(0);
+            let mut sw = Vec::new();
+            if let Some(float_values) = list_values.as_any().downcast_ref::<Float64Array>() {
+                for i in 0..float_values.len() {
+                    if float_values.is_valid(i) {
+                        sw.push(float_values.value(i));
+                    }
                 }
-            }
-        }
-
-        if values.len() > 6 && !values[6].is_empty() {
-            if let Some(weights_list) = values[6].as_any().downcast_ref::<ListArray>() {
-                if weights_list.len() > 0 && weights_list.is_valid(0) {
-                    let list_values = weights_list.value(0);
-                    let mut sw = Vec::new();
-                    if let Some(float_values) = list_values.as_any().downcast_ref::<Float64Array>()
-                    {
-                        for i in 0..float_values.len() {
-                            if float_values.is_valid(i) {
-                                sw.push(float_values.value(i));
-                            }
-                        }
-                    } else if let Some(float_values) = list_values
-                        .as_any()
-                        .downcast_ref::<arrow::array::Float32Array>()
-                    {
-                        for i in 0..float_values.len() {
-                            if float_values.is_valid(i) {
-                                sw.push(float_values.value(i) as f64);
-                            }
-                        }
-                    } else if let Ok(casted) =
-                        arrow::compute::cast(&list_values, &DataType::Float64)
-                    {
+            } else if let Some(float_values) = list_values
+                .as_any()
+                .downcast_ref::<arrow::array::Float32Array>()
+            {
+                for i in 0..float_values.len() {
+                    if float_values.is_valid(i) {
+                        sw.push(float_values.value(i) as f64);
+                    }
+                }
+            } else {
+                match arrow::compute::cast(&list_values, &DataType::Float64) {
+                    Ok(casted) => {
                         if let Some(float_values) = casted.as_any().downcast_ref::<Float64Array>() {
                             for i in 0..float_values.len() {
                                 if float_values.is_valid(i) {
@@ -218,10 +222,11 @@ impl Accumulator for PersonalizedPageRankAccumulator {
                             }
                         }
                     }
-                    if sw.len() == self.seeds.len() {
-                        self.seed_weights = Some(sw);
-                    }
+                    _ => {}
                 }
+            }
+            if sw.len() == self.seeds.len() {
+                self.seed_weights = Some(sw);
             }
         }
 
@@ -286,19 +291,21 @@ impl Accumulator for PersonalizedPageRankAccumulator {
 
         if !seeds_list.is_empty() && seeds_list.is_valid(0) {
             let s_arr = seeds_list.value(0);
-            if let Some(s) = s_arr.as_any().downcast_ref::<arrow::array::UInt64Array>() {
-                if !s.is_empty() && self.seeds.is_empty() {
-                    self.seeds.extend_from_slice(s.values());
-                }
+            if let Some(s) = s_arr.as_any().downcast_ref::<arrow::array::UInt64Array>()
+                && !s.is_empty()
+                && self.seeds.is_empty()
+            {
+                self.seeds.extend_from_slice(s.values());
             }
         }
 
         if !seed_weights_list.is_empty() && seed_weights_list.is_valid(0) {
             let w_arr = seed_weights_list.value(0);
-            if let Some(w) = w_arr.as_any().downcast_ref::<arrow::array::Float64Array>() {
-                if !w.is_empty() && self.seed_weights.is_none() {
-                    self.seed_weights = Some(w.values().to_vec());
-                }
+            if let Some(w) = w_arr.as_any().downcast_ref::<arrow::array::Float64Array>()
+                && !w.is_empty()
+                && self.seed_weights.is_none()
+            {
+                self.seed_weights = Some(w.values().to_vec());
             }
         }
 

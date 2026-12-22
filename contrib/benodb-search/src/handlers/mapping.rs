@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, TimeUnit};
+use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use axum::Json;
 use benodb::core::manifest::IndexAlgorithm;
 use benodb::{BenoDbError, Table};
 use serde_json::{Map, Value};
@@ -215,7 +215,8 @@ pub(crate) fn es_to_arrow_type(spec: &Value) -> Result<DataType, BenoDbError> {
             let dims = spec
                 .get("dims")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| bad_request("dense_vector requires a positive 'dims'"))? as i32;
+                .ok_or_else(|| bad_request("dense_vector requires a positive 'dims'"))?
+                as i32;
             if dims <= 0 {
                 return Err(bad_request("dense_vector 'dims' must be positive"));
             }
@@ -345,7 +346,7 @@ pub(crate) async fn put_mapping_core(
                 other => {
                     return Err(bad_request(format!(
                         "unsupported index algorithm '{other}' (supported: bm25, hnsw, hnsw_tq8, bloom, bitmap)"
-                    )))
+                    )));
                 }
             };
             table.add_index(col.clone(), algorithm).await.map_err(|e| {
@@ -454,25 +455,24 @@ fn extract_requested_fields(query_fields: Option<&str>, body_bytes: &[u8]) -> Ve
             }
         }
     }
-    if !body_bytes.is_empty() {
-        if let Ok(val) = serde_json::from_slice::<Value>(body_bytes) {
-            if let Some(f_val) = val.get("fields") {
-                if let Some(arr) = f_val.as_array() {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            let trimmed = s.trim();
-                            if !trimmed.is_empty() {
-                                fields.push(trimmed.to_string());
-                            }
-                        }
+    if !body_bytes.is_empty()
+        && let Ok(val) = serde_json::from_slice::<Value>(body_bytes)
+        && let Some(f_val) = val.get("fields")
+    {
+        if let Some(arr) = f_val.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        fields.push(trimmed.to_string());
                     }
-                } else if let Some(s) = f_val.as_str() {
-                    for part in s.split(',') {
-                        let trimmed = part.trim();
-                        if !trimmed.is_empty() {
-                            fields.push(trimmed.to_string());
-                        }
-                    }
+                }
+            }
+        } else if let Some(s) = f_val.as_str() {
+            for part in s.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    fields.push(trimmed.to_string());
                 }
             }
         }

@@ -4,10 +4,10 @@ use anyhow::Result;
 use arrow::array::{FixedSizeListArray, Float32Array, Int32Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::table::VectorSearchParams;
 use benodb::Table;
+use benodb::core::table::VectorSearchParams;
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::{Duration, sleep};
 
 async fn create_test_batch(start_id: i32, num_rows: usize) -> RecordBatch {
     let dim = 4;

@@ -13,11 +13,7 @@ fn create_test_vectors(n: usize, dim: usize, metric: Metric, seed: u64) -> Vec<f
         let mut row: Vec<f32> = (0..dim)
             .map(|_| {
                 if binary {
-                    if rng.gen_bool(0.5) {
-                        1.0
-                    } else {
-                        0.0
-                    }
+                    if rng.gen_bool(0.5) { 1.0 } else { 0.0 }
                 } else {
                     rng.gen_range(-1.0..1.0)
                 }

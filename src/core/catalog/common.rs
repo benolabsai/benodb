@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use arrow::datatypes::SchemaRef;
 use object_store::path::Path as ObjPath;
 use serde::{Deserialize, Serialize};
@@ -110,7 +110,9 @@ pub fn validate_requirements(
                 if actual != uuid {
                     return Err(catalog_conflict_error(
                         catalog_name,
-                        format!("Requirement failed: assert-table-uuid expected '{uuid}', got '{actual}'"),
+                        format!(
+                            "Requirement failed: assert-table-uuid expected '{uuid}', got '{actual}'"
+                        ),
                     ));
                 }
             }
@@ -231,10 +233,10 @@ pub fn validate_requirements_against_metadata(
 /// `<root>/manifest.json`, and bare table root URIs consistently.
 pub fn table_root_from_metadata_location(meta_loc: &str) -> String {
     let trimmed = meta_loc.trim();
-    if let Some((root, rest)) = trimmed.rsplit_once("/metadata/") {
-        if rest.ends_with(".json") {
-            return root.trim_end_matches('/').to_string();
-        }
+    if let Some((root, rest)) = trimmed.rsplit_once("/metadata/")
+        && rest.ends_with(".json")
+    {
+        return root.trim_end_matches('/').to_string();
     }
     if let Some(root) = trimmed.strip_suffix("/manifest.json") {
         return root.trim_end_matches('/').to_string();
@@ -249,36 +251,34 @@ pub fn table_root_from_metadata_location(meta_loc: &str) -> String {
 /// `set-current-snapshot` manifest list paths.
 pub fn extract_metadata_location_from_updates(updates: &[serde_json::Value]) -> Option<String> {
     for update in updates {
-        if update.get("action").and_then(|v| v.as_str()) == Some("set-metadata-location") {
-            if let Some(loc) = update.get("metadata-location").and_then(|v| v.as_str()) {
-                return Some(loc.to_string());
-            }
+        if update.get("action").and_then(|v| v.as_str()) == Some("set-metadata-location")
+            && let Some(loc) = update.get("metadata-location").and_then(|v| v.as_str())
+        {
+            return Some(loc.to_string());
         }
     }
 
     for update in updates {
         let action = update.get("action").and_then(|v| v.as_str());
-        if matches!(action, Some("add-snapshot" | "set-current-snapshot")) {
-            if let Some(snapshot) = update.get("snapshot") {
-                if let Some(manifest_list) = snapshot.get("manifest-list").and_then(|v| v.as_str())
-                {
-                    if let Some((table_root, _)) = manifest_list.rsplit_once("/_manifest/") {
-                        let ver = snapshot
-                            .get("sequence-number")
-                            .and_then(|v| v.as_i64())
-                            .or_else(|| snapshot.get("snapshot-id").and_then(|v| v.as_i64()))
-                            .unwrap_or(1);
-                        return Some(format!("{}/metadata/v{}.metadata.json", table_root, ver));
-                    }
-                    if let Some((table_root, _)) = manifest_list.rsplit_once("/metadata/") {
-                        let ver = snapshot
-                            .get("sequence-number")
-                            .and_then(|v| v.as_i64())
-                            .or_else(|| snapshot.get("snapshot-id").and_then(|v| v.as_i64()))
-                            .unwrap_or(1);
-                        return Some(format!("{}/metadata/v{}.metadata.json", table_root, ver));
-                    }
-                }
+        if matches!(action, Some("add-snapshot" | "set-current-snapshot"))
+            && let Some(snapshot) = update.get("snapshot")
+            && let Some(manifest_list) = snapshot.get("manifest-list").and_then(|v| v.as_str())
+        {
+            if let Some((table_root, _)) = manifest_list.rsplit_once("/_manifest/") {
+                let ver = snapshot
+                    .get("sequence-number")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| snapshot.get("snapshot-id").and_then(|v| v.as_i64()))
+                    .unwrap_or(1);
+                return Some(format!("{}/metadata/v{}.metadata.json", table_root, ver));
+            }
+            if let Some((table_root, _)) = manifest_list.rsplit_once("/metadata/") {
+                let ver = snapshot
+                    .get("sequence-number")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| snapshot.get("snapshot-id").and_then(|v| v.as_i64()))
+                    .unwrap_or(1);
+                return Some(format!("{}/metadata/v{}.metadata.json", table_root, ver));
             }
         }
     }
@@ -302,15 +302,16 @@ pub async fn load_table_metadata_from_location(meta_loc: &str) -> Result<TableMe
         Err(_) => return Ok(TableMetadata::minimal(table_root)),
     };
 
-    if let Some((_, file_name)) = meta_loc.trim().rsplit_once("/metadata/") {
-        if file_name.ends_with(".json") && !file_name.contains('/') {
-            let rel_path = ObjPath::from(format!("metadata/{file_name}"));
-            if let Ok(mut meta) = TableMetadata::load_from_store(store.as_ref(), &rel_path).await {
-                if meta.location.is_empty() {
-                    meta.location = table_root;
-                }
-                return Ok(meta);
+    if let Some((_, file_name)) = meta_loc.trim().rsplit_once("/metadata/")
+        && file_name.ends_with(".json")
+        && !file_name.contains('/')
+    {
+        let rel_path = ObjPath::from(format!("metadata/{file_name}"));
+        if let Ok(mut meta) = TableMetadata::load_from_store(store.as_ref(), &rel_path).await {
+            if meta.location.is_empty() {
+                meta.location = table_root;
             }
+            return Ok(meta);
         }
     }
 
@@ -327,10 +328,10 @@ pub async fn load_table_metadata_from_location(meta_loc: &str) -> Result<TableMe
 /// Determine initial metadata file URI for a newly created table at `table_location`.
 pub async fn resolve_initial_metadata_location(table_location: &str) -> String {
     let clean_root = table_location.trim_end_matches('/');
-    if let Ok(store) = create_object_store(table_location) {
-        if let Ok(Some(ver)) = TableMetadata::latest_version_in_store(store.as_ref()).await {
-            return format!("{clean_root}/metadata/v{ver}.metadata.json");
-        }
+    if let Ok(store) = create_object_store(table_location)
+        && let Ok(Some(ver)) = TableMetadata::latest_version_in_store(store.as_ref()).await
+    {
+        return format!("{clean_root}/metadata/v{ver}.metadata.json");
     }
     format!("{clean_root}/metadata/v1.metadata.json")
 }
@@ -503,10 +504,10 @@ pub fn apply_table_updates(meta: &mut TableMetadata, updates: &[serde_json::Valu
                 }
             }
             "set-snapshot-ref" => {
-                if update.get("ref-name").and_then(|v| v.as_str()) == Some("main") {
-                    if let Some(id) = update.get("snapshot-id").and_then(|v| v.as_i64()) {
-                        meta.current_snapshot_id = (id >= 0).then_some(id);
-                    }
+                if update.get("ref-name").and_then(|v| v.as_str()) == Some("main")
+                    && let Some(id) = update.get("snapshot-id").and_then(|v| v.as_i64())
+                {
+                    meta.current_snapshot_id = (id >= 0).then_some(id);
                 }
             }
             "remove-snapshots" => {

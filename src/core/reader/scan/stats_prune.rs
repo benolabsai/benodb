@@ -138,13 +138,13 @@ impl HybridReader {
             }
             ParquetStats::ByteArray(s) => {
                 // Try to parse byte array as numeric string
-                if let (Some(min_bytes), Some(max_bytes)) = (s.min_opt(), s.max_opt()) {
-                    if let (Ok(min_f), Ok(max_f)) = (
+                if let (Some(min_bytes), Some(max_bytes)) = (s.min_opt(), s.max_opt())
+                    && let (Ok(min_f), Ok(max_f)) = (
                         std::str::from_utf8(min_bytes.as_ref()).ok()?.parse::<f64>(),
                         std::str::from_utf8(max_bytes.as_ref()).ok()?.parse::<f64>(),
-                    ) {
-                        return Some((min_f, max_f));
-                    }
+                    )
+                {
+                    return Some((min_f, max_f));
                 }
                 None
             }
@@ -154,12 +154,12 @@ impl HybridReader {
 
     /// Extract min/max as strings from ByteArray statistics.
     pub(super) fn extract_min_max_as_str(stats: &ParquetStats) -> Option<(String, String)> {
-        if let ParquetStats::ByteArray(s) = stats {
-            if let (Some(min_bytes), Some(max_bytes)) = (s.min_opt(), s.max_opt()) {
-                let min_str = std::str::from_utf8(min_bytes.as_ref()).ok()?.to_string();
-                let max_str = std::str::from_utf8(max_bytes.as_ref()).ok()?.to_string();
-                return Some((min_str, max_str));
-            }
+        if let ParquetStats::ByteArray(s) = stats
+            && let (Some(min_bytes), Some(max_bytes)) = (s.min_opt(), s.max_opt())
+        {
+            let min_str = std::str::from_utf8(min_bytes.as_ref()).ok()?.to_string();
+            let max_str = std::str::from_utf8(max_bytes.as_ref()).ok()?.to_string();
+            return Some((min_str, max_str));
         }
         None
     }
@@ -176,30 +176,30 @@ impl HybridReader {
         // Try numeric comparison first
         if let Some((rg_min, rg_max)) = Self::extract_min_max_as_f64(stats) {
             // Check min bound: if row group's max < filter's min, prune
-            if let Some(filter_min) = &filter.min {
-                if let Some(fmin) = filter_min.as_f64() {
-                    let too_small = if filter.min_inclusive {
-                        rg_max < fmin
-                    } else {
-                        rg_max <= fmin
-                    };
-                    if too_small {
-                        return false;
-                    }
+            if let Some(filter_min) = &filter.min
+                && let Some(fmin) = filter_min.as_f64()
+            {
+                let too_small = if filter.min_inclusive {
+                    rg_max < fmin
+                } else {
+                    rg_max <= fmin
+                };
+                if too_small {
+                    return false;
                 }
             }
 
             // Check max bound: if row group's min > filter's max, prune
-            if let Some(filter_max) = &filter.max {
-                if let Some(fmax) = filter_max.as_f64() {
-                    let too_large = if filter.max_inclusive {
-                        rg_min > fmax
-                    } else {
-                        rg_min >= fmax
-                    };
-                    if too_large {
-                        return false;
-                    }
+            if let Some(filter_max) = &filter.max
+                && let Some(fmax) = filter_max.as_f64()
+            {
+                let too_large = if filter.max_inclusive {
+                    rg_min > fmax
+                } else {
+                    rg_min >= fmax
+                };
+                if too_large {
+                    return false;
                 }
             }
 
@@ -226,32 +226,32 @@ impl HybridReader {
         // Fall back to string comparison
         if let Some((rg_min_str, rg_max_str)) = Self::extract_min_max_as_str(stats) {
             // Check min bound
-            if let Some(filter_min) = &filter.min {
-                if let Some(fmin) = filter_min.as_str() {
-                    let cmp = rg_max_str.as_str().cmp(fmin);
-                    let too_small = if filter.min_inclusive {
-                        cmp == std::cmp::Ordering::Less
-                    } else {
-                        cmp != std::cmp::Ordering::Greater
-                    };
-                    if too_small {
-                        return false;
-                    }
+            if let Some(filter_min) = &filter.min
+                && let Some(fmin) = filter_min.as_str()
+            {
+                let cmp = rg_max_str.as_str().cmp(fmin);
+                let too_small = if filter.min_inclusive {
+                    cmp == std::cmp::Ordering::Less
+                } else {
+                    cmp != std::cmp::Ordering::Greater
+                };
+                if too_small {
+                    return false;
                 }
             }
 
             // Check max bound
-            if let Some(filter_max) = &filter.max {
-                if let Some(fmax) = filter_max.as_str() {
-                    let cmp = rg_min_str.as_str().cmp(fmax);
-                    let too_large = if filter.max_inclusive {
-                        cmp == std::cmp::Ordering::Greater
-                    } else {
-                        cmp != std::cmp::Ordering::Less
-                    };
-                    if too_large {
-                        return false;
-                    }
+            if let Some(filter_max) = &filter.max
+                && let Some(fmax) = filter_max.as_str()
+            {
+                let cmp = rg_min_str.as_str().cmp(fmax);
+                let too_large = if filter.max_inclusive {
+                    cmp == std::cmp::Ordering::Greater
+                } else {
+                    cmp != std::cmp::Ordering::Less
+                };
+                if too_large {
+                    return false;
                 }
             }
 

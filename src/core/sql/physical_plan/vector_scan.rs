@@ -6,16 +6,16 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::TaskContext;
 use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_plan::Partitioning;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::Partitioning;
 use datafusion::physical_plan::{
     DisplayAs, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
 
 use crate::core::manifest::ManifestEntry;
 use crate::core::planner::{FilterExpr, QueryFilter};
-use crate::core::query::{execute_multi_vector_search_with_config, VectorSearchRequest};
+use crate::core::query::{VectorSearchRequest, execute_multi_vector_search_with_config};
 use crate::core::table::{Table, VectorSearchParams};
 
 /// ExecutionPlan node that performs an HNSW Vector Search across a specific partition of segments.
@@ -224,9 +224,9 @@ impl ExecutionPlan for VectorScanExec {
                 std::collections::HashSet<String>,
             )> = Vec::new();
             for vp in &mut resolved_params {
-                if vp.targeted_clusters.is_none() {
-                    if let crate::core::index::VectorValue::Float32(ref q_f32) = vp.query {
-                        if let Ok(Some(router)) = table.ensure_vector_router(&vp.column).await {
+                if vp.targeted_clusters.is_none()
+                    && let crate::core::index::VectorValue::Float32(ref q_f32) = vp.query
+                        && let Ok(Some(router)) = table.ensure_vector_router(&vp.column).await {
                             let n_lists = router.len();
                             let default_p = if n_lists == 0 {
                                 16
@@ -248,8 +248,6 @@ impl ExecutionPlan for VectorScanExec {
                                 vp.targeted_clusters = Some(Arc::new(plan.segment_clusters));
                             }
                         }
-                    }
-                }
             }
 
             let surviving_entries: Vec<ManifestEntry> = if routing_filters.is_empty() {

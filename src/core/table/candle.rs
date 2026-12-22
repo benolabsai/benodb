@@ -20,10 +20,10 @@
 //! only) enables its Metal backend. A CUDA or Metal tensor is accepted and
 //! staged to CPU; ingest remains an explicit device to host copy.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use arrow::array::{
-    Array, FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array, UInt32Array,
-    UInt8Array,
+    Array, FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array, UInt8Array,
+    UInt32Array,
 };
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn candle_accumulator_handles_primitives_and_rejects_nulls() {
-        use arrow::array::{Float64Array, Int32Array, UInt32Array, UInt8Array};
+        use arrow::array::{Float64Array, Int32Array, UInt8Array, UInt32Array};
 
         let mut f64_acc = Accumulator::new("f64", &DataType::Float64).unwrap();
         let f64_array: Arc<dyn Array> = Arc::new(Float64Array::from(vec![1.0, 2.0]));

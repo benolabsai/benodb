@@ -11,7 +11,7 @@ pub use benodb::core::auth::AuthConfig;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{header, Method, StatusCode};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -150,10 +150,10 @@ mod tests {
 
     #[tokio::test]
     async fn api_key_is_required_and_enforced_on_writes() {
+        use axum::Router;
         use axum::body::Body;
         use axum::http::Request as HttpRequest;
         use axum::routing::{get, post};
-        use axum::Router;
         use tower::ServiceExt;
 
         let cfg = Arc::new(AuthConfig::default().with_api_key("secret"));

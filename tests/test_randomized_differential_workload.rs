@@ -30,11 +30,11 @@ use std::sync::Arc;
 use arrow::array::{FixedSizeListArray, Float64Array, Int32Array};
 use arrow::datatypes::{DataType, Field, Float32Type, Schema};
 use arrow::record_batch::RecordBatch;
-use benodb::core::fault_injection::{arm, disarm, CrashPoint};
+use benodb::Table;
+use benodb::core::fault_injection::{CrashPoint, arm, disarm};
 use benodb::core::index::VectorValue;
 use benodb::core::manifest::IndexAlgorithm;
 use benodb::core::table::VectorSearchParams;
-use benodb::Table;
 use once_cell::sync::Lazy;
 use tempfile::tempdir;
 use tokio::sync::Mutex as AsyncMutex;
@@ -96,11 +96,7 @@ impl Lcg {
         self.0 >> 33
     }
     fn below(&mut self, n: u64) -> u64 {
-        if n == 0 {
-            0
-        } else {
-            self.next() % n
-        }
+        if n == 0 { 0 } else { self.next() % n }
     }
     /// A model key chosen at random (or `None` if the model is empty).
     fn pick(&mut self, model: &BTreeMap<i32, Vec<f32>>) -> Option<i32> {
@@ -120,10 +116,10 @@ async fn query_ids(table: &Table, filter: Option<&str>) -> anyhow::Result<Vec<i3
     let batches = table.sql(&sql).await?;
     let mut ids = Vec::new();
     for b in &batches {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                ids.extend(arr.iter().flatten());
-            }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            ids.extend(arr.iter().flatten());
         }
     }
     ids.sort_unstable();
@@ -140,10 +136,10 @@ async fn vector_topk(table: &Table, q: Vec<f32>, k: usize) -> anyhow::Result<Vec
     let out = table.read_async(None, Some(vec![params]), None).await?;
     let mut ids = Vec::new();
     for b in &out {
-        if let Some(col) = b.column_by_name("id") {
-            if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-                ids.extend(arr.iter().flatten());
-            }
+        if let Some(col) = b.column_by_name("id")
+            && let Some(arr) = col.as_any().downcast_ref::<Int32Array>()
+        {
+            ids.extend(arr.iter().flatten());
         }
     }
     Ok(ids)

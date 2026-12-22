@@ -1,8 +1,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use anyhow::Result;
-use benodb_mcp::{resolve_default_warehouse, McpServer, McpServerConfig};
-use tracing::{info, Level};
+use benodb_mcp::{McpServer, McpServerConfig, resolve_default_warehouse};
+use tracing::{Level, info};
 use tracing_subscriber::FmtSubscriber;
 
 #[tokio::main]
@@ -110,10 +110,10 @@ async fn main() -> Result<()> {
 fn arg_or_env(args: &[String], flag: &str, env: &str, default: &str) -> String {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == flag {
-            if let Some(value) = iter.next() {
-                return value.clone();
-            }
+        if arg == flag
+            && let Some(value) = iter.next()
+        {
+            return value.clone();
         }
     }
     std::env::var(env).unwrap_or_else(|_| default.to_string())

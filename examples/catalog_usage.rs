@@ -2,7 +2,7 @@
 // This demonstrates that all catalog implementations work natively in Rust
 
 use arrow::datatypes::{DataType, Field, Schema};
-use benodb::{create_catalog, Catalog, CatalogType};
+use benodb::{Catalog, CatalogType, create_catalog};
 use std::collections::HashMap;
 use std::sync::Arc;
 

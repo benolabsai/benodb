@@ -300,8 +300,8 @@ impl CagraIndex {
             }
 
             // Cross-cluster bridge connections to prevent isolated subgraphs
-            use rand::seq::SliceRandom;
             use rand::SeedableRng;
+            use rand::seq::SliceRandom;
             let all_indices: Vec<usize> = (0..n).collect();
 
             for i in 0..n {
@@ -432,10 +432,10 @@ impl CagraIndex {
 
         if n == 1 {
             let id = self.ids[0];
-            if let Some(f) = filter {
-                if !f.contains(id as u32) {
-                    return Ok(Vec::new());
-                }
+            if let Some(f) = filter
+                && !f.contains(id as u32)
+            {
+                return Ok(Vec::new());
             }
             let d = self.dist(query, 0);
             return Ok(vec![SearchResult { id, distance: d }]);
@@ -465,10 +465,11 @@ impl CagraIndex {
 
         while let Some(curr) = candidates.pop() {
             // Early stopping condition
-            if let Some(furthest) = best_results.last() {
-                if best_results.len() >= search_width && curr.distance > furthest.distance {
-                    break;
-                }
+            if let Some(furthest) = best_results.last()
+                && best_results.len() >= search_width
+                && curr.distance > furthest.distance
+            {
+                break;
             }
 
             // Coalesced load: read all `graph_degree` neighbors in a single contiguous slice
@@ -511,10 +512,10 @@ impl CagraIndex {
             .into_iter()
             .filter_map(|c| {
                 let id = self.ids[c.node_idx];
-                if let Some(f) = filter {
-                    if !f.contains(id as u32) {
-                        return None;
-                    }
+                if let Some(f) = filter
+                    && !f.contains(id as u32)
+                {
+                    return None;
                 }
                 Some(SearchResult {
                     id,
@@ -523,20 +524,21 @@ impl CagraIndex {
             })
             .collect();
 
-        if let Some(f) = filter {
-            if results.len() < k && (f.len() as usize) <= 1024 {
-                let existing: HashSet<u64> = results.iter().map(|r| r.id).collect();
-                for id in f.iter() {
-                    let id64 = id as u64;
-                    if !existing.contains(&id64) {
-                        if let Some(node_idx) = self.ids.iter().position(|&x| x == id64) {
-                            let d = self.dist(query, node_idx);
-                            results.push(SearchResult {
-                                id: id64,
-                                distance: d,
-                            });
-                        }
-                    }
+        if let Some(f) = filter
+            && results.len() < k
+            && (f.len() as usize) <= 1024
+        {
+            let existing: HashSet<u64> = results.iter().map(|r| r.id).collect();
+            for id in f.iter() {
+                let id64 = id as u64;
+                if !existing.contains(&id64)
+                    && let Some(node_idx) = self.ids.iter().position(|&x| x == id64)
+                {
+                    let d = self.dist(query, node_idx);
+                    results.push(SearchResult {
+                        id: id64,
+                        distance: d,
+                    });
                 }
             }
         }

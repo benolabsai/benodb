@@ -69,7 +69,7 @@ pub use delete::{EqualityDeleteReader, PositionDeleteReader};
 pub use writer::{GpuPuffinWriter, IcebergWriter, MANIFEST_LIST_SCHEMA_V2};
 
 // ── Transforms ─────────────────────────────────────────────────────────────
-pub use transform::{murmur3_32_x86, IcebergTransform};
+pub use transform::{IcebergTransform, murmur3_32_x86};
 
 // ── Value conversion ──────────────────────────────────────────────────────
 pub use value::{

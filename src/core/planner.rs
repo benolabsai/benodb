@@ -280,21 +280,17 @@ fn coerce_expr_literals(expr: Expr, schema: &SchemaRef) -> Expr {
         }
         Expr::InList(il) => {
             let mut target_expr = coerce_expr_literals(*il.expr, schema);
-            if let Expr::Column(ref c) = target_expr {
-                if let Ok(field) = schema.field_with_name(&c.name) {
-                    if is_numeric_type(field.data_type()) {
-                        if let Some(Expr::Literal(lit_val, _)) = il.list.first() {
-                            if is_numeric_type(&lit_val.data_type())
-                                && lit_val.data_type() != *field.data_type()
-                            {
-                                target_expr = Expr::Cast(Cast::new(
-                                    Box::new(target_expr),
-                                    lit_val.data_type().clone(),
-                                ));
-                            }
-                        }
-                    }
-                }
+            if let Expr::Column(ref c) = target_expr
+                && let Ok(field) = schema.field_with_name(&c.name)
+                && is_numeric_type(field.data_type())
+                && let Some(Expr::Literal(lit_val, _)) = il.list.first()
+                && is_numeric_type(&lit_val.data_type())
+                && lit_val.data_type() != *field.data_type()
+            {
+                target_expr = Expr::Cast(Cast::new(
+                    Box::new(target_expr),
+                    lit_val.data_type().clone(),
+                ));
             }
             Expr::InList(datafusion::logical_expr::expr::InList {
                 expr: Box::new(target_expr),
@@ -450,17 +446,15 @@ impl FilterExpr {
 
             if let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, &sql) {
                 for stmt in stmts {
-                    if let Statement::Query(query) = stmt {
-                        if let SetExpr::Select(select) = *query.body {
-                            if let Some(selection) = select.selection {
-                                if is_panic_inducing_expr(&selection) {
-                                    anyhow::bail!(
-                                        "malformed or unsupported expression in filter: '{}'",
-                                        filter
-                                    );
-                                }
-                            }
-                        }
+                    if let Statement::Query(query) = stmt
+                        && let SetExpr::Select(select) = *query.body
+                        && let Some(selection) = select.selection
+                        && is_panic_inducing_expr(&selection)
+                    {
+                        anyhow::bail!(
+                            "malformed or unsupported expression in filter: '{}'",
+                            filter
+                        );
                     }
                 }
             }
@@ -836,7 +830,7 @@ impl QueryFilter {
             };
         }
 
-        let expr = if let Some(values) = &self.values {
+        if let Some(values) = &self.values {
             if values.len() == 1 {
                 if self.negated {
                     col_expr.not_eq(json_to_scalar(&values[0]))
@@ -876,14 +870,8 @@ impl QueryFilter {
             }
 
             let res = range_expr.unwrap_or(lit(true));
-            if self.negated {
-                res.not()
-            } else {
-                res
-            }
-        };
-
-        expr
+            if self.negated { res.not() } else { res }
+        }
     }
 
     pub fn op_to_string(&self) -> String {
@@ -1747,10 +1735,10 @@ impl QueryPlanner {
 
         for entry in entries {
             let mut matches_scalar = true;
-            if let Some(f) = expr {
-                if !self.might_match_expr(entry, f) {
-                    matches_scalar = false;
-                }
+            if let Some(f) = expr
+                && !self.might_match_expr(entry, f)
+            {
+                matches_scalar = false;
             }
 
             let vector_matches = if let Some(vps) = vector_params {
@@ -1838,30 +1826,30 @@ impl QueryPlanner {
 
         // 2. Per-dimension range pruning (Zone Maps for vectors)
         // If query point is very far from the bounding box of the segment's vectors.
-        if let (Some(dim_min), Some(dim_max)) = (&vs.dim_min, &vs.dim_max) {
-            if let crate::core::index::VectorValue::Float32(q_vec) = &params.query {
-                let mut total_diff_sq: f32 = 0.0;
-                let radius_sq = params.radius.map(|r| r.powi(2));
+        if let (Some(dim_min), Some(dim_max)) = (&vs.dim_min, &vs.dim_max)
+            && let crate::core::index::VectorValue::Float32(q_vec) = &params.query
+        {
+            let mut total_diff_sq: f32 = 0.0;
+            let radius_sq = params.radius.map(|r| r.powi(2));
 
-                for (i, &q_val) in q_vec.iter().enumerate() {
-                    if i < dim_min.len() && i < dim_max.len() {
-                        if q_val < dim_min[i] {
-                            total_diff_sq += (dim_min[i] - q_val).powi(2);
-                        } else if q_val > dim_max[i] {
-                            total_diff_sq += (q_val - dim_max[i]).powi(2);
-                        }
+            for (i, &q_val) in q_vec.iter().enumerate() {
+                if i < dim_min.len() && i < dim_max.len() {
+                    if q_val < dim_min[i] {
+                        total_diff_sq += (dim_min[i] - q_val).powi(2);
+                    } else if q_val > dim_max[i] {
+                        total_diff_sq += (q_val - dim_max[i]).powi(2);
                     }
-                    if let Some(r_sq) = radius_sq {
-                        if total_diff_sq > r_sq {
-                            metrics::counter!("bdb.pruned.vector_bbox").increment(1);
-                            tracing::debug!(
-                                "  -> Pruned by vector bbox: {} > radius {}",
-                                total_diff_sq.sqrt(),
-                                r_sq.sqrt()
-                            );
-                            return false;
-                        }
-                    }
+                }
+                if let Some(r_sq) = radius_sq
+                    && total_diff_sq > r_sq
+                {
+                    metrics::counter!("bdb.pruned.vector_bbox").increment(1);
+                    tracing::debug!(
+                        "  -> Pruned by vector bbox: {} > radius {}",
+                        total_diff_sq.sqrt(),
+                        r_sq.sqrt()
+                    );
+                    return false;
                 }
             }
         }
@@ -2066,38 +2054,37 @@ impl QueryPlanner {
                 return Some(PruneReason::StatsAllNull);
             }
 
-            if let Some(entry_max) = &stats.max {
-                if let Some(filter_min) = &filter.min {
-                    let entry_max_val = serde_json::Value::from(entry_max);
-                    let too_small = if filter.min_inclusive {
-                        self.compare_lt(&entry_max_val, filter_min)
-                    } else {
-                        let ord = self.compare_values(&entry_max_val, filter_min);
-                        ord == Some(std::cmp::Ordering::Less)
-                            || ord == Some(std::cmp::Ordering::Equal)
-                    };
+            if let Some(entry_max) = &stats.max
+                && let Some(filter_min) = &filter.min
+            {
+                let entry_max_val = serde_json::Value::from(entry_max);
+                let too_small = if filter.min_inclusive {
+                    self.compare_lt(&entry_max_val, filter_min)
+                } else {
+                    let ord = self.compare_values(&entry_max_val, filter_min);
+                    ord == Some(std::cmp::Ordering::Less) || ord == Some(std::cmp::Ordering::Equal)
+                };
 
-                    if too_small {
-                        bump("bdb.pruned.stats_max");
-                        return Some(PruneReason::StatsBelowMin);
-                    }
+                if too_small {
+                    bump("bdb.pruned.stats_max");
+                    return Some(PruneReason::StatsBelowMin);
                 }
             }
 
-            if let Some(entry_min) = &stats.min {
-                if let Some(filter_max) = &filter.max {
-                    let entry_min_val = serde_json::Value::from(entry_min);
-                    let too_large = if filter.max_inclusive {
-                        self.compare_gt(&entry_min_val, filter_max)
-                    } else {
-                        let ord = self.compare_values(&entry_min_val, filter_max);
-                        ord == Some(std::cmp::Ordering::Greater)
-                            || ord == Some(std::cmp::Ordering::Equal)
-                    };
-                    if too_large {
-                        bump("bdb.pruned.stats_min");
-                        return Some(PruneReason::StatsAboveMax);
-                    }
+            if let Some(entry_min) = &stats.min
+                && let Some(filter_max) = &filter.max
+            {
+                let entry_min_val = serde_json::Value::from(entry_min);
+                let too_large = if filter.max_inclusive {
+                    self.compare_gt(&entry_min_val, filter_max)
+                } else {
+                    let ord = self.compare_values(&entry_min_val, filter_max);
+                    ord == Some(std::cmp::Ordering::Greater)
+                        || ord == Some(std::cmp::Ordering::Equal)
+                };
+                if too_large {
+                    bump("bdb.pruned.stats_min");
+                    return Some(PruneReason::StatsAboveMax);
                 }
             }
 

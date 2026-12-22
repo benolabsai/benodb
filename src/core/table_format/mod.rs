@@ -14,7 +14,7 @@ mod delta;
 mod hudi;
 mod iceberg;
 
-pub use crawler::{backoff_interval, poll_upstream, CrawlerConfig, PollOutcome};
+pub use crawler::{CrawlerConfig, PollOutcome, backoff_interval, poll_upstream};
 pub use delta::DeltaFormat;
 pub use hudi::HudiFormat;
 pub use iceberg::IcebergFormat;

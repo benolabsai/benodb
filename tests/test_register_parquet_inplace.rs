@@ -110,10 +110,11 @@ async fn register_parquet_files_in_place_without_rewriting() -> Result<()> {
     assert_eq!(dst.stats_async().await?.row_count, 100);
 
     // Idempotent: re-registering the same path is a no-op.
-    assert!(dst
-        .register_parquet_files_async(std::slice::from_ref(&dst_rel))
-        .await?
-        .is_empty());
+    assert!(
+        dst.register_parquet_files_async(std::slice::from_ref(&dst_rel))
+            .await?
+            .is_empty()
+    );
 
     // A file without Iceberg field ids is rejected with a clear error.
     let bad_rel = "bad.parquet".to_string();

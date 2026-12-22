@@ -8,8 +8,8 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
-use benodb::core::manifest::{PartitionField, PartitionSpec};
 use benodb::Table;
+use benodb::core::manifest::{PartitionField, PartitionSpec};
 use std::sync::Arc;
 
 async fn clear_caches() {
@@ -119,10 +119,12 @@ async fn test_temporal_types() -> Result<()> {
     // Check Iceberg Type Mapping in Manifest
     let schema_msg = &manifest.schemas[0];
     assert!(schema_msg.fields.iter().any(|f| f.name == "f_date"));
-    assert!(schema_msg
-        .fields
-        .iter()
-        .any(|f| f.name == "f_ts_tz" && f.type_str.contains("timestamp")));
+    assert!(
+        schema_msg
+            .fields
+            .iter()
+            .any(|f| f.name == "f_ts_tz" && f.type_str.contains("timestamp"))
+    );
 
     let batches: Vec<RecordBatch> = table_reloaded.read_filter_async(vec![], None, None).await?;
     assert_eq!(batches[0].num_rows(), 1);

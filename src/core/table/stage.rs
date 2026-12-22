@@ -31,9 +31,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::Table;
+use crate::SegmentConfig;
 use crate::core::manifest::{IndexFile, ManifestEntry, ManifestManager, ManifestValue};
 use crate::core::segment::HybridSegmentWriter;
-use crate::SegmentConfig;
 use object_store::ObjectStoreExt as _;
 
 impl Table {
@@ -509,7 +509,12 @@ impl Table {
                             reason: format!(
                                 "Staged file batch is missing required primary key columns: expected {:?}, found {:?}",
                                 pk_columns,
-                                batch.schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>()
+                                batch
+                                    .schema()
+                                    .fields()
+                                    .iter()
+                                    .map(|f| f.name().as_str())
+                                    .collect::<Vec<_>>()
                             ),
                         },
                     ));

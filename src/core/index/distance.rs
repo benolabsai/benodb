@@ -434,55 +434,57 @@ fn l2_distance_u8_portable(a: &[u8], b: &[u8]) -> f32 {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn l2_distance_u8_avx2(a: &[u8], b: &[u8]) -> f32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
+    unsafe {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
 
-    debug_assert_eq!(
-        a.len(),
-        b.len(),
-        "Vector lengths must match in l2_distance_u8_avx2"
-    );
-    let n = a.len().min(b.len());
-    let mut i = 0;
-    let mut sum_vec = _mm256_setzero_si256();
+        debug_assert_eq!(
+            a.len(),
+            b.len(),
+            "Vector lengths must match in l2_distance_u8_avx2"
+        );
+        let n = a.len().min(b.len());
+        let mut i = 0;
+        let mut sum_vec = _mm256_setzero_si256();
 
-    while i + 31 < n {
-        let a_vec = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
-        let b_vec = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
+        while i + 31 < n {
+            let a_vec = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+            let b_vec = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
 
-        let zero = _mm256_setzero_si256();
+            let zero = _mm256_setzero_si256();
 
-        let a_lo = _mm256_unpacklo_epi8(a_vec, zero);
-        let a_hi = _mm256_unpackhi_epi8(a_vec, zero);
+            let a_lo = _mm256_unpacklo_epi8(a_vec, zero);
+            let a_hi = _mm256_unpackhi_epi8(a_vec, zero);
 
-        let b_lo = _mm256_unpacklo_epi8(b_vec, zero);
-        let b_hi = _mm256_unpackhi_epi8(b_vec, zero);
+            let b_lo = _mm256_unpacklo_epi8(b_vec, zero);
+            let b_hi = _mm256_unpackhi_epi8(b_vec, zero);
 
-        let diff_lo = _mm256_sub_epi16(a_lo, b_lo);
-        let diff_hi = _mm256_sub_epi16(a_hi, b_hi);
+            let diff_lo = _mm256_sub_epi16(a_lo, b_lo);
+            let diff_hi = _mm256_sub_epi16(a_hi, b_hi);
 
-        let sq_lo = _mm256_madd_epi16(diff_lo, diff_lo);
-        let sq_hi = _mm256_madd_epi16(diff_hi, diff_hi);
+            let sq_lo = _mm256_madd_epi16(diff_lo, diff_lo);
+            let sq_hi = _mm256_madd_epi16(diff_hi, diff_hi);
 
-        sum_vec = _mm256_add_epi32(sum_vec, sq_lo);
-        sum_vec = _mm256_add_epi32(sum_vec, sq_hi);
+            sum_vec = _mm256_add_epi32(sum_vec, sq_lo);
+            sum_vec = _mm256_add_epi32(sum_vec, sq_hi);
 
-        i += 32;
+            i += 32;
+        }
+
+        let mut sum_array = [0i32; 8];
+        _mm256_storeu_si256(sum_array.as_mut_ptr() as *mut __m256i, sum_vec);
+        let mut total = sum_array.iter().sum::<i32>();
+
+        while i < n {
+            let diff = (a[i] as i32) - (b[i] as i32);
+            total += diff * diff;
+            i += 1;
+        }
+
+        total as f32
     }
-
-    let mut sum_array = [0i32; 8];
-    _mm256_storeu_si256(sum_array.as_mut_ptr() as *mut __m256i, sum_vec);
-    let mut total = sum_array.iter().sum::<i32>();
-
-    while i < n {
-        let diff = (a[i] as i32) - (b[i] as i32);
-        total += diff * diff;
-        i += 1;
-    }
-
-    total as f32
 }
 
 /// AVX-512BW squared L2 over u8 codes, 64 bytes per iteration.
@@ -498,48 +500,50 @@ unsafe fn l2_distance_u8_avx2(a: &[u8], b: &[u8]) -> f32 {
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
 unsafe fn l2_distance_u8_avx512bw(a: &[u8], b: &[u8]) -> f32 {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
+    unsafe {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
 
-    debug_assert_eq!(
-        a.len(),
-        b.len(),
-        "Vector lengths must match in l2_distance_u8_avx512bw"
-    );
-    let n = a.len().min(b.len());
-    let mut i = 0usize;
-    let mut acc = _mm512_setzero_si512();
+        debug_assert_eq!(
+            a.len(),
+            b.len(),
+            "Vector lengths must match in l2_distance_u8_avx512bw"
+        );
+        let n = a.len().min(b.len());
+        let mut i = 0usize;
+        let mut acc = _mm512_setzero_si512();
 
-    while i + 64 <= n {
-        let va = _mm512_loadu_si512(a.as_ptr().add(i) as *const __m512i);
-        let vb = _mm512_loadu_si512(b.as_ptr().add(i) as *const __m512i);
-        let diff = _mm512_sub_epi8(_mm512_max_epu8(va, vb), _mm512_min_epu8(va, vb));
-        let lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(diff));
-        let hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(diff));
-        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(lo, lo));
-        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(hi, hi));
-        i += 64;
+        while i + 64 <= n {
+            let va = _mm512_loadu_si512(a.as_ptr().add(i) as *const __m512i);
+            let vb = _mm512_loadu_si512(b.as_ptr().add(i) as *const __m512i);
+            let diff = _mm512_sub_epi8(_mm512_max_epu8(va, vb), _mm512_min_epu8(va, vb));
+            let lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(diff));
+            let hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(diff));
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(lo, lo));
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(hi, hi));
+            i += 64;
+        }
+
+        if i < n {
+            let rem = n - i;
+            let mask = if rem >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << rem) - 1
+            };
+            let va = _mm512_maskz_loadu_epi8(mask, a.as_ptr().add(i) as *const i8);
+            let vb = _mm512_maskz_loadu_epi8(mask, b.as_ptr().add(i) as *const i8);
+            let diff = _mm512_sub_epi8(_mm512_max_epu8(va, vb), _mm512_min_epu8(va, vb));
+            let lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(diff));
+            let hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(diff));
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(lo, lo));
+            acc = _mm512_add_epi32(acc, _mm512_madd_epi16(hi, hi));
+        }
+
+        _mm512_reduce_add_epi32(acc) as f32
     }
-
-    if i < n {
-        let rem = n - i;
-        let mask = if rem >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << rem) - 1
-        };
-        let va = _mm512_maskz_loadu_epi8(mask, a.as_ptr().add(i) as *const i8);
-        let vb = _mm512_maskz_loadu_epi8(mask, b.as_ptr().add(i) as *const i8);
-        let diff = _mm512_sub_epi8(_mm512_max_epu8(va, vb), _mm512_min_epu8(va, vb));
-        let lo = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(diff));
-        let hi = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64::<1>(diff));
-        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(lo, lo));
-        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(hi, hi));
-    }
-
-    _mm512_reduce_add_epi32(acc) as f32
 }
 
 /// Asymmetric Distance Calculation (ADC) for quantized vectors.
@@ -689,10 +693,10 @@ impl DistL2u4 {
     /// optional per coordinate calibration.
     pub fn from_encoder(encoder: &crate::core::index::benoquant::BenoQuantEncoder) -> Self {
         let mut distance = Self::from_levels(encoder.level_codebook());
-        if distance.levels.is_some() {
-            if let Some(calibration) = encoder.calibration_payload() {
-                distance.calibration = Some(std::sync::Arc::from(calibration));
-            }
+        if distance.levels.is_some()
+            && let Some(calibration) = encoder.calibration_payload()
+        {
+            distance.calibration = Some(std::sync::Arc::from(calibration));
         }
         distance
     }
@@ -783,63 +787,67 @@ unsafe fn l2_distance_u4_levels_avx2(
     alpha_a: f32,
     alpha_b: f32,
 ) -> f32 {
-    use std::arch::x86_64::*;
+    unsafe {
+        use std::arch::x86_64::*;
 
-    let len = slice_a.len().min(slice_b.len());
-    let alpha_a_v = _mm256_set1_ps(alpha_a);
-    let alpha_b_v = _mm256_set1_ps(alpha_b);
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
+        let len = slice_a.len().min(slice_b.len());
+        let alpha_a_v = _mm256_set1_ps(alpha_a);
+        let alpha_b_v = _mm256_set1_ps(alpha_b);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
 
-    let a_ptr = slice_a.as_ptr();
-    let b_ptr = slice_b.as_ptr();
-    let mut i = 0usize;
+        let a_ptr = slice_a.as_ptr();
+        let b_ptr = slice_b.as_ptr();
+        let mut i = 0usize;
 
-    while i + 8 <= len {
-        let pa = _mm_loadl_epi64(a_ptr.add(i) as *const __m128i);
-        let pb = _mm_loadl_epi64(b_ptr.add(i) as *const __m128i);
+        while i + 8 <= len {
+            let pa = _mm_loadl_epi64(a_ptr.add(i) as *const __m128i);
+            let pb = _mm_loadl_epi64(b_ptr.add(i) as *const __m128i);
 
-        let a_lo = _mm_and_si128(pa, mask_0f);
-        let a_hi = _mm_and_si128(_mm_srli_epi16(pa, 4), mask_0f);
-        let a_interleaved = _mm_unpacklo_epi8(a_lo, a_hi);
+            let a_lo = _mm_and_si128(pa, mask_0f);
+            let a_hi = _mm_and_si128(_mm_srli_epi16(pa, 4), mask_0f);
+            let a_interleaved = _mm_unpacklo_epi8(a_lo, a_hi);
 
-        let b_lo = _mm_and_si128(pb, mask_0f);
-        let b_hi = _mm_and_si128(_mm_srli_epi16(pb, 4), mask_0f);
-        let b_interleaved = _mm_unpacklo_epi8(b_lo, b_hi);
+            let b_lo = _mm_and_si128(pb, mask_0f);
+            let b_hi = _mm_and_si128(_mm_srli_epi16(pb, 4), mask_0f);
+            let b_interleaved = _mm_unpacklo_epi8(b_lo, b_hi);
 
-        let va0 = crate::core::index::benoquant::permute16_ps(
-            levels,
-            _mm256_cvtepu8_epi32(a_interleaved),
-        );
-        let vb0 = crate::core::index::benoquant::permute16_ps(
-            levels,
-            _mm256_cvtepu8_epi32(b_interleaved),
-        );
-        let d0 = _mm256_fmsub_ps(alpha_a_v, va0, _mm256_mul_ps(alpha_b_v, vb0));
-        sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+            let va0 = crate::core::index::benoquant::permute16_ps(
+                levels,
+                _mm256_cvtepu8_epi32(a_interleaved),
+            );
+            let vb0 = crate::core::index::benoquant::permute16_ps(
+                levels,
+                _mm256_cvtepu8_epi32(b_interleaved),
+            );
+            let d0 = _mm256_fmsub_ps(alpha_a_v, va0, _mm256_mul_ps(alpha_b_v, vb0));
+            sum0 = _mm256_fmadd_ps(d0, d0, sum0);
 
-        let a_hi64 = _mm_srli_si128::<8>(a_interleaved);
-        let b_hi64 = _mm_srli_si128::<8>(b_interleaved);
-        let va1 = crate::core::index::benoquant::permute16_ps(levels, _mm256_cvtepu8_epi32(a_hi64));
-        let vb1 = crate::core::index::benoquant::permute16_ps(levels, _mm256_cvtepu8_epi32(b_hi64));
-        let d1 = _mm256_fmsub_ps(alpha_a_v, va1, _mm256_mul_ps(alpha_b_v, vb1));
-        sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+            let a_hi64 = _mm_srli_si128::<8>(a_interleaved);
+            let b_hi64 = _mm_srli_si128::<8>(b_interleaved);
+            let va1 =
+                crate::core::index::benoquant::permute16_ps(levels, _mm256_cvtepu8_epi32(a_hi64));
+            let vb1 =
+                crate::core::index::benoquant::permute16_ps(levels, _mm256_cvtepu8_epi32(b_hi64));
+            let d1 = _mm256_fmsub_ps(alpha_a_v, va1, _mm256_mul_ps(alpha_b_v, vb1));
+            sum1 = _mm256_fmadd_ps(d1, d1, sum1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut total = crate::core::index::benoquant::hsum256_ps(_mm256_add_ps(sum0, sum1));
+        if i < len {
+            total += l2_distance_u4_levels_scalar(
+                &slice_a[i..len],
+                &slice_b[i..len],
+                levels,
+                alpha_a,
+                alpha_b,
+            );
+        }
+        total
     }
-
-    let mut total = crate::core::index::benoquant::hsum256_ps(_mm256_add_ps(sum0, sum1));
-    if i < len {
-        total += l2_distance_u4_levels_scalar(
-            &slice_a[i..len],
-            &slice_b[i..len],
-            levels,
-            alpha_a,
-            alpha_b,
-        );
-    }
-    total
 }
 
 /// AVX-512BW version of [`l2_distance_u4_levels_avx2`]: 16 bytes (32 nibbles)
@@ -857,57 +865,59 @@ unsafe fn l2_distance_u4_levels_avx512bw(
     alpha_a: f32,
     alpha_b: f32,
 ) -> f32 {
-    use std::arch::x86_64::*;
+    unsafe {
+        use std::arch::x86_64::*;
 
-    let len = slice_a.len().min(slice_b.len());
-    let levels_v = _mm512_loadu_ps(levels.as_ptr());
-    let alpha_a_v = _mm512_set1_ps(alpha_a);
-    let alpha_b_v = _mm512_set1_ps(alpha_b);
-    let mask_0f = _mm_set1_epi8(0x0F);
-    let mut sum = _mm512_setzero_ps();
+        let len = slice_a.len().min(slice_b.len());
+        let levels_v = _mm512_loadu_ps(levels.as_ptr());
+        let alpha_a_v = _mm512_set1_ps(alpha_a);
+        let alpha_b_v = _mm512_set1_ps(alpha_b);
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut sum = _mm512_setzero_ps();
 
-    let a_ptr = slice_a.as_ptr();
-    let b_ptr = slice_b.as_ptr();
-    let mut i = 0usize;
+        let a_ptr = slice_a.as_ptr();
+        let b_ptr = slice_b.as_ptr();
+        let mut i = 0usize;
 
-    while i + 16 <= len {
-        let pa = _mm_loadu_si128(a_ptr.add(i) as *const __m128i);
-        let pb = _mm_loadu_si128(b_ptr.add(i) as *const __m128i);
+        while i + 16 <= len {
+            let pa = _mm_loadu_si128(a_ptr.add(i) as *const __m128i);
+            let pb = _mm_loadu_si128(b_ptr.add(i) as *const __m128i);
 
-        let a_lo = _mm_and_si128(pa, mask_0f);
-        let a_hi = _mm_and_si128(_mm_srli_epi16(pa, 4), mask_0f);
-        let a_lo16 = _mm_unpacklo_epi8(a_lo, a_hi);
-        let a_hi16 = _mm_unpackhi_epi8(a_lo, a_hi);
+            let a_lo = _mm_and_si128(pa, mask_0f);
+            let a_hi = _mm_and_si128(_mm_srli_epi16(pa, 4), mask_0f);
+            let a_lo16 = _mm_unpacklo_epi8(a_lo, a_hi);
+            let a_hi16 = _mm_unpackhi_epi8(a_lo, a_hi);
 
-        let b_lo = _mm_and_si128(pb, mask_0f);
-        let b_hi = _mm_and_si128(_mm_srli_epi16(pb, 4), mask_0f);
-        let b_lo16 = _mm_unpacklo_epi8(b_lo, b_hi);
-        let b_hi16 = _mm_unpackhi_epi8(b_lo, b_hi);
+            let b_lo = _mm_and_si128(pb, mask_0f);
+            let b_hi = _mm_and_si128(_mm_srli_epi16(pb, 4), mask_0f);
+            let b_lo16 = _mm_unpacklo_epi8(b_lo, b_hi);
+            let b_hi16 = _mm_unpackhi_epi8(b_lo, b_hi);
 
-        let va0 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(a_lo16), levels_v);
-        let vb0 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(b_lo16), levels_v);
-        let d0 = _mm512_fmsub_ps(alpha_a_v, va0, _mm512_mul_ps(alpha_b_v, vb0));
-        sum = _mm512_fmadd_ps(d0, d0, sum);
+            let va0 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(a_lo16), levels_v);
+            let vb0 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(b_lo16), levels_v);
+            let d0 = _mm512_fmsub_ps(alpha_a_v, va0, _mm512_mul_ps(alpha_b_v, vb0));
+            sum = _mm512_fmadd_ps(d0, d0, sum);
 
-        let va1 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(a_hi16), levels_v);
-        let vb1 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(b_hi16), levels_v);
-        let d1 = _mm512_fmsub_ps(alpha_a_v, va1, _mm512_mul_ps(alpha_b_v, vb1));
-        sum = _mm512_fmadd_ps(d1, d1, sum);
+            let va1 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(a_hi16), levels_v);
+            let vb1 = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(b_hi16), levels_v);
+            let d1 = _mm512_fmsub_ps(alpha_a_v, va1, _mm512_mul_ps(alpha_b_v, vb1));
+            sum = _mm512_fmadd_ps(d1, d1, sum);
 
-        i += 16;
+            i += 16;
+        }
+
+        let mut total = _mm512_reduce_add_ps(sum);
+        if i < len {
+            total += l2_distance_u4_levels_scalar(
+                &slice_a[i..len],
+                &slice_b[i..len],
+                levels,
+                alpha_a,
+                alpha_b,
+            );
+        }
+        total
     }
-
-    let mut total = _mm512_reduce_add_ps(sum);
-    if i < len {
-        total += l2_distance_u4_levels_scalar(
-            &slice_a[i..len],
-            &slice_b[i..len],
-            levels,
-            alpha_a,
-            alpha_b,
-        );
-    }
-    total
 }
 
 /// L2 distance between two calibrated TQ4 codes. `calibration` is

@@ -105,7 +105,7 @@ fn list_of_f32(rows: &[Vec<f32>]) -> Result<ArrayRef> {
 
 /// Generic Macro for Element-wise Binary Ops
 macro_rules! create_vector_binary_op_udf {
-    ($name:ident, $func_name:expr, $op_fn:ident) => {
+    ($name:ident, $func_name:expr_2021, $op_fn:ident) => {
         #[derive(Debug)]
         pub struct $name {
             signature: Signature,

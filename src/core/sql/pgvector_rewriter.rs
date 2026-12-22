@@ -63,10 +63,10 @@ impl TreeNodeRewriter for PgVectorRewriter {
 
                         if let Some(s) = literal_text {
                             let trimmed = s.trim();
-                            if trimmed.starts_with('[') {
-                                if let Ok(parsed_value) = VectorLiteralParser::parse(trimmed) {
-                                    *arg = Expr::Literal(parsed_value, None);
-                                }
+                            if trimmed.starts_with('[')
+                                && let Ok(parsed_value) = VectorLiteralParser::parse(trimmed)
+                            {
+                                *arg = Expr::Literal(parsed_value, None);
                             }
                         }
                     }
@@ -119,11 +119,11 @@ impl TreeNodeRewriter for PgVectorRewriter {
 
                         if let Some(s) = literal_text {
                             let trimmed = s.trim();
-                            if trimmed.starts_with('[') {
-                                if let Ok(parsed_value) = VectorLiteralParser::parse(trimmed) {
-                                    *arg = Expr::Literal(parsed_value, None);
-                                    transformed = true;
-                                }
+                            if trimmed.starts_with('[')
+                                && let Ok(parsed_value) = VectorLiteralParser::parse(trimmed)
+                            {
+                                *arg = Expr::Literal(parsed_value, None);
+                                transformed = true;
                             }
                         }
                     }
@@ -171,7 +171,7 @@ fn get_distance_udf(name: &str) -> Result<datafusion::logical_expr::ScalarUDF> {
             return Err(DataFusionError::Plan(format!(
                 "Unknown distance UDF: {}",
                 name
-            )))
+            )));
         }
     };
 

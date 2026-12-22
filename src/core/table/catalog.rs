@@ -492,8 +492,8 @@ impl Table {
         table_name: String,
         rest_uri: &str,
     ) -> Result<Self> {
-        use crate::core::catalog::rest::RestCatalogClient;
         use crate::core::catalog::Catalog;
+        use crate::core::catalog::rest::RestCatalogClient;
 
         let client = RestCatalogClient::new(base_url, prefix);
         let metadata = client.load_table(&namespace, &table_name).await?;
@@ -543,44 +543,53 @@ impl Table {
                     let warehouse_manager =
                         ManifestManager::new(warehouse_store, "", &metadata.location);
 
-                    if let Ok((_, warehouse_version)) = warehouse_manager.load_latest().await {
-                        if warehouse_version > 0 {
-                            tracing::info!(
-                                "✅ Opening existing BenoDB table from REST catalog: {}",
-                                metadata.location
-                            );
-                            let mut table = TableBuilder::new(metadata.location)
-                                .with_index_all(false)
-                                .build_async()
-                                .await?;
-                            table.catalog_state.catalog = Some(Arc::new(client));
-                            table.catalog_state.namespace = Some(namespace);
-                            table.catalog_state.table_name = Some(table_name);
-                            return Ok(table);
-                        } else {
-                            tracing::info!(
-                                "✅ Creating new BenoDB table at warehouse location: {}",
-                                metadata.location
-                            );
-                            let current_schema = metadata
-                                .schemas
-                                .iter()
-                                .find(|s| s.schema_id == metadata.current_schema_id)
-                                .or_else(|| metadata.schemas.last())
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!("No schema found in table metadata")
-                                })?;
-                            let schema_ref = Arc::new(current_schema.to_arrow());
-                            let table =
-                                Self::create_async(metadata.location.clone(), schema_ref).await?;
-                            return Ok(table);
+                    match warehouse_manager.load_latest().await {
+                        Ok((_, warehouse_version)) => {
+                            if warehouse_version > 0 {
+                                tracing::info!(
+                                    "✅ Opening existing BenoDB table from REST catalog: {}",
+                                    metadata.location
+                                );
+                                let mut table = TableBuilder::new(metadata.location)
+                                    .with_index_all(false)
+                                    .build_async()
+                                    .await?;
+                                table.catalog_state.catalog = Some(Arc::new(client));
+                                table.catalog_state.namespace = Some(namespace);
+                                table.catalog_state.table_name = Some(table_name);
+                                return Ok(table);
+                            } else {
+                                tracing::info!(
+                                    "✅ Creating new BenoDB table at warehouse location: {}",
+                                    metadata.location
+                                );
+                                let current_schema = metadata
+                                    .schemas
+                                    .iter()
+                                    .find(|s| s.schema_id == metadata.current_schema_id)
+                                    .or_else(|| metadata.schemas.last())
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!("No schema found in table metadata")
+                                    })?;
+                                let schema_ref = Arc::new(current_schema.to_arrow());
+                                let table =
+                                    Self::create_async(metadata.location.clone(), schema_ref)
+                                        .await?;
+                                return Ok(table);
+                            }
                         }
-                    } else {
-                        tracing::debug!("ℹ️  Warehouse location has no manifest, trying external Iceberg import or creating new table");
+                        _ => {
+                            tracing::debug!(
+                                "ℹ️  Warehouse location has no manifest, trying external Iceberg import or creating new table"
+                            );
+                        }
                     }
                 }
                 Err(e) => {
-                    tracing::debug!("ℹ️  Could not access warehouse location: {}. Trying external Iceberg import.", e);
+                    tracing::debug!(
+                        "ℹ️  Could not access warehouse location: {}. Trying external Iceberg import.",
+                        e
+                    );
                 }
             }
 
@@ -676,13 +685,13 @@ impl Table {
         let iceberg_meta: crate::core::iceberg::IcebergTableMetadata =
             serde_json::from_slice(&bytes)?;
 
-        if let Some(current_id) = iceberg_meta.current_snapshot_id {
-            if Some(current_id) != *last_snapshot_id {
-                self.import_iceberg_snapshot(current_id, &iceberg_meta, iceberg_meta_store)
-                    .await?;
-                *last_snapshot_id = Some(current_id);
-                return Ok(true);
-            }
+        if let Some(current_id) = iceberg_meta.current_snapshot_id
+            && Some(current_id) != *last_snapshot_id
+        {
+            self.import_iceberg_snapshot(current_id, &iceberg_meta, iceberg_meta_store)
+                .await?;
+            *last_snapshot_id = Some(current_id);
+            return Ok(true);
         }
 
         Ok(false)

@@ -13,11 +13,11 @@
 use arrow::array::{FixedSizeListArray, Int64Array};
 use arrow::datatypes::{DataType, Field, Float32Type, Schema};
 use arrow::record_batch::RecordBatch;
+use benodb::Table;
 use benodb::core::index::VectorValue;
 use benodb::core::manifest::IndexAlgorithm;
 use benodb::core::reader::stats::ReaderCounters;
 use benodb::core::table::VectorSearchParams;
-use benodb::Table;
 use std::sync::Arc;
 use tempfile::tempdir;
 

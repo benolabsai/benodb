@@ -169,10 +169,12 @@ pub struct PreparedSqQuery<'a> {
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
-    use std::arch::x86_64::*;
-    let mut lanes = [0.0f32; 8];
-    _mm256_storeu_ps(lanes.as_mut_ptr(), v);
-    lanes.iter().sum()
+    unsafe {
+        use std::arch::x86_64::*;
+        let mut lanes = [0.0f32; 8];
+        _mm256_storeu_ps(lanes.as_mut_ptr(), v);
+        lanes.iter().sum()
+    }
 }
 
 /// AVX2+FMA squared L2 distance over per-dimension SQ8 codes using precomputed
@@ -180,42 +182,44 @@ unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn sq8_l2_sq_avx2(q_shifted: &[f32], inv_scales: &[f32], code: &[u8]) -> f32 {
-    use std::arch::x86_64::*;
-    let n = q_shifted.len().min(inv_scales.len()).min(code.len());
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
-    let mut i = 0usize;
-    let q_ptr = q_shifted.as_ptr();
-    let s_ptr = inv_scales.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = q_shifted.len().min(inv_scales.len()).min(code.len());
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 16 <= n {
-        let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i) as *const __m128i
-        )));
-        let s0 = _mm256_loadu_ps(s_ptr.add(i));
-        let q0 = _mm256_loadu_ps(q_ptr.add(i));
-        let d0 = _mm256_fnmadd_ps(c0, s0, q0);
-        sum0 = _mm256_fmadd_ps(d0, d0, sum0);
+        while i + 16 <= n {
+            let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i) as *const __m128i
+            )));
+            let s0 = _mm256_loadu_ps(s_ptr.add(i));
+            let q0 = _mm256_loadu_ps(q_ptr.add(i));
+            let d0 = _mm256_fnmadd_ps(c0, s0, q0);
+            sum0 = _mm256_fmadd_ps(d0, d0, sum0);
 
-        let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i + 8) as *const __m128i
-        )));
-        let s1 = _mm256_loadu_ps(s_ptr.add(i + 8));
-        let q1 = _mm256_loadu_ps(q_ptr.add(i + 8));
-        let d1 = _mm256_fnmadd_ps(c1, s1, q1);
-        sum1 = _mm256_fmadd_ps(d1, d1, sum1);
+            let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i + 8) as *const __m128i
+            )));
+            let s1 = _mm256_loadu_ps(s_ptr.add(i + 8));
+            let q1 = _mm256_loadu_ps(q_ptr.add(i + 8));
+            let d1 = _mm256_fnmadd_ps(c1, s1, q1);
+            sum1 = _mm256_fmadd_ps(d1, d1, sum1);
 
-        i += 16;
+            i += 16;
+        }
+
+        let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
+        while i < n {
+            let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i);
+            total += d * d;
+            i += 1;
+        }
+        total
     }
-
-    let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
-    while i < n {
-        let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i);
-        total += d * d;
-        i += 1;
-    }
-    total
 }
 
 /// AVX2+FMA dot product and decoded squared norm over per-dimension SQ8 codes.
@@ -227,105 +231,109 @@ unsafe fn sq8_dot_norm_avx2(
     offsets: &[f32],
     code: &[u8],
 ) -> (f32, f32) {
-    use std::arch::x86_64::*;
-    let n = query
-        .len()
-        .min(inv_scales.len())
-        .min(offsets.len())
-        .min(code.len());
-    let mut dot0 = _mm256_setzero_ps();
-    let mut dot1 = _mm256_setzero_ps();
-    let mut norm0 = _mm256_setzero_ps();
-    let mut norm1 = _mm256_setzero_ps();
-    let mut i = 0usize;
-    let q_ptr = query.as_ptr();
-    let s_ptr = inv_scales.as_ptr();
-    let o_ptr = offsets.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = query
+            .len()
+            .min(inv_scales.len())
+            .min(offsets.len())
+            .min(code.len());
+        let mut dot0 = _mm256_setzero_ps();
+        let mut dot1 = _mm256_setzero_ps();
+        let mut norm0 = _mm256_setzero_ps();
+        let mut norm1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        let q_ptr = query.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let o_ptr = offsets.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 16 <= n {
-        let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i) as *const __m128i
-        )));
-        let dec0 = _mm256_fmadd_ps(
-            c0,
-            _mm256_loadu_ps(s_ptr.add(i)),
-            _mm256_loadu_ps(o_ptr.add(i)),
-        );
-        let q0 = _mm256_loadu_ps(q_ptr.add(i));
-        dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
-        norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
+        while i + 16 <= n {
+            let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i) as *const __m128i
+            )));
+            let dec0 = _mm256_fmadd_ps(
+                c0,
+                _mm256_loadu_ps(s_ptr.add(i)),
+                _mm256_loadu_ps(o_ptr.add(i)),
+            );
+            let q0 = _mm256_loadu_ps(q_ptr.add(i));
+            dot0 = _mm256_fmadd_ps(q0, dec0, dot0);
+            norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
 
-        let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i + 8) as *const __m128i
-        )));
-        let dec1 = _mm256_fmadd_ps(
-            c1,
-            _mm256_loadu_ps(s_ptr.add(i + 8)),
-            _mm256_loadu_ps(o_ptr.add(i + 8)),
-        );
-        let q1 = _mm256_loadu_ps(q_ptr.add(i + 8));
-        dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
-        norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
+            let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i + 8) as *const __m128i
+            )));
+            let dec1 = _mm256_fmadd_ps(
+                c1,
+                _mm256_loadu_ps(s_ptr.add(i + 8)),
+                _mm256_loadu_ps(o_ptr.add(i + 8)),
+            );
+            let q1 = _mm256_loadu_ps(q_ptr.add(i + 8));
+            dot1 = _mm256_fmadd_ps(q1, dec1, dot1);
+            norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
 
-        i += 16;
+            i += 16;
+        }
+
+        let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
+        let mut v_norm_sq = hsum256_ps(_mm256_add_ps(norm0, norm1));
+        while i < n {
+            let dec = (*c_ptr.add(i) as f32) * *s_ptr.add(i) + *o_ptr.add(i);
+            dot += *q_ptr.add(i) * dec;
+            v_norm_sq += dec * dec;
+            i += 1;
+        }
+        (dot, v_norm_sq)
     }
-
-    let mut dot = hsum256_ps(_mm256_add_ps(dot0, dot1));
-    let mut v_norm_sq = hsum256_ps(_mm256_add_ps(norm0, norm1));
-    while i < n {
-        let dec = (*c_ptr.add(i) as f32) * *s_ptr.add(i) + *o_ptr.add(i);
-        dot += *q_ptr.add(i) * dec;
-        v_norm_sq += dec * dec;
-        i += 1;
-    }
-    (dot, v_norm_sq)
 }
 
 /// AVX2+FMA L1 distance over per-dimension SQ8 codes using precomputed `q_shifted`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn sq8_l1_avx2(q_shifted: &[f32], inv_scales: &[f32], code: &[u8]) -> f32 {
-    use std::arch::x86_64::*;
-    let n = q_shifted.len().min(inv_scales.len()).min(code.len());
-    let sign_mask = _mm256_set1_ps(-0.0f32);
-    let mut sum0 = _mm256_setzero_ps();
-    let mut sum1 = _mm256_setzero_ps();
-    let mut i = 0usize;
-    let q_ptr = q_shifted.as_ptr();
-    let s_ptr = inv_scales.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::x86_64::*;
+        let n = q_shifted.len().min(inv_scales.len()).min(code.len());
+        let sign_mask = _mm256_set1_ps(-0.0f32);
+        let mut sum0 = _mm256_setzero_ps();
+        let mut sum1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 16 <= n {
-        let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i) as *const __m128i
-        )));
-        let d0 = _mm256_fnmadd_ps(
-            c0,
-            _mm256_loadu_ps(s_ptr.add(i)),
-            _mm256_loadu_ps(q_ptr.add(i)),
-        );
-        sum0 = _mm256_add_ps(sum0, _mm256_andnot_ps(sign_mask, d0));
+        while i + 16 <= n {
+            let c0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i) as *const __m128i
+            )));
+            let d0 = _mm256_fnmadd_ps(
+                c0,
+                _mm256_loadu_ps(s_ptr.add(i)),
+                _mm256_loadu_ps(q_ptr.add(i)),
+            );
+            sum0 = _mm256_add_ps(sum0, _mm256_andnot_ps(sign_mask, d0));
 
-        let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-            c_ptr.add(i + 8) as *const __m128i
-        )));
-        let d1 = _mm256_fnmadd_ps(
-            c1,
-            _mm256_loadu_ps(s_ptr.add(i + 8)),
-            _mm256_loadu_ps(q_ptr.add(i + 8)),
-        );
-        sum1 = _mm256_add_ps(sum1, _mm256_andnot_ps(sign_mask, d1));
+            let c1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                c_ptr.add(i + 8) as *const __m128i
+            )));
+            let d1 = _mm256_fnmadd_ps(
+                c1,
+                _mm256_loadu_ps(s_ptr.add(i + 8)),
+                _mm256_loadu_ps(q_ptr.add(i + 8)),
+            );
+            sum1 = _mm256_add_ps(sum1, _mm256_andnot_ps(sign_mask, d1));
 
-        i += 16;
+            i += 16;
+        }
+
+        let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
+        while i < n {
+            total += (*q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i)).abs();
+            i += 1;
+        }
+        total
     }
-
-    let mut total = hsum256_ps(_mm256_add_ps(sum0, sum1));
-    while i < n {
-        total += (*q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i)).abs();
-        i += 1;
-    }
-    total
 }
 
 /// ARM64 NEON squared L2 distance over per-dimension SQ8 codes using precomputed
@@ -333,35 +341,37 @@ unsafe fn sq8_l1_avx2(q_shifted: &[f32], inv_scales: &[f32], code: &[u8]) -> f32
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn sq8_l2_sq_neon(q_shifted: &[f32], inv_scales: &[f32], code: &[u8]) -> f32 {
-    use std::arch::aarch64::*;
-    let n = q_shifted.len().min(inv_scales.len()).min(code.len());
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = q_shifted.as_ptr();
-    let s_ptr = inv_scales.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = q_shifted.len().min(inv_scales.len()).min(code.len());
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= n {
-        let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let d0 = vfmsq_f32(vld1q_f32(q_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
-        sum0 = vfmaq_f32(sum0, d0, d0);
+        while i + 8 <= n {
+            let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let d0 = vfmsq_f32(vld1q_f32(q_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
+            sum0 = vfmaq_f32(sum0, d0, d0);
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let d1 = vfmsq_f32(vld1q_f32(q_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
-        sum1 = vfmaq_f32(sum1, d1, d1);
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let d1 = vfmsq_f32(vld1q_f32(q_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
+            sum1 = vfmaq_f32(sum1, d1, d1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
+        while i < n {
+            let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i);
+            total += d * d;
+            i += 1;
+        }
+        total
     }
-
-    let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
-    while i < n {
-        let d = *q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i);
-        total += d * d;
-        i += 1;
-    }
-    total
 }
 
 /// ARM64 NEON dot product and decoded squared norm over per-dimension SQ8 codes.
@@ -373,80 +383,84 @@ unsafe fn sq8_dot_norm_neon(
     offsets: &[f32],
     code: &[u8],
 ) -> (f32, f32) {
-    use std::arch::aarch64::*;
-    let n = query
-        .len()
-        .min(inv_scales.len())
-        .min(offsets.len())
-        .min(code.len());
-    let mut dot0 = vdupq_n_f32(0.0);
-    let mut dot1 = vdupq_n_f32(0.0);
-    let mut norm0 = vdupq_n_f32(0.0);
-    let mut norm1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = query.as_ptr();
-    let s_ptr = inv_scales.as_ptr();
-    let o_ptr = offsets.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = query
+            .len()
+            .min(inv_scales.len())
+            .min(offsets.len())
+            .min(code.len());
+        let mut dot0 = vdupq_n_f32(0.0);
+        let mut dot1 = vdupq_n_f32(0.0);
+        let mut norm0 = vdupq_n_f32(0.0);
+        let mut norm1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = query.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let o_ptr = offsets.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= n {
-        let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let dec0 = vfmaq_f32(vld1q_f32(o_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
-        dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(i)), dec0);
-        norm0 = vfmaq_f32(norm0, dec0, dec0);
+        while i + 8 <= n {
+            let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let dec0 = vfmaq_f32(vld1q_f32(o_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
+            dot0 = vfmaq_f32(dot0, vld1q_f32(q_ptr.add(i)), dec0);
+            norm0 = vfmaq_f32(norm0, dec0, dec0);
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let dec1 = vfmaq_f32(vld1q_f32(o_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
-        dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(i + 4)), dec1);
-        norm1 = vfmaq_f32(norm1, dec1, dec1);
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let dec1 = vfmaq_f32(vld1q_f32(o_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
+            dot1 = vfmaq_f32(dot1, vld1q_f32(q_ptr.add(i + 4)), dec1);
+            norm1 = vfmaq_f32(norm1, dec1, dec1);
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
+        let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
+        while i < n {
+            let dec = (*c_ptr.add(i) as f32) * *s_ptr.add(i) + *o_ptr.add(i);
+            dot += *q_ptr.add(i) * dec;
+            v_norm_sq += dec * dec;
+            i += 1;
+        }
+        (dot, v_norm_sq)
     }
-
-    let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
-    let mut v_norm_sq = vaddvq_f32(vaddq_f32(norm0, norm1));
-    while i < n {
-        let dec = (*c_ptr.add(i) as f32) * *s_ptr.add(i) + *o_ptr.add(i);
-        dot += *q_ptr.add(i) * dec;
-        v_norm_sq += dec * dec;
-        i += 1;
-    }
-    (dot, v_norm_sq)
 }
 
 /// ARM64 NEON L1 distance over per-dimension SQ8 codes using precomputed `q_shifted`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn sq8_l1_neon(q_shifted: &[f32], inv_scales: &[f32], code: &[u8]) -> f32 {
-    use std::arch::aarch64::*;
-    let n = q_shifted.len().min(inv_scales.len()).min(code.len());
-    let mut sum0 = vdupq_n_f32(0.0);
-    let mut sum1 = vdupq_n_f32(0.0);
-    let mut i = 0usize;
-    let q_ptr = q_shifted.as_ptr();
-    let s_ptr = inv_scales.as_ptr();
-    let c_ptr = code.as_ptr();
+    unsafe {
+        use std::arch::aarch64::*;
+        let n = q_shifted.len().min(inv_scales.len()).min(code.len());
+        let mut sum0 = vdupq_n_f32(0.0);
+        let mut sum1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let c_ptr = code.as_ptr();
 
-    while i + 8 <= n {
-        let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
-        let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
-        let d0 = vfmsq_f32(vld1q_f32(q_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
-        sum0 = vaddq_f32(sum0, vabsq_f32(d0));
+        while i + 8 <= n {
+            let c16 = vmovl_u8(vld1_u8(c_ptr.add(i)));
+            let c0 = vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16)));
+            let d0 = vfmsq_f32(vld1q_f32(q_ptr.add(i)), c0, vld1q_f32(s_ptr.add(i)));
+            sum0 = vaddq_f32(sum0, vabsq_f32(d0));
 
-        let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
-        let d1 = vfmsq_f32(vld1q_f32(q_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
-        sum1 = vaddq_f32(sum1, vabsq_f32(d1));
+            let c1 = vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16)));
+            let d1 = vfmsq_f32(vld1q_f32(q_ptr.add(i + 4)), c1, vld1q_f32(s_ptr.add(i + 4)));
+            sum1 = vaddq_f32(sum1, vabsq_f32(d1));
 
-        i += 8;
+            i += 8;
+        }
+
+        let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
+        while i < n {
+            total += (*q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i)).abs();
+            i += 1;
+        }
+        total
     }
-
-    let mut total = vaddvq_f32(vaddq_f32(sum0, sum1));
-    while i < n {
-        total += (*q_ptr.add(i) - (*c_ptr.add(i) as f32) * *s_ptr.add(i)).abs();
-        i += 1;
-    }
-    total
 }
 
 impl<'a> PreparedSqQuery<'a> {

@@ -178,7 +178,7 @@ impl Distance<f32> for DistJaccard {
 
 /// Scalar fallback macros for other types
 macro_rules! implement_scalar (
-    ($struct:ident, $ty:ty, $op:expr) => (
+    ($struct:ident, $ty:ty, $op:expr_2021) => (
         impl Distance<$ty> for $struct {
             fn eval(&self, va: &[$ty], vb: &[$ty]) -> f32 {
                 va.iter().zip(vb.iter()).map($op).sum::<f32>()
@@ -198,7 +198,7 @@ implement_scalar!(DistL1, u8, |(a, b)| (*a as i32 - *b as i32).abs() as f32);
 // squares), matching the f32 impl above — returning the squared value would make
 // the reported distance inconsistent across element types.
 macro_rules! implement_l2_scalar (
-    ($ty:ty, $conv:expr) => (
+    ($ty:ty, $conv:expr_2021) => (
         impl Distance<$ty> for DistL2 {
             fn eval(&self, va: &[$ty], vb: &[$ty]) -> f32 {
                 va.iter()

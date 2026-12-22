@@ -102,9 +102,11 @@ async fn delete_by_keys_rejects_unknown_column() -> Result<()> {
     let table = Table::create_async(uri, kv_schema()).await?;
     table.write_async(vec![kv_batch(&[1, 2, 3])?]).await?;
     table.commit_async().await?;
-    assert!(table
-        .delete_by_keys_async("nope", &["1".to_string()])
-        .await
-        .is_err());
+    assert!(
+        table
+            .delete_by_keys_async("nope", &["1".to_string()])
+            .await
+            .is_err()
+    );
     Ok(())
 }
