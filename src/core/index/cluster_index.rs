@@ -59,7 +59,11 @@ use rayon::prelude::*;
 // `hnsw_ivf` defines its own L1/Hamming/Jaccard distance wrappers (the prelude
 // exports same-named types from `hnsw_rs::dist`); the graph variants are typed
 // against the `hnsw_ivf` ones, so import those explicitly to shadow the glob.
-use super::residency::{PREFETCH_MERGE_GAP, coalesce_spans, probe_span_residency};
+use super::residency::{PREFETCH_MERGE_GAP, coalesce_spans};
+// `probe_span_residency` is `mincore`-backed and only exists on Unix; every call
+// site below sits inside a `#[cfg(unix)]` block.
+#[cfg(unix)]
+use super::residency::probe_span_residency;
 use crate::core::index::hnsw_ivf::{
     DistHamming, DistJaccard, DistL1, HnswGraph, assign_to_centroids,
 };
@@ -4944,6 +4948,7 @@ fn metric_distance(metric: VectorMetric, q: &[f32], c: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::core::index::residency::os_page_size;
 
     #[test]
