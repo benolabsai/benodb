@@ -961,7 +961,15 @@ impl Table {
         if total_rows < crate::core::config::auto_cluster_index_min_rows() {
             return Ok(());
         }
+        let schema = self.arrow_schema();
         for column in columns {
+            let is_vector = schema
+                .field_with_name(&column)
+                .ok()
+                .is_some_and(|f| is_vector_datatype(f.data_type()));
+            if !is_vector {
+                continue;
+            }
             if manifest
                 .table_indexes
                 .iter()
@@ -2292,4 +2300,44 @@ struct StagedManifestResult {
     added_rows_total: i64,
     should_update_schema: bool,
     pending_builds: Vec<PendingIndexBuild>,
+}
+
+/// True when `dt` is a vector column accepted by `ClusterIndex`
+/// (`FixedSizeList<Float32|Float64>` or `List<Float32|Float64>`).
+fn is_vector_datatype(dt: &arrow::datatypes::DataType) -> bool {
+    use arrow::datatypes::DataType;
+    matches!(
+        dt,
+        DataType::FixedSizeList(field, _) | DataType::List(field)
+            if matches!(field.data_type(), DataType::Float32 | DataType::Float64)
+    )
+}
+
+#[cfg(test)]
+mod auto_cluster_guard_tests {
+    use super::is_vector_datatype;
+    use arrow::datatypes::{DataType, Field};
+    use std::sync::Arc;
+
+    #[test]
+    fn accepts_only_float_list_vector_columns() {
+        let f32_field = Arc::new(Field::new("item", DataType::Float32, true));
+        let f64_field = Arc::new(Field::new("item", DataType::Float64, true));
+        let utf8_field = Arc::new(Field::new("item", DataType::Utf8, true));
+
+        assert!(is_vector_datatype(&DataType::FixedSizeList(
+            f32_field.clone(),
+            4
+        )));
+        assert!(is_vector_datatype(&DataType::FixedSizeList(
+            f64_field.clone(),
+            4
+        )));
+        assert!(is_vector_datatype(&DataType::List(f32_field)));
+        assert!(is_vector_datatype(&DataType::List(f64_field)));
+
+        assert!(!is_vector_datatype(&DataType::Int64));
+        assert!(!is_vector_datatype(&DataType::Utf8));
+        assert!(!is_vector_datatype(&DataType::List(utf8_field)));
+    }
 }

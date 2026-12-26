@@ -1,3 +1,17 @@
+## [0.20.3] - 2026-12-26
+
+### Fixed
+
+- **Auto cluster index guard (`src/core/table/write.rs`)**:
+  `maybe_auto_build_cluster_index_async()` now skips columns whose Arrow type
+  is not a float vector (`FixedSizeList<Float32|Float64>` or
+  `List<Float32|Float64>`) via `is_vector_datatype()`. Previously, any table
+  with `>= 250,000` rows and a non-vector index (`bitmap`, `bm25`, etc.) in
+  `index_columns` failed on `commit()` with
+  `RuntimeError: expected a vector column, found Int64` / `Utf8` under default
+  settings (`BDB_AUTO_CLUSTER_INDEX` enabled). Added unit test
+  `auto_cluster_guard_tests::accepts_only_float_list_vector_columns`.
+
 ## [0.20.2] - 2026-12-22
 
 ### Rust Edition 2024
