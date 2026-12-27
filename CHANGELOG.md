@@ -1,3 +1,18 @@
+## [0.20.4] - 2026-12-27
+
+### Fixed
+
+- **S3 client caching & bounded connection pool (`src/core/storage.rs`)**:
+  `create_object_store()` now caches base `Arc<dyn ObjectStore>` (`AmazonS3`)
+  clients in `S3_STORES` keyed by `(bucket, endpoint, access_key_id)` with
+  `ClientOptions::new().with_pool_max_idle_per_host(32).with_pool_idle_timeout(60s)`,
+  wrapping each path cheaply in `PrefixStore`. Previously, every call built a
+  fresh `reqwest::Client`, DNS resolver, and TCP connection pool — leaking
+  13.5k+ file descriptors, hammering `/etc/hosts` 38k+ times per flush, and
+  triggering `EMFILE` under default `ulimit -n`.
+- **Segment write error context (`src/core/segment.rs`)**:
+  `File::create(&tmp_path)` now includes `tmp_path` in the error context.
+
 ## [0.20.3] - 2026-12-26
 
 ### Fixed
