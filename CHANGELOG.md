@@ -1,4 +1,14 @@
-## [0.20.4] - 2026-12-27
+## [0.21.0] - 2026-12-27
+
+### Added
+
+- **Zero-copy `merge_arrow` / `merge_polars` upsert API (`src/python/table.rs`, `python/benodb/__init__.py`)**:
+  - Added `_RustTable.merge_arrow(arrow_table, key_column, mode=None, device=None)`
+    reusing `pyarrow_to_arrow_batches()` and `Table::merge()` without Pandas
+    conversion overhead.
+  - Added `Table.merge_arrow()` and `Table.merge_polars()` helpers on the Python
+    wrapper; `Table.upsert()` now dispatches `pyarrow.Table` and
+    `polars.DataFrame` directly to `merge_arrow()` before falling back to Pandas.
 
 ### Fixed
 

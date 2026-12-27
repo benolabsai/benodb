@@ -1807,6 +1807,45 @@ impl PyTable {
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
     }
 
+    /// Merge a PyArrow Table into the table (Upsert) without Pandas conversion.
+    ///
+    /// Args:
+    ///     arrow_table: PyArrow Table
+    ///     key_column: Column name (or comma-separated names) to merge on
+    ///     mode: Optional PyMergeMode (MergeOnRead or MergeOnWrite)
+    ///     device: Optional ComputeContext for GPU acceleration
+    #[pyo3(signature = (arrow_table, key_column, mode=None, device=None))]
+    fn merge_arrow(
+        &self,
+        py: Python<'_>,
+        arrow_table: Py<PyAny>,
+        key_column: String,
+        mode: Option<PyMergeMode>,
+        device: Option<Py<PyDevice>>,
+    ) -> PyResult<()> {
+        let batches = pyarrow_to_arrow_batches(py, arrow_table)?;
+
+        let ctx = device
+            .as_ref()
+            .or(self.device.as_ref())
+            .map(|c| c.clone_ref(py));
+        let rust_context = if let Some(py_ctx) = ctx {
+            let ctx_borrow = py_ctx.bind(py).borrow();
+            Some(ctx_borrow.context.clone())
+        } else {
+            None
+        };
+
+        let merge_mode = mode.unwrap_or(PyMergeMode::MergeOnRead).into();
+        py.detach(move || {
+            if let Some(c) = rust_context {
+                crate::core::index::gpu::set_thread_gpu_context(Some(c));
+            }
+            self.table.merge(batches, &key_column, merge_mode)
+        })
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
+    }
+
     /// Run Compaction to generate Manifest and optimize files
     #[pyo3(signature = (min_file_size_bytes=None))]
     fn rewrite_data_files(&self, py: Python<'_>, min_file_size_bytes: Option<i64>) -> PyResult<()> {

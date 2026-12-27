@@ -1101,7 +1101,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "benodb"
-version = "0.20.4"
+version = "0.21.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "benodb-iceberg"
-version = "0.20.4"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "apache-avro 0.17.0",
@@ -1249,7 +1249,7 @@ dependencies = [
 
 [[package]]
 name = "benodb-search"
-version = "0.20.4"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4082,7 +4082,7 @@ dependencies = [
 
 [[package]]
 name = "metrics-util"
-version = "0.20.4"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96f8722f8562635f92f8ed992f26df0532266eb03d5202607c20c0d7e9745e13"
 dependencies = [
