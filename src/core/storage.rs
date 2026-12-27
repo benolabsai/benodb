@@ -21,6 +21,9 @@ static MEMORY_STORES: once_cell::sync::Lazy<
     parking_lot::Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
 > = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
 
+type S3StoreCacheKey = (String, Option<String>, Option<String>);
+type S3StoreCache = parking_lot::Mutex<HashMap<S3StoreCacheKey, Arc<dyn ObjectStore>>>;
+
 /// Process-wide cache of base S3 clients keyed by `(bucket, endpoint, access_key_id)`.
 ///
 /// Wrapping with `PrefixStore` per path is cheap, whereas rebuilding
@@ -28,9 +31,8 @@ static MEMORY_STORES: once_cell::sync::Lazy<
 /// creates a new `reqwest::Client`, DNS resolver, and TCP connection pool each
 /// time — exhausting file descriptors (`EMFILE`) and hammering `/etc/hosts`
 /// under concurrent or high-frequency ingest.
-static S3_STORES: once_cell::sync::Lazy<
-    parking_lot::Mutex<HashMap<(String, Option<String>, Option<String>), Arc<dyn ObjectStore>>>,
-> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
+static S3_STORES: once_cell::sync::Lazy<S3StoreCache> =
+    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 /// Whether the SSRF guard is active. Always enabled.
 pub fn ssrf_guard_enabled() -> bool {
