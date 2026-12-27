@@ -855,4 +855,25 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn test_s3_client_cache_reuses_same_bucket_entry() -> Result<()> {
+        let b1 = format!("benodb-cache-test-a-{}", uuid::Uuid::new_v4().simple());
+        let b2 = format!("benodb-cache-test-b-{}", uuid::Uuid::new_v4().simple());
+        let before = S3_STORES.lock().len();
+
+        let _s1 = create_object_store(&format!("s3://{b1}/prefix/one"))?;
+        let after_first = S3_STORES.lock().len();
+        assert_eq!(after_first, before + 1);
+
+        // Same bucket, different prefix -> must reuse the cached base client.
+        let _s2 = create_object_store(&format!("s3://{b1}/prefix/two"))?;
+        assert_eq!(S3_STORES.lock().len(), after_first);
+
+        // Different bucket -> must create a separate cached base client.
+        let _s3 = create_object_store(&format!("s3://{b2}/prefix/one"))?;
+        assert_eq!(S3_STORES.lock().len(), after_first + 1);
+
+        Ok(())
+    }
 }
