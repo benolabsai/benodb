@@ -860,19 +860,23 @@ mod tests {
     fn test_s3_client_cache_reuses_same_bucket_entry() -> Result<()> {
         let b1 = format!("benodb-cache-test-a-{}", uuid::Uuid::new_v4().simple());
         let b2 = format!("benodb-cache-test-b-{}", uuid::Uuid::new_v4().simple());
-        let before = S3_STORES.lock().len();
+        let endpoint = std::env::var("AWS_ENDPOINT_URL").ok();
+        let access_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
+        let k1 = (b1.clone(), endpoint.clone(), access_key.clone());
+        let k2 = (b2.clone(), endpoint, access_key);
 
         let _s1 = create_object_store(&format!("s3://{b1}/prefix/one"))?;
-        let after_first = S3_STORES.lock().len();
-        assert_eq!(after_first, before + 1);
+        let ptr1 = Arc::clone(S3_STORES.lock().get(&k1).expect("k1 cached"));
 
-        // Same bucket, different prefix -> must reuse the cached base client.
+        // Same bucket, different prefix -> must reuse the exact same cached base client.
         let _s2 = create_object_store(&format!("s3://{b1}/prefix/two"))?;
-        assert_eq!(S3_STORES.lock().len(), after_first);
+        let ptr2 = Arc::clone(S3_STORES.lock().get(&k1).expect("k1 still cached"));
+        assert!(Arc::ptr_eq(&ptr1, &ptr2));
 
         // Different bucket -> must create a separate cached base client.
         let _s3 = create_object_store(&format!("s3://{b2}/prefix/one"))?;
-        assert_eq!(S3_STORES.lock().len(), after_first + 1);
+        let ptr3 = Arc::clone(S3_STORES.lock().get(&k2).expect("k2 cached"));
+        assert!(!Arc::ptr_eq(&ptr1, &ptr3));
 
         Ok(())
     }

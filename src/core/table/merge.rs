@@ -333,15 +333,15 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let uri = tmp.path().to_str().unwrap();
         let initial = make_batch(vec![1, 2], vec!["a", "b"])?;
-        let table = Table::create_with_schema(uri, initial.schema())?;
-        table.write(initial)?;
+        let table = Table::create(uri.to_string(), initial.schema())?;
+        table.write(vec![initial])?;
         table.commit()?;
 
         let delta = make_batch(vec![2, 3], vec!["b_updated", "c"])?;
         table.merge_arrow(vec![delta], "id", MergeMode::MergeOnRead)?;
         table.commit()?;
 
-        let out = table.scan()?;
+        let out = table.read(None, None)?;
         let total: usize = out.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 3);
         let mut by_id = std::collections::BTreeMap::new();
@@ -366,15 +366,15 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let uri = tmp.path().to_str().unwrap();
         let initial = make_batch(vec![1, 2], vec!["a", "b"])?;
-        let table = Table::create_with_schema(uri, initial.schema())?;
-        table.write(initial)?;
+        let table = Table::create(uri.to_string(), initial.schema())?;
+        table.write(vec![initial])?;
         table.commit()?;
 
         let mut df = df!("id" => [2i64, 3i64], "val" => ["b_pl", "c_pl"])?;
         table.merge_polars(&mut df, "id", MergeMode::MergeOnRead)?;
         table.commit()?;
 
-        let out = table.scan()?;
+        let out = table.read(None, None)?;
         let total: usize = out.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 3);
         Ok(())
