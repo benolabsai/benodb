@@ -5,10 +5,10 @@
 - **Authors**: BenoDB Core Team
 - **Target Version**: v0.13.0+
 - **Companion Documents**:
-  - [`docs/ARCHITECTURE.md`](https://benolabsai.com/docs/guides/architecture.html) (Lakehouse Storage Architecture)
-  - [`docs/ICEBERG_COMPATIBILITY.md`](https://benolabsai.com/docs/guides/iceberg_compatibility.html) (Iceberg Specification Conformance)
-  - [`docs/CONCURRENCY.md`](https://benolabsai.com/docs/guides/concurrency.html) (Multi-Writer Transaction Model)
-  - [`docs/BENCHMARKING_PLAN.md`](https://benolabsai.com/docs/guides/benchmarking_plan.html) (Production Verification Framework)
+  - [`docs/ARCHITECTURE.md`](https://www.benolabsai.com/docs/guides/architecture.html) (Lakehouse Storage Architecture)
+  - [`docs/ICEBERG_COMPATIBILITY.md`](https://www.benolabsai.com/docs/guides/iceberg_compatibility.html) (Iceberg Specification Conformance)
+  - [`docs/CONCURRENCY.md`](https://www.benolabsai.com/docs/guides/concurrency.html) (Multi-Writer Transaction Model)
+  - [`docs/BENCHMARKING_PLAN.md`](https://www.benolabsai.com/docs/guides/benchmarking_plan.html) (Production Verification Framework)
 
 ---
 

@@ -107,7 +107,7 @@ Databricks Unity Catalog is reached through `/api/2.1/unity-catalog/iceberg-rest
 
 The mocks are per-surface and deliberately keep separate authorization predicates: the generic Iceberg REST mock accepts `Bearer mock-token-…`, the SigV4 mocks verify `x-amz-content-sha256` canonicalization, and the Unity mock accepts only a PAT. Sharing a load handler across the Unity Iceberg REST sub-app was an actual bug found and fixed here — it accepted the REST mock's bearer tokens and rejected PATs, so every Unity load returned 401.
 
-CI wiring: the dead `--ignore=tests/integration/test_catalog.py` flag (no such file exists) was removed from [`.github/workflows/ci.yml`](https://github.com/benolabsai/benodb/blob/main/.github/workflows/ci.yml), and [`docs/CATALOG_USAGE.md`](https://benolabsai.com/docs/guides/catalog_usage.html) and [`docs/SUPPORT_MATRIX.md`](https://benolabsai.com/docs/guides/support_matrix.html) now carry the accurate CAS guarantees plus `s3tables` and `memory` configuration examples.
+CI wiring: the dead `--ignore=tests/integration/test_catalog.py` flag (no such file exists) was removed from [`.github/workflows/ci.yml`](https://github.com/benolabsai/benodb/blob/main/.github/workflows/ci.yml), and [`docs/CATALOG_USAGE.md`](https://www.benolabsai.com/docs/guides/catalog_usage.html) and [`docs/SUPPORT_MATRIX.md`](https://www.benolabsai.com/docs/guides/support_matrix.html) now carry the accurate CAS guarantees plus `s3tables` and `memory` configuration examples.
 
 ---
 

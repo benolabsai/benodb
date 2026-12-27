@@ -2,7 +2,7 @@
 
 - **Status**: Implemented — promoted from `plans/trino_vector_pushdown.md`  
 - **Target**: Trino 482-483 (band `d`) and 484+ (band `e`); see
-[`TRINO_VERSION_BANDS.md`](https://benolabsai.com/docs/integrations/trino_version_bands.html) for the
+[`TRINO_VERSION_BANDS.md`](https://www.benolabsai.com/docs/integrations/trino_version_bands.html) for the
 supported version policy. The 468-era discussion below predates the two-band
 split and is retained as rationale.
 - **Owner surface**: `trino-benodb/`, `src/core/ffi.rs`, `docs/integrations/TRINO.md`
@@ -32,8 +32,8 @@ correct one.
 - [`BenoDBJNIBridge.java:30`](https://github.com/benolabsai/benodb/blob/main/trino-benodb/src/main/java/com/benodb/trino/BenoDBJNIBridge.java#L30)
   declares `vectorSearch`, but no Java code calls it.
 - There is no `getProcedures`, `getTableFunctions`, or `getFunctionProvider`.
-- [`TRINO.md:87`](https://benolabsai.com/docs/integrations/trino.html) marks vector pushdown as
-  planned, while [`TRINO.md:39`](https://benolabsai.com/docs/integrations/trino.html) claims graph
+- [`TRINO.md:87`](https://www.benolabsai.com/docs/integrations/trino.html) marks vector pushdown as
+  planned, while [`TRINO.md:39`](https://www.benolabsai.com/docs/integrations/trino.html) claims graph
   table functions that the connector does not expose. The docs are ahead of the
   code in both directions.
 
