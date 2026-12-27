@@ -35,6 +35,55 @@ impl Table {
         self.merge(batches, key_column, mode)
     }
 
+    /// Merge (Upsert) a native Rust [`polars::prelude::DataFrame`] into the table
+    /// via the zero-copy Arrow C Data Interface (`--features polars`).
+    #[cfg(feature = "polars")]
+    pub fn merge_polars(
+        &self,
+        df: &mut polars::prelude::DataFrame,
+        key_column: &str,
+        mode: MergeMode,
+    ) -> Result<()> {
+        use anyhow::Context;
+
+        df.align_chunks_par();
+        let n_chunks = df.n_chunks();
+        let mut batches = Vec::with_capacity(n_chunks);
+        for chunk_idx in 0..n_chunks {
+            let mut fields = Vec::with_capacity(df.width());
+            let mut arrays = Vec::with_capacity(df.width());
+            for col in df.get_columns() {
+                let series = col.as_materialized_series();
+                let polars_arr = series.chunks()[chunk_idx].clone();
+                let (c_arr, c_schema) = polars_arrow::ffi::export_array_to_c(polars_arr);
+                // Safety: `c_arr` and `c_schema` are freshly exported by `polars_arrow::ffi`
+                // and share the standard Arrow C Data Interface ABI with `arrow::ffi`.
+                let arrow_arr = unsafe {
+                    let ffi_arr = std::mem::transmute::<
+                        polars_arrow::ffi::ArrowArray,
+                        arrow::ffi::FFI_ArrowArray,
+                    >(c_arr);
+                    let ffi_schema = std::mem::transmute::<
+                        polars_arrow::ffi::ArrowSchema,
+                        arrow::ffi::FFI_ArrowSchema,
+                    >(c_schema);
+                    arrow::ffi::from_ffi(ffi_arr, &ffi_schema)
+                        .with_context(|| format!("Arrow FFI import failed for column '{}'", col.name()))?
+                };
+                let arrow_data = arrow::array::make_array(arrow_arr);
+                fields.push(arrow::datatypes::Field::new(
+                    col.name().as_str(),
+                    arrow_data.data_type().clone(),
+                    arrow_data.null_count() > 0,
+                ));
+                arrays.push(arrow_data);
+            }
+            let schema = Arc::new(arrow::datatypes::Schema::new(fields));
+            batches.push(RecordBatch::try_new(schema, arrays)?);
+        }
+        self.merge(batches, key_column, mode)
+    }
+
     /// Merge (Upsert) batches into the table
     pub fn merge(
         &self,

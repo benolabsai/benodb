@@ -79,6 +79,9 @@ hudi = ["dep:hudi-core"]
 # Pure Rust tensor adapter (issue #138). Optional so the default build keeps
 # no tensor runtime, and the Python wheels never link a C++ ABI.
 candle = ["dep:candle-core"]
+# Optional native Rust Polars interop (Table::merge_polars via Arrow C Data Interface).
+# Off by default so standard builds and Python wheels stay lean.
+polars = ["dep:polars", "dep:polars-arrow"]
 # Candle's CUDA backend on top of `candle`. Requires nvcc and a CUDA toolkit at
 # build time; the default `candle` feature stays CPU only.
 candle-cuda = ["candle", "candle-core/cuda"]
@@ -131,6 +134,8 @@ hudi-core = { version = "0.6.0", default-features = false, optional = true }
 # Candle is pure Rust and already builds for contrib/benodb-mcp. Optional here
 # so `cargo build` stays free of tensor machinery.
 candle-core = { version = "0.11.0", default-features = false, optional = true }
+polars = { version = "0.55", optional = true, default-features = false }
+polars-arrow = { version = "0.55", optional = true, default-features = false, features = ["ffi"] }
 tch = { version = "0.27", optional = true }
 zstd = "0.13"
 bzip2 = "0.4.4"
