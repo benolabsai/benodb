@@ -21,6 +21,17 @@ static MEMORY_STORES: once_cell::sync::Lazy<
     parking_lot::Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
 > = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
 
+/// Process-wide cache of base S3 clients keyed by `(bucket, endpoint, access_key_id)`.
+///
+/// Wrapping with `PrefixStore` per path is cheap, whereas rebuilding
+/// `AmazonS3Builder::from_env().build()` on every `create_object_store()` call
+/// creates a new `reqwest::Client`, DNS resolver, and TCP connection pool each
+/// time — exhausting file descriptors (`EMFILE`) and hammering `/etc/hosts`
+/// under concurrent or high-frequency ingest.
+static S3_STORES: once_cell::sync::Lazy<
+    parking_lot::Mutex<HashMap<(String, Option<String>, Option<String>), Arc<dyn ObjectStore>>>,
+> = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
+
 /// Whether the SSRF guard is active. Always enabled.
 pub fn ssrf_guard_enabled() -> bool {
     true
@@ -449,24 +460,43 @@ pub fn create_object_store(uri: &str) -> Result<Arc<dyn ObjectStore>> {
         match url.scheme() {
             "s3" | "s3a" => {
                 let bucket = url.host_str().context("Missing bucket in S3 URI")?;
+                let endpoint = std::env::var("AWS_ENDPOINT_URL").ok();
+                let access_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
+                let cache_key = (bucket.to_string(), endpoint.clone(), access_key);
 
-                let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+                let s3: Arc<dyn ObjectStore> = {
+                    let cached = S3_STORES.lock().get(&cache_key).cloned();
+                    match cached {
+                        Some(store) => store,
+                        None => {
+                            let client_opts = object_store::ClientOptions::new()
+                                .with_pool_max_idle_per_host(32)
+                                .with_pool_idle_timeout(std::time::Duration::from_secs(60));
+                            let mut builder = AmazonS3Builder::from_env()
+                                .with_bucket_name(bucket)
+                                .with_client_options(client_opts);
 
-                // Support for custom endpoints (RustFS)
-                if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL") {
-                    builder = builder
-                        .with_endpoint(endpoint)
-                        .with_allow_http(true)
-                        .with_virtual_hosted_style_request(false);
-                }
+                            // Support for custom endpoints (RustFS)
+                            if let Some(ref ep) = endpoint {
+                                builder = builder
+                                    .with_endpoint(ep.clone())
+                                    .with_allow_http(true)
+                                    .with_virtual_hosted_style_request(false);
+                            }
 
-                let s3 = builder.build().context("Failed to build S3 store")?;
+                            let built: Arc<dyn ObjectStore> =
+                                Arc::new(builder.build().context("Failed to build S3 store")?);
+                            S3_STORES.lock().insert(cache_key, Arc::clone(&built));
+                            built
+                        }
+                    }
+                };
                 let path = url.path().trim_start_matches('/');
                 if !path.is_empty() {
                     output_store =
                         Arc::new(object_store::prefix::PrefixStore::new(s3, path.to_string()));
                 } else {
-                    output_store = Arc::new(s3);
+                    output_store = s3;
                 }
             }
             "az" | "abfs" => {
