@@ -403,6 +403,16 @@ impl PyTable {
         self.table.get_defer_indexes()
     }
 
+    /// Enable or disable automatic table-level cluster index builds on commit
+    /// for this table (default off; overrides `BDB_AUTO_CLUSTER_INDEX`).
+    fn set_auto_cluster_index(&self, enabled: bool) {
+        self.table.set_auto_cluster_index(enabled);
+    }
+
+    fn get_auto_cluster_index(&self) -> bool {
+        self.table.get_auto_cluster_index()
+    }
+
     /// Build the indexes deferred by `set_defer_indexes(true)` (idempotent).
     fn build_deferred_indexes(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| TOKIO_RUNTIME.block_on(self.table.build_deferred_indexes_async()))

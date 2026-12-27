@@ -10,6 +10,14 @@
     wrapper; `Table.upsert()` now dispatches `pyarrow.Table` and
     `polars.DataFrame` directly to `merge_arrow()` before falling back to Pandas.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`, `src/core/table/state.rs`, `src/python/table.rs`, `python/benodb/__init__.py`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Opt in per table with
+  `Table::set_auto_cluster_index(true)` / `table.auto_cluster_index = True`, or
+  process-wide with `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`).
+
 ### Fixed
 
 - **S3 client caching & bounded connection pool (`src/core/storage.rs`)**:

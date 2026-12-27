@@ -4221,6 +4221,20 @@ class Table:
     def defer_indexes(self, value):
         self._inner.set_defer_indexes(bool(value))
 
+    @property
+    def auto_cluster_index(self):
+        """Whether automatic table-level cluster index builds run on commit.
+
+        Defaults to **False** (opt-in) so bulk ingest commits never trigger
+        unexpected rebuilds. Set ``table.auto_cluster_index = True`` or
+        ``BDB_AUTO_CLUSTER_INDEX=1`` to opt in.
+        """
+        return self._inner.get_auto_cluster_index()
+
+    @auto_cluster_index.setter
+    def auto_cluster_index(self, value):
+        self._inner.set_auto_cluster_index(bool(value))
+
     def build_deferred_indexes(self):
         """Build indexes skipped while ``defer_indexes`` was set (idempotent)."""
         return self._inner.build_deferred_indexes()

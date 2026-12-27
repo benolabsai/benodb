@@ -73,6 +73,10 @@ pub(crate) struct TableIndexState {
     /// building index artifacts for the appended segments. The end of the load
     /// calls `build_deferred_indexes_async` to build them in one pass.
     pub defer_indexes: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-table override for automatic cluster index builds on commit:
+    /// `0` = unset (fall back to `BDB_AUTO_CLUSTER_INDEX`, default off),
+    /// `1` = explicitly disabled, `2` = explicitly enabled.
+    pub auto_cluster_index: Arc<std::sync::atomic::AtomicU8>,
 }
 
 /// Catalog identity and synchronization state for a Table
@@ -197,6 +201,30 @@ impl Table {
         self.indexing
             .defer_indexes
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Enable or disable automatic table-level cluster index builds on commit
+    /// for this table. Overrides the process-wide `BDB_AUTO_CLUSTER_INDEX` env
+    /// var (which defaults to **off**).
+    pub fn set_auto_cluster_index(&self, enabled: bool) {
+        self.indexing
+            .auto_cluster_index
+            .store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether automatic table-level cluster index builds are enabled for this
+    /// table (checks the per-table override first, then `BDB_AUTO_CLUSTER_INDEX`,
+    /// defaulting to **off**).
+    pub fn get_auto_cluster_index(&self) -> bool {
+        match self
+            .indexing
+            .auto_cluster_index
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            2 => true,
+            1 => false,
+            _ => crate::core::config::auto_cluster_index_enabled(),
+        }
     }
 
     pub fn set_autocommit(&self, enabled: bool) {

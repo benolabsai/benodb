@@ -929,7 +929,7 @@ impl Table {
     /// `tq8` (default), `sq8` or `tq4`; SQ8 is the better high-recall ceiling
     /// at 100M and 768-D, TQ4 is the memory-constrained option.
     /// Runs once per column — an existing artifact (`Manifest::table_indexes`)
-    /// skips the build. `BDB_AUTO_CLUSTER_INDEX=0` disables it;
+    /// skips the build. Opt-in via `BDB_AUTO_CLUSTER_INDEX=1` (default off);
     /// `BDB_AUTO_CLUSTER_MIN_ROWS` overrides the 250,000-row default.
     /// Quantizer for the auto-built cluster artifact: `BDB_AUTO_CLUSTER_ALGORITHM`
     /// (`tq8` default, `sq8`, `tq4`).
@@ -948,7 +948,7 @@ impl Table {
     }
 
     async fn maybe_auto_build_cluster_index_async(&self) -> Result<()> {
-        if self.get_defer_indexes() || !crate::core::config::auto_cluster_index_enabled() {
+        if self.get_defer_indexes() || !self.get_auto_cluster_index() {
             return Ok(());
         }
         let columns = self.indexing.index_columns.read().clone();
