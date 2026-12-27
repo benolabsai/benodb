@@ -23,6 +23,18 @@ pub enum MergeMode {
 }
 
 impl Table {
+    /// Merge (Upsert) Arrow `RecordBatch`es into the table.
+    ///
+    /// Explicit Arrow-named alias for [`Self::merge`].
+    pub fn merge_arrow(
+        &self,
+        batches: Vec<RecordBatch>,
+        key_column: &str,
+        mode: MergeMode,
+    ) -> Result<()> {
+        self.merge(batches, key_column, mode)
+    }
+
     /// Merge (Upsert) batches into the table
     pub fn merge(
         &self,
