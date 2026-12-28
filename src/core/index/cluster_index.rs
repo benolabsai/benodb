@@ -998,8 +998,46 @@ pub struct ClusterIndex {
     /// Bounded cache of compiled per-cluster deleted `local_id` bitmaps keyed
     /// by a [`ClusterDeleteSet`] fingerprint (most recent at the back).
     delete_mask_cache: std::sync::Mutex<Vec<(u128, Arc<ClusterDeleteMask>)>>,
+    /// Separate bounded cache for scalar-prefilter `Allow` masks so ad-hoc
+    /// filters never evict hot delete masks.
+    allow_mask_cache: std::sync::Mutex<Vec<(u128, Arc<ClusterDeleteMask>)>>,
     /// Optional temporary directory backing memory-mapped build shards.
     pub _temp_dir: Option<std::path::PathBuf>,
+}
+
+/// Row-level visibility filter mapped to a [`ClusterIndex`]'s `segment_table`.
+///
+/// - [`ClusterRowFilter::Exclude`] skips `(segment_idx, row_id)` pairs marked
+///   deleted by committed `Position` delete files or `DeletionVector`s.
+/// - [`ClusterRowFilter::Allow`] restricts search exclusively to the listed
+///   `(segment_idx, row_id)` pairs (an exact scalar prefilter with position
+///   deletes already subtracted). An empty `Allow` set matches zero rows.
+#[derive(Debug, Clone)]
+pub enum ClusterRowFilter {
+    Exclude(ClusterDeleteSet),
+    Allow(ClusterDeleteSet),
+}
+
+impl ClusterRowFilter {
+    #[inline]
+    pub fn set(&self) -> &ClusterDeleteSet {
+        match self {
+            ClusterRowFilter::Exclude(s) | ClusterRowFilter::Allow(s) => s,
+        }
+    }
+
+    #[inline]
+    pub fn is_allow(&self) -> bool {
+        matches!(self, ClusterRowFilter::Allow(_))
+    }
+
+    #[inline]
+    pub fn allows_segment_row(&self, segment_idx: u32, row_id: u32) -> bool {
+        match self {
+            ClusterRowFilter::Exclude(s) => !s.is_deleted(segment_idx, row_id),
+            ClusterRowFilter::Allow(s) => s.is_deleted(segment_idx, row_id),
+        }
+    }
 }
 
 /// Position-delete filter mapped to a [`ClusterIndex`]'s `segment_table`.
@@ -1050,28 +1088,56 @@ impl ClusterDeleteSet {
         self.fingerprint
     }
 
-    /// Returns `true` if `(segment_idx, row_id)` is marked deleted.
+    /// Returns `true` if `(segment_idx, row_id)` is present in this set.
     #[inline]
-    pub fn is_deleted(&self, segment_idx: u32, row_id: u32) -> bool {
+    pub fn contains(&self, segment_idx: u32, row_id: u32) -> bool {
         self.by_segment
             .get(&segment_idx)
             .is_some_and(|bm| bm.contains(row_id))
     }
+
+    /// Returns `true` if `(segment_idx, row_id)` is marked deleted.
+    #[inline]
+    pub fn is_deleted(&self, segment_idx: u32, row_id: u32) -> bool {
+        self.contains(segment_idx, row_id)
+    }
+
+    /// Returns `true` when this set has no entries for `segment_idx`.
+    #[inline]
+    pub fn has_segment(&self, segment_idx: u32) -> bool {
+        self.by_segment.contains_key(&segment_idx)
+    }
 }
 
-/// Lazily compiled per-cluster deleted `local_id` bitmaps for one
-/// [`ClusterDeleteSet`] fingerprint.
+/// Lazily compiled per-cluster `local_id` bitmaps for one
+/// [`ClusterDeleteSet`] fingerprint (either excluded deletes or allowed
+/// scalar-prefilter rows).
 ///
 /// Missing map key means the cluster has not yet been compiled against the
-/// delete set; `Some(None)` means compiled with zero deletes (so the cluster
-/// takes the untouched unfiltered fast loop); `Some(Some(bm))` holds deleted
-/// `local_id`s within that cluster.
+/// set; `Some(None)` means compiled with zero matching rows; `Some(Some(bm))`
+/// holds matching `local_id`s within that cluster.
 #[derive(Debug, Default)]
 struct ClusterDeleteMask {
     by_cluster: std::sync::RwLock<HashMap<usize, Option<Arc<RoaringBitmap>>>>,
 }
 
+/// Per-cluster `local_id` mask mode passed into `scan_cluster_codes`.
+#[derive(Clone, Copy)]
+enum ClusterLocalMask<'a> {
+    /// No filter (or 0 deletes / 100% allowed) — run untouched fast loop.
+    None,
+    /// Exclude every `local_id` present in the bitmap.
+    Exclude(&'a RoaringBitmap),
+    /// Permit only `local_id`s present in the bitmap.
+    Allow(&'a RoaringBitmap),
+}
+
 const DELETE_MASK_CACHE_CAP: usize = 4;
+const ALLOW_MASK_CACHE_CAP: usize = 16;
+/// Below or at this pass rate (25%), `Allow` scans iterate only matching
+/// `local_id`s instead of scanning every vector in the cluster.
+const SPARSE_ALLOW_NUMERATOR: usize = 1;
+const SPARSE_ALLOW_DENOMINATOR: usize = 4;
 
 fn compile_deleted_local_ids(
     entries: &[NodeMeta],
@@ -1942,6 +2008,7 @@ impl ClusterIndex {
             inflight_meta: SingleFlight::default(),
             inflight_clusters: SingleFlight::default(),
             delete_mask_cache: std::sync::Mutex::new(Vec::new()),
+            allow_mask_cache: std::sync::Mutex::new(Vec::new()),
             _temp_dir: None,
         })
     }
@@ -2594,7 +2661,30 @@ impl ClusterIndex {
         mode: ClusterSearchMode,
         deletes: Option<&ClusterDeleteSet>,
     ) -> Result<Vec<ScoredResult>> {
-        let active_deletes = deletes.filter(|d| !d.is_empty());
+        let filter = deletes
+            .filter(|d| !d.is_empty())
+            .cloned()
+            .map(ClusterRowFilter::Exclude);
+        self.search_with_mode_and_filter(query, k, n_probe, ef_search, mode, filter.as_ref())
+    }
+
+    /// Search synchronously with an explicit [`ClusterSearchMode`] and optional
+    /// [`ClusterRowFilter`] (`Exclude` for position deletes or `Allow` for
+    /// exact scalar prefilters with deletes already subtracted).
+    pub fn search_with_mode_and_filter(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        mode: ClusterSearchMode,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        let active_filter = match row_filter {
+            Some(ClusterRowFilter::Exclude(d)) if d.is_empty() => None,
+            Some(ClusterRowFilter::Allow(a)) if a.is_empty() => return Ok(Vec::new()),
+            other => other,
+        };
         self.search_with_options(
             query,
             k,
@@ -2602,15 +2692,21 @@ impl ClusterIndex {
             ef_search,
             mode,
             configured_selective_meta_enabled(),
-            active_deletes,
+            active_filter,
         )
     }
 
-    fn delete_mask_for(&self, fingerprint: u128) -> Arc<ClusterDeleteMask> {
-        let mut cache = self
-            .delete_mask_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    fn row_mask_for(
+        &self,
+        fingerprint: u128,
+        is_allow: bool,
+    ) -> Arc<ClusterDeleteMask> {
+        let (mutex, cap) = if is_allow {
+            (&self.allow_mask_cache, ALLOW_MASK_CACHE_CAP)
+        } else {
+            (&self.delete_mask_cache, DELETE_MASK_CACHE_CAP)
+        };
+        let mut cache = mutex.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = cache.iter().position(|(fp, _)| *fp == fingerprint) {
             let entry = cache.remove(pos);
             let mask = Arc::clone(&entry.1);
@@ -2618,7 +2714,7 @@ impl ClusterIndex {
             return mask;
         }
         let mask = Arc::new(ClusterDeleteMask::default());
-        if cache.len() >= DELETE_MASK_CACHE_CAP {
+        if cache.len() >= cap {
             cache.remove(0);
         }
         cache.push((fingerprint, Arc::clone(&mask)));
@@ -2634,11 +2730,11 @@ impl ClusterIndex {
             .collect()
     }
 
-    fn resolve_cluster_delete_bitmap(
+    fn resolve_cluster_row_bitmap(
         &self,
         mask: &ClusterDeleteMask,
         cluster_id: usize,
-        delete_set: &ClusterDeleteSet,
+        row_set: &ClusterDeleteSet,
     ) -> Option<Option<Arc<RoaringBitmap>>> {
         if let Some(cached) = mask
             .by_cluster
@@ -2652,12 +2748,11 @@ impl ClusterIndex {
 
         // Compile from `node_meta` (or the legacy cluster bundle when codes
         // are absent). If neither is available, return `None` so the caller
-        // fails closed to segment scan rather than risking resurrecting a
-        // deleted row.
+        // fails closed to segment scan rather than returning stale rows.
         let compiled = if let Some(node_meta) = self.get_node_meta(cluster_id) {
-            compile_deleted_local_ids(&node_meta.entries, delete_set)
+            compile_deleted_local_ids(&node_meta.entries, row_set)
         } else if let Some(cluster) = self.get_cluster(cluster_id) {
-            compile_deleted_local_ids(&cluster.node_meta, delete_set)
+            compile_deleted_local_ids(&cluster.node_meta, row_set)
         } else {
             return None;
         };
@@ -2678,9 +2773,12 @@ impl ClusterIndex {
         ef_search: Option<usize>,
         mode: ClusterSearchMode,
         selective_meta: bool,
-        deletes: Option<&ClusterDeleteSet>,
+        row_filter: Option<&ClusterRowFilter>,
     ) -> Result<Vec<ScoredResult>> {
         if k == 0 || self.centroids.is_empty() || query.len() != self.dim {
+            return Ok(Vec::new());
+        }
+        if matches!(row_filter, Some(ClusterRowFilter::Allow(a)) if a.is_empty()) {
             return Ok(Vec::new());
         }
 
@@ -2693,68 +2791,127 @@ impl ClusterIndex {
         let ef = ef_search.unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
         let cluster_k = (k * 4).max(ef.min(k * 8));
         let prefer_codes = !matches!(mode, ClusterSearchMode::Graph);
-        let delete_mask = deletes.map(|d| self.delete_mask_for(d.fingerprint()));
-
-        if let Some(mask) = delete_mask.as_deref() {
-            let uncompiled = self.missing_mask_clusters(mask, &probe_ids);
-            if !uncompiled.is_empty() {
-                self.prefetch_node_meta(&uncompiled);
-            }
-        }
+        let row_mask = row_filter.map(|f| self.row_mask_for(f.set().fingerprint(), f.is_allow()));
 
         let mut codes_heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
         let mut graph_candidates: Vec<ScoredResult> = Vec::new();
         let mut f32_scratch: Vec<f32> = Vec::new();
         let mut missing_clusters: usize = 0;
 
-        // Pipelined local prefetch: advise batch `i + 1` before scanning batch `i`,
-        // overlapping NVMe readahead with CPU scoring.
-        let batches: Vec<&[usize]> = probe_ids.chunks(LOCAL_PREFETCH_BATCH).collect();
-        if let Some(first_batch) = batches.first() {
-            self.prefetch_batch(first_batch, prefer_codes);
-        }
-
-        for (batch_idx, batch) in batches.iter().enumerate() {
-            if let Some(next_batch) = batches.get(batch_idx + 1) {
-                self.prefetch_batch(next_batch, prefer_codes);
-            }
-            for &cluster_id in *batch {
-                let cluster_deleted = match (deletes, delete_mask.as_deref()) {
-                    (Some(d), Some(mask)) => {
-                        match self.resolve_cluster_delete_bitmap(mask, cluster_id, d) {
-                            Some(bm) => bm,
-                            None => {
-                                missing_clusters += 1;
+        let scan_wave = |wave_ids: &[usize],
+                         codes_heap: &mut BinaryHeap<TopKCandidate>,
+                         graph_candidates: &mut Vec<ScoredResult>,
+                         f32_scratch: &mut Vec<f32>,
+                         missing_clusters: &mut usize| {
+            // For `Allow` filters, resolve per-cluster bitmaps first so
+            // clusters with zero matching rows never prefetch or read codes.
+            let mut work: Vec<(usize, Option<Arc<RoaringBitmap>>)> =
+                Vec::with_capacity(wave_ids.len());
+            if let (Some(filter), Some(mask)) = (row_filter, row_mask.as_deref()) {
+                let uncompiled = self.missing_mask_clusters(mask, wave_ids);
+                if !uncompiled.is_empty() {
+                    self.prefetch_node_meta(&uncompiled);
+                }
+                for &cluster_id in wave_ids {
+                    match self.resolve_cluster_row_bitmap(mask, cluster_id, filter.set()) {
+                        Some(bm) => {
+                            if filter.is_allow() && bm.is_none() {
                                 continue;
                             }
+                            work.push((cluster_id, bm));
+                        }
+                        None => {
+                            *missing_clusters += 1;
                         }
                     }
-                    _ => None,
-                };
-                if !self.score_probed_cluster(
-                    cluster_id,
-                    query,
-                    prepared_query.as_ref(),
-                    &fallback_query,
-                    k,
-                    cluster_k,
-                    ef,
-                    prefer_codes,
-                    deletes,
-                    cluster_deleted.as_deref(),
+                }
+            } else {
+                for &cluster_id in wave_ids {
+                    work.push((cluster_id, None));
+                }
+            }
+
+            let batches: Vec<&[(usize, Option<Arc<RoaringBitmap>>)]> =
+                work.chunks(LOCAL_PREFETCH_BATCH).collect();
+            let prefetch_ids = |slice: &[(usize, Option<Arc<RoaringBitmap>>)]| -> Vec<usize> {
+                slice.iter().map(|(cid, _)| *cid).collect()
+            };
+            if let Some(first_batch) = batches.first() {
+                self.prefetch_batch(&prefetch_ids(first_batch), prefer_codes);
+            }
+
+            for (batch_idx, batch) in batches.iter().enumerate() {
+                if let Some(next_batch) = batches.get(batch_idx + 1) {
+                    self.prefetch_batch(&prefetch_ids(next_batch), prefer_codes);
+                }
+                for (cluster_id, bm) in *batch {
+                    let local_mask = match (row_filter, bm.as_deref()) {
+                        (Some(ClusterRowFilter::Exclude(_)), Some(bm)) => {
+                            ClusterLocalMask::Exclude(bm)
+                        }
+                        (Some(ClusterRowFilter::Allow(_)), Some(bm)) => {
+                            ClusterLocalMask::Allow(bm)
+                        }
+                        _ => ClusterLocalMask::None,
+                    };
+                    if !self.score_probed_cluster(
+                        *cluster_id,
+                        query,
+                        prepared_query.as_ref(),
+                        &fallback_query,
+                        k,
+                        cluster_k,
+                        ef,
+                        prefer_codes,
+                        row_filter,
+                        local_mask,
+                        codes_heap,
+                        graph_candidates,
+                        f32_scratch,
+                    ) {
+                        *missing_clusters += 1;
+                    }
+                    if prefer_codes
+                        && !selective_meta
+                        && row_filter.is_none()
+                        && !self.cache.contains_key(&ClusterCacheKey::Graph(*cluster_id))
+                    {
+                        let _ = self.get_node_meta(*cluster_id);
+                    }
+                }
+            }
+        };
+
+        scan_wave(
+            &probe_ids,
+            &mut codes_heap,
+            &mut graph_candidates,
+            &mut f32_scratch,
+            &mut missing_clusters,
+        );
+
+        // If a selective `Allow` filter left fewer than `k` candidates inside
+        // the initial probe window, expand to the remaining ranked centroids so
+        // rare matching rows in outer clusters are never silently dropped.
+        if missing_clusters == 0
+            && matches!(row_filter, Some(ClusterRowFilter::Allow(_)))
+            && (codes_heap.len() + graph_candidates.len()) < k
+            && probe_ids.len() < self.centroids.len()
+        {
+            let probed: HashSet<usize> = probe_ids.iter().copied().collect();
+            let rest: Vec<usize> = self
+                .rank_probes(query, self.centroids.len())
+                .into_iter()
+                .filter(|cid| !probed.contains(cid))
+                .collect();
+            if !rest.is_empty() {
+                scan_wave(
+                    &rest,
                     &mut codes_heap,
                     &mut graph_candidates,
                     &mut f32_scratch,
-                ) {
-                    missing_clusters += 1;
-                }
-                if prefer_codes
-                    && !selective_meta
-                    && deletes.is_none()
-                    && !self.cache.contains_key(&ClusterCacheKey::Graph(cluster_id))
-                {
-                    let _ = self.get_node_meta(cluster_id);
-                }
+                    &mut missing_clusters,
+                );
             }
         }
 
@@ -2854,19 +3011,52 @@ impl ClusterIndex {
         mode: ClusterSearchMode,
         deletes: Option<&ClusterDeleteSet>,
     ) -> Result<Vec<ScoredResult>> {
-        let active_deletes = deletes.filter(|d| !d.is_empty());
+        let filter = deletes
+            .filter(|d| !d.is_empty())
+            .cloned()
+            .map(ClusterRowFilter::Exclude);
+        self.search_async_with_mode_and_filter(
+            store,
+            query,
+            k,
+            n_probe,
+            ef_search,
+            mode,
+            filter.as_ref(),
+        )
+        .await
+    }
+
+    /// Async search with an explicit [`ClusterSearchMode`] and optional
+    /// [`ClusterRowFilter`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_async_with_mode_and_filter(
+        self: &Arc<Self>,
+        store: &std::sync::Arc<dyn object_store::ObjectStore>,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        mode: ClusterSearchMode,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        let active_filter = match row_filter {
+            Some(ClusterRowFilter::Exclude(d)) if d.is_empty() => None,
+            Some(ClusterRowFilter::Allow(a)) if a.is_empty() => return Ok(Vec::new()),
+            other => other,
+        };
         if k == 0 || self.centroids.is_empty() || query.len() != self.dim {
             return Ok(Vec::new());
         }
 
         if self.local_root.is_some() {
-            return self.search_with_mode_and_deletes(
+            return self.search_with_mode_and_filter(
                 query,
                 k,
                 n_probe,
                 ef_search,
                 mode,
-                active_deletes,
+                active_filter,
             );
         }
 
@@ -2879,85 +3069,120 @@ impl ClusterIndex {
         let ef = ef_search.unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
         let cluster_k = (k * 4).max(ef.min(k * 8));
         let prefer_codes = !matches!(mode, ClusterSearchMode::Graph);
-        let delete_mask = active_deletes.map(|d| self.delete_mask_for(d.fingerprint()));
-
-        // Only hydrate `node_meta` for probed clusters not yet compiled into
-        // the cached mask for this delete snapshot; subsequent queries against
-        // the same delete set perform zero extra metadata GETs.
-        if let Some(mask) = delete_mask.as_deref() {
-            let uncompiled = self.missing_mask_clusters(mask, &probe_ids);
-            if !uncompiled.is_empty() {
-                self.hydrate_node_meta(store, &uncompiled).await;
-            }
-        }
+        let row_mask = active_filter.map(|f| self.row_mask_for(f.set().fingerprint(), f.is_allow()));
 
         let mut codes_heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
         let mut graph_candidates: Vec<ScoredResult> = Vec::new();
         let mut f32_scratch: Vec<f32> = Vec::new();
         let mut missing_clusters: usize = 0;
 
-        // Phase 1 + 2: Pipelined remote hydration and CPU scoring.
-        // Spawn the next batch's S3 ranged GETs on the Tokio runtime before
-        // scanning the current batch on CPU so network RTT overlaps scoring.
-        let batches: Vec<Vec<usize>> = probe_ids
-            .chunks(REMOTE_PIPELINE_BATCH)
-            .map(|c| c.to_vec())
-            .collect();
+        // Run one wave of probed clusters; for `Allow` filters, clusters with
+        // zero matching rows never trigger remote codes GETs.
+        let mut waves: Vec<Vec<usize>> = vec![probe_ids.clone()];
+        let mut expanded = false;
 
-        let mut next_prefetch: Option<tokio::task::JoinHandle<()>> =
-            if let Some(first) = batches.first() {
-                let idx = Arc::clone(self);
-                let st = Arc::clone(store);
-                let ids = first.clone();
-                Some(tokio::spawn(async move {
-                    idx.hydrate_probe_batch(&st, &ids, prefer_codes).await;
-                }))
-            } else {
-                None
-            };
-
-        for (batch_idx, batch) in batches.iter().enumerate() {
-            if let Some(handle) = next_prefetch.take() {
-                let _ = handle.await;
-            }
-            if let Some(next_ids) = batches.get(batch_idx + 1) {
-                let idx = Arc::clone(self);
-                let st = Arc::clone(store);
-                let ids = next_ids.clone();
-                next_prefetch = Some(tokio::spawn(async move {
-                    idx.hydrate_probe_batch(&st, &ids, prefer_codes).await;
-                }));
-            }
-
-            for &cluster_id in batch {
-                let cluster_deleted = match (active_deletes, delete_mask.as_deref()) {
-                    (Some(d), Some(mask)) => {
-                        match self.resolve_cluster_delete_bitmap(mask, cluster_id, d) {
-                            Some(bm) => bm,
-                            None => {
-                                missing_clusters += 1;
+        while let Some(wave_ids) = waves.pop() {
+            let mut work: Vec<(usize, Option<Arc<RoaringBitmap>>)> =
+                Vec::with_capacity(wave_ids.len());
+            if let (Some(filter), Some(mask)) = (active_filter, row_mask.as_deref()) {
+                let uncompiled = self.missing_mask_clusters(mask, &wave_ids);
+                if !uncompiled.is_empty() {
+                    self.hydrate_node_meta(store, &uncompiled).await;
+                }
+                for cluster_id in wave_ids {
+                    match self.resolve_cluster_row_bitmap(mask, cluster_id, filter.set()) {
+                        Some(bm) => {
+                            if filter.is_allow() && bm.is_none() {
                                 continue;
                             }
+                            work.push((cluster_id, bm));
+                        }
+                        None => {
+                            missing_clusters += 1;
                         }
                     }
-                    _ => None,
+                }
+            } else {
+                for cluster_id in wave_ids {
+                    work.push((cluster_id, None));
+                }
+            }
+
+            let batches: Vec<Vec<(usize, Option<Arc<RoaringBitmap>>)>> = work
+                .chunks(REMOTE_PIPELINE_BATCH)
+                .map(|c| c.to_vec())
+                .collect();
+
+            let mut next_prefetch: Option<tokio::task::JoinHandle<()>> =
+                if let Some(first) = batches.first() {
+                    let idx = Arc::clone(self);
+                    let st = Arc::clone(store);
+                    let ids: Vec<usize> = first.iter().map(|(cid, _)| *cid).collect();
+                    Some(tokio::spawn(async move {
+                        idx.hydrate_probe_batch(&st, &ids, prefer_codes).await;
+                    }))
+                } else {
+                    None
                 };
-                if !self.score_probed_cluster(
-                    cluster_id,
-                    query,
-                    prepared_query.as_ref(),
-                    &fallback_query,
-                    k,
-                    cluster_k,
-                    ef,
-                    prefer_codes,
-                    active_deletes,
-                    cluster_deleted.as_deref(),
-                    &mut codes_heap,
-                    &mut graph_candidates,
-                    &mut f32_scratch,
-                ) {
-                    missing_clusters += 1;
+
+            for (batch_idx, batch) in batches.iter().enumerate() {
+                if let Some(handle) = next_prefetch.take() {
+                    let _ = handle.await;
+                }
+                if let Some(next_batch) = batches.get(batch_idx + 1) {
+                    let idx = Arc::clone(self);
+                    let st = Arc::clone(store);
+                    let ids: Vec<usize> = next_batch.iter().map(|(cid, _)| *cid).collect();
+                    next_prefetch = Some(tokio::spawn(async move {
+                        idx.hydrate_probe_batch(&st, &ids, prefer_codes).await;
+                    }));
+                }
+
+                for (cluster_id, bm) in batch {
+                    let local_mask = match (active_filter, bm.as_deref()) {
+                        (Some(ClusterRowFilter::Exclude(_)), Some(bm)) => {
+                            ClusterLocalMask::Exclude(bm)
+                        }
+                        (Some(ClusterRowFilter::Allow(_)), Some(bm)) => {
+                            ClusterLocalMask::Allow(bm)
+                        }
+                        _ => ClusterLocalMask::None,
+                    };
+                    if !self.score_probed_cluster(
+                        *cluster_id,
+                        query,
+                        prepared_query.as_ref(),
+                        &fallback_query,
+                        k,
+                        cluster_k,
+                        ef,
+                        prefer_codes,
+                        active_filter,
+                        local_mask,
+                        &mut codes_heap,
+                        &mut graph_candidates,
+                        &mut f32_scratch,
+                    ) {
+                        missing_clusters += 1;
+                    }
+                }
+            }
+
+            if !expanded
+                && missing_clusters == 0
+                && matches!(active_filter, Some(ClusterRowFilter::Allow(_)))
+                && (codes_heap.len() + graph_candidates.len()) < k
+                && probe_ids.len() < self.centroids.len()
+            {
+                expanded = true;
+                let probed: HashSet<usize> = probe_ids.iter().copied().collect();
+                let rest: Vec<usize> = self
+                    .rank_probes(query, self.centroids.len())
+                    .into_iter()
+                    .filter(|cid| !probed.contains(cid))
+                    .collect();
+                if !rest.is_empty() {
+                    waves.push(rest);
                 }
             }
         }
@@ -2996,25 +3221,32 @@ impl ClusterIndex {
         cluster_k: usize,
         ef: usize,
         prefer_codes: bool,
-        deletes: Option<&ClusterDeleteSet>,
-        deleted_local_ids: Option<&RoaringBitmap>,
+        row_filter: Option<&ClusterRowFilter>,
+        local_mask: ClusterLocalMask<'_>,
         codes_heap: &mut BinaryHeap<TopKCandidate>,
         graph_candidates: &mut Vec<ScoredResult>,
         f32_scratch: &mut Vec<f32>,
     ) -> bool {
         if prefer_codes && let Some(codes) = self.get_codes(cluster_id) {
-            if let Some(bm) = deleted_local_ids
-                && bm.len() as usize >= codes.num_vectors
-            {
-                return true;
-            }
+            let effective_mask = match local_mask {
+                ClusterLocalMask::Exclude(bm) if bm.len() as usize >= codes.num_vectors => {
+                    return true;
+                }
+                ClusterLocalMask::Allow(bm) if bm.is_empty() => {
+                    return true;
+                }
+                ClusterLocalMask::Allow(bm) if bm.len() as usize >= codes.num_vectors => {
+                    ClusterLocalMask::None
+                }
+                other => other,
+            };
             self.scan_cluster_codes(
                 cluster_id,
                 &codes,
                 query,
                 prepared_query,
                 k,
-                deleted_local_ids,
+                effective_mask,
                 codes_heap,
                 f32_scratch,
             );
@@ -3031,25 +3263,32 @@ impl ClusterIndex {
         };
         let graph = &cluster.graph;
         let node_meta = &cluster.node_meta;
-        if let Some(bm) = deleted_local_ids
-            && bm.len() as usize >= node_meta.len()
-        {
-            return true;
+        match local_mask {
+            ClusterLocalMask::Exclude(bm) if bm.len() as usize >= node_meta.len() => return true,
+            ClusterLocalMask::Allow(bm) if bm.is_empty() => return true,
+            _ => {}
         }
         // The vectors this query could return from this cluster. Summed over
         // the probe set it is the coverage denominator, which is what makes
         // two clusterings comparable at equal work.
         stats::CLUSTER_CORPUS_ROWS.fetch_add(node_meta.len() as u64, AtomicOrdering::Relaxed);
-        let eff_cluster_k = if let Some(bm) = deleted_local_ids
-            && !node_meta.is_empty()
-        {
-            let live_frac =
-                (1.0 - (bm.len() as f64 / node_meta.len() as f64)).max(0.05);
-            ((cluster_k as f64 / live_frac).ceil() as usize).min(node_meta.len())
-        } else {
-            cluster_k
+        let (eff_cluster_k, cluster_ef) = match local_mask {
+            ClusterLocalMask::Exclude(bm) if !node_meta.is_empty() => {
+                let live_frac = (1.0 - (bm.len() as f64 / node_meta.len() as f64)).max(0.05);
+                let ek = ((cluster_k as f64 / live_frac).ceil() as usize).min(node_meta.len());
+                (ek, ef.min((node_meta.len() * 3) / 4).max(ek))
+            }
+            ClusterLocalMask::Allow(bm) if !node_meta.is_empty() => {
+                let pass_frac = bm.len() as f64 / node_meta.len() as f64;
+                if pass_frac < 0.05 {
+                    (node_meta.len(), node_meta.len())
+                } else {
+                    let ek = ((cluster_k as f64 / pass_frac).ceil() as usize).min(node_meta.len());
+                    (ek, ef.max(ek).min(node_meta.len()))
+                }
+            }
+            _ => (cluster_k, ef.min((node_meta.len() * 3) / 4).max(cluster_k)),
         };
-        let cluster_ef = ef.min((node_meta.len() * 3) / 4).max(eff_cluster_k);
         for neighbour in graph.search_with_quantizer(
             fallback_query,
             prepared_query,
@@ -3058,18 +3297,31 @@ impl ClusterIndex {
             None,
         ) {
             let local_id = neighbour.d_id;
-            if let Some(bm) = deleted_local_ids
-                && let Ok(id) = u32::try_from(local_id)
-                && bm.contains(id)
-            {
-                continue;
+            match local_mask {
+                ClusterLocalMask::Exclude(bm) => {
+                    if let Ok(id) = u32::try_from(local_id)
+                        && bm.contains(id)
+                    {
+                        continue;
+                    }
+                }
+                ClusterLocalMask::Allow(bm) => {
+                    if let Ok(id) = u32::try_from(local_id) {
+                        if !bm.contains(id) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                ClusterLocalMask::None => {}
             }
             let Some(meta) = node_meta.get(local_id) else {
                 continue;
             };
-            if deleted_local_ids.is_none()
-                && let Some(d) = deletes
-                && d.is_deleted(meta.segment_idx, meta.row_id)
+            if matches!(local_mask, ClusterLocalMask::None)
+                && let Some(rf) = row_filter
+                && !rf.allows_segment_row(meta.segment_idx, meta.row_id)
             {
                 continue;
             }
@@ -3087,8 +3339,10 @@ impl ClusterIndex {
 
     /// Linearly scan a cluster's flat `codes` blob into the global top-`k` heap.
     ///
-    /// When `deleted_local_ids` is `None`, the hot inner loop is kept completely
-    /// branch-free of delete checks so unfiltered scans suffer zero QPS loss.
+    /// When `local_mask` is [`ClusterLocalMask::None`], the hot inner loop is
+    /// completely branch-free of filter/delete checks so unfiltered scans
+    /// suffer zero QPS loss. When `Allow` selectivity is `<= 25%`, only the
+    /// matching `local_id`s are scored directly.
     #[allow(clippy::too_many_arguments)]
     fn scan_cluster_codes(
         &self,
@@ -3097,7 +3351,7 @@ impl ClusterIndex {
         query: &[f32],
         prepared_query: Option<&PreparedQuantizedQuery<'_>>,
         k: usize,
-        deleted_local_ids: Option<&RoaringBitmap>,
+        local_mask: ClusterLocalMask<'_>,
         heap: &mut BinaryHeap<TopKCandidate>,
         f32_scratch: &mut Vec<f32>,
     ) {
@@ -3107,49 +3361,97 @@ impl ClusterIndex {
             return;
         }
         let data = codes.data();
+        let sparse_allow = match local_mask {
+            ClusterLocalMask::Allow(bm)
+                if (bm.len() as usize).saturating_mul(SPARSE_ALLOW_DENOMINATOR)
+                    <= codes.num_vectors.saturating_mul(SPARSE_ALLOW_NUMERATOR) =>
+            {
+                Some(bm)
+            }
+            _ => None,
+        };
+        let eval_count = sparse_allow.map_or(codes.num_vectors as u64, RoaringBitmap::len);
 
-        // Work counters for the two scoring modes: the quantized path decodes
-        // every code in the cluster, the unquantized fallback evaluates the
-        // exact float32 distance for every vector.
         if prepared_query.is_some() {
-            stats::CODES_DECODED.fetch_add(codes.num_vectors as u64, AtomicOrdering::Relaxed);
+            stats::CODES_DECODED.fetch_add(eval_count, AtomicOrdering::Relaxed);
         } else {
-            stats::EXACT_DISTANCE_EVALS
-                .fetch_add(codes.num_vectors as u64, AtomicOrdering::Relaxed);
+            stats::EXACT_DISTANCE_EVALS.fetch_add(eval_count, AtomicOrdering::Relaxed);
         }
 
         match prepared_query {
             Some(pq) => {
-                let initial_thresh = heap_threshold(heap, k);
-                if let Some(deleted) = deleted_local_ids {
-                    pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
-                        if let Ok(id) = u32::try_from(local_id)
-                            && deleted.contains(id)
-                        {
-                            return heap_threshold(heap, k);
+                if let Some(allowed) = sparse_allow {
+                    let mut threshold = heap_threshold(heap, k);
+                    for id in allowed.iter() {
+                        let local_id = id as usize;
+                        let start = local_id.saturating_mul(code_len);
+                        let Some(encoded) = data.get(start..start + code_len) else {
+                            continue;
+                        };
+                        let dist = pq.distance(encoded);
+                        if dist < threshold {
+                            threshold = push_top_k(
+                                heap,
+                                k,
+                                TopKCandidate {
+                                    dist,
+                                    cluster_id,
+                                    local_id,
+                                },
+                            );
                         }
-                        push_top_k(
-                            heap,
-                            k,
-                            TopKCandidate {
-                                dist,
-                                cluster_id,
-                                local_id,
-                            },
-                        )
-                    });
-                } else {
-                    pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
-                        push_top_k(
-                            heap,
-                            k,
-                            TopKCandidate {
-                                dist,
-                                cluster_id,
-                                local_id,
-                            },
-                        )
-                    });
+                    }
+                    return;
+                }
+                let initial_thresh = heap_threshold(heap, k);
+                match local_mask {
+                    ClusterLocalMask::Exclude(deleted) => {
+                        pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
+                            if let Ok(id) = u32::try_from(local_id)
+                                && deleted.contains(id)
+                            {
+                                return heap_threshold(heap, k);
+                            }
+                            push_top_k(
+                                heap,
+                                k,
+                                TopKCandidate {
+                                    dist,
+                                    cluster_id,
+                                    local_id,
+                                },
+                            )
+                        });
+                    }
+                    ClusterLocalMask::Allow(allowed) => {
+                        pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
+                            match u32::try_from(local_id) {
+                                Ok(id) if allowed.contains(id) => push_top_k(
+                                    heap,
+                                    k,
+                                    TopKCandidate {
+                                        dist,
+                                        cluster_id,
+                                        local_id,
+                                    },
+                                ),
+                                _ => heap_threshold(heap, k),
+                            }
+                        });
+                    }
+                    ClusterLocalMask::None => {
+                        pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
+                            push_top_k(
+                                heap,
+                                k,
+                                TopKCandidate {
+                                    dist,
+                                    cluster_id,
+                                    local_id,
+                                },
+                            )
+                        });
+                    }
                 }
             }
             None => {
@@ -3167,7 +3469,111 @@ impl ClusterIndex {
                     }
                 };
                 let mut sq_thresh = to_sq_thresh(threshold);
-                if let Some(deleted) = deleted_local_ids {
+
+                // Sparse `Allow` fast path: jump straight to matching local_ids.
+                if let Some(allowed) = sparse_allow {
+                    #[cfg(target_endian = "little")]
+                    {
+                        if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(data) {
+                            for id in allowed.iter() {
+                                let local_id = id as usize;
+                                let start = local_id.saturating_mul(self.dim);
+                                let Some(vec_slice) = all_f32.get(start..start + self.dim) else {
+                                    continue;
+                                };
+                                if is_l2 {
+                                    let dist_sq = crate::core::index::distance::l2_distance_squared(
+                                        query, vec_slice,
+                                    );
+                                    if dist_sq <= sq_thresh {
+                                        let dist = dist_sq.max(0.0).sqrt();
+                                        if dist < threshold {
+                                            threshold = push_top_k(
+                                                heap,
+                                                k,
+                                                TopKCandidate {
+                                                    dist,
+                                                    cluster_id,
+                                                    local_id,
+                                                },
+                                            );
+                                            sq_thresh = to_sq_thresh(threshold);
+                                        }
+                                    }
+                                } else {
+                                    let dist = metric_distance(self.metric, query, vec_slice);
+                                    if dist < threshold {
+                                        threshold = push_top_k(
+                                            heap,
+                                            k,
+                                            TopKCandidate {
+                                                dist,
+                                                cluster_id,
+                                                local_id,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    f32_scratch.resize(self.dim, 0.0);
+                    for id in allowed.iter() {
+                        let local_id = id as usize;
+                        let start = local_id.saturating_mul(code_len);
+                        let Some(raw) = data.get(start..start + code_len) else {
+                            continue;
+                        };
+                        let (chunks, _) = raw.as_chunks::<4>();
+                        for (dst, &chunk) in f32_scratch.iter_mut().zip(chunks) {
+                            *dst = f32::from_le_bytes(chunk);
+                        }
+                        if is_l2 {
+                            let dist_sq = crate::core::index::distance::l2_distance_squared(
+                                query,
+                                f32_scratch,
+                            );
+                            if dist_sq <= sq_thresh {
+                                let dist = dist_sq.max(0.0).sqrt();
+                                if dist < threshold {
+                                    threshold = push_top_k(
+                                        heap,
+                                        k,
+                                        TopKCandidate {
+                                            dist,
+                                            cluster_id,
+                                            local_id,
+                                        },
+                                    );
+                                    sq_thresh = to_sq_thresh(threshold);
+                                }
+                            }
+                        } else {
+                            let dist = metric_distance(self.metric, query, f32_scratch);
+                            if dist < threshold {
+                                threshold = push_top_k(
+                                    heap,
+                                    k,
+                                    TopKCandidate {
+                                        dist,
+                                        cluster_id,
+                                        local_id,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // Dense `Exclude` or `Allow` sequential scan.
+                let mask_opt = match local_mask {
+                    ClusterLocalMask::Exclude(bm) => Some((false, bm)),
+                    ClusterLocalMask::Allow(bm) => Some((true, bm)),
+                    ClusterLocalMask::None => None,
+                };
+                if let Some((is_allow, bm)) = mask_opt {
                     #[cfg(target_endian = "little")]
                     {
                         if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(data) {
@@ -3175,9 +3581,9 @@ impl ClusterIndex {
                                 for (local_id, vec_slice) in
                                     all_f32.chunks_exact(self.dim).enumerate()
                                 {
-                                    if let Ok(id) = u32::try_from(local_id)
-                                        && deleted.contains(id)
-                                    {
+                                    let present =
+                                        u32::try_from(local_id).is_ok_and(|id| bm.contains(id));
+                                    if present != is_allow {
                                         continue;
                                     }
                                     let dist_sq = crate::core::index::distance::l2_distance_squared(
@@ -3203,9 +3609,9 @@ impl ClusterIndex {
                                 for (local_id, vec_slice) in
                                     all_f32.chunks_exact(self.dim).enumerate()
                                 {
-                                    if let Ok(id) = u32::try_from(local_id)
-                                        && deleted.contains(id)
-                                    {
+                                    let present =
+                                        u32::try_from(local_id).is_ok_and(|id| bm.contains(id));
+                                    if present != is_allow {
                                         continue;
                                     }
                                     let dist = metric_distance(self.metric, query, vec_slice);
@@ -3227,9 +3633,8 @@ impl ClusterIndex {
                     }
                     f32_scratch.resize(self.dim, 0.0);
                     for (local_id, raw) in data.chunks_exact(code_len).enumerate() {
-                        if let Ok(id) = u32::try_from(local_id)
-                            && deleted.contains(id)
-                        {
+                        let present = u32::try_from(local_id).is_ok_and(|id| bm.contains(id));
+                        if present != is_allow {
                             continue;
                         }
                         let (chunks, _) = raw.as_chunks::<4>();
@@ -3273,6 +3678,8 @@ impl ClusterIndex {
                     }
                     return;
                 }
+
+                // Untouched unfiltered fast loop (zero per-vector filter branches).
                 #[cfg(target_endian = "little")]
                 {
                     if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(data) {
@@ -6777,6 +7184,242 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(remote.delete_mask_cache.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn f32_codes_only_allow_filter_sparse_dense_and_empty() {
+        let dim = 8usize;
+        let mut records = Vec::new();
+        for i in 0..20u32 {
+            records.push((0u32, i, vec![i as f32 * 0.1; dim]));
+        }
+        for i in 20..40u32 {
+            records.push((1u32, i, vec![20.0 + (i - 20) as f32 * 0.1; dim]));
+        }
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string(), "seg1".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            2,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let query = vec![0.0f32; dim];
+
+        // Empty `Allow` returns zero hits immediately.
+        let empty = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(
+            HashMap::new(),
+            10,
+        ));
+        assert!(
+            idx.search_with_mode_and_filter(&query, 3, 2, None, ClusterSearchMode::Auto, Some(&empty))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Sparse `Allow` (<= 25%): only rows 22 and 25 in the *outer* cluster (seg1).
+        // With n_probe=1, initial probe misses seg1 and must expand to find both rows.
+        let mut sparse_bm = RoaringBitmap::new();
+        sparse_bm.insert(22);
+        sparse_bm.insert(25);
+        let mut sparse_map = HashMap::new();
+        sparse_map.insert(1u32, sparse_bm);
+        let sparse = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(sparse_map, 11));
+        let sparse_hits = idx
+            .search_with_mode_and_filter(&query, 2, 1, None, ClusterSearchMode::Auto, Some(&sparse))
+            .unwrap();
+        assert_eq!(
+            sparse_hits.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![22, 25]
+        );
+        // Stored separately from delete_mask_cache.
+        assert_eq!(idx.allow_mask_cache.lock().unwrap().len(), 1);
+        assert_eq!(idx.delete_mask_cache.lock().unwrap().len(), 0);
+
+        // Dense `Allow` (> 25%): even rows in seg0 -> nearest 3 are 0, 2, 4.
+        let mut dense_bm = RoaringBitmap::new();
+        for r in (0..20u32).step_by(2) {
+            dense_bm.insert(r);
+        }
+        let mut dense_map = HashMap::new();
+        dense_map.insert(0u32, dense_bm);
+        let dense = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(dense_map, 12));
+        let dense_hits = idx
+            .search_with_mode_and_filter(&query, 3, 2, None, ClusterSearchMode::Auto, Some(&dense))
+            .unwrap();
+        assert_eq!(
+            dense_hits.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![0, 2, 4]
+        );
+    }
+
+    #[test]
+    fn tq8_codes_only_allow_filter_sparse_and_dense() {
+        let dim = 16usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..120u32)
+            .map(|i| (0u32, i, vec![i as f32 / 120.0; dim]))
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            4,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let query = vec![0.5f32; dim];
+
+        // Sparse allow (3 of 120 = 2.5% -> hits direct `pq.distance` branch).
+        let mut sparse_bm = RoaringBitmap::new();
+        sparse_bm.insert(10);
+        sparse_bm.insert(60);
+        sparse_bm.insert(95);
+        let mut sparse_map = HashMap::new();
+        sparse_map.insert(0u32, sparse_bm);
+        let sparse = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(sparse_map, 21));
+        let sparse_hits = idx
+            .search_with_mode_and_filter(&query, 3, 2, None, ClusterSearchMode::Auto, Some(&sparse))
+            .unwrap();
+        let mut sparse_rows: Vec<u32> = sparse_hits.iter().map(|r| r.row_id).collect();
+        sparse_rows.sort_unstable();
+        assert_eq!(sparse_rows, vec![10, 60, 95]);
+
+        // Dense allow (60 of 120 = 50% -> hits batched `pq.scan_codes` `on_hit` branch).
+        let mut dense_bm = RoaringBitmap::new();
+        for r in (0..120u32).step_by(2) {
+            dense_bm.insert(r);
+        }
+        let mut dense_map = HashMap::new();
+        dense_map.insert(0u32, dense_bm);
+        let dense = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(dense_map, 22));
+        let dense_hits = idx
+            .search_with_mode_and_filter(&query, 5, 4, None, ClusterSearchMode::Auto, Some(&dense))
+            .unwrap();
+        assert_eq!(dense_hits.len(), 5);
+        assert!(dense_hits.iter().all(|h| h.row_id % 2 == 0));
+    }
+
+    #[test]
+    fn graph_mode_allow_filter_selective_returns_rare_rows() {
+        let dim = 8usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..100u32)
+            .map(|i| (0u32, i, vec![i as f32 * 0.2; dim]))
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            2,
+            16,
+            64,
+        )
+        .unwrap();
+
+        let query = vec![0.0f32; dim];
+        let mut bm = RoaringBitmap::new();
+        bm.insert(88);
+        bm.insert(92);
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm);
+        let allow = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(by_seg, 31));
+        let hits = idx
+            .search_with_mode_and_filter(
+                &query,
+                2,
+                1,
+                Some(32),
+                ClusterSearchMode::Graph,
+                Some(&allow),
+            )
+            .unwrap();
+        let mut rows: Vec<u32> = hits.iter().map(|r| r.row_id).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, vec![88, 92]);
+    }
+
+    #[tokio::test]
+    async fn remote_s3_allow_filter_skips_non_matching_cluster_codes_gets() {
+        let dim = 16usize;
+        let mut records = Vec::new();
+        for cluster_i in 0..4usize {
+            let center = (cluster_i as f32) * 50.0;
+            for j in 0..20usize {
+                let row = (cluster_i * 20 + j) as u32;
+                let seg = cluster_i as u32;
+                let v: Vec<f32> = (0..dim)
+                    .map(|d| center + (j as f32) * 0.05 + (d as f32) * 0.001)
+                    .collect();
+                records.push((seg, row, v));
+            }
+        }
+        let built = ClusterIndex::build_from_records_with_target(
+            records,
+            vec![
+                "seg0".to_string(),
+                "seg1".to_string(),
+                "seg2".to_string(),
+                "seg3".to_string(),
+            ],
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            4,
+            0,
+            0,
+            8_000,
+        )
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let saved_paths = built
+            .save(store.clone(), "idx/allow_cluster.puffin")
+            .await
+            .unwrap();
+        let remote = Arc::new(
+            ClusterIndex::load_sharded(store.clone(), &saved_paths, "embedding", 1)
+                .await
+                .unwrap(),
+        );
+
+        // Allow only rows in segment 3 (the farthest cluster from query [0.0; dim]).
+        let mut bm3 = RoaringBitmap::new();
+        bm3.insert(60);
+        bm3.insert(61);
+        bm3.insert(62);
+        let mut by_seg = HashMap::new();
+        by_seg.insert(3u32, bm3);
+        let allow = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(by_seg, 888));
+
+        let query = vec![0.0f32; dim];
+        let hits = remote
+            .search_async_with_mode_and_filter(
+                &store,
+                &query,
+                3,
+                2,
+                None,
+                ClusterSearchMode::Auto,
+                Some(&allow),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| h.segment_id == "seg3"));
+
+        // ONLY the single matching cluster should have hydrated a `Codes` blob!
+        let codes_cached = (0..4usize)
+            .filter(|&cid| remote.cache.contains_key(&ClusterCacheKey::Codes(cid)))
+            .count();
+        assert_eq!(
+            codes_cached, 1,
+            "zero-match clusters must not download codes blobs, got {codes_cached}"
+        );
+        assert_eq!(remote.allow_mask_cache.lock().unwrap().len(), 1);
     }
 
     /// Wrap a single blob in a minimal Puffin container for reader tests.
