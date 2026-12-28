@@ -18,12 +18,12 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 9.8338,
-        "measured_at": "2026-12-28T16:55:27Z",
-        "random_gather_ns_per_access": 6.8847,
-        "triad_gbs": 14.8138
+        "matmul_gflops": 90.7962,
+        "measured_at": "2026-12-28T16:58:07Z",
+        "random_gather_ns_per_access": 6.676,
+        "triad_gbs": 15.6265
       },
-      "captured_at": "2026-12-28T16:55:27Z",
+      "captured_at": "2026-12-28T16:58:07Z",
       "note": "v0.21.0 release sweep 2026-12-28",
       "session": "2c5e4a5f9ffc"
     },
@@ -34,12 +34,12 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 10.7795,
-        "measured_at": "2026-12-28T16:55:28Z",
-        "random_gather_ns_per_access": 6.8776,
-        "triad_gbs": 14.8769
+        "matmul_gflops": 288.0303,
+        "measured_at": "2026-12-28T16:58:08Z",
+        "random_gather_ns_per_access": 6.2698,
+        "triad_gbs": 15.8185
       },
-      "captured_at": "2026-12-28T16:55:28Z",
+      "captured_at": "2026-12-28T16:58:08Z",
       "note": "v0.21.0 release sweep 2026-12-28",
       "session": "2c5e4a5f9ffc"
     },
@@ -49,12 +49,12 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 12.6045,
-        "measured_at": "2026-12-28T16:55:30Z",
-        "random_gather_ns_per_access": 6.5985,
-        "triad_gbs": 16.0102
+        "matmul_gflops": 235.3865,
+        "measured_at": "2026-12-28T16:58:09Z",
+        "random_gather_ns_per_access": 6.4324,
+        "triad_gbs": 15.6337
       },
-      "captured_at": "2026-12-28T16:55:30Z",
+      "captured_at": "2026-12-28T16:58:09Z",
       "note": "v0.21.0 release sweep 2026-12-28",
       "session": "2c5e4a5f9ffc"
     },
@@ -69,12 +69,12 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 9.8906,
-        "measured_at": "2026-12-28T16:55:31Z",
-        "random_gather_ns_per_access": 8.1597,
-        "triad_gbs": 15.2654
+        "matmul_gflops": 254.8096,
+        "measured_at": "2026-12-28T16:58:10Z",
+        "random_gather_ns_per_access": 6.5486,
+        "triad_gbs": 15.6913
       },
-      "captured_at": "2026-12-28T16:55:31Z",
+      "captured_at": "2026-12-28T16:58:10Z",
       "note": "v0.21.0 release sweep 2026-12-28",
       "session": "2c5e4a5f9ffc"
     },
@@ -91,12 +91,12 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 9.9572,
-        "measured_at": "2026-12-28T16:55:32Z",
-        "random_gather_ns_per_access": 6.6514,
-        "triad_gbs": 15.8656
+        "matmul_gflops": 279.719,
+        "measured_at": "2026-12-28T16:58:10Z",
+        "random_gather_ns_per_access": 6.3953,
+        "triad_gbs": 15.6351
       },
-      "captured_at": "2026-12-28T16:55:32Z",
+      "captured_at": "2026-12-28T16:58:10Z",
       "note": "v0.21.0 release sweep 2026-12-28",
       "session": "2c5e4a5f9ffc"
     },
@@ -106,12 +106,12 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 10.2528,
-        "measured_at": "2026-12-28T16:55:34Z",
-        "random_gather_ns_per_access": 6.4627,
-        "triad_gbs": 15.4774
+        "matmul_gflops": 165.3216,
+        "measured_at": "2026-12-28T16:58:11Z",
+        "random_gather_ns_per_access": 6.4991,
+        "triad_gbs": 15.9307
       },
-      "captured_at": "2026-12-28T16:55:34Z",
+      "captured_at": "2026-12-28T16:58:11Z",
       "note": "v0.21.0 release sweep 2026-12-28",
       "session": "2c5e4a5f9ffc"
     },
@@ -168,12 +168,12 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 10.0031,
-        "measured_at": "2026-12-28T16:55:35Z",
-        "random_gather_ns_per_access": 6.4679,
-        "triad_gbs": 15.8592
+        "matmul_gflops": 182.1326,
+        "measured_at": "2026-12-28T16:58:12Z",
+        "random_gather_ns_per_access": 6.8349,
+        "triad_gbs": 15.3026
       },
-      "captured_at": "2026-12-28T16:55:35Z",
+      "captured_at": "2026-12-28T16:58:12Z",
       "note": "v0.21.0 release sweep 2026-12-28",
       "session": "2c5e4a5f9ffc"
     },
@@ -350,12 +350,12 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 9.9721,
-        "measured_at": "2026-12-28T16:55:36Z",
-        "random_gather_ns_per_access": 6.8423,
-        "triad_gbs": 15.7152
+        "matmul_gflops": 280.9736,
+        "measured_at": "2026-12-28T16:58:13Z",
+        "random_gather_ns_per_access": 6.215,
+        "triad_gbs": 15.7483
       },
-      "captured_at": "2026-12-28T16:55:36Z",
+      "captured_at": "2026-12-28T16:58:13Z",
       "note": "v0.21.0 release sweep 2026-12-28",
       "session": "2c5e4a5f9ffc"
     },
@@ -557,12 +557,12 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 10.2377,
-        "measured_at": "2026-12-28T16:55:38Z",
-        "random_gather_ns_per_access": 6.5355,
-        "triad_gbs": 16.1224
+        "matmul_gflops": 79.5673,
+        "measured_at": "2026-12-28T16:58:13Z",
+        "random_gather_ns_per_access": 6.4118,
+        "triad_gbs": 12.8333
       },
-      "captured_at": "2026-12-28T16:55:38Z",
+      "captured_at": "2026-12-28T16:58:13Z",
       "note": "v0.21.0 release sweep 2026-12-28",
       "session": "2c5e4a5f9ffc"
     }
@@ -572,66 +572,66 @@
       "calibrations": [
         {
           "available": true,
-          "matmul_gflops": 9.8338,
-          "measured_at": "2026-12-28T16:55:27Z",
-          "random_gather_ns_per_access": 6.8847,
-          "triad_gbs": 14.8138
+          "matmul_gflops": 90.7962,
+          "measured_at": "2026-12-28T16:58:07Z",
+          "random_gather_ns_per_access": 6.676,
+          "triad_gbs": 15.6265
         },
         {
           "available": true,
-          "matmul_gflops": 10.7795,
-          "measured_at": "2026-12-28T16:55:28Z",
-          "random_gather_ns_per_access": 6.8776,
-          "triad_gbs": 14.8769
+          "matmul_gflops": 288.0303,
+          "measured_at": "2026-12-28T16:58:08Z",
+          "random_gather_ns_per_access": 6.2698,
+          "triad_gbs": 15.8185
         },
         {
           "available": true,
-          "matmul_gflops": 12.6045,
-          "measured_at": "2026-12-28T16:55:30Z",
-          "random_gather_ns_per_access": 6.5985,
-          "triad_gbs": 16.0102
+          "matmul_gflops": 235.3865,
+          "measured_at": "2026-12-28T16:58:09Z",
+          "random_gather_ns_per_access": 6.4324,
+          "triad_gbs": 15.6337
         },
         {
           "available": true,
-          "matmul_gflops": 9.8906,
-          "measured_at": "2026-12-28T16:55:31Z",
-          "random_gather_ns_per_access": 8.1597,
-          "triad_gbs": 15.2654
+          "matmul_gflops": 254.8096,
+          "measured_at": "2026-12-28T16:58:10Z",
+          "random_gather_ns_per_access": 6.5486,
+          "triad_gbs": 15.6913
         },
         {
           "available": true,
-          "matmul_gflops": 9.9572,
-          "measured_at": "2026-12-28T16:55:32Z",
-          "random_gather_ns_per_access": 6.6514,
-          "triad_gbs": 15.8656
+          "matmul_gflops": 279.719,
+          "measured_at": "2026-12-28T16:58:10Z",
+          "random_gather_ns_per_access": 6.3953,
+          "triad_gbs": 15.6351
         },
         {
           "available": true,
-          "matmul_gflops": 10.2528,
-          "measured_at": "2026-12-28T16:55:34Z",
-          "random_gather_ns_per_access": 6.4627,
-          "triad_gbs": 15.4774
+          "matmul_gflops": 165.3216,
+          "measured_at": "2026-12-28T16:58:11Z",
+          "random_gather_ns_per_access": 6.4991,
+          "triad_gbs": 15.9307
         },
         {
           "available": true,
-          "matmul_gflops": 10.0031,
-          "measured_at": "2026-12-28T16:55:35Z",
-          "random_gather_ns_per_access": 6.4679,
-          "triad_gbs": 15.8592
+          "matmul_gflops": 182.1326,
+          "measured_at": "2026-12-28T16:58:12Z",
+          "random_gather_ns_per_access": 6.8349,
+          "triad_gbs": 15.3026
         },
         {
           "available": true,
-          "matmul_gflops": 9.9721,
-          "measured_at": "2026-12-28T16:55:36Z",
-          "random_gather_ns_per_access": 6.8423,
-          "triad_gbs": 15.7152
+          "matmul_gflops": 280.9736,
+          "measured_at": "2026-12-28T16:58:13Z",
+          "random_gather_ns_per_access": 6.215,
+          "triad_gbs": 15.7483
         },
         {
           "available": true,
-          "matmul_gflops": 10.2377,
-          "measured_at": "2026-12-28T16:55:38Z",
-          "random_gather_ns_per_access": 6.5355,
-          "triad_gbs": 16.1224
+          "matmul_gflops": 79.5673,
+          "measured_at": "2026-12-28T16:58:13Z",
+          "random_gather_ns_per_access": 6.4118,
+          "triad_gbs": 12.8333
         }
       ],
       "fingerprint": {
@@ -656,7 +656,7 @@
         "python": "3.14.4"
       },
       "first_seen": "2026-12-28T16:55:27Z",
-      "last_seen": "2026-12-28T16:55:38Z",
+      "last_seen": "2026-12-28T16:58:13Z",
       "sections": [
         "beir",
         "filters",

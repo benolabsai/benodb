@@ -1,6 +1,6 @@
 # BenoDB Comprehensive Benchmark Report
 
-- **Generated At**: 2026-12-28 16:57:01 UTC
+- **Generated At**: 2026-12-28 16:58:39 UTC
 - **Engine version**: 0.21.0
 - **Updated At**: 2026-12-28
 - **Platform**: Linux-7.0.0-48-generic-x86_64-with-glibc2.43
@@ -39,9 +39,9 @@ Session `2c5e4a5f9ffc` — every stamped section below was measured on this host
 
 | Probe | First | Last |
 |---|---|---|
-| random gather (ns/access) | 6.8847 | 6.5355 (-5.1%) |
-| triad (GB/s) | 14.8138 | 16.1224 (+8.8%) |
-| matmul fp64 1024³ (GFLOPS) | 9.8338 | 10.2377 (+4.1%) |
+| random gather (ns/access) | 6.676 | 6.4118 (-4.0%) |
+| triad (GB/s) | 15.6265 | 12.8333 (-17.9%) |
+| matmul fp64 1024³ (GFLOPS) | 90.7962 | 79.5673 (-12.4%) |
 
 Probes are cheap and machine-state sensitive, not engine benchmarks: they move when DIMM timings or CPU voltage/frequency limits change, which is how a future run's drift can be separated from a code change. 9 sample(s) taken across this sweep.
 
