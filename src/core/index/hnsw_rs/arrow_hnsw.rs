@@ -14,10 +14,97 @@ use crate::core::index::hnsw_rs::arrow_ipc::ArrowType;
 use crate::core::index::hnsw_rs::dist::Distance;
 use crate::core::index::hnsw_rs::hnsw::Neighbour;
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Candidate {
-    idx: usize,
+    idx: u32,
     dist: f32,
+}
+
+/// Reusable bitset visited tracker cleared in `O(touched)` per search.
+/// Avoids allocating and zeroing a `Vec<u32>` on every cluster graph walk.
+struct VisitedBitset {
+    words: Vec<u64>,
+    touched: Vec<usize>,
+}
+
+impl VisitedBitset {
+    fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn prepare(&mut self, num_nodes: usize) {
+        let needed_words = num_nodes.div_ceil(64);
+        if self.words.len() < needed_words {
+            self.words.resize(needed_words, 0);
+        }
+        for word_idx in self.touched.drain(..) {
+            // SAFETY: only indices previously pushed while in bounds are stored.
+            self.words[word_idx] = 0;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: usize) -> bool {
+        let word_idx = id >> 6;
+        let bit = 1u64 << (id & 63);
+        let word = self.words[word_idx];
+        if (word & bit) != 0 {
+            return false;
+        }
+        if word == 0 {
+            self.touched.push(word_idx);
+        }
+        self.words[word_idx] = word | bit;
+        true
+    }
+}
+
+thread_local! {
+    static VISITED_POOL: std::cell::RefCell<VisitedBitset> =
+        std::cell::RefCell::new(VisitedBitset::new());
+}
+
+#[inline]
+fn prefetch_bytes(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !bytes.is_empty() {
+            let ptr = bytes.as_ptr();
+            // Prefetch up to two 64-byte cache lines (covers TQ8/SQ8/TQ4 codes
+            // and the leading lines of f32 vectors without excess traffic).
+            // SAFETY: `_mm_prefetch` is a non-faulting hint on valid slice bounds.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                if bytes.len() > 64 {
+                    std::arch::x86_64::_mm_prefetch(
+                        ptr.add(64) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !bytes.is_empty() {
+            let ptr = bytes.as_ptr();
+            unsafe {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) ptr,
+                    options(nostack, readonly, preserves_flags)
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = bytes;
+    }
 }
 
 impl PartialEq for Candidate {
@@ -372,8 +459,9 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         score_fn: &F,
         work: &mut SearchWork,
     ) -> std::collections::BinaryHeap<Candidate> {
-        let mut return_points = std::collections::BinaryHeap::with_capacity(ef);
-        if self.neighbors_array.len() == 0 {
+        let mut return_points = std::collections::BinaryHeap::with_capacity(ef.saturating_add(1));
+        let num_nodes = self.neighbors_array.len();
+        if num_nodes == 0 {
             return return_points;
         }
 
@@ -383,89 +471,102 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         let dist_to_entry = score_fn(self.get_vector_slice(entry_point, &mut scratch));
         work.evals += 1;
 
-        // Visited tracking: a version array indexed by point id. A hash set
-        // hashes every neighbour id and reallocates as it grows; a flat array is
-        // one bounds-checked load per neighbour. Sized to the cluster, which is
-        // bounded by the IVF list size.
-        let mut visited = vec![0u32; self.neighbors_array.len()];
-        let visit_mark: u32 = 1;
-        if entry_point < visited.len() {
-            visited[entry_point] = visit_mark;
-        }
-
-        // Min-heap for candidates (using negative distance)
-        let mut candidate_points = std::collections::BinaryHeap::with_capacity(ef);
-
-        candidate_points.push(Candidate {
-            idx: entry_point,
-            dist: -dist_to_entry,
-        });
-
-        let mut entry_valid = true;
-        if let Some(f) = filter
-            && !f.contains(self.data_id_array.value(entry_point) as u32)
-        {
-            entry_valid = false;
-        }
-        if entry_valid {
-            return_points.push(Candidate {
-                idx: entry_point,
-                dist: dist_to_entry,
-            });
-        }
-
-        while let Some(c) = candidate_points.pop() {
-            work.nodes += 1;
-            if let Some(f) = return_points.peek()
-                && return_points.len() >= ef
-                && -(c.dist) > f.dist
-            {
-                break;
+        VISITED_POOL.with(|cell| {
+            let mut visited = cell.borrow_mut();
+            visited.prepare(num_nodes);
+            if entry_point < num_nodes {
+                visited.insert(entry_point);
             }
 
-            self.with_neighbors(c.idx, layer, |neighbors| {
-                for &e_idx in neighbors {
-                    let e_idx = e_idx as usize;
-                    if e_idx < visited.len() && visited[e_idx] != visit_mark {
-                        visited[e_idx] = visit_mark;
-                        let v_slice = self.get_vector_slice(e_idx, &mut scratch);
-                        let e_dist = score_fn(v_slice);
-                        work.evals += 1;
+            // Min-heap for candidates (using negative distance).
+            let mut candidate_points = std::collections::BinaryHeap::with_capacity(ef.saturating_add(1));
+            candidate_points.push(Candidate {
+                idx: entry_point as u32,
+                dist: -dist_to_entry,
+            });
 
-                        let is_promising = if return_points.len() < ef {
-                            true
-                        } else if let Some(f_pt) = return_points.peek() {
-                            e_dist < f_pt.dist
-                        } else {
-                            true
-                        };
+            let mut entry_valid = true;
+            if let Some(f) = filter
+                && !f.contains(self.data_id_array.value(entry_point) as u32)
+            {
+                entry_valid = false;
+            }
+            let mut worst_dist = f32::INFINITY;
+            if entry_valid {
+                return_points.push(Candidate {
+                    idx: entry_point as u32,
+                    dist: dist_to_entry,
+                });
+                if return_points.len() >= ef {
+                    worst_dist = dist_to_entry;
+                }
+            }
 
-                        let mut enters_return = is_promising;
-                        if let Some(f) = filter
-                            && !f.contains(self.data_id_array.value(e_idx) as u32)
-                        {
-                            enters_return = false;
+            let mut unvisited: Vec<usize> = Vec::with_capacity(64);
+            while let Some(c) = candidate_points.pop() {
+                work.nodes += 1;
+                if return_points.len() >= ef && -(c.dist) > worst_dist {
+                    break;
+                }
+
+                unvisited.clear();
+                self.with_neighbors(c.idx as usize, layer, |neighbors| {
+                    for &e_idx in neighbors {
+                        let idx = e_idx as usize;
+                        if idx < num_nodes && visited.insert(idx) {
+                            unvisited.push(idx);
                         }
+                    }
+                });
 
-                        if is_promising || enters_return {
-                            candidate_points.push(Candidate {
-                                idx: e_idx,
-                                dist: -e_dist,
+                // Look-ahead-2 software prefetch matching Lance's HNSW loop.
+                if let Some(&p0) = unvisited.first() {
+                    prefetch_bytes(self.vector_array.value(p0));
+                }
+                if let Some(&p1) = unvisited.get(1) {
+                    prefetch_bytes(self.vector_array.value(p1));
+                }
+
+                for (pos, &e_idx) in unvisited.iter().enumerate() {
+                    if let Some(&pf) = unvisited.get(pos + 2) {
+                        prefetch_bytes(self.vector_array.value(pf));
+                    }
+                    let v_slice = self.get_vector_slice(e_idx, &mut scratch);
+                    let e_dist = score_fn(v_slice);
+                    work.evals += 1;
+
+                    let is_promising = return_points.len() < ef || e_dist < worst_dist;
+                    let mut enters_return = is_promising;
+                    if enters_return
+                        && let Some(f) = filter
+                        && !f.contains(self.data_id_array.value(e_idx) as u32)
+                    {
+                        enters_return = false;
+                    }
+
+                    if is_promising || enters_return {
+                        candidate_points.push(Candidate {
+                            idx: e_idx as u32,
+                            dist: -e_dist,
+                        });
+                        if enters_return {
+                            return_points.push(Candidate {
+                                idx: e_idx as u32,
+                                dist: e_dist,
                             });
-                            if enters_return {
-                                return_points.push(Candidate {
-                                    idx: e_idx,
-                                    dist: e_dist,
-                                });
-                                if return_points.len() > ef {
-                                    return_points.pop();
-                                }
+                            if return_points.len() > ef {
+                                return_points.pop();
+                            }
+                            if return_points.len() >= ef
+                                && let Some(top) = return_points.peek()
+                            {
+                                worst_dist = top.dist;
                             }
                         }
                     }
                 }
-            });
-        }
+            }
+        });
         return_points
     }
 
@@ -523,7 +624,7 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         let mut results = Vec::with_capacity(last);
         for p in neighbours.iter().take(last) {
             results.push(Neighbour {
-                d_id: self.data_id_array.value(p.idx) as usize,
+                d_id: self.data_id_array.value(p.idx as usize) as usize,
                 distance: p.dist,
                 p_id: crate::core::index::hnsw_rs::hnsw::PointId(0, p.idx as i32),
             });

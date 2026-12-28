@@ -3837,11 +3837,14 @@ impl ClusterIndex {
             .enumerate()
             .map(|(i, c)| (i, metric_distance(self.metric, query, c)))
             .collect();
-        cluster_distances.sort_by(|a, b| a.1.total_cmp(&b.1));
         let probes = n_probe.clamp(1, cluster_distances.len());
+        if probes < cluster_distances.len() {
+            cluster_distances.select_nth_unstable_by(probes - 1, |a, b| a.1.total_cmp(&b.1));
+            cluster_distances.truncate(probes);
+        }
+        cluster_distances.sort_by(|a, b| a.1.total_cmp(&b.1));
         cluster_distances
             .into_iter()
-            .take(probes)
             .map(|(cluster_id, _)| cluster_id)
             .collect()
     }
