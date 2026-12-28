@@ -1,97 +1,56 @@
-## [0.21.0] - 2026-12-27
+## [0.21.0] - 2026-12-28 (unreleased)
 
 ### Added
 
-- **Zero-copy `merge_arrow` / `merge_polars` upsert API (`src/python/table.rs`, `python/benodb/__init__.py`)**:
-  - Added `_RustTable.merge_arrow(arrow_table, key_column, mode=None, device=None)`
-    reusing `pyarrow_to_arrow_batches()` and `Table::merge()` without Pandas
-    conversion overhead.
-  - Added `Table.merge_arrow()` and `Table.merge_polars()` helpers on the Python
-    wrapper; `Table.upsert()` now dispatches `pyarrow.Table` and
-    `polars.DataFrame` directly to `merge_arrow()` before falling back to Pandas.
+- **Zero-copy `merge_arrow` / `merge_polars` upsert API (`src/core/table/merge.rs`, `src/python/table.rs`, `python/benodb/__init__.py`)**:
+  - Exposed native Rust `Table::merge_arrow()` and optional `polars` Cargo feature (`Table::merge_polars()` via Arrow FFI).
+  - Added `_RustTable.merge_arrow(arrow_table, key_column, mode=None, device=None)` reusing `pyarrow_to_arrow_batches()` and `Table::merge()` without Pandas conversion overhead.
+  - Added `Table.merge_arrow()` and `Table.merge_polars()` helpers in Python; `Table.upsert()` dispatches `pyarrow.Table` and `polars.DataFrame` directly to `merge_arrow()` before falling back to Pandas.
 - **Hardware-profile auto-scaling for retrieval defaults (`src/core/resources.rs`, `src/core/reader/scan/mod.rs`, `src/core/table/stats.rs`, `src/core/table/write.rs`, `src/core/cache.rs`, `src/core/index/cluster_index.rs`, `src/core/index/hnsw_ivf.rs`)**:
-  - `HardwareProfile` / `CpuTopology` detection: effective memory (cgroup-aware),
-    logical CPUs (`available_parallelism`), physical cores (`num_cpus::get_physical`),
-    sockets/NUMA (Linux sysfs, `1` elsewhere), NVMe PCIe link generation (Linux
-    sysfs, `0` on macOS/Windows/object storage). No CPU model-number tables, so
-    the same binary sizes itself on Intel, AMD, ARM servers and Apple Silicon.
-  - Portable streaming-bandwidth calibration (`measure_stream_gbs`: 5 x 32 MiB
-    read-only passes, fastest kept) cached at `$XDG_CACHE_HOME/benodb/hwcal`
-    (`%LOCALAPPDATA%` on Windows, else temp) for 30 days under a topology key.
-    Opt-in with `BDB_BANDWIDTH_PROBE=1`; pin with `BDB_HARDWARE_PROFILE`
-    (`ddr4-2ch`, `ddr5-4800-2ch`, `ddr5-5600-2ch`, `ddr5-6400-2ch`, `ddr5-8ch`)
-    or `BDB_MEMORY_STREAM_GBS`.
-  - `BDB_SEARCH_P50_BUDGET_MS` (default 5.0) derives the segment IVF-HNSW probe
-    count: `n_probe = clamp(round(budget * eff_bw / bytes_per_probe), 2, 32)`,
-    snapped to a multiple of 8 and divided across the segments one query fans
-    out to. Replaces the fixed `32/16/20/10` ladder; `probes` in `vector_filter`
-    still overrides per query and filtered queries floor at 20.
-    Note: the table vector router still sets `probes = default_probes(router.len())`
-    before this derivation is consulted, so segment defaults land at 70 probes at
-    1M x 128-D until those call sites move to the same rule.
-  - `table.stats()["hardware"]` reports `memory_bytes`, `cpus`,
-    `memory_stream_gbs`, `storage_gen`, `cache_gb` and `search_p50_budget_ms`.
+  - Portable `HardwareProfile` / `CpuTopology` detection: effective memory (cgroup-aware), logical CPUs (`available_parallelism`), physical cores (`num_cpus::get_physical`), sockets/NUMA (Linux sysfs, `1` elsewhere), and NVMe PCIe link generation (Linux sysfs, `0` on macOS/Windows/object storage).
+  - Uses a fresh cached bandwidth calibration entry (`$XDG_CACHE_HOME/benodb/hwcal` / `%LOCALAPPDATA%\benodb\hwcal`, 30-day TTL) or the conservative DDR4-3200 baseline (`20.1 GB/s`) with a `5.0 ms` default latency budget to derive segment IVF-HNSW `n_probe` (`clamp(round(budget * eff_bw / bytes_per_probe), 2, 32)`, snapped to multiples of 8; `probes` in `vector_filter` still overrides per query).
+  - `table.stats()["hardware"]` reports `memory_bytes`, `cpus`, `memory_stream_gbs`, `storage_gen`, `cache_gb`, and `search_p50_budget_ms`.
 - **Codes-first unified retrieval & budget-aware auto-clustering (`src/core/table/write.rs`, `src/core/table/read.rs`, `src/core/index/cluster_index.rs`, `src/core/index/memory.rs`)**:
-  - `auto_cluster_algorithm_for_budget` selects `f32` (`m=0`, capped at 256 MiB scan bytes) when `<= 0.5 * M`, else `tq8` (`<= 0.9 * M`), else `tq4`; cluster-missing errors fall back instead of silently returning empty hits.
+  - `auto_cluster_algorithm_for_budget` selects `f32` (`m=0`, capped at 256 MiB scan bytes) when `rows * (dim * 4 + 16) <= 0.5 * M`, else `tq8` when `rows * (dim + 16) <= 0.9 * M`, else `tq4`; cluster-missing errors fall back instead of silently returning empty hits.
   - Delete-aware codes-only fast path (`ClusterDeleteSet`, 4-entry `delete_mask_cache`, `resolve_cluster_delete_set()` via `HybridReader::load_merged_deletes()`, fail-closed on missing `node_meta`).
   - Exact scalar prefiltering on the codes-only path (`ClusterRowFilter::{Exclude, Allow}`, 16-entry `allow_mask_cache`, sparse `<= 25%` direct scan, zero-match cluster skip on S3, probe expansion).
-  - Staging/active write-buffer hits merge with `InMemoryVectorIndex::search_with_metric()`, and duplicate per-segment vector builds are skipped when a table-level cluster index covers the column (`BDB_KEEP_SEGMENT_VECTOR_INDEX=1` overrides).
+  - Staging/active write-buffer hits merge with `InMemoryVectorIndex::search_with_metric()`, and duplicate per-segment vector builds are skipped when a table-level cluster index covers the column.
 - **SIMD scan, FastScan, and HNSW traversal optimizations (`src/core/index/benoquant.rs`, `src/core/index/cluster_index.rs`, `src/core/index/hnsw_rs/arrow_hnsw.rs`)**:
   - In-register `hsum256_ps`, 4-candidate batched AVX2+FMA and AVX-512F TQ8 L2 scans, and Apple Silicon / Graviton `aarch64` NEON parity (`vqtbl4q_u8` + `vfmsq_f32` + `prfm`).
-  - Two-stage integer TQ4 FastScan with runtime dispatch: 2-candidate batched AVX2 (`pshufb` + `maddubs`), 4-candidate batched AVX-512 VNNI (`_mm512_dpbusd_epi32`, 128 dims/load), 4-candidate batched ARM64 `dotprod` (`vdotq_s32`), and 4-candidate batched baseline ARM64 NEON (`vqtbl1q_u8` + `vmull_s8`). High-dimensional vectors (`dim >= 256`) automatically use `6 * sigma` Stage-1 pruning (`1.56x–1.72x` faster at 768-D, zero missed top-40 in testing) while `< 256-D` keeps exact deterministic L1 bounds — no env var required.
+  - Two-stage integer TQ4 FastScan with runtime dispatch: 2-candidate batched AVX2 (`pshufb` + `maddubs`), 4-candidate batched AVX-512 VNNI (`_mm512_dpbusd_epi32`, 128 dims/load), 4-candidate batched ARM64 `dotprod` (`vdotq_s32`), and 4-candidate batched baseline ARM64 NEON (`vqtbl1q_u8` + `vmull_s8`). High-dimensional vectors (`dim >= 256`) automatically use `6 * sigma` Stage-1 pruning (`1.56x–1.72x` faster at 768-D, zero missed top-40 in testing) while `< 256-D` keeps exact deterministic L1 bounds.
   - `ClusterIndex::rank_probes` uses `select_nth_unstable_by` and sorts only the top `probes`.
   - `ArrowHnsw` uses 8-byte `Copy` `Candidate { idx: u32, dist: f32 }`, a thread-local epoch-cleared `VisitedBitset`, cached `worst_dist`, look-ahead-2 prefetch (`_mm_prefetch` / `prfm`), pre-flattened layer-0 `(start, end)` ranges, and a uniform fixed-stride vector byte lookup fast path.
-- **Documentation and planning artifacts**: `docs/CONFIGURATION.md` section
-  "Hardware Profile and Derived Retrieval Defaults" and
-  `docs/RESOURCE_LIMITS.md` retrieval-plane table; `plans/hardware_profile_auto_scaling.md`
-  (rules R1-R8, profile matrix Tables A-C, DDR5/Gen4-5 extrapolation Tables D-G)
-  with `scripts/hardware_matrix.py` as the generator.
-- **Competitor harness**: `lancedb_ivfpq` engine key in
-  `benchmarks/competitors/run_competitor.py` so LanceDB's default `IvfPq` index
-  is reachable from the CLI; like-for-like 1M SIFT artifacts in
-  `benchmarks/competitors/results/embedded_compare_1m/` (v0.20.3) and
-  `embedded_compare_v021/` (current build).
-- **Articles**: `notebooks/2026-12-28_benodb_vs_infino_vs_lancedb.ipynb` and
-  `2026-12-28_dbt_iceberg_vector_search.ipynb` with their
-  `blog/articles/2026-12-28_*.md` renders.
+- **Per-table auto-cluster controls (`src/core/table/state.rs`, `src/python/table.rs`, `python/benodb/__init__.py`)**:
+  Added `Table::set_auto_cluster_index(bool)` / `table.auto_cluster_index` and `Table::set_auto_cluster_min_rows(u64)`.
+- **Documentation, benchmarks & articles**:
+  Updated `docs/CONFIGURATION.md` and `docs/RESOURCE_LIMITS.md`, canonicalized built docs on `www` (stopped publishing raw sources), added `plans/hardware_profile_auto_scaling.md` and `scripts/hardware_matrix.py`, added `lancedb_ivfpq` (`rf=4/25/100`) to `benchmarks/competitors/run_competitor.py` with refreshed 1M SIFT artifacts in `benchmarks/competitors/results/embedded_compare_v021/`, and added `notebooks/2026-12-28_benodb_vs_infino_vs_lancedb.ipynb` and `notebooks/2026-12-28_dbt_iceberg_vector_search.ipynb` with their `blog/articles/2026-12-28_*.md` renders.
+- **Test coverage**:
+  Added tests for S3 client caching, `merge_arrow` / `merge_polars`, AVX2/NEON/`dotprod` batched kernels & FastScan, and updated `tests/test_auto_cluster_index.rs` to opt in via `set_auto_cluster_index(true)` and `set_auto_cluster_min_rows(100)`.
 
 ### Changed
 
-- **Auto cluster index is now opt-in (`src/core/config.rs`, `src/core/table/state.rs`, `src/python/table.rs`, `python/benodb/__init__.py`)**:
-  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
-  trigger unexpected multi-minute cluster index rebuilds. Opt in per table with
-  `Table::set_auto_cluster_index(true)` / `table.auto_cluster_index = True`, or
-  process-wide with `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`).
+- **Simplified `BDB_*` environment variable surface (`75 → 27` runtime vars, plus 3 test-only) and living-doc audit**:
+  - Collapsed cache knobs (`BDB_BLOCK_CACHE_GB`, `BDB_CLUSTER_CACHE_KIB`, `BDB_CLUSTER_CACHE_CAPACITY`, `BDB_DISK_CACHE`) into `BDB_CACHE_GB` and `BDB_DISK_CACHE_GB` (`0` disables disk cache).
+  - Collapsed RAM knobs (`BDB_INGEST_MEMORY_BUDGET_GB`, `BDB_DATAFUSION_MEMORY_GB`, `BDB_DRIFT_MEMORY_MB`) into `BDB_MAX_INGEST_RAM_GB` and host/cgroup auto-detection.
+  - Removed internal A/B, ablation, and micro-tuning env vars (`BDB_CLUSTER_SEARCH_MODE`, `BDB_CLUSTER_PREFETCH`, `BDB_CLUSTER_SELECTIVE_META`, `BDB_CLUSTER_STREAMING`, `BDB_CLUSTER_BUILD_*`, `BDB_CLUSTER_MAX_COUNT`, `BDB_INDEX_TARGET_SHARD_BYTES`, `BDB_INDEX_RESIDENCY_PROBE`, `BDB_KEEP_SEGMENT_VECTOR_INDEX`, `BDB_DISABLE_IP_RESCORE`, `BDB_EMEANS`, `BDB_READER_SKIP`, `BDB_REFINE_FACTOR`, `BDB_ROUTING_*`, `BDB_AUTO_CLUSTER_ALGORITHM`, `BDB_AUTO_CLUSTER_MIN_ROWS`, `BDB_AUTO_WARMUP`, `BDB_HARDWARE_PROFILE`, `BDB_MEMORY_STREAM_GBS`, `BDB_BANDWIDTH_PROBE`, `BDB_SEARCH_P50_BUDGET_MS`, `BDB_PARQUET_*`, `BDB_TARGET_PARTITIONS`, `BDB_MANIFEST_MAX_FILES_BEFORE_CONSOLIDATION`, `BDB_INGEST_BACKPRESSURE_GRACE_SECS`, `BDB_STREAMING_FLUSH_INTERVAL_SECS`, `BDB_COORDINATOR_IDLE_TIMEOUT_SECS`, `BDB_MIN_FREE_DISK_GB`, `BDB_WAL_COMPACT_MB`, `BDB_WAL_LEASE_TTL_SECS`, `BDB_WAL_SYNC_*`) and removed stale `BDB_MAX_CONCURRENCY` references from docs.
+- **Auto cluster index remains opt-in (`src/core/config.rs`, `src/core/table/state.rs`)**:
+  Defaults **off** so bulk ingest commits never trigger unexpected rebuilds; opt in per table with `Table::set_auto_cluster_index(true)` / `table.auto_cluster_index = True`, or process-wide with `BDB_AUTO_CLUSTER_INDEX=1`.
 - **Memory-derived cache budgets (`src/core/cache.rs`, `src/core/resources.rs`)**:
-  `BDB_CACHE_GB` default becomes `clamp(M / 16 GiB, 1, 16)` (was a fixed `1`)
-  and `BDB_BLOCK_CACHE_GB` becomes `clamp(M / 16 GiB, 1, 32)` (was `1`);
-  `BDB_CLUSTER_CACHE_KIB` follows `BDB_CACHE_GB / 4`. Explicit environment values
-  still win.
-- **Default `ef_search`**: `clamp(4 * k, 32, 128)` when the caller passes none,
-  with a floor of 100 for filtered queries, replacing the fixed 40 / 100
-  (`src/core/index/hnsw_ivf.rs`, `src/core/index/cluster_index.rs`).
-- **Auto cluster-artifact quantizer**: `tq8`, or `tq4` when
-  `rows * (dim + 16) > 0.9 * effective memory`; `BDB_AUTO_CLUSTER_ALGORITHM`
-  still overrides (`src/core/table/write.rs`).
+  `BDB_CACHE_GB` defaults to `clamp(M / 16 GiB, 1, 16)` (was fixed `1`); block cache defaults to `clamp(M / 16 GiB, 1, 32)`; `ClusterIndex` cache derives as `BDB_CACHE_GB / 4`.
+- **Default `ef_search`**: `clamp(4 * k, 32, 128)` when unset, with a floor of 100 for filtered queries, replacing the fixed 40 / 100 (`src/core/index/hnsw_ivf.rs`, `src/core/index/cluster_index.rs`).
+- **Auto cluster-artifact quantizer**: `f32` (`m=0`, capped at 256 MiB scan bytes) when `<= 0.5 * M`, else `tq8` (`<= 0.9 * M`), else `tq4` (`src/core/table/write.rs`).
+- **MCP manifest version (`contrib/benodb-mcp/server.json`)**: bumped to `0.21.0`.
 
 ### Fixed
 
 - **S3 client caching & bounded connection pool (`src/core/storage.rs`)**:
-  `create_object_store()` now caches base `Arc<dyn ObjectStore>` (`AmazonS3`)
-  clients in `S3_STORES` keyed by `(bucket, endpoint, access_key_id)` with
-  `ClientOptions::new().with_pool_max_idle_per_host(32).with_pool_idle_timeout(60s)`,
-  wrapping each path cheaply in `PrefixStore`. Previously, every call built a
-  fresh `reqwest::Client`, DNS resolver, and TCP connection pool — leaking
-  13.5k+ file descriptors, hammering `/etc/hosts` 38k+ times per flush, and
-  triggering `EMFILE` under default `ulimit -n`.
+  `create_object_store()` now caches base `Arc<dyn ObjectStore>` (`AmazonS3`) clients in `S3_STORES` keyed by `(bucket, endpoint, access_key_id)` with `ClientOptions::new().with_pool_max_idle_per_host(32).with_pool_idle_timeout(60s)`, wrapping each path cheaply in `PrefixStore`. Previously, every call built a fresh `reqwest::Client`, DNS resolver, and TCP connection pool — leaking 13.5k+ file descriptors, hammering `/etc/hosts` 38k+ times per flush, and triggering `EMFILE` under default `ulimit -n`.
+- **Windows build fix (`src/core/index/residency.rs`)**:
+  Gated the `mincore` residency import behind `#[cfg(unix)]`.
+- **Polars feature fix (`Cargo.toml`)**:
+  Removed invalid `polars-arrow` `ffi` feature and fixed corresponding unit tests.
 - **Segment write error context (`src/core/segment.rs`)**:
   `File::create(&tmp_path)` now includes `tmp_path` in the error context.
-- **Simplified `BDB_*` environment variable surface (`75 → 27` runtime vars, plus 3 test-only)**:
-  - Collapsed cache knobs (`BDB_BLOCK_CACHE_GB`, `BDB_CLUSTER_CACHE_KIB`, `BDB_CLUSTER_CACHE_CAPACITY`, `BDB_DISK_CACHE`) into `BDB_CACHE_GB` and `BDB_DISK_CACHE_GB` (`0` disables disk cache).
-  - Collapsed RAM knobs (`BDB_INGEST_MEMORY_BUDGET_GB`, `BDB_DATAFUSION_MEMORY_GB`, `BDB_DRIFT_MEMORY_MB`) into `BDB_MAX_INGEST_RAM_GB` and host/cgroup auto-detection.
-  - Removed internal A/B, ablation, and micro-tuning env vars (`BDB_CLUSTER_SEARCH_MODE`, `BDB_CLUSTER_PREFETCH`, `BDB_CLUSTER_SELECTIVE_META`, `BDB_CLUSTER_STREAMING`, `BDB_CLUSTER_BUILD_*`, `BDB_CLUSTER_MAX_COUNT`, `BDB_INDEX_TARGET_SHARD_BYTES`, `BDB_INDEX_RESIDENCY_PROBE`, `BDB_KEEP_SEGMENT_VECTOR_INDEX`, `BDB_DISABLE_IP_RESCORE`, `BDB_EMEANS`, `BDB_READER_SKIP`, `BDB_REFINE_FACTOR`, `BDB_ROUTING_*`, `BDB_AUTO_CLUSTER_ALGORITHM`, `BDB_AUTO_CLUSTER_MIN_ROWS`, `BDB_AUTO_WARMUP`, `BDB_HARDWARE_PROFILE`, `BDB_MEMORY_STREAM_GBS`, `BDB_BANDWIDTH_PROBE`, `BDB_SEARCH_P50_BUDGET_MS`, `BDB_PARQUET_*`, `BDB_TARGET_PARTITIONS`, `BDB_MANIFEST_MAX_FILES_BEFORE_CONSOLIDATION`, `BDB_INGEST_BACKPRESSURE_GRACE_SECS`, `BDB_STREAMING_FLUSH_INTERVAL_SECS`, `BDB_COORDINATOR_IDLE_TIMEOUT_SECS`, `BDB_MIN_FREE_DISK_GB`, `BDB_WAL_COMPACT_MB`, `BDB_WAL_LEASE_TTL_SECS`, `BDB_WAL_SYNC_*`), keeping proven defaults and typed API methods (`Table::set_auto_cluster_min_rows`, `ClusterIndex::search_with_mode`, builder methods).
-- **MCP manifest version & integration test (`contrib/benodb-mcp/server.json`, `tests/test_auto_cluster_index.rs`)**:
-  Bumped `contrib/benodb-mcp/server.json` to `0.21.0`, and updated `commit_builds_cluster_artifact_above_row_threshold` to opt in via `table.set_auto_cluster_index(true)` and `table.set_auto_cluster_min_rows(100)`.
 
 ## [0.20.3] - 2026-12-26
 
