@@ -657,7 +657,7 @@ impl FastScanU4Prepared {
     ) -> Self {
         let n = rotated_query.len();
         let packed_len = n.div_ceil(2);
-        let padded_bytes = packed_len.div_ceil(32).max(1) * 32;
+        let padded_bytes = packed_len.div_ceil(64).max(1) * 64;
 
         // Quantize 16-entry codebook `levels` and `levels^2` to `[0, 127]` so
         // `u8 * i8` pairwise sums stay strictly inside `i16` (`127*127*2 = 32,258`).
@@ -1770,6 +1770,227 @@ unsafe fn scan_l2_u8_scaled_codes_neon<F>(
                 }
             }
             local_id += 1;
+        }
+    }
+}
+
+/// Two-stage ARM64 `dotprod` (`vqtbl1q_u8` + `vdotq_s32`) FastScan for
+/// uncalibrated 16-level TQ4 L2 (AWS Graviton3/4 `c7g`/`c8g` and Apple M1–M4).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon", enable = "dotprod")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_l2_u4_levels_fastscan_dotprod<F>(
+    fast: &FastScanU4Prepared,
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    dim: usize,
+    levels: &[f32],
+    q_norm_sq: f32,
+    inv_n: f32,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::aarch64::*;
+        let packed_len = fast.packed_len;
+        let num_vecs = codes.len() / code_len;
+        let n = rotated_query.len().min(packed_len.saturating_mul(2));
+        let full_bytes = (packed_len / 16) * 16;
+
+        let l_lut = vld1q_u8(fast.levels_u8.as_ptr());
+        let l2_lut = vld1q_u8(fast.levels_sq_u8.as_ptr());
+        let mask_0f = vdupq_n_u8(0x0F);
+        let qe_ptr = fast.qe_i8.as_ptr();
+        let qo_ptr = fast.qo_i8.as_ptr();
+        let dot_scale = fast.qs_step * fast.l_step;
+        let const_l2_min = (n as f32) * fast.l2_min;
+        let base_ptr = codes.as_ptr();
+
+        let mut threshold = initial_threshold;
+        let mut raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+
+        for local_id in 0..num_vecs {
+            if local_id + 8 < num_vecs {
+                prefetch_code_neon(base_ptr.add((local_id + 8) * code_len), code_len);
+            }
+            let code = codes.get_unchecked(local_id * code_len..(local_id + 1) * code_len);
+            let (nibble_bytes, alpha) = split_u4_code(code, packed_len, dim);
+            let p_ptr = nibble_bytes.as_ptr();
+
+            let mut dot_acc = vdupq_n_s32(0);
+            let mut norm_acc = vdupq_n_u32(0);
+            let mut b = 0usize;
+            while b < full_bytes {
+                let pk = vld1q_u8(p_ptr.add(b));
+                let lo = vandq_u8(pk, mask_0f);
+                let hi = vshrq_n_u8::<4>(pk);
+                let vl = vreinterpretq_s8_u8(vqtbl1q_u8(l_lut, lo));
+                let vh = vreinterpretq_s8_u8(vqtbl1q_u8(l_lut, hi));
+                dot_acc = vdotq_s32(dot_acc, vl, vld1q_s8(qe_ptr.add(b)));
+                dot_acc = vdotq_s32(dot_acc, vh, vld1q_s8(qo_ptr.add(b)));
+                norm_acc = vpadalq_u16(norm_acc, vpaddlq_u8(vqtbl1q_u8(l2_lut, lo)));
+                norm_acc = vpadalq_u16(norm_acc, vpaddlq_u8(vqtbl1q_u8(l2_lut, hi)));
+                b += 16;
+            }
+
+            let mut int_dot = vaddvq_s32(dot_acc);
+            let mut int_norm = vaddvq_u32(norm_acc) as u64;
+            while b < packed_len {
+                let byte = *p_ptr.add(b);
+                let lo_n = (byte & 0x0F) as usize;
+                int_dot += (*fast.levels_u8.get_unchecked(lo_n) as i32)
+                    * (*fast.qe_i8.get_unchecked(b) as i32);
+                int_norm += *fast.levels_sq_u8.get_unchecked(lo_n) as u64;
+                if (b << 1) + 1 < n {
+                    let hi_n = ((byte >> 4) & 0x0F) as usize;
+                    int_dot += (*fast.levels_u8.get_unchecked(hi_n) as i32)
+                        * (*fast.qo_i8.get_unchecked(b) as i32);
+                    int_norm += *fast.levels_sq_u8.get_unchecked(hi_n) as u64;
+                }
+                b += 1;
+            }
+
+            let dot = (int_dot as f32) * dot_scale + fast.qs_l_min_sum;
+            let norm_sq = (int_norm as f32) * fast.l2_step + const_l2_min;
+            let approx_sq = q_norm_sq - 2.0 * alpha * dot + alpha * alpha * norm_sq;
+            if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
+                let raw_sq = l2_sq_f32_u4_levels_scalar(rotated_query, nibble_bytes, levels, alpha);
+                if raw_sq <= raw_sq_threshold {
+                    let dist = (raw_sq * inv_n).max(0.0).sqrt();
+                    if dist.is_finite() && dist < threshold {
+                        threshold = on_hit(local_id, dist);
+                        raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Two-stage ARM64 `dotprod` (`vqtbl1q_u8` + `vdotq_s32`) FastScan for
+/// calibrated 16-level TQ4 L2 (AWS Graviton3/4 `c7g`/`c8g` and Apple M1–M4).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon", enable = "dotprod")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_l2_u4_calibrated_fastscan_dotprod<F>(
+    fast: &FastScanU4Prepared,
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    dim: usize,
+    levels: &[f32],
+    shift: &[f32],
+    scale: &[f32],
+    q_norm_sq: f32,
+    inv_n: f32,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::aarch64::*;
+        let packed_len = fast.packed_len;
+        let num_vecs = codes.len() / code_len;
+        let n = rotated_query.len().min(packed_len.saturating_mul(2));
+        let full_bytes = (packed_len / 16) * 16;
+
+        let l_lut = vld1q_u8(fast.levels_u8.as_ptr());
+        let l2_lut = vld1q_u8(fast.levels_sq_u8.as_ptr());
+        let mask_0f = vdupq_n_u8(0x0F);
+
+        let qe_ptr = fast.qe_i8.as_ptr();
+        let qo_ptr = fast.qo_i8.as_ptr();
+        let s2e_ptr = fast.s2e_u8.as_ptr() as *const i8;
+        let s2o_ptr = fast.s2o_u8.as_ptr() as *const i8;
+        let sbe_ptr = fast.sbe_i8.as_ptr();
+        let sbo_ptr = fast.sbo_i8.as_ptr();
+
+        let dot_scale = fast.qs_step * fast.l_step;
+        let s2_scale = fast.s2_step * fast.l2_step;
+        let sb_scale = fast.sb_step * fast.l_step;
+        let quad_const = fast.s2_l2_min_sum + fast.sb_l_min_sum + fast.const_b2;
+        let lin_const = fast.qs_l_min_sum + fast.const_qb;
+        let base_ptr = codes.as_ptr();
+
+        let mut threshold = initial_threshold;
+        let mut raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+
+        for local_id in 0..num_vecs {
+            if local_id + 8 < num_vecs {
+                prefetch_code_neon(base_ptr.add((local_id + 8) * code_len), code_len);
+            }
+            let code = codes.get_unchecked(local_id * code_len..(local_id + 1) * code_len);
+            let (nibble_bytes, alpha) = split_u4_code(code, packed_len, dim);
+            let p_ptr = nibble_bytes.as_ptr();
+
+            let mut dot_acc = vdupq_n_s32(0);
+            let mut s2_acc = vdupq_n_s32(0);
+            let mut sb_acc = vdupq_n_s32(0);
+            let mut b = 0usize;
+            while b < full_bytes {
+                let pk = vld1q_u8(p_ptr.add(b));
+                let lo = vandq_u8(pk, mask_0f);
+                let hi = vshrq_n_u8::<4>(pk);
+                let vl = vreinterpretq_s8_u8(vqtbl1q_u8(l_lut, lo));
+                let vh = vreinterpretq_s8_u8(vqtbl1q_u8(l_lut, hi));
+                let vl2 = vreinterpretq_s8_u8(vqtbl1q_u8(l2_lut, lo));
+                let vh2 = vreinterpretq_s8_u8(vqtbl1q_u8(l2_lut, hi));
+
+                dot_acc = vdotq_s32(dot_acc, vl, vld1q_s8(qe_ptr.add(b)));
+                dot_acc = vdotq_s32(dot_acc, vh, vld1q_s8(qo_ptr.add(b)));
+                s2_acc = vdotq_s32(s2_acc, vl2, vld1q_s8(s2e_ptr.add(b)));
+                s2_acc = vdotq_s32(s2_acc, vh2, vld1q_s8(s2o_ptr.add(b)));
+                sb_acc = vdotq_s32(sb_acc, vl, vld1q_s8(sbe_ptr.add(b)));
+                sb_acc = vdotq_s32(sb_acc, vh, vld1q_s8(sbo_ptr.add(b)));
+                b += 16;
+            }
+
+            let mut int_dot = vaddvq_s32(dot_acc);
+            let mut int_s2 = vaddvq_s32(s2_acc);
+            let mut int_sb = vaddvq_s32(sb_acc);
+            while b < packed_len {
+                let byte = *p_ptr.add(b);
+                let lo_n = (byte & 0x0F) as usize;
+                let lv_l = *fast.levels_u8.get_unchecked(lo_n) as i32;
+                let lv2_l = *fast.levels_sq_u8.get_unchecked(lo_n) as i32;
+                int_dot += lv_l * (*fast.qe_i8.get_unchecked(b) as i32);
+                int_s2 += lv2_l * (*fast.s2e_u8.get_unchecked(b) as i32);
+                int_sb += lv_l * (*fast.sbe_i8.get_unchecked(b) as i32);
+                if (b << 1) + 1 < n {
+                    let hi_n = ((byte >> 4) & 0x0F) as usize;
+                    let lv_h = *fast.levels_u8.get_unchecked(hi_n) as i32;
+                    let lv2_h = *fast.levels_sq_u8.get_unchecked(hi_n) as i32;
+                    int_dot += lv_h * (*fast.qo_i8.get_unchecked(b) as i32);
+                    int_s2 += lv2_h * (*fast.s2o_u8.get_unchecked(b) as i32);
+                    int_sb += lv_h * (*fast.sbo_i8.get_unchecked(b) as i32);
+                }
+                b += 1;
+            }
+
+            let lin = (int_dot as f32) * dot_scale + lin_const;
+            let quad = (int_s2 as f32) * s2_scale + (int_sb as f32) * sb_scale + quad_const;
+            let approx_sq = q_norm_sq - 2.0 * alpha * lin + alpha * alpha * quad;
+            if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
+                let raw_sq = l2_sq_f32_u4_calibrated_scalar(
+                    rotated_query,
+                    nibble_bytes,
+                    levels,
+                    alpha,
+                    shift,
+                    scale,
+                );
+                if raw_sq <= raw_sq_threshold {
+                    let dist = (raw_sq * inv_n).max(0.0).sqrt();
+                    if dist.is_finite() && dist < threshold {
+                        threshold = on_hit(local_id, dist);
+                        raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+                    }
+                }
+            }
         }
     }
 }
@@ -3032,6 +3253,262 @@ unsafe fn hsum256_epi64(v: std::arch::x86_64::__m256i) -> u64 {
     let s2 = _mm_add_epi64(lo, hi);
     let s1 = _mm_add_epi64(s2, _mm_unpackhi_epi64(s2, s2));
     _mm_cvtsi128_si64(s1) as u64
+}
+
+/// Two-stage AVX-512 (`bw` + `vnni`) FastScan for uncalibrated 16-level TQ4 L2
+/// (AWS EC2 `c7i`/`m7i`/`r7i` Sapphire Rapids, `c7a`/`m7a`/`r7a` Zen 4, `c8a` Zen 5).
+/// Processes 128 dimensions (64 packed bytes) per iteration using
+/// `_mm512_shuffle_epi8` + `_mm512_dpbusd_epi32` (1 op instead of 3).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_l2_u4_levels_fastscan_avx512<F>(
+    fast: &FastScanU4Prepared,
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    dim: usize,
+    levels: &[f32],
+    q_norm_sq: f32,
+    inv_n: f32,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let packed_len = fast.packed_len;
+        let num_vecs = codes.len() / code_len;
+        let n = rotated_query.len().min(packed_len.saturating_mul(2));
+        let full64 = (packed_len / 64) * 64;
+
+        let l_lut = _mm512_broadcast_i32x4(_mm_loadu_si128(
+            fast.levels_u8.as_ptr() as *const __m128i
+        ));
+        let l2_lut = _mm512_broadcast_i32x4(_mm_loadu_si128(
+            fast.levels_sq_u8.as_ptr() as *const __m128i
+        ));
+        let mask_0f = _mm512_set1_epi8(0x0F);
+        let zero = _mm512_setzero_si512();
+
+        let qe_ptr = fast.qe_i8.as_ptr() as *const __m512i;
+        let qo_ptr = fast.qo_i8.as_ptr() as *const __m512i;
+        let dot_scale = fast.qs_step * fast.l_step;
+        let const_l2_min = (n as f32) * fast.l2_min;
+        let base_ptr = codes.as_ptr();
+
+        let mut threshold = initial_threshold;
+        let mut raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+
+        for local_id in 0..num_vecs {
+            if local_id + 8 < num_vecs {
+                _mm_prefetch(
+                    base_ptr.add((local_id + 8) * code_len) as *const i8,
+                    _MM_HINT_T0,
+                );
+            }
+            let code = codes.get_unchecked(local_id * code_len..(local_id + 1) * code_len);
+            let (nibble_bytes, alpha) = split_u4_code(code, packed_len, dim);
+            let p_ptr = nibble_bytes.as_ptr();
+
+            let mut dot_acc = _mm512_setzero_si512();
+            let mut norm_acc = _mm512_setzero_si512();
+            let mut b = 0usize;
+            while b < full64 {
+                let idx = b / 64;
+                let pk = _mm512_loadu_si512(p_ptr.add(b) as *const __m512i);
+                let lo = _mm512_and_si512(pk, mask_0f);
+                let hi = _mm512_and_si512(_mm512_srli_epi16(pk, 4), mask_0f);
+                let vl = _mm512_shuffle_epi8(l_lut, lo);
+                let vh = _mm512_shuffle_epi8(l_lut, hi);
+                dot_acc =
+                    _mm512_dpbusd_epi32(dot_acc, vl, _mm512_loadu_si512(qe_ptr.add(idx)));
+                dot_acc =
+                    _mm512_dpbusd_epi32(dot_acc, vh, _mm512_loadu_si512(qo_ptr.add(idx)));
+                norm_acc = _mm512_add_epi64(
+                    norm_acc,
+                    _mm512_sad_epu8(_mm512_shuffle_epi8(l2_lut, lo), zero),
+                );
+                norm_acc = _mm512_add_epi64(
+                    norm_acc,
+                    _mm512_sad_epu8(_mm512_shuffle_epi8(l2_lut, hi), zero),
+                );
+                b += 64;
+            }
+
+            let mut int_dot = _mm512_reduce_add_epi32(dot_acc);
+            let mut int_norm = _mm512_reduce_add_epi64(norm_acc) as u64;
+            while b < packed_len {
+                let byte = *p_ptr.add(b);
+                let lo_n = (byte & 0x0F) as usize;
+                int_dot += (*fast.levels_u8.get_unchecked(lo_n) as i32)
+                    * (*fast.qe_i8.get_unchecked(b) as i32);
+                int_norm += *fast.levels_sq_u8.get_unchecked(lo_n) as u64;
+                if (b << 1) + 1 < n {
+                    let hi_n = ((byte >> 4) & 0x0F) as usize;
+                    int_dot += (*fast.levels_u8.get_unchecked(hi_n) as i32)
+                        * (*fast.qo_i8.get_unchecked(b) as i32);
+                    int_norm += *fast.levels_sq_u8.get_unchecked(hi_n) as u64;
+                }
+                b += 1;
+            }
+
+            let dot = (int_dot as f32) * dot_scale + fast.qs_l_min_sum;
+            let norm_sq = (int_norm as f32) * fast.l2_step + const_l2_min;
+            let approx_sq = q_norm_sq - 2.0 * alpha * dot + alpha * alpha * norm_sq;
+            if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
+                let raw_sq = l2_sq_f32_u4_levels_avx2(rotated_query, nibble_bytes, levels, alpha);
+                if raw_sq <= raw_sq_threshold {
+                    let dist = (raw_sq * inv_n).max(0.0).sqrt();
+                    if dist.is_finite() && dist < threshold {
+                        threshold = on_hit(local_id, dist);
+                        raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Two-stage AVX-512 (`bw` + `vnni`) FastScan for calibrated 16-level TQ4 L2.
+/// Processes 128 dimensions (64 packed bytes) per iteration using
+/// `_mm512_shuffle_epi8` + `_mm512_dpbusd_epi32` for all three terms.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vnni")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_l2_u4_calibrated_fastscan_avx512<F>(
+    fast: &FastScanU4Prepared,
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    dim: usize,
+    levels: &[f32],
+    shift: &[f32],
+    scale: &[f32],
+    q_norm_sq: f32,
+    inv_n: f32,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let packed_len = fast.packed_len;
+        let num_vecs = codes.len() / code_len;
+        let n = rotated_query.len().min(packed_len.saturating_mul(2));
+        let full64 = (packed_len / 64) * 64;
+
+        let l_lut = _mm512_broadcast_i32x4(_mm_loadu_si128(
+            fast.levels_u8.as_ptr() as *const __m128i
+        ));
+        let l2_lut = _mm512_broadcast_i32x4(_mm_loadu_si128(
+            fast.levels_sq_u8.as_ptr() as *const __m128i
+        ));
+        let mask_0f = _mm512_set1_epi8(0x0F);
+
+        let qe_ptr = fast.qe_i8.as_ptr() as *const __m512i;
+        let qo_ptr = fast.qo_i8.as_ptr() as *const __m512i;
+        let s2e_ptr = fast.s2e_u8.as_ptr() as *const __m512i;
+        let s2o_ptr = fast.s2o_u8.as_ptr() as *const __m512i;
+        let sbe_ptr = fast.sbe_i8.as_ptr() as *const __m512i;
+        let sbo_ptr = fast.sbo_i8.as_ptr() as *const __m512i;
+
+        let dot_scale = fast.qs_step * fast.l_step;
+        let s2_scale = fast.s2_step * fast.l2_step;
+        let sb_scale = fast.sb_step * fast.l_step;
+        let quad_const = fast.s2_l2_min_sum + fast.sb_l_min_sum + fast.const_b2;
+        let lin_const = fast.qs_l_min_sum + fast.const_qb;
+        let base_ptr = codes.as_ptr();
+
+        let mut threshold = initial_threshold;
+        let mut raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+
+        for local_id in 0..num_vecs {
+            if local_id + 8 < num_vecs {
+                _mm_prefetch(
+                    base_ptr.add((local_id + 8) * code_len) as *const i8,
+                    _MM_HINT_T0,
+                );
+            }
+            let code = codes.get_unchecked(local_id * code_len..(local_id + 1) * code_len);
+            let (nibble_bytes, alpha) = split_u4_code(code, packed_len, dim);
+            let p_ptr = nibble_bytes.as_ptr();
+
+            let mut dot_acc = _mm512_setzero_si512();
+            let mut s2_acc = _mm512_setzero_si512();
+            let mut sb_acc = _mm512_setzero_si512();
+            let mut b = 0usize;
+            while b < full64 {
+                let idx = b / 64;
+                let pk = _mm512_loadu_si512(p_ptr.add(b) as *const __m512i);
+                let lo = _mm512_and_si512(pk, mask_0f);
+                let hi = _mm512_and_si512(_mm512_srli_epi16(pk, 4), mask_0f);
+                let vl = _mm512_shuffle_epi8(l_lut, lo);
+                let vh = _mm512_shuffle_epi8(l_lut, hi);
+                let vl2 = _mm512_shuffle_epi8(l2_lut, lo);
+                let vh2 = _mm512_shuffle_epi8(l2_lut, hi);
+
+                dot_acc =
+                    _mm512_dpbusd_epi32(dot_acc, vl, _mm512_loadu_si512(qe_ptr.add(idx)));
+                dot_acc =
+                    _mm512_dpbusd_epi32(dot_acc, vh, _mm512_loadu_si512(qo_ptr.add(idx)));
+                s2_acc =
+                    _mm512_dpbusd_epi32(s2_acc, vl2, _mm512_loadu_si512(s2e_ptr.add(idx)));
+                s2_acc =
+                    _mm512_dpbusd_epi32(s2_acc, vh2, _mm512_loadu_si512(s2o_ptr.add(idx)));
+                sb_acc =
+                    _mm512_dpbusd_epi32(sb_acc, vl, _mm512_loadu_si512(sbe_ptr.add(idx)));
+                sb_acc =
+                    _mm512_dpbusd_epi32(sb_acc, vh, _mm512_loadu_si512(sbo_ptr.add(idx)));
+                b += 64;
+            }
+
+            let mut int_dot = _mm512_reduce_add_epi32(dot_acc);
+            let mut int_s2 = _mm512_reduce_add_epi32(s2_acc);
+            let mut int_sb = _mm512_reduce_add_epi32(sb_acc);
+            while b < packed_len {
+                let byte = *p_ptr.add(b);
+                let lo_n = (byte & 0x0F) as usize;
+                let lv_l = *fast.levels_u8.get_unchecked(lo_n) as i32;
+                let lv2_l = *fast.levels_sq_u8.get_unchecked(lo_n) as i32;
+                int_dot += lv_l * (*fast.qe_i8.get_unchecked(b) as i32);
+                int_s2 += lv2_l * (*fast.s2e_u8.get_unchecked(b) as i32);
+                int_sb += lv_l * (*fast.sbe_i8.get_unchecked(b) as i32);
+                if (b << 1) + 1 < n {
+                    let hi_n = ((byte >> 4) & 0x0F) as usize;
+                    let lv_h = *fast.levels_u8.get_unchecked(hi_n) as i32;
+                    let lv2_h = *fast.levels_sq_u8.get_unchecked(hi_n) as i32;
+                    int_dot += lv_h * (*fast.qo_i8.get_unchecked(b) as i32);
+                    int_s2 += lv2_h * (*fast.s2o_u8.get_unchecked(b) as i32);
+                    int_sb += lv_h * (*fast.sbo_i8.get_unchecked(b) as i32);
+                }
+                b += 1;
+            }
+
+            let lin = (int_dot as f32) * dot_scale + lin_const;
+            let quad = (int_s2 as f32) * s2_scale + (int_sb as f32) * sb_scale + quad_const;
+            let approx_sq = q_norm_sq - 2.0 * alpha * lin + alpha * alpha * quad;
+            if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
+                let raw_sq = l2_sq_f32_u4_calibrated_avx2(
+                    rotated_query,
+                    nibble_bytes,
+                    levels,
+                    alpha,
+                    shift,
+                    scale,
+                );
+                if raw_sq <= raw_sq_threshold {
+                    let dist = (raw_sq * inv_n).max(0.0).sqrt();
+                    if dist.is_finite() && dist < threshold {
+                        threshold = on_hit(local_id, dist);
+                        raw_sq_threshold = raw_sq_threshold_for(threshold, inv_n);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Two-stage AVX2 `pshufb` + `maddubs` FastScan for uncalibrated 16-level TQ4 L2.
@@ -4555,19 +5032,55 @@ impl<'a> PreparedBenoQuantQuery<'a> {
             return;
         }
         #[cfg(target_arch = "x86_64")]
-        if use_avx2 && !is_cosine && levels.len() >= 16 {
+        if !is_cosine && levels.len() >= 16 {
             if let Some(ref fast) = self.fast_u4 {
-                // SAFETY: `avx2` and `fma` were detected above, `levels.len() >= 16`,
-                // `fast.packed_len == packed_len`, and `code_len >= packed_len + 2`.
+                if is_x86_feature_detected!("avx512f")
+                    && is_x86_feature_detected!("avx512bw")
+                    && is_x86_feature_detected!("avx512vnni")
+                {
+                    unsafe {
+                        scan_l2_u4_levels_fastscan_avx512(
+                            fast,
+                            &self.rotated_query,
+                            codes,
+                            code_len,
+                            self.encoder.dim,
+                            levels,
+                            self.q_norm_sq,
+                            self.inv_n,
+                            initial_threshold,
+                            &mut on_hit,
+                        );
+                    }
+                    return;
+                }
+                if use_avx2 {
+                    unsafe {
+                        scan_l2_u4_levels_fastscan_avx2(
+                            fast,
+                            &self.rotated_query,
+                            codes,
+                            code_len,
+                            self.encoder.dim,
+                            levels,
+                            self.q_norm_sq,
+                            self.inv_n,
+                            initial_threshold,
+                            &mut on_hit,
+                        );
+                    }
+                    return;
+                }
+            }
+            if use_avx2 {
                 unsafe {
-                    scan_l2_u4_levels_fastscan_avx2(
-                        fast,
+                    scan_l2_u4_levels_codes_avx2(
                         &self.rotated_query,
                         codes,
                         code_len,
+                        packed_len,
                         self.encoder.dim,
                         levels,
-                        self.q_norm_sq,
                         self.inv_n,
                         initial_threshold,
                         &mut on_hit,
@@ -4575,24 +5088,27 @@ impl<'a> PreparedBenoQuantQuery<'a> {
                 }
                 return;
             }
-            unsafe {
-                scan_l2_u4_levels_codes_avx2(
-                    &self.rotated_query,
-                    codes,
-                    code_len,
-                    packed_len,
-                    self.encoder.dim,
-                    levels,
-                    self.inv_n,
-                    initial_threshold,
-                    &mut on_hit,
-                );
-            }
-            return;
         }
         #[cfg(target_arch = "aarch64")]
         if !is_cosine && levels.len() >= 16 {
             if let Some(ref fast) = self.fast_u4 {
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    unsafe {
+                        scan_l2_u4_levels_fastscan_dotprod(
+                            fast,
+                            &self.rotated_query,
+                            codes,
+                            code_len,
+                            self.encoder.dim,
+                            levels,
+                            self.q_norm_sq,
+                            self.inv_n,
+                            initial_threshold,
+                            &mut on_hit,
+                        );
+                    }
+                    return;
+                }
                 unsafe {
                     scan_l2_u4_levels_fastscan_neon(
                         fast,
@@ -4741,24 +5257,63 @@ impl<'a> PreparedBenoQuantQuery<'a> {
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
         #[cfg(target_arch = "x86_64")]
-        if use_avx2 && !is_cosine && levels.len() >= 16 {
+        if !is_cosine && levels.len() >= 16 {
             if let Some(ref fast) = self.fast_u4
                 && !fast.s2e_u8.is_empty()
             {
-                // SAFETY: `avx2` and `fma` were detected immediately above,
-                // `levels.len() >= 16`, `fast` carries calibration bytes, and
-                // `code_len >= packed_len + 2` was checked at entry.
+                if is_x86_feature_detected!("avx512f")
+                    && is_x86_feature_detected!("avx512bw")
+                    && is_x86_feature_detected!("avx512vnni")
+                {
+                    unsafe {
+                        scan_l2_u4_calibrated_fastscan_avx512(
+                            fast,
+                            &self.rotated_query,
+                            codes,
+                            code_len,
+                            self.encoder.dim,
+                            levels,
+                            shift,
+                            scale,
+                            self.q_norm_sq,
+                            self.inv_n,
+                            initial_threshold,
+                            &mut on_hit,
+                        );
+                    }
+                    return;
+                }
+                if use_avx2 {
+                    unsafe {
+                        scan_l2_u4_calibrated_fastscan_avx2(
+                            fast,
+                            &self.rotated_query,
+                            codes,
+                            code_len,
+                            self.encoder.dim,
+                            levels,
+                            shift,
+                            scale,
+                            self.q_norm_sq,
+                            self.inv_n,
+                            initial_threshold,
+                            &mut on_hit,
+                        );
+                    }
+                    return;
+                }
+            }
+            if use_avx2 {
                 unsafe {
-                    scan_l2_u4_calibrated_fastscan_avx2(
-                        fast,
+                    scan_l2_u4_calibrated_codes_avx2(
                         &self.rotated_query,
                         codes,
                         code_len,
+                        packed_len,
                         self.encoder.dim,
                         levels,
                         shift,
                         scale,
-                        self.q_norm_sq,
                         self.inv_n,
                         initial_threshold,
                         &mut on_hit,
@@ -4766,28 +5321,31 @@ impl<'a> PreparedBenoQuantQuery<'a> {
                 }
                 return;
             }
-            unsafe {
-                scan_l2_u4_calibrated_codes_avx2(
-                    &self.rotated_query,
-                    codes,
-                    code_len,
-                    packed_len,
-                    self.encoder.dim,
-                    levels,
-                    shift,
-                    scale,
-                    self.inv_n,
-                    initial_threshold,
-                    &mut on_hit,
-                );
-            }
-            return;
         }
         #[cfg(target_arch = "aarch64")]
         if !is_cosine && levels.len() >= 16 {
             if let Some(ref fast) = self.fast_u4
                 && !fast.s2e_u8.is_empty()
             {
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    unsafe {
+                        scan_l2_u4_calibrated_fastscan_dotprod(
+                            fast,
+                            &self.rotated_query,
+                            codes,
+                            code_len,
+                            self.encoder.dim,
+                            levels,
+                            shift,
+                            scale,
+                            self.q_norm_sq,
+                            self.inv_n,
+                            initial_threshold,
+                            &mut on_hit,
+                        );
+                    }
+                    return;
+                }
                 unsafe {
                     scan_l2_u4_calibrated_fastscan_neon(
                         fast,
