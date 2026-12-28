@@ -2411,8 +2411,58 @@ impl ClusterIndex {
 #[derive(Debug, Clone, Copy)]
 struct TopKCandidate {
     dist: f32,
-    cluster_id: usize,
-    local_id: usize,
+    cluster_id: u32,
+    local_id: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<TopKCandidate>() == 12);
+
+impl TopKCandidate {
+    #[inline(always)]
+    fn new(dist: f32, cluster_id: usize, local_id: usize) -> Self {
+        Self {
+            dist,
+            cluster_id: cluster_id as u32,
+            local_id: local_id as u32,
+        }
+    }
+}
+
+/// Non-faulting L1 cache prefetch for up to two 64 B cache lines of a code slice.
+#[inline(always)]
+fn prefetch_code_bytes(bytes: &[u8]) {
+    let ptr = bytes.as_ptr();
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        if !bytes.is_empty() {
+            std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+            if bytes.len() > 64 {
+                std::arch::x86_64::_mm_prefetch(
+                    ptr.add(64) as *const i8,
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        if !bytes.is_empty() {
+            core::arch::asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, readonly, preserves_flags)
+            );
+            if bytes.len() > 64 {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) ptr.add(64),
+                    options(nostack, readonly, preserves_flags)
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
 }
 
 impl PartialEq for TopKCandidate {
@@ -3240,24 +3290,30 @@ impl ClusterIndex {
             Some(pq) => {
                 if let Some(allowed) = sparse_allow {
                     let mut threshold = heap_threshold(heap, k);
-                    for id in allowed.iter() {
+                    let mut iter = allowed.iter();
+                    let mut cur = iter.next();
+                    let mut nxt = iter.next();
+                    while let Some(id) = cur {
+                        if let Some(pf_id) = nxt {
+                            let pf_start = (pf_id as usize).saturating_mul(code_len);
+                            if let Some(pf_slice) = data.get(pf_start..pf_start + code_len) {
+                                prefetch_code_bytes(pf_slice);
+                            }
+                        }
                         let local_id = id as usize;
                         let start = local_id.saturating_mul(code_len);
-                        let Some(encoded) = data.get(start..start + code_len) else {
-                            continue;
-                        };
-                        let dist = pq.distance(encoded);
-                        if dist < threshold {
-                            threshold = push_top_k(
-                                heap,
-                                k,
-                                TopKCandidate {
-                                    dist,
-                                    cluster_id,
-                                    local_id,
-                                },
-                            );
+                        if let Some(encoded) = data.get(start..start + code_len) {
+                            let dist = pq.distance(encoded);
+                            if dist < threshold {
+                                threshold = push_top_k(
+                                    heap,
+                                    k,
+                                    TopKCandidate::new(dist, cluster_id, local_id),
+                                );
+                            }
                         }
+                        cur = nxt;
+                        nxt = iter.next();
                     }
                     return;
                 }
@@ -3273,11 +3329,7 @@ impl ClusterIndex {
                             push_top_k(
                                 heap,
                                 k,
-                                TopKCandidate {
-                                    dist,
-                                    cluster_id,
-                                    local_id,
-                                },
+                                TopKCandidate::new(dist, cluster_id, local_id),
                             )
                         });
                     }
@@ -3287,11 +3339,7 @@ impl ClusterIndex {
                                 Ok(id) if allowed.contains(id) => push_top_k(
                                     heap,
                                     k,
-                                    TopKCandidate {
-                                        dist,
-                                        cluster_id,
-                                        local_id,
-                                    },
+                                    TopKCandidate::new(dist, cluster_id, local_id),
                                 ),
                                 _ => heap_threshold(heap, k),
                             }
@@ -3302,11 +3350,7 @@ impl ClusterIndex {
                             push_top_k(
                                 heap,
                                 k,
-                                TopKCandidate {
-                                    dist,
-                                    cluster_id,
-                                    local_id,
-                                },
+                                TopKCandidate::new(dist, cluster_id, local_id),
                             )
                         });
                     }
@@ -3333,45 +3377,48 @@ impl ClusterIndex {
                     #[cfg(target_endian = "little")]
                     {
                         if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(data) {
-                            for id in allowed.iter() {
+                            let mut iter = allowed.iter();
+                            let mut cur = iter.next();
+                            let mut nxt = iter.next();
+                            while let Some(id) = cur {
+                                if let Some(pf_id) = nxt {
+                                    let pf_start = (pf_id as usize).saturating_mul(code_len);
+                                    if let Some(pf_slice) = data.get(pf_start..pf_start + code_len) {
+                                        prefetch_code_bytes(pf_slice);
+                                    }
+                                }
                                 let local_id = id as usize;
                                 let start = local_id.saturating_mul(self.dim);
-                                let Some(vec_slice) = all_f32.get(start..start + self.dim) else {
-                                    continue;
-                                };
-                                if is_l2 {
-                                    let dist_sq = crate::core::index::distance::l2_distance_squared(
-                                        query, vec_slice,
-                                    );
-                                    if dist_sq <= sq_thresh {
-                                        let dist = dist_sq.max(0.0).sqrt();
+                                if let Some(vec_slice) = all_f32.get(start..start + self.dim) {
+                                    if is_l2 {
+                                        let dist_sq =
+                                            crate::core::index::distance::l2_distance_squared(
+                                                query, vec_slice,
+                                            );
+                                        if dist_sq <= sq_thresh {
+                                            let dist = dist_sq.max(0.0).sqrt();
+                                            if dist < threshold {
+                                                threshold = push_top_k(
+                                                    heap,
+                                                    k,
+                                                    TopKCandidate::new(dist, cluster_id, local_id),
+                                                );
+                                                sq_thresh = to_sq_thresh(threshold);
+                                            }
+                                        }
+                                    } else {
+                                        let dist = metric_distance(self.metric, query, vec_slice);
                                         if dist < threshold {
                                             threshold = push_top_k(
                                                 heap,
                                                 k,
-                                                TopKCandidate {
-                                                    dist,
-                                                    cluster_id,
-                                                    local_id,
-                                                },
+                                                TopKCandidate::new(dist, cluster_id, local_id),
                                             );
-                                            sq_thresh = to_sq_thresh(threshold);
                                         }
                                     }
-                                } else {
-                                    let dist = metric_distance(self.metric, query, vec_slice);
-                                    if dist < threshold {
-                                        threshold = push_top_k(
-                                            heap,
-                                            k,
-                                            TopKCandidate {
-                                                dist,
-                                                cluster_id,
-                                                local_id,
-                                            },
-                                        );
-                                    }
                                 }
+                                cur = nxt;
+                                nxt = iter.next();
                             }
                             return;
                         }
@@ -3398,11 +3445,7 @@ impl ClusterIndex {
                                     threshold = push_top_k(
                                         heap,
                                         k,
-                                        TopKCandidate {
-                                            dist,
-                                            cluster_id,
-                                            local_id,
-                                        },
+                                        TopKCandidate::new(dist, cluster_id, local_id),
                                     );
                                     sq_thresh = to_sq_thresh(threshold);
                                 }
@@ -3413,11 +3456,7 @@ impl ClusterIndex {
                                 threshold = push_top_k(
                                     heap,
                                     k,
-                                    TopKCandidate {
-                                        dist,
-                                        cluster_id,
-                                        local_id,
-                                    },
+                                    TopKCandidate::new(dist, cluster_id, local_id),
                                 );
                             }
                         }
@@ -3453,11 +3492,7 @@ impl ClusterIndex {
                                             threshold = push_top_k(
                                                 heap,
                                                 k,
-                                                TopKCandidate {
-                                                    dist,
-                                                    cluster_id,
-                                                    local_id,
-                                                },
+                                                TopKCandidate::new(dist, cluster_id, local_id),
                                             );
                                             sq_thresh = to_sq_thresh(threshold);
                                         }
@@ -3477,11 +3512,7 @@ impl ClusterIndex {
                                         threshold = push_top_k(
                                             heap,
                                             k,
-                                            TopKCandidate {
-                                                dist,
-                                                cluster_id,
-                                                local_id,
-                                            },
+                                            TopKCandidate::new(dist, cluster_id, local_id),
                                         );
                                     }
                                 }
@@ -3510,11 +3541,7 @@ impl ClusterIndex {
                                     threshold = push_top_k(
                                         heap,
                                         k,
-                                        TopKCandidate {
-                                            dist,
-                                            cluster_id,
-                                            local_id,
-                                        },
+                                        TopKCandidate::new(dist, cluster_id, local_id),
                                     );
                                     sq_thresh = to_sq_thresh(threshold);
                                 }
@@ -3525,11 +3552,7 @@ impl ClusterIndex {
                                 threshold = push_top_k(
                                     heap,
                                     k,
-                                    TopKCandidate {
-                                        dist,
-                                        cluster_id,
-                                        local_id,
-                                    },
+                                    TopKCandidate::new(dist, cluster_id, local_id),
                                 );
                             }
                         }
@@ -3553,11 +3576,7 @@ impl ClusterIndex {
                                         threshold = push_top_k(
                                             heap,
                                             k,
-                                            TopKCandidate {
-                                                dist,
-                                                cluster_id,
-                                                local_id,
-                                            },
+                                            TopKCandidate::new(dist, cluster_id, local_id),
                                         );
                                         sq_thresh = to_sq_thresh(threshold);
                                     }
@@ -3571,11 +3590,7 @@ impl ClusterIndex {
                                     threshold = push_top_k(
                                         heap,
                                         k,
-                                        TopKCandidate {
-                                            dist,
-                                            cluster_id,
-                                            local_id,
-                                        },
+                                        TopKCandidate::new(dist, cluster_id, local_id),
                                     );
                                 }
                             }
@@ -3598,11 +3613,7 @@ impl ClusterIndex {
                                 threshold = push_top_k(
                                     heap,
                                     k,
-                                    TopKCandidate {
-                                        dist,
-                                        cluster_id,
-                                        local_id,
-                                    },
+                                    TopKCandidate::new(dist, cluster_id, local_id),
                                 );
                                 sq_thresh = to_sq_thresh(threshold);
                             }
@@ -3613,11 +3624,7 @@ impl ClusterIndex {
                             threshold = push_top_k(
                                 heap,
                                 k,
-                                TopKCandidate {
-                                    dist,
-                                    cluster_id,
-                                    local_id,
-                                },
+                                TopKCandidate::new(dist, cluster_id, local_id),
                             );
                         }
                     }
@@ -3632,9 +3639,9 @@ impl ClusterIndex {
         let mut by_cluster: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
         for cand in heap {
             by_cluster
-                .entry(cand.cluster_id)
+                .entry(cand.cluster_id as usize)
                 .or_default()
-                .push((cand.local_id, cand.dist));
+                .push((cand.local_id as usize, cand.dist));
         }
         for (cluster_id, items) in by_cluster {
             let Some(node_meta) = self.get_node_meta(cluster_id) else {
@@ -4677,7 +4684,7 @@ impl ClusterIndex {
 fn unique_winning_clusters(heap: &BinaryHeap<TopKCandidate>) -> Vec<usize> {
     let mut set: HashSet<usize> = HashSet::with_capacity(heap.len());
     for cand in heap.iter() {
-        set.insert(cand.cluster_id);
+        set.insert(cand.cluster_id as usize);
     }
     let mut ids: Vec<usize> = set.into_iter().collect();
     ids.sort_unstable();
