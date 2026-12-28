@@ -845,7 +845,7 @@ pub fn reader_stats(py: Python<'_>) -> PyResult<Py<PyAny>> {
         "cluster_codes_fill_skips",
         counters.cluster_codes_fill_skips,
     )?;
-    // Residency split behind BDB_INDEX_RESIDENCY_PROBE=1: how many bytes of the
+    // Residency split (when mincore probing runs): how many bytes of the
     // probed codes spans were already resident, and how many had to be fetched.
     // The second number is the demand a streaming reader would issue as large
     // reads, so it sizes the streaming path.
@@ -857,7 +857,7 @@ pub fn reader_stats(py: Python<'_>) -> PyResult<Py<PyAny>> {
         "cluster_span_fault_bytes",
         counters.cluster_span_fault_bytes,
     )?;
-    // Streaming path (enabled by default, disable with BDB_CLUSTER_STREAMING=0):
+    // Streaming path (always enabled on Unix):
     // explicit sequential reads issued, bytes warmed, spans skipped because
     // mincore said they were resident, and reads that fell back to the mapping.
     out.set_item("cluster_stream_reads", counters.cluster_stream_reads)?;

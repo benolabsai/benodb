@@ -122,9 +122,8 @@ pub const DEFAULT_MEMORY_BUDGET_GB: f64 = 8.0;
 
 /// Resolve the RSS trim budget in bytes.
 ///
-/// A positive `BDB_INGEST_MEMORY_BUDGET_GB` overrides `default_gb`; otherwise
-/// `default_gb` applies. The budget is always active. The override is resolved
-/// once per process; see `core::config`.
+/// Falls back to `default_gb` (derived from `BDB_MAX_INGEST_RAM_GB` or host
+/// memory). The budget is always active.
 pub fn memory_budget_bytes(default_gb: f64) -> u64 {
     let gb = crate::core::config::ingest_memory_budget_gb_override().unwrap_or(default_gb);
     (gb * 1024.0 * 1024.0 * 1024.0) as u64
@@ -169,7 +168,6 @@ impl HeapTrimPolicy {
     }
 
     /// Resolve a policy from an explicit budget or the
-    /// `BDB_INGEST_MEMORY_BUDGET_GB` environment variable, falling back to the
     /// memory-derived default. Trimming is always active.
     pub fn from_budget_or_env(budget_bytes: Option<u64>) -> Self {
         if let Some(b) = budget_bytes {

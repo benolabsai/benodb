@@ -9,7 +9,7 @@
 //!
 //! [`GraphMode`] is the shared "in-memory vs out-of-core" selector, and
 //! [`graph_memory_budget_bytes`] is the single budget knob
-//! (`BDB_DRIFT_MEMORY_MB`, else the engine's derived memory budget).
+//! (derived from the engine's effective memory budget).
 //!
 //! [`GraphAccumulatorBase`] is the shared state that every graph-algorithm UDAF
 //! accumulator embeds: it collects `(source, target)` edge rows from Arrow

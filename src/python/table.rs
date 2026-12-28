@@ -4067,8 +4067,8 @@ impl PyTable {
             use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
             use datafusion::prelude::{SessionConfig, SessionContext};
 
-            // Apply the configurable DataFusion query memory limit
-            // (`BDB_DATAFUSION_MEMORY_GB`, else half the effective memory) so
+            // Apply the derived DataFusion query memory limit
+            // (half the effective host/cgroup memory) so
             // SQL operators spill to disk instead of OOMing. This is the path the
             // graph UDFs (`subgraph`, `communities`, `bfs`) run on.
             let memory_limit = crate::core::resources::default_datafusion_memory_bytes();

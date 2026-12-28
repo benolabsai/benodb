@@ -300,9 +300,8 @@ pub fn simple_kmeans_with_seed(
     // `benodb-gpu-ann`, is used by every randomised step of index building.
     let seed_val = seed.unwrap_or(benodb_gpu_ann::INDEX_BUILD_SEED);
 
-    // Gated dispatch: route eligible configurations to high-throughput e-means.
-    // `BDB_EMEANS=0` forces the Lloyd path, which is the control arm for
-    // measuring what the dispatch buys.
+    // Gated dispatch: route eligible configurations to high-throughput e-means
+    // (always enabled; Lloyd remains the fallback for ineligible shapes).
     if crate::core::index::e_means::emeans_enabled()
         && crate::core::index::e_means::is_emeans_eligible(n, k, dim)
     {

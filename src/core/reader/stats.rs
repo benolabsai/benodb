@@ -80,8 +80,8 @@ pub static CLUSTER_CODES_FILLS: AtomicU64 = AtomicU64::new(0);
 pub static CLUSTER_CODES_FILL_SKIPS: AtomicU64 = AtomicU64::new(0);
 /// Bytes of a probed codes span that `mincore` reported as already resident.
 ///
-/// Behind `BDB_INDEX_RESIDENCY_PROBE=1`, because it costs one syscall per probed
-/// cluster. Paired with [`CLUSTER_SPAN_FAULT_BYTES`], it says how much of the
+/// Disabled by default because it costs one syscall per probed cluster. Paired
+/// with [`CLUSTER_SPAN_FAULT_BYTES`], it says how much of the
 /// codes a query must actually fetch: resident bytes need no I/O at all, and the
 /// fault bytes are the demand a streaming reader would issue as large reads
 /// instead of letting them arrive as 4 KiB page faults.
@@ -90,8 +90,8 @@ pub static CLUSTER_SPAN_RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static CLUSTER_SPAN_FAULT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Codes blobs warmed with explicit sequential reads instead of single page faults.
 ///
-/// Controlled by `BDB_CLUSTER_STREAMING` (enabled by default; set `0` to
-/// disable). On a device that serves 4 KiB requests at about 20,000 IOPS, one
+/// Always enabled on Unix. On a device that serves 4 KiB requests at about
+/// 20,000 IOPS, one
 /// coalesced read replaces `len / 4096` faults and takes the request size from
 /// a page to megabytes, which is the whole point.
 pub static CLUSTER_STREAM_READS: AtomicU64 = AtomicU64::new(0);

@@ -32,9 +32,7 @@ fn current_rss_bytes() -> usize {
 /// above the cap for reasons the current write cannot relieve (pre-existing
 /// process memory the engine will never free), before it fails open.
 ///
-/// Overridable via `BDB_INGEST_BACKPRESSURE_GRACE_SECS`; a non-positive or
-/// unparseable value falls back to the 60-second default. Resolved once per
-/// process; the pure parser lives in `core::config`.
+/// Fixed 60-second grace period before ingest backpressure fails open.
 fn ingest_backpressure_grace() -> std::time::Duration {
     std::time::Duration::from_secs_f64(crate::core::config::ingest_backpressure_grace_secs())
 }
@@ -369,7 +367,7 @@ impl Table {
         }
 
         // Disk admission: refuse a flush when a local table's filesystem is below
-        // the free-space threshold (default `BDB_MIN_FREE_DISK_GB`), so the
+        // the default free-space threshold, so the
         // failure is a clear error instead of a partial segment written mid-way.
         // Fail-open when the free space is unknown.
         if let Some(local) = self.uri.strip_prefix("file://") {
@@ -920,17 +918,13 @@ impl Table {
     /// A table with only a segment-level vector index searches its per-segment
     /// HNSW graph; at 1M rows that is ~129k distance evaluations per query
     /// against ~51k codes + a ~40-candidate rerank on the cluster artifact.
-    /// The artifact uses TQ8 (8-bit Blocked8 rotation + SQ) — the engine's own
-    /// default algorithm and the smallest 8-bit footprint at 100M
-    /// (BENCHMARK_REPORT.md §9, §11.1). `BDB_AUTO_CLUSTER_ALGORITHM` selects
-    /// `tq8` (default), `sq8` or `tq4`; SQ8 is the better high-recall ceiling
-    /// at 100M and 768-D, TQ4 is the memory-constrained option.
+    /// Selects the quantizer via a codes-first ladder against the stable
+    /// startup memory budget (`f32` when `<= 0.5 * M`, else `tq8` when
+    /// `<= 0.9 * M`, else `tq4`; BENCHMARK_REPORT.md §9, §11.1).
     /// Runs once per column — an existing artifact (`Manifest::table_indexes`)
-    /// skips the build. Opt-in via `BDB_AUTO_CLUSTER_INDEX=1` (default off);
-    /// `BDB_AUTO_CLUSTER_MIN_ROWS` overrides the 250,000-row default.
-    /// Quantizer for the auto-built cluster artifact. `BDB_AUTO_CLUSTER_ALGORITHM`
-    /// wins when set (`f32`/`hnsw`, `tq8`, `sq8`/`sq`, `tq4`); otherwise
-    /// uses a codes-first ladder against the stable startup memory budget and
+    /// skips the build. Opt-in via `Table::set_auto_cluster_index(true)` or
+    /// `BDB_AUTO_CLUSTER_INDEX=1` (default off); configure the row threshold
+    /// with `Table::set_auto_cluster_min_rows` (default 250,000 rows).
     /// a per-query scan-bytes cap (256 MiB):
     /// exact `f32` codes (`IndexAlgorithm::hnsw()`, `m=0`) when
     /// `rows * (dim * 4 + 16) <= 0.5 * M` **and** estimated linear scan bytes
@@ -1374,7 +1368,7 @@ impl Table {
         if !clustered_vector_cols.is_empty() {
             tracing::info!(
                 skipped_vector_columns = ?clustered_vector_cols,
-                "skipping duplicate per-segment vector index builds for columns backed by ClusterIndex (set BDB_KEEP_SEGMENT_VECTOR_INDEX=1 to override)"
+                "skipping duplicate per-segment vector index builds for columns backed by ClusterIndex"
             );
         }
         if !index_all_flag && index_cols_cap.is_empty() && pk_cap.is_empty() {

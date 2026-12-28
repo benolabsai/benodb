@@ -13,8 +13,8 @@
 //!   [`crate::core::memory`] and [`crate::core::table`]).
 //! - **Disk:** [`free_disk_bytes_for_new_file`] reports the free space on the
 //!   filesystem that will hold a new file, and [`min_free_disk_bytes`] resolves
-//!   the `BDB_MIN_FREE_DISK_GB` admission threshold (default
-//!   [`DEFAULT_MIN_FREE_DISK_GB`]). A flush is refused when a local table's
+//!   the default admission threshold ([`DEFAULT_MIN_FREE_DISK_GB`]). A flush is
+//!   refused when a local table's
 //!   filesystem is below it, so the failure is a clear error *before* any bytes
 //!   are written rather than a partial segment mid-write.
 //! - **CPU:** the writer never runs unbounded. Segment index builds go through
@@ -35,9 +35,7 @@ pub const FALLBACK_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 ///
 /// Deliberately a single knob: an operator who wants to run a query-heavy
 /// workload lowers this (or sets `BDB_MAX_INGEST_RAM_GB`) rather than accepting
-/// a fixed split. Independent overrides remain available:
-/// `BDB_MAX_INGEST_RAM_GB`, `BDB_INGEST_MEMORY_BUDGET_GB`,
-/// `BDB_DATAFUSION_MEMORY_GB`, `BDB_INDEX_BUILD_CONCURRENCY`.
+/// a fixed split. Independent override: `BDB_INDEX_BUILD_CONCURRENCY`.
 pub const MEMORY_BUDGET_FRACTION: f64 = 0.8;
 
 /// Bytes in one gibibyte.
@@ -259,9 +257,8 @@ pub fn default_memory_budget_bytes() -> u64 {
 
 /// Fraction of the effective memory used as the DataFusion query memory limit.
 ///
-/// An independent knob from the ingest budget: an operator who wants a larger
-/// query working set raises this (or sets `BDB_DATAFUSION_MEMORY_GB`) rather
-/// than having it derived from a fixed split.
+/// Derived as a fraction of effective memory (rather than `BDB_MAX_INGEST_RAM_GB`)
+/// so query working sets scale with the host or container limit.
 pub const DATAFUSION_MEMORY_FRACTION: f64 = 0.5;
 
 /// Default DataFusion query memory limit in bytes.
@@ -495,10 +492,7 @@ pub fn check_min_free_disk(path: &std::path::Path) -> Result<(), String> {
 //      topology key, so a process pays for the probe once per machine rather
 //      than once per start (a busy host can move a single reading by ~2x, which
 //      is why one reading is not taken as the default every time).
-//   3. A pinned profile (`BDB_HARDWARE_PROFILE` / `BDB_MEMORY_STREAM_GBS`)
-//      overrides the calibration when an operator knows the box;
-//      `BDB_BANDWIDTH_PROBE=0` disables probing and cache and uses
-//      `STREAM_BASELINE_GBS`.
+//   3. Otherwise falls back to `STREAM_BASELINE_GBS`.
 // --------------------------------------------------------------------------- //
 
 /// Streaming read bandwidth of the reference host (DDR4-3200 dual channel,
@@ -513,8 +507,7 @@ pub const RANDOM_ACCESS_EFFICIENCY: f32 = 5.5 / 20.1;
 /// evaluated (measured ratio at 32 probes on 1M x 128-D).
 pub const EVAL_FRACTION: f32 = 0.63;
 
-/// Default per-query latency budget used to derive `n_probe`
-/// (`BDB_SEARCH_P50_BUDGET_MS`).
+/// Default per-query latency budget (ms) used to derive `n_probe`.
 pub const DEFAULT_SEARCH_P50_BUDGET_MS: f32 = 5.0;
 
 /// Named memory classes: (label, streaming GB/s). Multiples of the measured
@@ -566,7 +559,7 @@ impl HardwareProfile {
     }
 }
 
-/// Resolve a named memory class (`BDB_HARDWARE_PROFILE`) to its streaming GB/s.
+/// Resolve a named memory class to its streaming GB/s.
 ///
 /// Pure so the class table is testable without touching the environment.
 pub fn stream_gbs_for_profile_name(name: &str) -> Option<f32> {
@@ -726,9 +719,8 @@ pub fn storage_generation_in(root: &std::path::Path) -> u8 {
 /// L3/SLC caches using a 4-way independent accumulator reduction (avoiding a
 /// single `f32` loop-carried latency chain).
 ///
-/// Only runs when explicitly opted in via `BDB_BANDWIDTH_PROBE=1` (never on
-/// silent process startup, so a contended host or VM cannot poison the 30-day
-/// calibration cache).
+/// Disabled during silent process startup so a contended host or VM cannot
+/// poison the 30-day calibration cache.
 pub fn measure_stream_gbs() -> Option<f32> {
     const TRIALS: usize = 5;
     let bytes: usize = if process_memory_budget_bytes() >= 1024 * 1024 * 1024 {
@@ -774,9 +766,8 @@ pub fn measure_stream_gbs() -> Option<f32> {
 
 /// Streaming bandwidth in GB/s for planning, resolved once per process.
 ///
-/// Order: explicit env (`BDB_MEMORY_STREAM_GBS`) -> named class
-/// (`BDB_HARDWARE_PROFILE`) -> opt-in probe (`BDB_BANDWIDTH_PROBE=1`) ->
-/// fresh matching calibration cache -> conservative fallback [`STREAM_BASELINE_GBS`].
+/// Order: fresh matching calibration cache -> conservative fallback
+/// [`STREAM_BASELINE_GBS`].
 ///
 /// Probing is **opt-in** so startup never allocates 128 MiB or poisons a
 /// 30-day cache when running on a contended host.
@@ -898,7 +889,7 @@ pub fn default_cache_gb_for(memory_bytes: u64) -> u64 {
     (gib / 16).clamp(1, 16)
 }
 
-/// `BDB_BLOCK_CACHE_GB` default: `clamp(M / 16 GiB, 1, 32)`.
+/// Default internal block cache budget: `clamp(M / 16 GiB, 1, 32)`.
 pub fn default_block_cache_gb_for(memory_bytes: u64) -> u64 {
     let gib = memory_bytes / (1024 * 1024 * 1024);
     (gib / 16).clamp(1, 32)

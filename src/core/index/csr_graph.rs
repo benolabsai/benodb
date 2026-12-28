@@ -185,7 +185,7 @@ impl MmapCsrGraph {
         edges_mmap: Arc<Mmap>,
         dict_mmap: Arc<Mmap>,
     ) -> Result<Self> {
-        // Page-residency probe (BDB_INDEX_RESIDENCY_PROBE): charge the mapped
+        // Page-residency probe (disabled by default): charge the mapped
         // offsets and edges spans to the shared residency counters, like the
         // cluster index and hnsw_ivf loaders do.
         #[cfg(unix)]

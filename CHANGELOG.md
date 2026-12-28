@@ -48,11 +48,16 @@
     vector builds are skipped when a table-level cluster index covers the
     column.
 - **SIMD scan, FastScan, and HNSW traversal optimizations
-  (`src/core/index/benoquant.rs`, `src/core/index/cluster_index.rs`,
+  (`src/core/index/benoquant.rs`, `src/core/index/sq.rs`,
+  `src/core/index/cluster_index.rs`,
   `src/core/index/hnsw_rs/arrow_hnsw.rs`)**:
   - In-register `hsum256_ps`, 4-candidate batched AVX2+FMA and AVX-512F TQ8 L2
     scans, and Apple Silicon / Graviton `aarch64` NEON parity (`vqtbl4q_u8` +
     `vfmsq_f32` + `prfm`).
+  - 4-candidate batched AVX2+FMA, AVX-512F (16-lane), and ARM64 NEON SQ8
+    scans with software prefetch (`_mm_prefetch` / `prfm pldl1keep`) for L2,
+    Cosine/InnerProduct, and L1 (reusing `hsum256_ps`), with tail and
+    multi-metric unit coverage.
   - Two-stage integer TQ4 FastScan with runtime dispatch: 2-candidate batched
     AVX2 (`pshufb` + `maddubs`), 4-candidate batched AVX-512 VNNI
     (`_mm512_dpbusd_epi32`, 128 dims/load), 4-candidate batched ARM64
@@ -113,6 +118,9 @@
     `BDB_COORDINATOR_IDLE_TIMEOUT_SECS`, `BDB_MIN_FREE_DISK_GB`,
     `BDB_WAL_COMPACT_MB`, `BDB_WAL_LEASE_TTL_SECS`, `BDB_WAL_SYNC_*`) and
     removed stale `BDB_MAX_CONCURRENCY` references from docs.
+  - Inlined dead constant `cluster_index` env wrappers and cleaned stale
+    removed `BDB_*` references from `benchmarks/`, `scripts/`, and `src/`
+    comments/logs.
 - **Auto cluster index remains opt-in (`src/core/config.rs`,
   `src/core/table/state.rs`)**:
   Defaults **off** so bulk ingest commits never trigger unexpected rebuilds;
@@ -147,6 +155,10 @@
 - **Polars feature fix (`Cargo.toml`)**:
   Removed invalid `polars-arrow` `ffi` feature and fixed corresponding unit
   tests.
+- **SQ8 `InnerProduct` distance clamp (`src/core/index/sq.rs`)**:
+  `PreparedSqQuery::distance()` no longer clamps negative `-dot` MIPS
+  distances to `0.0` via `dist.max(0.0)` (retaining non-negative clamping for
+  `L2`, `Cosine`, and `L1`).
 - **Segment write error context (`src/core/segment.rs`)**:
   `File::create(&tmp_path)` now includes `tmp_path` in the error context.
 

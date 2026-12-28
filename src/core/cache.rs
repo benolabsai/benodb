@@ -61,7 +61,7 @@ pub use crate::core::config::DEFAULT_DISK_CACHE_BUDGET_GB;
 
 /// Whether the secondary [`DiskCache`] is enabled at all.
 ///
-/// `BDB_DISK_CACHE=off|0|false|no` and `BDB_DISK_CACHE_GB=0` both disable it.
+/// `BDB_DISK_CACHE_GB=0` disables it.
 /// Local (`file://`) stores are always served in place regardless — see
 /// [`DiskCache::new`]. Resolved once per process; see `core::config`.
 fn disk_cache_enabled() -> bool {

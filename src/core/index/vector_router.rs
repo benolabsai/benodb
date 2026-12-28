@@ -264,7 +264,7 @@ impl TableVectorRouter {
         }
     }
 
-    /// Route a query vector using the default routing policy (or `BDB_ROUTING_MODE`).
+    /// Route a query vector using the default routing policy.
     pub fn route(&self, query_f32: &[f32], total_probes: usize) -> VectorRoutingPlan {
         self.route_with_policy(query_f32, total_probes, RoutingPolicy::default())
     }
