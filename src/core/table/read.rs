@@ -169,6 +169,96 @@ fn default_probes(n_lists: usize) -> usize {
         .min(n_lists)
 }
 
+fn merge_cluster_and_buffer_batches(
+    batches: Vec<RecordBatch>,
+    columns: Option<&[&str]>,
+    table_schema: &arrow::datatypes::SchemaRef,
+    k: usize,
+) -> Result<RecordBatch> {
+    let mut expected_fields: Vec<std::sync::Arc<arrow::datatypes::Field>> =
+        if let Some(cols) = columns {
+            cols.iter()
+                .filter_map(|name| {
+                    table_schema
+                        .column_with_name(name)
+                        .map(|(_, f)| std::sync::Arc::new(f.clone()))
+                })
+                .collect()
+        } else {
+            table_schema
+                .fields()
+                .iter()
+                .map(|f| std::sync::Arc::new(f.as_ref().clone()))
+                .collect()
+        };
+    if !expected_fields.iter().any(|f| f.name() == "distance") {
+        expected_fields.push(std::sync::Arc::new(arrow::datatypes::Field::new(
+            "distance",
+            arrow::datatypes::DataType::Float32,
+            false,
+        )));
+    }
+    let expected_schema = std::sync::Arc::new(arrow::datatypes::Schema::new(expected_fields));
+
+    let mut conformed = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        if batch.schema() == expected_schema {
+            conformed.push(batch);
+            continue;
+        }
+        let mut new_columns = Vec::with_capacity(expected_schema.fields().len());
+        for field in expected_schema.fields() {
+            if let Some(col) = batch.column_by_name(field.name()) {
+                if col.data_type() != field.data_type() {
+                    new_columns.push(arrow::compute::cast(col, field.data_type())?);
+                } else {
+                    new_columns.push(col.clone());
+                }
+            } else {
+                new_columns.push(arrow::array::new_null_array(
+                    field.data_type(),
+                    batch.num_rows(),
+                ));
+            }
+        }
+        conformed.push(RecordBatch::try_new(expected_schema.clone(), new_columns)?);
+    }
+
+    let combined = arrow::compute::concat_batches(&expected_schema, &conformed)?;
+    if combined.num_rows() <= 1 && combined.num_rows() <= k {
+        return Ok(combined);
+    }
+    let dist_col = combined
+        .column_by_name("distance")
+        .and_then(|c| c.as_any().downcast_ref::<arrow::array::Float32Array>())
+        .ok_or_else(|| anyhow::anyhow!("distance column missing or not Float32"))?;
+    let mut order: Vec<u32> = (0..combined.num_rows() as u32).collect();
+    order.sort_by(|&a, &b| {
+        let da = if dist_col.is_null(a as usize) {
+            f32::INFINITY
+        } else {
+            dist_col.value(a as usize)
+        };
+        let db = if dist_col.is_null(b as usize) {
+            f32::INFINITY
+        } else {
+            dist_col.value(b as usize)
+        };
+        da.total_cmp(&db)
+    });
+    order.truncate(k);
+    let idx_arr = arrow::array::UInt32Array::from(order);
+    let taken_cols = combined
+        .columns()
+        .iter()
+        .map(|c| arrow::compute::take(c.as_ref(), &idx_arr, None))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(expected_schema, taken_cols)?)
+}
+
 fn search_memory_buffer_batches(
     batches: &[RecordBatch],
     mem_idx: &crate::core::index::memory::InMemoryVectorIndex,
@@ -176,6 +266,38 @@ fn search_memory_buffer_batches(
     expr: Option<&FilterExpr>,
     columns: Option<&[&str]>,
     table_schema: &arrow::datatypes::SchemaRef,
+) -> Result<Option<RecordBatch>> {
+    search_memory_buffer_batches_inner(batches, mem_idx, vs_params_list, expr, columns, table_schema, None)
+}
+
+fn search_memory_buffer_batches_with_metric(
+    batches: &[RecordBatch],
+    mem_idx: &crate::core::index::memory::InMemoryVectorIndex,
+    vs_params_list: &[VectorSearchParams],
+    metric: crate::core::index::VectorMetric,
+    expr: Option<&FilterExpr>,
+    columns: Option<&[&str]>,
+    table_schema: &arrow::datatypes::SchemaRef,
+) -> Result<Option<RecordBatch>> {
+    search_memory_buffer_batches_inner(
+        batches,
+        mem_idx,
+        vs_params_list,
+        expr,
+        columns,
+        table_schema,
+        Some(metric),
+    )
+}
+
+fn search_memory_buffer_batches_inner(
+    batches: &[RecordBatch],
+    mem_idx: &crate::core::index::memory::InMemoryVectorIndex,
+    vs_params_list: &[VectorSearchParams],
+    expr: Option<&FilterExpr>,
+    columns: Option<&[&str]>,
+    table_schema: &arrow::datatypes::SchemaRef,
+    metric: Option<crate::core::index::VectorMetric>,
 ) -> Result<Option<RecordBatch>> {
     if batches.is_empty() {
         return Ok(None);
@@ -216,7 +338,10 @@ fn search_memory_buffer_batches(
 
     let mut memory_hits = Vec::new();
     for vs_params in vs_params_list {
-        let hits = mem_idx.search(&vs_params.query, vs_params.k, filter_bitmap.as_ref());
+        let hits = match metric {
+            Some(m) => mem_idx.search_with_metric(&vs_params.query, vs_params.k, m, filter_bitmap.as_ref()),
+            None => mem_idx.search(&vs_params.query, vs_params.k, filter_bitmap.as_ref()),
+        };
         memory_hits.extend(hits);
     }
 
@@ -946,12 +1071,12 @@ impl Table {
         // `(segment_id, row_id)`, so `fetch_results_by_id` hydrates the winners
         // unchanged. Position deletes, deletion vectors, and exact index-backed
         // scalar predicates are filtered inside `ClusterIndex` before top-`k`
-        // selection; equality deletes, unlinked manifest deletes, non-exact
-        // predicates, and uncommitted/staging buffer rows fall through to the
-        // per-segment path.
-        if staging_snap.is_none()
-            && active_snap.0.is_empty()
-            && cluster_index_deletes_supported(&manifest, &all_entries)
+        // selection, and uncommitted staging/active write-buffer batches are
+        // searched in the index's metric space and merged cleanly into top-`k`.
+        // Equality deletes, unlinked manifest deletes, non-exact predicates,
+        // and buffers lacking a matching-dimension memory index fall through to
+        // the per-segment path.
+        if cluster_index_deletes_supported(&manifest, &all_entries)
             && let Some(ref vps) = vector_filters
             && vps.len() == 1
         {
@@ -961,84 +1086,178 @@ impl Table {
                     .ensure_cluster_index_for(&vp.column, &manifest, &all_entries, version)
                     .await
             {
-                let row_filter_opt = match self
-                    .resolve_cluster_row_filter(
-                        &index,
-                        &manifest,
-                        &all_entries,
-                        expr.as_ref(),
-                        iceberg_schema.as_ref(),
-                    )
-                    .await
-                {
-                    Ok(ClusterRowFilterResolution::None) => Some(None),
-                    Ok(ClusterRowFilterResolution::Empty) => {
-                        return Ok(futures::stream::empty().boxed());
-                    }
-                    Ok(ClusterRowFilterResolution::Filter(rf)) => Some(Some(rf)),
-                    Ok(ClusterRowFilterResolution::UnsupportedFallback) => None,
-                    Err(e) => {
-                        tracing::warn!(
-                            column = %vp.column,
-                            error = %e,
-                            "cluster_index: failed to resolve row filter; falling back to per-segment scan"
-                        );
-                        None
-                    }
+                let has_staging = staging_snap.is_some();
+                let has_active = !active_snap.0.is_empty();
+                let has_buffer = has_staging || has_active;
+                let staging_ok = match &staging_snap {
+                    None => true,
+                    Some((_, Some(idx))) => idx.dim() == index.dim,
+                    Some((_, None)) => false,
                 };
-                if let Some(row_filter) = row_filter_opt {
-                    let probes = vp
-                        .probes
-                        .unwrap_or_else(|| default_probes(index.centroids.len()));
-                    match self
-                        .search_cluster_index_with_rerank(
+                let active_ok = !has_active
+                    || active_snap
+                        .1
+                        .as_ref()
+                        .is_some_and(|idx| idx.dim() == index.dim);
+
+                if staging_ok && active_ok {
+                    let row_filter_opt = match self
+                        .resolve_cluster_row_filter(
                             &index,
-                            &vp.column,
-                            q,
-                            vp.k,
-                            probes,
-                            vp.ef_search,
-                            vp.refine_factor,
-                            vp.use_mmap,
-                            expr.as_ref(),
-                            row_filter.as_deref(),
+                            &manifest,
                             &all_entries,
-                            iceberg_schema.clone(),
-                            config.clone(),
+                            expr.as_ref(),
+                            iceberg_schema.as_ref(),
                         )
                         .await
                     {
-                        Ok(scored) => {
-                            let effective_refine = vp.refine_factor.unwrap_or_else(|| {
-                                index
-                                    .quantizer
-                                    .as_ref()
-                                    .map_or(1, |q| q.default_refine_factor())
-                            });
-                            tracing::info!(
-                                column = %vp.column,
-                                probes = probes,
-                                refine_factor = effective_refine,
-                                filtered = expr.is_some(),
-                                hits = scored.len(),
-                                "cluster_index: served query from the table-level artifact"
-                            );
-                            let results = self
-                                .fetch_results_by_id_with_entries(
-                                    scored,
-                                    columns,
-                                    &manifest,
-                                    &all_entries,
-                                )
-                                .await?;
-                            return Ok(futures::stream::iter(results.into_iter().map(Ok)).boxed());
-                        }
+                        Ok(ClusterRowFilterResolution::None) => Some((false, None)),
+                        Ok(ClusterRowFilterResolution::Empty) => Some((true, None)),
+                        Ok(ClusterRowFilterResolution::Filter(rf)) => Some((false, Some(rf))),
+                        Ok(ClusterRowFilterResolution::UnsupportedFallback) => None,
                         Err(e) => {
                             tracing::warn!(
                                 column = %vp.column,
                                 error = %e,
-                                "cluster_index: query failed; falling back to per-segment scan"
+                                "cluster_index: failed to resolve row filter; falling back to per-segment scan"
                             );
+                            None
+                        }
+                    };
+                    if let Some((base_empty, row_filter)) = row_filter_opt {
+                        if base_empty && !has_buffer {
+                            return Ok(futures::stream::empty().boxed());
+                        }
+                        let probes = vp
+                            .probes
+                            .unwrap_or_else(|| default_probes(index.centroids.len()));
+                        let base_res = if base_empty {
+                            Ok(Vec::new())
+                        } else {
+                            self.search_cluster_index_with_rerank(
+                                &index,
+                                &vp.column,
+                                q,
+                                vp.k,
+                                probes,
+                                vp.ef_search,
+                                vp.refine_factor,
+                                vp.use_mmap,
+                                expr.as_ref(),
+                                row_filter.as_deref(),
+                                &all_entries,
+                                iceberg_schema.clone(),
+                                config.clone(),
+                            )
+                            .await
+                        };
+                        match base_res {
+                            Ok(scored) => {
+                                let effective_refine = vp.refine_factor.unwrap_or_else(|| {
+                                    index
+                                        .quantizer
+                                        .as_ref()
+                                        .map_or(1, |q| q.default_refine_factor())
+                                });
+                                let mut base_batches = if scored.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    self.fetch_results_by_id_with_entries(
+                                        scored,
+                                        columns,
+                                        &manifest,
+                                        &all_entries,
+                                    )
+                                    .await?
+                                };
+                                if !has_buffer {
+                                    tracing::info!(
+                                        column = %vp.column,
+                                        probes = probes,
+                                        refine_factor = effective_refine,
+                                        filtered = expr.is_some(),
+                                        hits = base_batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                                        "cluster_index: served query from the table-level artifact"
+                                    );
+                                    return Ok(futures::stream::iter(
+                                        base_batches.into_iter().map(Ok),
+                                    )
+                                    .boxed());
+                                }
+
+                                let table_schema = self.arrow_schema();
+                                let mut mem_batches = Vec::new();
+                                if let Some((ref staging_batches, Some(ref staging_idx))) =
+                                    staging_snap
+                                    && let Some(dist_batch) =
+                                        search_memory_buffer_batches_with_metric(
+                                            staging_batches,
+                                            staging_idx,
+                                            vps,
+                                            index.metric,
+                                            expr.as_ref(),
+                                            columns,
+                                            &table_schema,
+                                        )?
+                                {
+                                    mem_batches.push(dist_batch);
+                                }
+                                if let (ref active_batches, Some(ref active_idx)) = active_snap
+                                    && let Some(dist_batch) =
+                                        search_memory_buffer_batches_with_metric(
+                                            active_batches,
+                                            active_idx,
+                                            vps,
+                                            index.metric,
+                                            expr.as_ref(),
+                                            columns,
+                                            &table_schema,
+                                        )?
+                                {
+                                    mem_batches.push(dist_batch);
+                                }
+
+                                if mem_batches.is_empty() {
+                                    tracing::info!(
+                                        column = %vp.column,
+                                        probes = probes,
+                                        refine_factor = effective_refine,
+                                        filtered = expr.is_some(),
+                                        hits = base_batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                                        "cluster_index: served query from the table-level artifact"
+                                    );
+                                    return Ok(futures::stream::iter(
+                                        base_batches.into_iter().map(Ok),
+                                    )
+                                    .boxed());
+                                }
+
+                                base_batches.extend(mem_batches);
+                                let merged = merge_cluster_and_buffer_batches(
+                                    base_batches,
+                                    columns,
+                                    &table_schema,
+                                    vp.k,
+                                )?;
+                                tracing::info!(
+                                    column = %vp.column,
+                                    probes = probes,
+                                    refine_factor = effective_refine,
+                                    filtered = expr.is_some(),
+                                    buffered = true,
+                                    hits = merged.num_rows(),
+                                    "cluster_index: served query from the table-level artifact + write buffer"
+                                );
+                                return Ok(futures::stream::iter(std::iter::once(Ok(merged)))
+                                    .boxed());
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    column = %vp.column,
+                                    error = %e,
+                                    "cluster_index: query failed; falling back to per-segment scan"
+                                );
+                            }
                         }
                     }
                 }
@@ -3359,5 +3578,47 @@ mod cluster_delete_gate_tests {
         manifest.delete_files.clear();
         entry.delete_files = vec![eq];
         assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+    }
+
+    #[test]
+    fn merge_cluster_and_buffer_batches_sorts_and_truncates() {
+        use super::merge_cluster_and_buffer_batches;
+        use arrow::array::{Float32Array, Int32Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        let table_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("distance", DataType::Float32, false),
+        ]));
+        let base = RecordBatch::try_new(
+            batch_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(Float32Array::from(vec![1.5, 0.2])),
+            ],
+        )
+        .unwrap();
+        let buffer = RecordBatch::try_new(
+            batch_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![99, 100])),
+                Arc::new(Float32Array::from(vec![0.1, 0.8])),
+            ],
+        )
+        .unwrap();
+
+        let merged = merge_cluster_and_buffer_batches(vec![base, buffer], None, &table_schema, 3)
+            .unwrap();
+        assert_eq!(merged.num_rows(), 3);
+        let ids = merged
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[99, 20, 100]);
     }
 }
