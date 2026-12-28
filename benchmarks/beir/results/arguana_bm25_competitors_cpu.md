@@ -11,12 +11,12 @@
 
 | Engine | Backend | Status | Build Time | Index Size | QPS | p50 Latency | p99 Latency | Recall@10 | nDCG@10 |
 |---|---|---|---|---|---|---|---|---|---|
-| **benodb** | `cpu` | ✅ Pass | 0.44s | 4.1 MB | **53.9** | **17.86 ms** | 33.82 ms | 0.6558 | 0.3086 |
-| **tantivy** | `cpu` | ✅ Pass | 0.18s | 10.4 MB | **356.4** | **2.69 ms** | 5.60 ms | 0.6700 | 0.3226 |
-| **opensearch** | `cpu` | ✅ Pass | 0.88s | 7.9 MB | **130.0** | **6.68 ms** | 23.20 ms | 0.7461 | 0.3557 |
+| **benodb** | `cpu` | ✅ Pass | 0.54s | 3.1 MB | **241.9** | **3.94 ms** | 6.72 ms | 0.6700 | 0.3161 |
+| **tantivy** | `cpu` | ✅ Pass | 0.18s | 10.4 MB | **399.7** | **2.40 ms** | 5.40 ms | 0.6700 | 0.3226 |
+| **opensearch** | `cpu` | ✅ Pass | 0.87s | 7.9 MB | **130.0** | **6.70 ms** | 23.70 ms | 0.7461 | 0.3557 |
 
 ### Differential Oracle & Result Agreement
 
-- **Top-10 Jaccard Overlap vs tantivy**: **65.8%**.
-- **Top-10 Jaccard Overlap vs opensearch**: **55.9%**.
+- **Top-10 Jaccard Overlap vs tantivy**: **65.2%**.
+- **Top-10 Jaccard Overlap vs opensearch**: **56.9%**.
 - High ranking agreement validates correct Okapi BM25 implementation across vocabulary, inverted postings, and document length normalization sidecars.

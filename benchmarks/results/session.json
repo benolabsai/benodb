@@ -18,14 +18,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 231.9171,
-        "measured_at": "2026-12-14T00:17:06Z",
-        "random_gather_ns_per_access": 6.3088,
-        "triad_gbs": 14.6159
+        "matmul_gflops": 9.8338,
+        "measured_at": "2026-12-28T16:55:27Z",
+        "random_gather_ns_per_access": 6.8847,
+        "triad_gbs": 14.8138
       },
-      "captured_at": "2026-12-14T00:17:06Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:55:27Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "filters": {
       "artifacts": [
@@ -34,14 +34,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 281.1993,
-        "measured_at": "2026-12-13T23:15:36Z",
-        "random_gather_ns_per_access": 7.4349,
-        "triad_gbs": 15.1634
+        "matmul_gflops": 10.7795,
+        "measured_at": "2026-12-28T16:55:28Z",
+        "random_gather_ns_per_access": 6.8776,
+        "triad_gbs": 14.8769
       },
-      "captured_at": "2026-12-13T23:15:36Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:55:28Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "gpu_cdist": {
       "artifacts": [
@@ -49,14 +49,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 282.2887,
-        "measured_at": "2026-12-13T22:21:49Z",
-        "random_gather_ns_per_access": 7.1115,
-        "triad_gbs": 15.8167
+        "matmul_gflops": 12.6045,
+        "measured_at": "2026-12-28T16:55:30Z",
+        "random_gather_ns_per_access": 6.5985,
+        "triad_gbs": 16.0102
       },
-      "captured_at": "2026-12-13T22:21:49Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:55:30Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "graph": {
       "artifacts": [
@@ -69,14 +69,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 248.3121,
-        "measured_at": "2026-12-13T23:15:29Z",
-        "random_gather_ns_per_access": 6.6369,
-        "triad_gbs": 15.2451
+        "matmul_gflops": 9.8906,
+        "measured_at": "2026-12-28T16:55:31Z",
+        "random_gather_ns_per_access": 8.1597,
+        "triad_gbs": 15.2654
       },
-      "captured_at": "2026-12-13T23:15:29Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:55:31Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "production": {
       "artifacts": [
@@ -91,14 +91,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 93.3266,
-        "measured_at": "2026-12-13T23:18:38Z",
-        "random_gather_ns_per_access": 6.6548,
-        "triad_gbs": 15.1218
+        "matmul_gflops": 9.9572,
+        "measured_at": "2026-12-28T16:55:32Z",
+        "random_gather_ns_per_access": 6.6514,
+        "triad_gbs": 15.8656
       },
-      "captured_at": "2026-12-13T23:18:38Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:55:32Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "sql": {
       "artifacts": [
@@ -106,14 +106,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 80.5958,
-        "measured_at": "2026-12-13T23:15:31Z",
-        "random_gather_ns_per_access": 6.9467,
-        "triad_gbs": 11.875
+        "matmul_gflops": 10.2528,
+        "measured_at": "2026-12-28T16:55:34Z",
+        "random_gather_ns_per_access": 6.4627,
+        "triad_gbs": 15.4774
       },
-      "captured_at": "2026-12-13T23:15:31Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:55:34Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "vector_ann": {
       "artifacts": [
@@ -168,14 +168,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 222.7451,
-        "measured_at": "2026-12-13T23:31:17Z",
-        "random_gather_ns_per_access": 6.3636,
-        "triad_gbs": 16.0086
+        "matmul_gflops": 10.0031,
+        "measured_at": "2026-12-28T16:55:35Z",
+        "random_gather_ns_per_access": 6.4679,
+        "triad_gbs": 15.8592
       },
-      "captured_at": "2026-12-13T23:31:17Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:55:35Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "vector_matrix": {
       "artifacts": [
@@ -350,14 +350,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 79.5777,
-        "measured_at": "2026-12-14T00:07:45Z",
-        "random_gather_ns_per_access": 6.5335,
-        "triad_gbs": 15.3935
+        "matmul_gflops": 9.9721,
+        "measured_at": "2026-12-28T16:55:36Z",
+        "random_gather_ns_per_access": 6.8423,
+        "triad_gbs": 15.7152
       },
-      "captured_at": "2026-12-14T00:07:45Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:55:36Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "vector_row": {
       "artifacts": [
@@ -557,17 +557,118 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 248.8513,
-        "measured_at": "2026-12-14T00:16:11Z",
-        "random_gather_ns_per_access": 6.5952,
-        "triad_gbs": 16.1502
+        "matmul_gflops": 10.2377,
+        "measured_at": "2026-12-28T16:55:38Z",
+        "random_gather_ns_per_access": 6.5355,
+        "triad_gbs": 16.1224
       },
-      "captured_at": "2026-12-14T00:16:11Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:55:38Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     }
   },
   "sessions": {
+    "2c5e4a5f9ffc": {
+      "calibrations": [
+        {
+          "available": true,
+          "matmul_gflops": 9.8338,
+          "measured_at": "2026-12-28T16:55:27Z",
+          "random_gather_ns_per_access": 6.8847,
+          "triad_gbs": 14.8138
+        },
+        {
+          "available": true,
+          "matmul_gflops": 10.7795,
+          "measured_at": "2026-12-28T16:55:28Z",
+          "random_gather_ns_per_access": 6.8776,
+          "triad_gbs": 14.8769
+        },
+        {
+          "available": true,
+          "matmul_gflops": 12.6045,
+          "measured_at": "2026-12-28T16:55:30Z",
+          "random_gather_ns_per_access": 6.5985,
+          "triad_gbs": 16.0102
+        },
+        {
+          "available": true,
+          "matmul_gflops": 9.8906,
+          "measured_at": "2026-12-28T16:55:31Z",
+          "random_gather_ns_per_access": 8.1597,
+          "triad_gbs": 15.2654
+        },
+        {
+          "available": true,
+          "matmul_gflops": 9.9572,
+          "measured_at": "2026-12-28T16:55:32Z",
+          "random_gather_ns_per_access": 6.6514,
+          "triad_gbs": 15.8656
+        },
+        {
+          "available": true,
+          "matmul_gflops": 10.2528,
+          "measured_at": "2026-12-28T16:55:34Z",
+          "random_gather_ns_per_access": 6.4627,
+          "triad_gbs": 15.4774
+        },
+        {
+          "available": true,
+          "matmul_gflops": 10.0031,
+          "measured_at": "2026-12-28T16:55:35Z",
+          "random_gather_ns_per_access": 6.4679,
+          "triad_gbs": 15.8592
+        },
+        {
+          "available": true,
+          "matmul_gflops": 9.9721,
+          "measured_at": "2026-12-28T16:55:36Z",
+          "random_gather_ns_per_access": 6.8423,
+          "triad_gbs": 15.7152
+        },
+        {
+          "available": true,
+          "matmul_gflops": 10.2377,
+          "measured_at": "2026-12-28T16:55:38Z",
+          "random_gather_ns_per_access": 6.5355,
+          "triad_gbs": 16.1224
+        }
+      ],
+      "fingerprint": {
+        "cpu_cores": 32,
+        "cpu_freq_limits": {
+          "boost_disabled": false,
+          "driver": "amd-pstate-epp",
+          "hw_max_khz": 4981510,
+          "hw_min_khz": 570173,
+          "policy_max_khz": 4981510,
+          "policy_min_khz": 1740528
+        },
+        "cpu_model": "AMD Ryzen 9 5900XT 16-Core Processor",
+        "dimm_config": null,
+        "engine_version": "0.21.0",
+        "governor": "powersave",
+        "hostname": "desktop",
+        "kernel": "7.0.0-48-generic",
+        "mem_total_bytes": 130400063488,
+        "package_power_limits": null,
+        "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4"
+      },
+      "first_seen": "2026-12-28T16:55:27Z",
+      "last_seen": "2026-12-28T16:55:38Z",
+      "sections": [
+        "beir",
+        "filters",
+        "gpu_cdist",
+        "graph",
+        "production",
+        "sql",
+        "vector_ann",
+        "vector_matrix",
+        "vector_row"
+      ]
+    },
     "6df9c59b5d29": {
       "calibrations": [
         {

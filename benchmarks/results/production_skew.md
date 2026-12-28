@@ -7,14 +7,14 @@
 ### 1. Graph Degree Skew (Power-Law / Scale-Free Network)
 
 - **Dataset**: Scale-free network (20,000 nodes, 99,975 edges, max node degree = 667)
-- **Global PageRank (20 iterations)**: **17.6 ms**
+- **Global PageRank (20 iterations)**: **17.5 ms**
 
 | Degree Stratum | Avg Degree | 2-Hop Subgraph p50 | 2-Hop Subgraph p99 | Expanded Edges | Shortest Path p50 | Shortest Path p99 |
 |---|---|---|---|---|---|---|
-| **Low Degree (p25)** | 5.0 | **29.66 ms** | 54.75 ms | 239.0 | 0.04 ms | 4.55 ms |
-| **Median Degree (p50)** | 6.5 | **29.24 ms** | 32.59 ms | 347.0 | 0.04 ms | 0.11 ms |
-| **High Degree (p90)** | 10.6 | **29.95 ms** | 32.71 ms | 564.0 | 0.06 ms | 0.34 ms |
-| **Supernode Hub (p99+)** | 92.9 | **30.40 ms** | 34.64 ms | 5,676.0 | 0.08 ms | 0.21 ms |
+| **Low Degree (p25)** | 5.0 | **29.34 ms** | 43.01 ms | 239.0 | 0.03 ms | 4.66 ms |
+| **Median Degree (p50)** | 6.5 | **28.48 ms** | 30.48 ms | 347.0 | 0.04 ms | 0.07 ms |
+| **High Degree (p90)** | 10.6 | **28.25 ms** | 29.98 ms | 564.0 | 0.06 ms | 0.32 ms |
+| **Supernode Hub (p99+)** | 92.9 | **28.68 ms** | 31.49 ms | 5,676.0 | 0.07 ms | 0.22 ms |
 
 ### 2. Relational Filter Skew (Zipfian 80/20 Hot-Key Workload)
 
@@ -23,9 +23,9 @@
 
 | Query Pattern | Selectivity / Match Density | p50 Latency | p90 Latency | p99 Latency | Tail Inflation (p99/p50) | Status |
 |---|---|---|---|---|---|---|
-| **Hot-Key Point Filter** | Dense (Heavy Aggregation) | **5.10 ms** | - | 6.34 ms | 1.24x | ✅ PASS |
-| **Cold-Key Point Filter** | Sparse (Pruned Scans) | **4.80 ms** | - | 5.82 ms | 1.21x | ✅ PASS |
-| **Production Workload Mix (80/20)** | 80% Hot / 20% Cold | **4.79 ms** | 5.19 ms | **6.76 ms** | **1.41x** | ✅ PASS |
+| **Hot-Key Point Filter** | Dense (Heavy Aggregation) | **5.01 ms** | - | 7.91 ms | 1.58x | ✅ PASS |
+| **Cold-Key Point Filter** | Sparse (Pruned Scans) | **4.59 ms** | - | 6.86 ms | 1.49x | ✅ PASS |
+| **Production Workload Mix (80/20)** | 80% Hot / 20% Cold | **4.71 ms** | 4.97 ms | **5.29 ms** | **1.12x** | ✅ PASS |
 
 ### Skew Resilience Invariants Verified
 - **CSR Graph Supernode Traversal**: 2-hop neighborhood expansion on high-degree supernodes expands thousands of edges in low single-digit milliseconds without thrashing memory.

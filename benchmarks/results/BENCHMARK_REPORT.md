@@ -1,11 +1,11 @@
 # BenoDB Comprehensive Benchmark Report
 
-- **Generated At**: 2026-12-15 15:50:54 UTC
-- **Engine version**: 0.19.1
-- **Updated At**: 2026-12-15
-- **Platform**: Linux-7.0.0-44-generic-x86_64-with-glibc2.43
+- **Generated At**: 2026-12-28 16:57:01 UTC
+- **Engine version**: 0.21.0
+- **Updated At**: 2026-12-28
+- **Platform**: Linux-7.0.0-48-generic-x86_64-with-glibc2.43
 - **Python**: 3.14.4
-- **Session**: 6df9c59b5d29
+- **Session**: 2c5e4a5f9ffc
 
 > **Read this first.** The sections were measured at different times. The
 > table below records each group's artifact mtimes; do not read the
@@ -16,22 +16,22 @@
 
 | Section | Scope | Artifacts last modified (UTC) |
 |---|---|---|
-| §1b GPU `bdb.cdist` | 512–8,192 queries × 50k–200k vectors | 2026-12-14 |
-| §2 Graph | 10k–5.5M edges, CPU-only engines | 2026-12-14 |
-| §3 SQL, §6 filters | 200k–500k rows | 2026-12-14 |
-| §4 BEIR | 3.6k–8.7k documents | 2026-12-14 |
-| §5, §7, §8 production / resilience / soak | 8–32 threads; 60 s soak | 2026-12-14 |
-| §9 vector matrix | 20k vectors (500 queries) + 10M BigANN baselines | 2026-12-14 – 2026-12-15 |
-| §11–§13 10M–100M out of core & Parquet I/O | BigANN 10M/100M & Cohere 10M (`16 GiB` cgroup) | 2026-12-14 |
+| §1b GPU `bdb.cdist` | 512–8,192 queries × 50k–200k vectors | 2026-12-28 |
+| §2 Graph | 10k–5.5M edges, CPU-only engines | 2026-12-28 |
+| §3 SQL, §6 filters | 200k–500k rows | 2026-12-28 |
+| §4 BEIR | 3.6k–8.7k documents | 2026-12-28 |
+| §5, §7, §8 production / resilience / soak | 8–32 threads; 60 s soak | 2026-12-28 |
+| §9 vector matrix | 20k vectors (500 queries) + 10M BigANN baselines | 2026-12-28 |
+| §11–§13 10M–100M out of core & Parquet I/O | BigANN 10M/100M & Cohere 10M (`16 GiB` cgroup) | 2026-12-14 – 2026-12-22 |
 
 ## Machine state (part of the measurement)
 
-Session `6df9c59b5d29` — every stamped section below was measured on this host in this state.
+Session `2c5e4a5f9ffc` — every stamped section below was measured on this host in this state.
 
 - CPU: AMD Ryzen 9 5900XT 16-Core Processor (32 threads)
 - Memory: 121.4 GiB — DIMMs: unknown (needs root: dmidecode -t memory)
 - DIMM timings: not readable (needs root + i2c-dev: decode-dimms) — a manual tCL/tRCD/tRP change is only visible in the calibration probes
-- Kernel: 7.0.0-44-generic — governor: powersave
+- Kernel: 7.0.0-48-generic — governor: powersave
 - CPU frequency: driver amd-pstate-epp, policy 1740528–4981510 kHz, hw 570173–4981510 kHz, boost enabled
 - Storage (SSD): PNY CS2130 2TB SSD (1.8TB NVME PCIe Gen3 x4)
 
@@ -39,11 +39,11 @@ Session `6df9c59b5d29` — every stamped section below was measured on this host
 
 | Probe | First | Last |
 |---|---|---|
-| random gather (ns/access) | 7.1115 | 6.3088 (-11.3%) |
-| triad (GB/s) | 15.8167 | 14.6159 (-7.6%) |
-| matmul fp64 1024³ (GFLOPS) | 282.2887 | 231.9171 (-17.8%) |
+| random gather (ns/access) | 6.8847 | 6.5355 (-5.1%) |
+| triad (GB/s) | 14.8138 | 16.1224 (+8.8%) |
+| matmul fp64 1024³ (GFLOPS) | 9.8338 | 10.2377 (+4.1%) |
 
-Probes are cheap and machine-state sensitive, not engine benchmarks: they move when DIMM timings or CPU voltage/frequency limits change, which is how a future run's drift can be separated from a code change. 12 sample(s) taken across this sweep.
+Probes are cheap and machine-state sensitive, not engine benchmarks: they move when DIMM timings or CPU voltage/frequency limits change, which is how a future run's drift can be separated from a code change. 9 sample(s) taken across this sweep.
 
 ### Session integrity
 
@@ -80,15 +80,15 @@ Representative throughput and recall rows pulled directly from the measured sect
 
 | Engine | Precision | Recall@10 | Index QPS | Row QPS ▼ | Row p50 (ms) |
 |---|---|---|---|---|---|
-| faiss | f32 | 1.0000 | 10509.2 | 10172.3 | 0.098 |
-| hnswlib | f32 | 1.0000 | 11760.1 | 7180.3 | 0.140 |
-| **benodb** | **f32** | **0.9970** | **2024.9** | **1485.9** | **0.671** |
-| pgvector | f32 | 0.9998 | 1261.2 | 1231.9 | 0.809 |
-| **benodb** | **tq8** | **0.9974** | **2233.4** | **1036.3** | **0.936** |
-| qdrant | f32 | 1.0000 | 1058.9 | 959.1 | 1.019 |
-| **benodb** | **tq4** | **0.9974** | **1876.6** | **776.6** | **1.268** |
-| duckdb | f32 | 0.9986 | 779.3 | 690.1 | 1.433 |
-| lancedb | sq | 1.0000 | 559.6 | 549.6 | 1.788 |
+| faiss | f32 | 1.0000 | 11382.8 | 10995.2 | 0.091 |
+| hnswlib | f32 | 0.9980 | 12733.4 | 7835.7 | 0.127 |
+| **benodb** | **f32** | **0.9970** | **1808.0** | **1373.2** | **0.709** |
+| pgvector | f32 | 1.0000 | 1076.7 | 1055.2 | 0.954 |
+| **benodb** | **tq8** | **0.9974** | **2084.7** | **1014.2** | **0.957** |
+| qdrant | f32 | 1.0000 | 1057.5 | 959.1 | 1.023 |
+| **benodb** | **tq4** | **0.9974** | **1820.1** | **806.5** | **1.231** |
+| duckdb | f32 | 0.9984 | 807.3 | 720.6 | 1.382 |
+| lancedb | sq | 1.0000 | 615.6 | 606.3 | 1.649 |
 
 ### 10M Vectors Out of Core (`bigann-10M`, 128-D L2, 16 GiB RAM, 1 client thread)
 
@@ -120,51 +120,51 @@ Index-variant characterization for BenoDB itself (float32 `hnsw` and quantized `
 
 ### 1b. GPU Acceleration on Batch Distance Workloads (`bdb.cdist`)
 
-BenoDB provides native GPU kernels (`bdb.cdist`, CUDA/Triton) for batch distance matrices, exact Stage 2 reranking, and centroid clustering on NVIDIA GeForce RTX 5070 Ti. While CPU/competitor head-to-head comparisons in §9 stay pinned to the 8-vCPU, 16-GiB CPU container envelope, single-GPU batch `bdb.cdist` measures **8.34×–19.41×** speedup over CPU across 512–2,048 query batches:
+BenoDB provides native GPU kernels (`bdb.cdist`, CUDA/Triton) for batch distance matrices, exact Stage 2 reranking, and centroid clustering on NVIDIA GeForce RTX 5070 Ti. While CPU/competitor head-to-head comparisons in §9 stay pinned to the 8-vCPU, 16-GiB CPU container envelope, single-GPU batch `bdb.cdist` measures **8.45×–18.12×** speedup over CPU across 512–2,048 query batches:
 
 | Queries | Vectors | Dim | Metric | CPU (ms) | CUDA (ms) | CUDA Mdist/s | Speedup vs CPU |
 |---|---|---|---|---|---|---|---|
-| 512 | 50,000 | 128 | l2 | 436.12 | 51.75 | 494.7 | **8.43×** |
-| 2,048 | 50,000 | 128 | l2 | 1731.96 | 207.72 | 493.0 | **8.34×** |
-| 1,024 | 200,000 | 128 | l2 | 4006.50 | 406.58 | 503.7 | **9.85×** |
-| 512 | 50,000 | 100 | cosine | 996.13 | 51.32 | 498.9 | **19.41×** |
+| 512 | 50,000 | 128 | l2 | 475.14 | 53.79 | 475.9 | **8.83×** |
+| 2,048 | 50,000 | 128 | l2 | 1921.58 | 206.81 | 495.1 | **9.29×** |
+| 1,024 | 200,000 | 128 | l2 | 3992.45 | 472.71 | 433.2 | **8.45×** |
+| 512 | 50,000 | 100 | cosine | 989.93 | 54.63 | 468.6 | **18.12×** |
 
-Dual-GPU dispatch on `8,192 × 20,000` (2048-D) lowers elapsed time from **308.62 ms** (single GPU) to **184.79 ms** (**1.67×** scaling).
+Dual-GPU dispatch on `8,192 × 20,000` (2048-D) lowers elapsed time from **308.53 ms** (single GPU) to **184.98 ms** (**1.67×** scaling).
 
 #### BenoDB CUDA HNSW Runs (`device=cuda`, outside the 8-vCPU CPU matrix)
 
 | Dataset | Engine | Index Precision | Recall@10 | Index QPS | Row QPS ▼ | Row p50 (ms) | Build (s) |
 |---|---|---|---|---|---|---|---|
-| `fashion-mnist-784-euclidean` | **benodb** | tq8 | 0.9852 | 1887.1 | **1059.2** | 0.935 | 3.324 |
-| `fashion-mnist-784-euclidean` | **benodb** | f32 | 0.9976 | 941.9 | **648.2** | 1.521 | 2.449 |
-| `gist-960-euclidean` | **benodb** | tq8 | 0.9352 | 1936.0 | **1067.9** | 0.928 | 3.469 |
-| `gist-960-euclidean` | **benodb** | f32 | 0.9776 | 777.0 | **547.2** | 1.816 | 3.977 |
-| `glove-100-angular` | **benodb** | tq8 | 0.9766 | 2114.3 | **1558.9** | 0.635 | 1.211 |
-| `glove-100-angular` | **benodb** | f32 | 0.9906 | 1865.6 | **1408.7** | 0.704 | 1.429 |
-| `glove-200-angular` | **benodb** | tq8 | 0.9502 | 2152.3 | **1539.8** | 0.647 | 3.8 |
-| `glove-200-angular` | **benodb** | f32 | 0.9578 | 1509.6 | **1189.0** | 0.839 | 5.826 |
-| `lastfm-64-dot` | **benodb** | tq8 | 0.9016 | 2299.1 | **1683.2** | 0.593 | 3.71 |
-| `lastfm-64-dot` | **benodb** | f32 | 0.9718 | 2211.3 | **1596.9** | 0.62 | 4.656 |
-| `mnist-784-euclidean` | **benodb** | tq8 | 0.9766 | 1811.1 | **1033.1** | 0.945 | 4.386 |
-| `mnist-784-euclidean` | **benodb** | f32 | 0.9894 | 863.8 | **603.7** | 1.652 | 3.875 |
-| `nytimes-256-angular` | **benodb** | tq8 | 0.9768 | 1832.9 | **1385.5** | 0.719 | 1.281 |
-| `nytimes-256-angular` | **benodb** | f32 | 0.9852 | 1251.2 | **1011.2** | 0.981 | 1.796 |
-| `sift-128-euclidean` | **benodb** | f32 | 0.997 | 2111.1 | **1551.2** | 0.64 | 1.159 |
-| `sift-128-euclidean` | **benodb** | tq8 | 0.9814 | 2138.3 | **1541.2** | 0.644 | 1.07 |
+| `fashion-mnist-784-euclidean` | **benodb** | tq8 | 0.9852 | 1856.4 | **1063.8** | 0.933 | 3.346 |
+| `fashion-mnist-784-euclidean` | **benodb** | f32 | 0.9976 | 1324.9 | **789.1** | 1.248 | 2.625 |
+| `gist-960-euclidean` | **benodb** | tq8 | 0.9352 | 1892.6 | **1045.1** | 0.949 | 5.061 |
+| `gist-960-euclidean` | **benodb** | f32 | 0.9776 | 1028.7 | **681.7** | 1.466 | 5.679 |
+| `glove-100-angular` | **benodb** | tq8 | 0.977 | 2136.5 | **1576.1** | 0.631 | 1.099 |
+| `glove-100-angular` | **benodb** | f32 | 0.9914 | 1774.8 | **1373.9** | 0.724 | 1.284 |
+| `glove-200-angular` | **benodb** | tq8 | 0.9516 | 2176.4 | **1609.7** | 0.617 | 3.654 |
+| `glove-200-angular` | **benodb** | f32 | 0.9592 | 1557.0 | **1220.0** | 0.806 | 5.662 |
+| `lastfm-64-dot` | **benodb** | tq8 | 0.9194 | 2366.6 | **1703.5** | 0.583 | 3.556 |
+| `lastfm-64-dot` | **benodb** | f32 | 0.9914 | 2139.1 | **1557.0** | 0.638 | 4.358 |
+| `mnist-784-euclidean` | **benodb** | tq8 | 0.9766 | 1779.3 | **1032.8** | 0.963 | 2.186 |
+| `mnist-784-euclidean` | **benodb** | f32 | 0.9892 | 1238.1 | **770.8** | 1.3 | 2.532 |
+| `nytimes-256-angular` | **benodb** | tq8 | 0.9866 | 1746.5 | **1356.3** | 0.734 | 1.378 |
+| `nytimes-256-angular` | **benodb** | f32 | 0.996 | 1176.3 | **964.7** | 1.031 | 1.611 |
+| `sift-128-euclidean` | **benodb** | tq8 | 0.9814 | 2186.4 | **1605.2** | 0.621 | 0.877 |
+| `sift-128-euclidean` | **benodb** | f32 | 0.997 | 1897.0 | **1417.0** | 0.672 | 0.967 |
 
 ## 2. Graph Analytics Performance (BenoDB vs NetworkX vs Neo4j + GDS)
 
-**Scale Benchmarks (Stanford SNAP 5M+ Edges) & Neo4j/cuGraph Scope:** Neo4j GDS is measured alongside BenoDB and NetworkX on the synthetic graph (§2.1), where BenoDB is **32.6× faster at PageRank execution** and **19.5× faster at graph construction**, and on every tested 5M+ edge SNAP dataset (`snap_roadnet_ca`, `snap_web_google`).
+**Scale Benchmarks (Stanford SNAP 5M+ Edges) & Neo4j/cuGraph Scope:** Neo4j GDS is measured alongside BenoDB and NetworkX on the synthetic graph (§2.1), where BenoDB is **34.3× faster at PageRank execution** and **16.8× faster at graph construction**, and on every tested 5M+ edge SNAP dataset (`snap_roadnet_ca`, `snap_web_google`).
 
-The Neo4j column is a JVM server ingesting the edge list over Bolt with batched `UNWIND ... MERGE` into a store carrying a uniqueness constraint on `:Node(id)`, then projecting once per dataset into GDS (BenoDB vs Neo4j: `snap_roadnet_ca`: load 14.8 s vs 82.2 s, PageRank 2.8 s vs 31.7 s; `snap_web_google`: load 14.5 s vs 102 s, PageRank 1.6 s vs 14.5 s). These numbers reflect that ingestion path and configuration and should not be interpreted as representative of Neo4j's dedicated bulk-import tooling (`neo4j-admin database import`) or all deployment configurations.
+The Neo4j column is a JVM server ingesting the edge list over Bolt with batched `UNWIND ... MERGE` into a store carrying a uniqueness constraint on `:Node(id)`, then projecting once per dataset into GDS (BenoDB vs Neo4j: `snap_roadnet_ca`: load 15.4 s vs 81.3 s, PageRank 2.5 s vs 30.5 s; `snap_web_google`: load 14.5 s vs 95.2 s, PageRank 1.5 s vs 14.0 s). These numbers reflect that ingestion path and configuration and should not be interpreted as representative of Neo4j's dedicated bulk-import tooling (`neo4j-admin database import`) or all deployment configurations.
 
-Clearing the previous dataset between runs is recorded as harness overhead and excluded from the load figures above: **38.9 s** in total across these datasets.
+Clearing the previous dataset between runs is recorded as harness overhead and excluded from the load figures above: **28.8 s** in total across these datasets.
 
 `shortest_path` is measured on the same directed graph for every embedded engine: PageRank and `shortest_path` follow edge direction, while `connected_components` is weakly connected. BenoDB and NetworkX both run a bidirectional breadth-first search that stops when the two frontiers meet; Neo4j issues one GDS Dijkstra call and reports a single path row, so its result size is not comparable with the node-id lists the other two return.
 
 cuGraph is not present in these results. Where the tested configuration has previously hit GPU memory exhaustion on a multi-million-edge graph, that is an environment-specific outcome rather than a general limitation of cuGraph, whose memory requirements depend on graph representation, GPU capacity, allocation configuration, and construction strategy.
 
-BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory Compressed Sparse Row (CSR) graph in **14.5–14.8 s** across these datasets, with no external database server or JVM in the query path. These results demonstrate performance on the tested SNAP workloads rather than a universal ranking across graph database implementations.
+BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory Compressed Sparse Row (CSR) graph in **14.5–15.4 s** across these datasets, with no external database server or JVM in the query path. These results demonstrate performance on the tested SNAP workloads rather than a universal ranking across graph database implementations.
 
 ### Real-World Graph Scale — `snap_roadnet_ca`
 
@@ -174,15 +174,15 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Algorithm | Engine | Status | Build (s) | Execution (ms) | Result size | Speedup vs NetworkX |
 |---|---|---|---|---|---|---|
-| connected_components | benodb | ✅ Pass | 14.966s | 589.89 ms | 2638 | 1.75x |
-| connected_components | networkx | ✅ Pass | 6.606s | 1034.97 ms | 2638 | 1.00x (baseline) |
-| connected_components | neo4j | ✅ Pass | 82.235s | 32128.07 ms | 1965206 | 31× slower |
-| pagerank | benodb | ✅ Pass | 14.769s | 2754.86 ms | 1965206 | 1.41x |
-| pagerank | networkx | ✅ Pass | 7.645s | 3897.51 ms | 1965206 | 1.00x (baseline) |
-| pagerank | neo4j | ✅ Pass | 82.235s | 31737.13 ms | 1965206 | 8× slower |
-| shortest_path | benodb | ✅ Pass | 14.905s | 0.07 ms | 13 | 5.54x |
-| shortest_path | networkx | ✅ Pass | 8.136s | 0.39 ms | 13 | 1.00x (baseline) |
-| shortest_path | neo4j | ✅ Pass | 82.235s | 15.38 ms | 1 | 39× slower |
+| connected_components | benodb | ✅ Pass | 15.020s | 636.87 ms | 2638 | 1.54x |
+| connected_components | networkx | ✅ Pass | 6.889s | 982.11 ms | 2638 | 1.00x (baseline) |
+| connected_components | neo4j | ✅ Pass | 81.253s | 31093.62 ms | 1965206 | 32× slower |
+| pagerank | benodb | ✅ Pass | 15.377s | 2488.61 ms | 1965206 | 1.42x |
+| pagerank | networkx | ✅ Pass | 8.155s | 3531.53 ms | 1965206 | 1.00x (baseline) |
+| pagerank | neo4j | ✅ Pass | 81.253s | 30530.07 ms | 1965206 | 9× slower |
+| shortest_path | benodb | ✅ Pass | 15.036s | 0.07 ms | 13 | 5.11x |
+| shortest_path | networkx | ✅ Pass | 8.272s | 0.37 ms | 13 | 1.00x (baseline) |
+| shortest_path | neo4j | ✅ Pass | 81.253s | 52.55 ms | 1 | 143× slower |
 
 ### Real-World Graph Scale — `snap_web_google`
 
@@ -192,15 +192,15 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Algorithm | Engine | Status | Build (s) | Execution (ms) | Result size | Speedup vs NetworkX |
 |---|---|---|---|---|---|---|
-| connected_components | benodb | ✅ Pass | 14.202s | 547.05 ms | 2746 | 2.11x |
-| connected_components | networkx | ✅ Pass | 7.464s | 1155.02 ms | 2746 | 1.00x (baseline) |
-| connected_components | neo4j | ✅ Pass | 101.650s | 14646.38 ms | 875713 | 13× slower |
-| pagerank | benodb | ✅ Pass | 14.461s | 1583.15 ms | 875713 | 1.88x |
-| pagerank | networkx | ✅ Pass | 8.472s | 2981.65 ms | 875713 | 1.00x (baseline) |
-| pagerank | neo4j | ✅ Pass | 101.650s | 14480.00 ms | 875713 | 5× slower |
-| shortest_path | benodb | ✅ Pass | 14.072s | 3.86 ms | 14 | 1.39x |
-| shortest_path | networkx | ✅ Pass | 7.321s | 5.36 ms | 14 | 1.00x (baseline) |
-| shortest_path | neo4j | ✅ Pass | 101.650s | 309.89 ms | 1 | 58× slower |
+| connected_components | benodb | ✅ Pass | 14.198s | 462.66 ms | 2746 | 2.28x |
+| connected_components | networkx | ✅ Pass | 7.636s | 1054.87 ms | 2746 | 1.00x (baseline) |
+| connected_components | neo4j | ✅ Pass | 95.193s | 13749.26 ms | 875713 | 13× slower |
+| pagerank | benodb | ✅ Pass | 14.530s | 1521.67 ms | 875713 | 1.91x |
+| pagerank | networkx | ✅ Pass | 7.963s | 2904.53 ms | 875713 | 1.00x (baseline) |
+| pagerank | neo4j | ✅ Pass | 95.193s | 13970.64 ms | 875713 | 5× slower |
+| shortest_path | benodb | ✅ Pass | 14.250s | 2.98 ms | 14 | 1.81x |
+| shortest_path | networkx | ✅ Pass | 7.852s | 5.40 ms | 14 | 1.00x (baseline) |
+| shortest_path | neo4j | ✅ Pass | 95.193s | 242.23 ms | 1 | 45× slower |
 
 
 ## 3. SQL OLAP Performance (ClickBench Q0–Q9: BenoDB vs DuckDB vs DataFusion)
@@ -217,24 +217,24 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Query | benodb | duckdb | datafusion |
 |---| --- | --- | --- |
-| **Q0 (count)** | 1.5 ms | 0.6 ms | 0.5 ms |
-| **Q1 (filter count)** | 7.2 ms | 3.3 ms | 2.8 ms |
-| **Q2 (multi-agg)** | 11.2 ms | 3.4 ms | 3.4 ms |
-| **Q3 (avg int)** | 4.7 ms | 4.8 ms | 3.7 ms |
-| **Q4 (distinct user)** | 11.1 ms | 19.1 ms | 12.2 ms |
-| **Q5 (distinct phrase)** | 16.4 ms | 4.6 ms | 10.9 ms |
-| **Q6 (min/max date)** | 4.6 ms | 0.5 ms | 0.4 ms |
-| **Q7 (group by agg)** | 7.4 ms | 4.0 ms | 4.9 ms |
-| **Q8 (group by distinct)** | 15.4 ms | 22.1 ms | 15.6 ms |
-| **Q9 (string filter group)** | 23.9 ms | 32.2 ms | 22.5 ms |
+| **Q0 (count)** | 1.3 ms | 0.6 ms | N/A |
+| **Q1 (filter count)** | 5.0 ms | 2.8 ms | N/A |
+| **Q2 (multi-agg)** | 10.7 ms | 3.4 ms | N/A |
+| **Q3 (avg int)** | 6.1 ms | 4.7 ms | N/A |
+| **Q4 (distinct user)** | 11.0 ms | 19.4 ms | N/A |
+| **Q5 (distinct phrase)** | 15.3 ms | 4.1 ms | N/A |
+| **Q6 (min/max date)** | 5.4 ms | 0.5 ms | N/A |
+| **Q7 (group by agg)** | 6.5 ms | 3.7 ms | N/A |
+| **Q8 (group by distinct)** | 14.2 ms | 21.6 ms | N/A |
+| **Q9 (string filter group)** | 22.3 ms | 30.8 ms | N/A |
 
 ### Ingestion & Total Execution Time
 
 | Engine | Ingestion (s) | Total Warm SQL Time (ms) | Status |
 |---|---|---|---|
-| benodb | 0.17s | 103.5 ms | ✅ Pass |
-| duckdb | Direct Parquet Scan | 94.6 ms | ✅ Pass |
-| datafusion | Direct Parquet Scan | 76.9 ms | ✅ Pass |
+| benodb | 0.19s | 97.9 ms | ✅ Pass |
+| duckdb | Direct Parquet Scan | 91.7 ms | ✅ Pass |
+| datafusion | - | - | ❌ datafusion not installed |
 
 
 ## 4. Lexical & Hybrid Search Performance (BEIR SciFact: BM25 vs Tantivy & Hybrid RRF)
@@ -243,15 +243,15 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Engine | Index Precision | Backend | Workload | Dataset | Recall@k | nDCG@k | MRR@k | QPS | p50 (ms) | p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| tantivy | - | cpu | lexical_bm25 | arguana | 0.67 | 0.3226 | 0.2137 | 356.4 | 2.692 | 5.601 | 0.183 | 10.43 |
-| opensearch | - | cpu | lexical_bm25 | arguana | 0.7461 | 0.3557 | 0.233 | 130.0 | 6.675 | 23.202 | 0.878 | 7.9 |
-| **benodb** | - | cpu | lexical_bm25 | arguana | 0.6558 | 0.3086 | 0.1995 | 53.9 | 17.86 | 33.825 | 0.437 | 4.08 |
-| tantivy | - | cpu | lexical_bm25 | nfcorpus | 0.1451 | 0.2998 | 0.5095 | 8489.1 | 0.069 | 0.286 | 0.155 | 6.19 |
-| opensearch | - | cpu | lexical_bm25 | nfcorpus | 0.1532 | 0.3215 | 0.5187 | 1141.0 | 0.872 | 1.472 | 0.579 | 4.85 |
-| **benodb** | - | cpu | lexical_bm25 | nfcorpus | 0.1491 | 0.3069 | 0.5151 | 740.4 | 1.117 | 2.309 | 0.274 | 2.46 |
-| tantivy | - | cpu | lexical_bm25 | scifact | 0.7812 | 0.6517 | 0.615 | 3446.1 | 0.228 | 0.562 | 0.2 | 8.35 |
-| opensearch | - | cpu | lexical_bm25 | scifact | 0.8196 | 0.6821 | 0.6431 | 756.1 | 1.145 | 4.126 | 0.763 | 6.62 |
-| **benodb** | - | cpu | lexical_bm25 | scifact | 0.7909 | 0.6617 | 0.6276 | 344.5 | 2.797 | 4.613 | 0.357 | 3.31 |
+| tantivy | - | cpu | lexical_bm25 | arguana | 0.67 | 0.3226 | 0.2137 | 399.7 | 2.396 | 5.396 | 0.177 | 10.4 |
+| **benodb** | - | cpu | lexical_bm25 | arguana | 0.67 | 0.3161 | 0.2047 | 241.9 | 3.944 | 6.721 | 0.536 | 3.13 |
+| opensearch | - | cpu | lexical_bm25 | arguana | 0.7461 | 0.3557 | 0.233 | 130.0 | 6.696 | 23.703 | 0.873 | 7.9 |
+| tantivy | - | cpu | lexical_bm25 | nfcorpus | 0.1441 | 0.2997 | 0.5092 | 10665.6 | 0.044 | 0.166 | 1.491 | 5.78 |
+| **benodb** | - | cpu | lexical_bm25 | nfcorpus | 0.1517 | 0.3079 | 0.5167 | 1170.0 | 0.748 | 1.106 | 0.449 | 2.03 |
+| opensearch | - | cpu | lexical_bm25 | nfcorpus | 0.1532 | 0.3215 | 0.5187 | 1115.3 | 0.855 | 1.485 | 1.808 | 4.95 |
+| tantivy | - | cpu | lexical_bm25 | scifact | 0.7812 | 0.6517 | 0.615 | 3535.5 | 0.223 | 0.566 | 0.237 | 8.35 |
+| **benodb** | - | cpu | lexical_bm25 | scifact | 0.7856 | 0.6643 | 0.6321 | 932.6 | 0.991 | 1.398 | 0.445 | 2.67 |
+| opensearch | - | cpu | lexical_bm25 | scifact | 0.8196 | 0.6821 | 0.6431 | 786.1 | 1.139 | 2.924 | 0.848 | 6.62 |
 
 ### Results from `arguana_bm25_competitors_cpu.md`
 
@@ -268,14 +268,14 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Engine | Backend | Status | Build Time | Index Size | QPS | p50 Latency | p99 Latency | Recall@10 | nDCG@10 |
 |---|---|---|---|---|---|---|---|---|---|
-| **tantivy** | `cpu` | ✅ Pass | 0.18s | 10.4 MB | **356.4** | **2.69 ms** | 5.60 ms | 0.6700 | 0.3226 |
-| **opensearch** | `cpu` | ✅ Pass | 0.88s | 7.9 MB | **130.0** | **6.68 ms** | 23.20 ms | 0.7461 | 0.3557 |
-| **benodb** | `cpu` | ✅ Pass | 0.44s | 4.1 MB | **53.9** | **17.86 ms** | 33.82 ms | 0.6558 | 0.3086 |
+| **tantivy** | `cpu` | ✅ Pass | 0.18s | 10.4 MB | **399.7** | **2.40 ms** | 5.40 ms | 0.6700 | 0.3226 |
+| **benodb** | `cpu` | ✅ Pass | 0.54s | 3.1 MB | **241.9** | **3.94 ms** | 6.72 ms | 0.6700 | 0.3161 |
+| **opensearch** | `cpu` | ✅ Pass | 0.87s | 7.9 MB | **130.0** | **6.70 ms** | 23.70 ms | 0.7461 | 0.3557 |
 
 ### Differential Oracle & Result Agreement
 
-- **Top-10 Jaccard Overlap vs tantivy**: **65.8%**.
-- **Top-10 Jaccard Overlap vs opensearch**: **55.9%**.
+- **Top-10 Jaccard Overlap vs tantivy**: **65.2%**.
+- **Top-10 Jaccard Overlap vs opensearch**: **56.9%**.
 - High ranking agreement validates correct Okapi BM25 implementation across vocabulary, inverted postings, and document length normalization sidecars.
 
 ### Results from `nfcorpus_bm25_competitors_cpu.md`
@@ -293,14 +293,14 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Engine | Backend | Status | Build Time | Index Size | QPS | p50 Latency | p99 Latency | Recall@10 | nDCG@10 |
 |---|---|---|---|---|---|---|---|---|---|
-| **tantivy** | `cpu` | ✅ Pass | 0.16s | 6.2 MB | **8489.1** | **0.07 ms** | 0.29 ms | 0.1451 | 0.2998 |
-| **opensearch** | `cpu` | ✅ Pass | 0.58s | 4.8 MB | **1141.0** | **0.87 ms** | 1.47 ms | 0.1532 | 0.3215 |
-| **benodb** | `cpu` | ✅ Pass | 0.27s | 2.5 MB | **740.4** | **1.12 ms** | 2.31 ms | 0.1491 | 0.3069 |
+| **tantivy** | `cpu` | ✅ Pass | 1.49s | 5.8 MB | **10665.6** | **0.04 ms** | 0.17 ms | 0.1441 | 0.2997 |
+| **benodb** | `cpu` | ✅ Pass | 0.45s | 2.0 MB | **1170.0** | **0.75 ms** | 1.11 ms | 0.1517 | 0.3079 |
+| **opensearch** | `cpu` | ✅ Pass | 1.81s | 5.0 MB | **1115.3** | **0.86 ms** | 1.49 ms | 0.1532 | 0.3215 |
 
 ### Differential Oracle & Result Agreement
 
-- **Top-10 Jaccard Overlap vs tantivy**: **92.0%**.
-- **Top-10 Jaccard Overlap vs opensearch**: **61.9%**.
+- **Top-10 Jaccard Overlap vs tantivy**: **87.8%**.
+- **Top-10 Jaccard Overlap vs opensearch**: **62.5%**.
 - High ranking agreement validates correct Okapi BM25 implementation across vocabulary, inverted postings, and document length normalization sidecars.
 
 ### Results from `scifact_bm25_competitors_cpu.md`
@@ -318,14 +318,14 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Engine | Backend | Status | Build Time | Index Size | QPS | p50 Latency | p99 Latency | Recall@10 | nDCG@10 |
 |---|---|---|---|---|---|---|---|---|---|
-| **tantivy** | `cpu` | ✅ Pass | 0.20s | 8.3 MB | **3446.1** | **0.23 ms** | 0.56 ms | 0.7812 | 0.6517 |
-| **opensearch** | `cpu` | ✅ Pass | 0.76s | 6.6 MB | **756.1** | **1.15 ms** | 4.13 ms | 0.8196 | 0.6821 |
-| **benodb** | `cpu` | ✅ Pass | 0.36s | 3.3 MB | **344.5** | **2.80 ms** | 4.61 ms | 0.7909 | 0.6617 |
+| **tantivy** | `cpu` | ✅ Pass | 0.24s | 8.3 MB | **3535.5** | **0.22 ms** | 0.57 ms | 0.7812 | 0.6517 |
+| **benodb** | `cpu` | ✅ Pass | 0.44s | 2.7 MB | **932.6** | **0.99 ms** | 1.40 ms | 0.7856 | 0.6643 |
+| **opensearch** | `cpu` | ✅ Pass | 0.85s | 6.6 MB | **786.1** | **1.14 ms** | 2.92 ms | 0.8196 | 0.6821 |
 
 ### Differential Oracle & Result Agreement
 
-- **Top-10 Jaccard Overlap vs tantivy**: **81.5%**.
-- **Top-10 Jaccard Overlap vs opensearch**: **53.1%**.
+- **Top-10 Jaccard Overlap vs tantivy**: **75.2%**.
+- **Top-10 Jaccard Overlap vs opensearch**: **53.8%**.
 - High ranking agreement validates correct Okapi BM25 implementation across vocabulary, inverted postings, and document length normalization sidecars.
 
 
@@ -340,12 +340,12 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Concurrency (Threads) | Throughput (QPS) | Scaling Speedup | p50 Latency | p90 Latency | p99 Latency |
 |---|---|---|---|---|---|
-| **1** | **669.6** | **1.00x** | 1.42 ms | 1.62 ms | 2.60 ms |
-| **2** | **1219.4** | **1.82x** | 1.57 ms | 1.82 ms | 2.40 ms |
-| **4** | **1627.3** | **2.43x** | 2.39 ms | 2.80 ms | 3.46 ms |
-| **8** | **1456.8** | **2.18x** | 5.23 ms | 6.91 ms | 8.40 ms |
-| **16** | **1357.6** | **2.03x** | 10.94 ms | 15.23 ms | 20.11 ms |
-| **32** | **1303.7** | **1.95x** | 7.78 ms | 15.02 ms | 31.41 ms |
+| **1** | **667.6** | **1.00x** | 1.45 ms | 1.58 ms | 1.89 ms |
+| **2** | **1145.5** | **1.72x** | 1.61 ms | 2.03 ms | 3.47 ms |
+| **4** | **1613.4** | **2.42x** | 2.40 ms | 2.87 ms | 3.51 ms |
+| **8** | **1486.7** | **2.23x** | 5.14 ms | 6.73 ms | 8.50 ms |
+| **16** | **1407.7** | **2.11x** | 10.52 ms | 14.64 ms | 18.03 ms |
+| **32** | **1325.0** | **1.98x** | 8.43 ms | 23.70 ms | 36.35 ms |
 
 ### Tail Latency Under Background Maintenance (Compaction)
 
@@ -354,10 +354,10 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 | engine | benodb |
 | workload | maintenance_saturation |
 | concurrency | 8 |
-| baseline_p99_ms | 1371.62 |
-| maintenance_p99_ms | 228.9 |
-| inflation_factor | 0.17 |
-| queries_during_compaction | 967 |
+| baseline_p99_ms | 1352.51 |
+| maintenance_p99_ms | 318.76 |
+| inflation_factor | 0.24 |
+| queries_during_compaction | 1301 |
 
 ## 6. Pathological Filters & Differential Oracle Benchmark
 
@@ -367,20 +367,20 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 - **Competitor Oracle**: DuckDB (in-process analytical SQL)
 - **Dataset**: ClickBench schema with 200,000 rows (multi-column mixed types)
 - **Host**: x86_64 (Linux)
-- **Measured DataFusion Session & Planning Overhead**: **0.36 ms** per query
+- **Measured DataFusion Session & Planning Overhead**: **0.39 ms** per query
 
 | Filter Test Case | Selectivity | BenoDB Total | Session / Plan Overhead | Pure Compute / Scan | DuckDB p50 | Differential Oracle Match | Status |
 |---|---|---|---|---|---|---|---|
-| **F1 (Ultra-Selective 0.01%)** | 0.0% | **9.91 ms** | 0.36 ms | **9.55 ms** | 2.08 ms | ✅ 100% Agreement | ✅ PASS |
-| **F2 (Moderate Filter 5%)** | 4.98% | **11.25 ms** | 0.36 ms | **10.89 ms** | 2.13 ms | ✅ 100% Agreement | ✅ PASS |
-| **F3 (Pathological Low-Selectivity 99.5%)** | 100.0% | **9.25 ms** | 0.36 ms | **8.89 ms** | 1.30 ms | ✅ 100% Agreement | ✅ PASS |
-| **F4 (High-Cardinality IN List 50 items)** | 15.82% | **3.38 ms** | 0.36 ms | **3.02 ms** | 2.19 ms | ✅ 100% Agreement | ✅ PASS |
-| **F5 (Compound Negation & Range)** | 8.33% | **10.73 ms** | 0.36 ms | **10.37 ms** | 1.92 ms | ✅ 100% Agreement | ✅ PASS |
-| **F6 (Prefix String Filter)** | 16.7% | **5.65 ms** | 0.36 ms | **5.29 ms** | 1.40 ms | ✅ 100% Agreement | ✅ PASS |
-| **F7 (Unanchored Substring Filter)** | 14.32% | **6.72 ms** | 0.36 ms | **6.36 ms** | 1.34 ms | ✅ 100% Agreement | ✅ PASS |
+| **F1 (Ultra-Selective 0.01%)** | 0.0% | **10.09 ms** | 0.39 ms | **9.70 ms** | 2.07 ms | ✅ 100% Agreement | ✅ PASS |
+| **F2 (Moderate Filter 5%)** | 4.98% | **11.17 ms** | 0.39 ms | **10.78 ms** | 2.09 ms | ✅ 100% Agreement | ✅ PASS |
+| **F3 (Pathological Low-Selectivity 99.5%)** | 100.0% | **8.16 ms** | 0.39 ms | **7.78 ms** | 1.52 ms | ✅ 100% Agreement | ✅ PASS |
+| **F4 (High-Cardinality IN List 50 items)** | 15.82% | **3.26 ms** | 0.39 ms | **2.87 ms** | 2.24 ms | ✅ 100% Agreement | ✅ PASS |
+| **F5 (Compound Negation & Range)** | 8.33% | **10.33 ms** | 0.39 ms | **9.94 ms** | 1.69 ms | ✅ 100% Agreement | ✅ PASS |
+| **F6 (Prefix String Filter)** | 16.7% | **5.23 ms** | 0.39 ms | **4.84 ms** | 1.36 ms | ✅ 100% Agreement | ✅ PASS |
+| **F7 (Unanchored Substring Filter)** | 14.32% | **6.03 ms** | 0.39 ms | **5.64 ms** | 1.21 ms | ✅ 100% Agreement | ✅ PASS |
 
 ### DataFusion Execution & Overhead Analysis
-1. **Per-Query Session Overhead (0.36 ms)**: In the current Python API (`table.sql()`), each query instantiates a new DataFusion `SessionContext` and registers all standard scalar/aggregate functions, vector operators, and graph UDFs from scratch before planning begins.
+1. **Per-Query Session Overhead (0.39 ms)**: In the current Python API (`table.sql()`), each query instantiates a new DataFusion `SessionContext` and registers all standard scalar/aggregate functions, vector operators, and graph UDFs from scratch before planning begins.
 2. **Morsel Execution vs Async Channels**: DuckDB executes queries synchronously using C++ morsel work-stealing, whereas DataFusion routes batches across 32 async Tokio channels (`RoundRobinBatch(32)`), introducing channel serialization overhead on sub-million row tables.
 3. **Differential Oracle Invariance**: Across all selective, low-selectivity (99.5%), high-cardinality `IN` lists (50 items), and string wildcards, BenoDB achieves 100% mathematical equality against DuckDB with no pathological performance cliff.
 
@@ -396,14 +396,14 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 ### 1. Graph Degree Skew (Power-Law / Scale-Free Network)
 
 - **Dataset**: Scale-free network (20,000 nodes, 99,975 edges, max node degree = 667)
-- **Global PageRank (20 iterations)**: **17.6 ms**
+- **Global PageRank (20 iterations)**: **17.5 ms**
 
 | Degree Stratum | Avg Degree | 2-Hop Subgraph p50 | 2-Hop Subgraph p99 | Expanded Edges | Shortest Path p50 | Shortest Path p99 |
 |---|---|---|---|---|---|---|
-| **Low Degree (p25)** | 5.0 | **29.66 ms** | 54.75 ms | 239.0 | 0.04 ms | 4.55 ms |
-| **Median Degree (p50)** | 6.5 | **29.24 ms** | 32.59 ms | 347.0 | 0.04 ms | 0.11 ms |
-| **High Degree (p90)** | 10.6 | **29.95 ms** | 32.71 ms | 564.0 | 0.06 ms | 0.34 ms |
-| **Supernode Hub (p99+)** | 92.9 | **30.40 ms** | 34.64 ms | 5,676.0 | 0.08 ms | 0.21 ms |
+| **Low Degree (p25)** | 5.0 | **29.34 ms** | 43.01 ms | 239.0 | 0.03 ms | 4.66 ms |
+| **Median Degree (p50)** | 6.5 | **28.48 ms** | 30.48 ms | 347.0 | 0.04 ms | 0.07 ms |
+| **High Degree (p90)** | 10.6 | **28.25 ms** | 29.98 ms | 564.0 | 0.06 ms | 0.32 ms |
+| **Supernode Hub (p99+)** | 92.9 | **28.68 ms** | 31.49 ms | 5,676.0 | 0.07 ms | 0.22 ms |
 
 ### 2. Relational Filter Skew (Zipfian 80/20 Hot-Key Workload)
 
@@ -412,9 +412,9 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Query Pattern | Selectivity / Match Density | p50 Latency | p90 Latency | p99 Latency | Tail Inflation (p99/p50) | Status |
 |---|---|---|---|---|---|---|
-| **Hot-Key Point Filter** | Dense (Heavy Aggregation) | **5.10 ms** | - | 6.34 ms | 1.24x | ✅ PASS |
-| **Cold-Key Point Filter** | Sparse (Pruned Scans) | **4.80 ms** | - | 5.82 ms | 1.21x | ✅ PASS |
-| **Production Workload Mix (80/20)** | 80% Hot / 20% Cold | **4.79 ms** | 5.19 ms | **6.76 ms** | **1.41x** | ✅ PASS |
+| **Hot-Key Point Filter** | Dense (Heavy Aggregation) | **5.01 ms** | - | 7.91 ms | 1.58x | ✅ PASS |
+| **Cold-Key Point Filter** | Sparse (Pruned Scans) | **4.59 ms** | - | 6.86 ms | 1.49x | ✅ PASS |
+| **Production Workload Mix (80/20)** | 80% Hot / 20% Cold | **4.71 ms** | 4.97 ms | **5.29 ms** | **1.12x** | ✅ PASS |
 
 ### Skew Resilience Invariants Verified
 - **CSR Graph Supernode Traversal**: 2-hop neighborhood expansion on high-degree supernodes expands thousands of edges in low single-digit milliseconds without thrashing memory.
@@ -428,17 +428,17 @@ BenoDB's embedded Rust engine parses the raw edge lists and builds an in-memory 
 
 | Field | Value |
 |---|---|
-| Started | 2026-12-13T23:16:10Z |
-| Finished | 2026-12-13T23:18:37Z |
+| Started | 2026-12-28T16:35:46Z |
+| Finished | 2026-12-28T16:40:12Z |
 | Soak duration | 60s |
 | Result | PASSED |
 
 ## Soak stats
 
 ```
-[soak-stats] test=mixed_workload_soak writes=372 duration_s=60 rows=22000 peak_rss_mb=679
-[soak-stats] test=maintenance_churn_soak rounds=53 duration_s=60 rows=1000 peak_rss_mb=678
-[soak-stats] test=multi_writer_soak writers=8 ops=2227 duration_s=60 rows=44412 peak_rss_mb=989
+[soak-stats] test=maintenance_churn_soak rounds=53 duration_s=60 rows=1000 peak_rss_mb=685
+[soak-stats] test=mixed_workload_soak writes=366 duration_s=60 rows=16000 peak_rss_mb=678
+[soak-stats] test=multi_writer_soak writers=8 ops=2223 duration_s=60 rows=96264 peak_rss_mb=1020
 ```
 
 
@@ -526,39 +526,39 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | f32 | 1.0 | 6664.8 | 0.142 | 0.256 | 6514.6 | 0.149 | 0.252 | 0.65 | 65.6 |
-| hnswlib | f32 | 1.0 | 6227.6 | 0.153 | 0.29 | 2420.8 | 0.404 | 0.533 | 1.357 | 65.69 |
-| pgvector | f32 | 1.0 | 1002.0 | 0.961 | 1.503 | 911.3 | 1.077 | 1.627 | 10.577 | 166.35 |
-| weaviate | f32 | 1.0 | 948.0 | 1.051 | 1.318 | 676.1 | 1.465 | 1.918 | 4.829 | 62.72 |
-| **benodb** | **f32** | **0.9976** | **994.4** | **1.0** | **1.228** | **670.6** | **1.488** | **1.829** | **2.619** | **194.96** |
-| lancedb | f32 | 1.0 | 769.7 | 1.272 | 1.707 | 652.9 | 1.5 | 2.109 | 1.353 | 128.71 |
-| qdrant | f32 | 1.0 | 787.0 | 1.251 | 1.731 | 560.4 | 1.769 | 2.23 | 3.413 | 62.72 |
-| milvus | f32 | 1.0 | 633.8 | 1.558 | 2.031 | 488.4 | 2.014 | 2.815 | 9.998 | 62.72 |
-| duckdb | f32 | 0.997 | 433.8 | 2.288 | 3.07 | 338.7 | 2.966 | 3.797 | 2.906 | 65.22 |
-| opensearch | f32 | 1.0 | 403.4 | 2.426 | 3.338 | 303.4 | 3.235 | 4.246 | 7.823 | 153.71 |
+| faiss | f32 | 1.0 | 6312.3 | 0.151 | 0.271 | 6149.5 | 0.16 | 0.27 | 0.654 | 65.6 |
+| hnswlib | f32 | 1.0 | 5968.0 | 0.16 | 0.308 | 2393.5 | 0.411 | 0.533 | 1.362 | 65.69 |
+| pgvector | f32 | 1.0 | 1000.9 | 0.974 | 1.485 | 910.2 | 1.086 | 1.554 | 10.305 | 166.35 |
+| **benodb** | **f32** | **0.9976** | **1365.8** | **0.723** | **0.967** | **816.3** | **1.22** | **1.552** | **2.309** | **194.96** |
+| lancedb | f32 | 0.9998 | 846.6 | 1.172 | 1.396 | 711.9 | 1.394 | 1.696 | 1.377 | 128.71 |
+| weaviate | f32 | 1.0 | 967.1 | 1.026 | 1.348 | 689.0 | 1.431 | 1.994 | 3.98 | 62.72 |
+| qdrant | f32 | 1.0 | 810.6 | 1.218 | 1.648 | 566.4 | 1.76 | 2.24 | 3.013 | 62.72 |
+| milvus | f32 | 1.0 | 639.8 | 1.546 | 1.948 | 495.5 | 1.986 | 2.604 | 9.9 | 62.72 |
+| duckdb | f32 | 0.9988 | 469.2 | 2.132 | 2.612 | 360.6 | 2.775 | 3.367 | 2.093 | 65.22 |
+| opensearch | f32 | 1.0 | 391.3 | 2.491 | 4.163 | 296.8 | 3.327 | 4.465 | 7.652 | 153.71 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | sq | 0.9864 | 6624.1 | 0.149 | 0.204 | 6421.7 | 0.155 | 0.204 | 0.534 | 18.57 |
-| lancedb | sq | 1.0 | 863.8 | 1.136 | 1.508 | 728.1 | 1.345 | 1.853 | 0.852 | 81.67 |
-| **benodb** | **sq** | **0.9976** | **1757.8** | **0.563** | **0.718** | **711.8** | **1.383** | **1.713** | **4.644** | **147.93** |
-| weaviate | sq | 1.0 | 960.9 | 1.035 | 1.349 | 681.6 | 1.452 | 1.964 | 4.874 | 15.68 |
-| qdrant | sq | 0.995 | 890.8 | 1.103 | 1.473 | 618.9 | 1.601 | 1.983 | 3.197 | 15.68 |
-| milvus_hnsw | sq | 0.9864 | 641.1 | 1.536 | 2.032 | 499.0 | 1.975 | 2.514 | 10.413 | 62.72 |
+| faiss | sq | 0.9864 | 7394.3 | 0.134 | 0.192 | 7169.3 | 0.139 | 0.194 | 0.537 | 18.57 |
+| lancedb | sq | 1.0 | 881.6 | 1.128 | 1.356 | 732.7 | 1.352 | 1.604 | 0.826 | 81.67 |
+| **benodb** | **sq** | **0.9976** | **1793.8** | **0.555** | **0.632** | **721.0** | **1.378** | **1.522** | **3.884** | **147.93** |
+| weaviate | sq | 1.0 | 924.0 | 1.076 | 1.377 | 662.0 | 1.495 | 2.033 | 4.918 | 15.68 |
+| qdrant | sq | 0.9924 | 969.3 | 1.01 | 1.362 | 659.5 | 1.502 | 1.922 | 3.014 | 15.68 |
+| milvus_hnsw | sq | 0.9866 | 635.3 | 1.546 | 1.952 | 497.8 | 1.987 | 2.43 | 9.842 | 62.72 |
 
 #### BenoQuant, 4-bit Blocked8 rotation + 4-bit (`tq4`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq4** | **0.9968** | **1338.8** | **0.734** | **0.953** | **548.6** | **1.793** | **2.325** | **3.059** | **140.12** |
+| **benodb** | **tq4** | **0.9968** | **1233.1** | **0.803** | **0.986** | **518.9** | **1.914** | **2.273** | **2.779** | **140.12** |
 
 #### BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq8** | **0.9972** | **1776.9** | **0.549** | **0.728** | **716.5** | **1.367** | **1.723** | **2.415** | **147.92** |
+| **benodb** | **tq8** | **0.9972** | **1808.3** | **0.55** | **0.648** | **721.1** | **1.377** | **1.599** | **2.467** | **147.92** |
 
 ### Vector — `gist-960-euclidean`
 
@@ -566,39 +566,39 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | f32 | 0.9916 | 3283.8 | 0.293 | 0.64 | 3227.5 | 0.297 | 0.668 | 1.142 | 79.68 |
-| hnswlib | f32 | 0.9912 | 2780.9 | 0.36 | 0.542 | 1500.6 | 0.664 | 0.872 | 2.794 | 79.77 |
-| **benodb** | **f32** | **0.9776** | **791.3** | **1.225** | **2.121** | **567.6** | **1.712** | **2.894** | **4.673** | **237.25** |
-| lancedb | f32 | 0.998 | 571.2 | 1.747 | 2.268 | 488.2 | 2.044 | 2.653 | 2.588 | 156.75 |
-| weaviate | f32 | 0.9912 | 677.3 | 1.457 | 2.13 | 482.7 | 2.01 | 3.089 | 6.075 | 76.8 |
-| milvus | f32 | 0.9944 | 558.8 | 1.786 | 2.244 | 436.3 | 2.28 | 2.772 | 11.367 | 76.8 |
-| qdrant | f32 | 0.9988 | 595.8 | 1.686 | 2.051 | 393.7 | 2.55 | 2.929 | 4.357 | 76.8 |
-| pgvector | f32 | 0.9988 | 387.3 | 2.594 | 3.529 | 343.3 | 2.936 | 3.772 | 22.762 | 247.28 |
-| duckdb | f32 | 0.9902 | 344.8 | 2.863 | 3.856 | 263.1 | 3.741 | 5.552 | 3.595 | 79.69 |
-| opensearch | f32 | 0.9936 | 222.0 | 4.494 | 6.243 | 133.8 | 7.452 | 9.272 | 18.521 | 352.86 |
+| faiss | f32 | 0.9916 | 3591.8 | 0.273 | 0.427 | 3536.4 | 0.273 | 0.44 | 1.124 | 79.68 |
+| hnswlib | f32 | 0.9914 | 2833.0 | 0.349 | 0.546 | 1513.2 | 0.659 | 0.883 | 2.738 | 79.77 |
+| **benodb** | **f32** | **0.9776** | **1051.5** | **0.954** | **1.133** | **692.7** | **1.443** | **1.671** | **3.076** | **237.25** |
+| weaviate | f32 | 0.991 | 727.5 | 1.379 | 1.711 | 526.7 | 1.889 | 2.374 | 5.981 | 76.8 |
+| lancedb | f32 | 0.9982 | 609.0 | 1.647 | 1.974 | 516.9 | 1.946 | 2.295 | 2.619 | 156.74 |
+| milvus | f32 | 0.9944 | 550.1 | 1.8 | 2.307 | 428.7 | 2.325 | 2.901 | 12.006 | 76.8 |
+| qdrant | f32 | 0.9978 | 587.2 | 1.697 | 2.175 | 386.2 | 2.607 | 3.115 | 4.44 | 76.8 |
+| pgvector | f32 | 0.9988 | 401.3 | 2.476 | 3.29 | 357.0 | 2.829 | 3.681 | 23.281 | 247.29 |
+| duckdb | f32 | 0.9884 | 376.3 | 2.647 | 3.358 | 290.5 | 3.445 | 4.405 | 2.955 | 79.69 |
+| opensearch | f32 | 0.9912 | 249.7 | 3.853 | 6.115 | 144.4 | 6.789 | 9.574 | 15.957 | 352.97 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | sq | 0.9812 | 3993.5 | 0.259 | 0.324 | 3920.8 | 0.26 | 0.338 | 0.878 | 22.09 |
-| **benodb** | **sq** | **0.9776** | **1625.4** | **0.598** | **0.938** | **663.7** | **1.466** | **1.96** | **7.208** | **179.67** |
-| weaviate | sq | 0.9912 | 697.4 | 1.431 | 2.001 | 501.9 | 1.965 | 2.837 | 6.075 | 19.2 |
-| qdrant | sq | 0.9534 | 761.2 | 1.299 | 1.596 | 469.3 | 2.11 | 2.563 | 4.574 | 19.2 |
-| milvus_hnsw | sq | 0.9838 | 570.8 | 1.735 | 2.248 | 446.3 | 2.226 | 2.802 | 10.991 | 76.8 |
-| lancedb | sq | 0.9986 | 480.5 | 2.053 | 2.856 | 436.9 | 2.244 | 3.019 | 1.171 | 99.14 |
+| faiss | sq | 0.9812 | 4080.1 | 0.254 | 0.309 | 4006.6 | 0.259 | 0.318 | 0.898 | 22.09 |
+| weaviate | sq | 0.9914 | 720.7 | 1.379 | 1.885 | 520.2 | 1.916 | 2.487 | 5.983 | 19.2 |
+| lancedb | sq | 0.9988 | 530.3 | 1.863 | 2.349 | 475.3 | 2.087 | 2.579 | 1.676 | 99.15 |
+| qdrant | sq | 0.9548 | 783.2 | 1.26 | 1.652 | 466.1 | 2.122 | 2.586 | 5.084 | 19.2 |
+| milvus_hnsw | sq | 0.9836 | 577.0 | 1.715 | 2.182 | 453.1 | 2.176 | 2.705 | 10.961 | 76.8 |
+| **benodb** | **sq** | **0.9776** | **1620.7** | **0.614** | **0.769** | **449.9** | **1.968** | **4.788** | **6.899** | **179.67** |
 
 #### BenoQuant, 4-bit Blocked8 rotation + 4-bit (`tq4`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq4** | **0.976** | **1146.6** | **0.869** | **1.07** | **500.2** | **1.974** | **2.438** | **4.577** | **170.09** |
+| **benodb** | **tq4** | **0.976** | **1164.4** | **0.851** | **1.104** | **485.5** | **2.054** | **2.452** | **4.736** | **170.09** |
 
 #### BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq8** | **0.9778** | **1670.5** | **0.589** | **0.767** | **665.9** | **1.495** | **1.844** | **3.54** | **179.65** |
+| **benodb** | **tq8** | **0.9778** | **1677.8** | **0.585** | **0.743** | **464.7** | **1.848** | **4.55** | **4.11** | **179.65** |
 
 ### Vector — `glove-100-angular`
 
@@ -606,39 +606,39 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | f32 | 0.9826 | 7608.4 | 0.133 | 0.169 | 7395.8 | 0.137 | 0.162 | 0.401 | 10.88 |
-| hnswlib | f32 | 0.9758 | 8412.7 | 0.121 | 0.151 | 6123.1 | 0.166 | 0.204 | 0.556 | 10.97 |
-| **benodb** | **f32** | **0.9908** | **1811.8** | **0.544** | **0.669** | **1380.7** | **0.718** | **0.855** | **1.285** | **30.51** |
-| qdrant | f32 | 1.0 | 1038.8 | 0.946 | 1.212 | 897.5 | 1.105 | 1.423 | 0.873 | 8.0 |
-| weaviate | f32 | 0.9758 | 956.5 | 1.046 | 1.258 | 890.6 | 1.111 | 1.437 | 4.119 | 8.0 |
-| lancedb | f32 | 0.977 | 879.8 | 1.116 | 1.45 | 824.1 | 1.202 | 1.498 | 0.663 | 19.27 |
-| pgvector | f32 | 0.9854 | 757.4 | 1.329 | 1.799 | 740.2 | 1.369 | 1.697 | 5.972 | 24.85 |
-| duckdb | f32 | 0.9776 | 608.5 | 1.59 | 2.38 | 559.1 | 1.727 | 2.673 | 1.98 | 8.91 |
-| milvus | f32 | 0.984 | 658.0 | 1.495 | 1.875 | 526.3 | 1.87 | 2.365 | 9.412 | 8.0 |
-| opensearch | f32 | 0.997 | 372.8 | 2.61 | 3.994 | 323.9 | 3.052 | 4.008 | 6.217 | 47.13 |
+| faiss | f32 | 0.9826 | 7469.2 | 0.136 | 0.164 | 7295.0 | 0.139 | 0.171 | 0.389 | 10.88 |
+| hnswlib | f32 | 0.9766 | 8750.8 | 0.116 | 0.17 | 6310.1 | 0.159 | 0.211 | 0.625 | 10.97 |
+| **benodb** | **f32** | **0.9916** | **1725.6** | **0.579** | **0.682** | **1340.1** | **0.74** | **0.858** | **1.386** | **30.51** |
+| qdrant | f32 | 1.0 | 1060.7 | 0.932 | 1.123 | 961.3 | 1.027 | 1.239 | 0.873 | 8.0 |
+| weaviate | f32 | 0.976 | 968.4 | 1.034 | 1.231 | 908.1 | 1.102 | 1.307 | 4.156 | 8.0 |
+| lancedb | f32 | 0.976 | 919.3 | 1.084 | 1.281 | 852.2 | 1.171 | 1.408 | 0.663 | 19.27 |
+| pgvector | f32 | 0.9854 | 770.5 | 1.324 | 1.631 | 750.7 | 1.358 | 1.676 | 6.012 | 24.85 |
+| duckdb | f32 | 0.9784 | 738.7 | 1.348 | 1.633 | 674.6 | 1.472 | 1.743 | 1.967 | 8.91 |
+| milvus | f32 | 0.9842 | 638.5 | 1.527 | 1.919 | 512.4 | 1.894 | 2.452 | 8.684 | 8.0 |
+| opensearch | f32 | 0.9964 | 418.7 | 2.368 | 3.059 | 359.9 | 2.749 | 3.558 | 6.127 | 47.13 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | sq | 0.9704 | 2211.6 | 0.467 | 0.535 | 2194.6 | 0.469 | 0.544 | 1.833 | 4.88 |
-| **benodb** | **sq** | **0.9902** | **2120.9** | **0.468** | **0.582** | **1009.4** | **0.976** | **1.234** | **1.721** | **24.51** |
-| qdrant | sq | 1.0 | 1056.1 | 0.93 | 1.235 | 951.9 | 1.032 | 1.29 | 0.859 | 2.0 |
-| weaviate | sq | 0.9754 | 924.7 | 1.067 | 1.387 | 877.4 | 1.13 | 1.472 | 4.238 | 2.0 |
-| lancedb | sq | 0.9726 | 519.2 | 1.91 | 2.304 | 512.4 | 1.945 | 2.38 | 0.618 | 13.28 |
-| milvus_hnsw | sq | 0.9626 | 527.8 | 1.865 | 2.332 | 439.6 | 2.25 | 2.785 | 13.132 | 8.0 |
+| faiss | sq | 0.9704 | 2207.0 | 0.466 | 0.544 | 2183.0 | 0.469 | 0.547 | 1.856 | 4.88 |
+| **benodb** | **sq** | **0.991** | **2153.1** | **0.461** | **0.531** | **1031.9** | **0.963** | **1.099** | **1.901** | **24.51** |
+| qdrant | sq | 1.0 | 1039.1 | 0.931 | 1.243 | 950.1 | 1.029 | 1.363 | 0.84 | 2.0 |
+| weaviate | sq | 0.9756 | 972.2 | 1.028 | 1.274 | 904.0 | 1.096 | 1.498 | 4.202 | 2.0 |
+| lancedb | sq | 0.9768 | 563.6 | 1.77 | 2.094 | 557.9 | 1.791 | 2.093 | 0.567 | 13.27 |
+| milvus_hnsw | sq | 0.962 | 530.8 | 1.87 | 2.192 | 439.9 | 2.235 | 2.836 | 14.131 | 8.0 |
 
 #### BenoQuant, 4-bit Blocked8 rotation + 4-bit (`tq4`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq4** | **0.99** | **1982.8** | **0.502** | **0.601** | **827.4** | **1.201** | **1.405** | **1.386** | **23.59** |
+| **benodb** | **tq4** | **0.9908** | **1876.6** | **0.531** | **0.614** | **811.8** | **1.226** | **1.374** | **1.385** | **23.59** |
 
 #### BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq8** | **0.9908** | **2103.8** | **0.472** | **0.59** | **1024.4** | **0.958** | **1.266** | **1.218** | **24.59** |
+| **benodb** | **tq8** | **0.9916** | **2082.5** | **0.476** | **0.546** | **1022.0** | **0.974** | **1.089** | **1.193** | **24.59** |
 
 ### Vector — `glove-200-angular`
 
@@ -646,39 +646,39 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | f32 | 0.9494 | 5412.8 | 0.185 | 0.242 | 5286.9 | 0.19 | 0.248 | 0.564 | 18.88 |
-| hnswlib | f32 | 0.9462 | 6034.1 | 0.168 | 0.213 | 4054.8 | 0.249 | 0.321 | 0.871 | 18.97 |
-| **benodb** | **f32** | **0.9578** | **1550.7** | **0.642** | **0.832** | **1215.5** | **0.818** | **1.038** | **5.375** | **54.56** |
-| weaviate | f32 | 0.947 | 828.5 | 1.196 | 1.546 | 755.2 | 1.317 | 1.679 | 4.545 | 16.0 |
-| lancedb | f32 | 0.9476 | 778.9 | 1.265 | 1.595 | 717.7 | 1.374 | 1.815 | 0.792 | 35.25 |
-| qdrant | f32 | 1.0 | 872.9 | 1.114 | 1.547 | 694.6 | 1.412 | 1.96 | 1.456 | 16.0 |
-| pgvector | f32 | 0.964 | 670.4 | 1.519 | 1.855 | 643.5 | 1.574 | 1.882 | 7.93 | 42.27 |
-| milvus | f32 | 0.9546 | 624.7 | 1.579 | 2.011 | 503.3 | 1.944 | 2.652 | 9.986 | 16.0 |
-| duckdb | f32 | 0.9434 | 497.3 | 1.965 | 3.019 | 439.4 | 2.225 | 3.368 | 2.515 | 17.3 |
-| opensearch | f32 | 0.9846 | 140.1 | 6.968 | 11.969 | 125.5 | 7.768 | 14.258 | 12.454 | 182.25 |
+| faiss | f32 | 0.9494 | 5529.9 | 0.183 | 0.225 | 5417.9 | 0.188 | 0.222 | 0.548 | 18.88 |
+| hnswlib | f32 | 0.9472 | 6105.0 | 0.168 | 0.214 | 4093.0 | 0.247 | 0.301 | 0.917 | 18.97 |
+| **benodb** | **f32** | **0.9592** | **1582.9** | **0.632** | **0.816** | **1242.1** | **0.797** | **0.986** | **5.051** | **54.56** |
+| lancedb | f32 | 0.9438 | 873.9 | 1.139 | 1.373 | 801.3 | 1.241 | 1.496 | 0.786 | 35.25 |
+| weaviate | f32 | 0.9462 | 833.6 | 1.187 | 1.559 | 763.1 | 1.31 | 1.762 | 4.456 | 16.0 |
+| qdrant | f32 | 1.0 | 844.0 | 1.171 | 1.451 | 689.2 | 1.424 | 1.822 | 1.293 | 16.0 |
+| pgvector | f32 | 0.965 | 656.7 | 1.546 | 1.853 | 630.9 | 1.615 | 1.91 | 7.885 | 42.27 |
+| duckdb | f32 | 0.9472 | 638.0 | 1.559 | 1.913 | 559.9 | 1.782 | 2.145 | 2.278 | 17.3 |
+| milvus | f32 | 0.9584 | 622.2 | 1.583 | 1.888 | 503.2 | 1.965 | 2.402 | 10.266 | 16.0 |
+| opensearch | f32 | 0.9834 | 140.2 | 6.798 | 13.686 | 125.3 | 7.581 | 14.616 | 11.958 | 186.27 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | sq | 0.9402 | 7156.4 | 0.14 | 0.175 | 6950.0 | 0.145 | 0.181 | 0.576 | 6.89 |
-| **benodb** | **sq** | **0.9574** | **2051.2** | **0.485** | **0.613** | **1018.9** | **0.976** | **1.133** | **10.791** | **42.56** |
-| qdrant | sq | 1.0 | 946.9 | 1.03 | 1.34 | 779.6 | 1.253 | 1.642 | 1.275 | 4.0 |
-| weaviate | sq | 0.9464 | 815.9 | 1.218 | 1.567 | 736.0 | 1.342 | 1.881 | 4.589 | 4.0 |
-| milvus_hnsw | sq | 0.9436 | 634.4 | 1.567 | 1.837 | 514.7 | 1.927 | 2.361 | 10.894 | 16.0 |
-| lancedb | sq | 0.944 | 492.2 | 1.989 | 2.849 | 478.7 | 2.049 | 2.873 | 0.72 | 23.26 |
+| faiss | sq | 0.9402 | 6827.9 | 0.147 | 0.175 | 6680.3 | 0.151 | 0.181 | 0.566 | 6.89 |
+| **benodb** | **sq** | **0.9588** | **2052.0** | **0.48** | **0.602** | **993.8** | **0.996** | **1.202** | **10.849** | **42.56** |
+| weaviate | sq | 0.947 | 860.5 | 1.154 | 1.416 | 775.6 | 1.284 | 1.576 | 4.485 | 4.0 |
+| qdrant | sq | 1.0 | 956.5 | 1.036 | 1.246 | 760.0 | 1.282 | 1.627 | 1.317 | 4.0 |
+| lancedb | sq | 0.9472 | 563.2 | 1.76 | 2.065 | 549.7 | 1.809 | 2.113 | 0.675 | 23.26 |
+| milvus_hnsw | sq | 0.944 | 640.0 | 1.549 | 1.812 | 515.9 | 1.933 | 2.356 | 10.851 | 16.0 |
 
 #### BenoQuant, 4-bit Blocked8 rotation + 4-bit (`tq4`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq4** | **0.9572** | **1734.2** | **0.573** | **0.734** | **778.2** | **1.277** | **1.549** | **5.643** | **40.6** |
+| **benodb** | **tq4** | **0.9586** | **1744.2** | **0.568** | **0.715** | **780.7** | **1.274** | **1.439** | **5.187** | **40.6** |
 
 #### BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq8** | **0.958** | **2059.9** | **0.477** | **0.654** | **1014.3** | **0.976** | **1.174** | **3.938** | **42.56** |
+| **benodb** | **tq8** | **0.9594** | **2099.3** | **0.474** | **0.579** | **993.9** | **0.985** | **1.281** | **3.516** | **42.56** |
 
 ### Vector — `lastfm-64-dot`
 
@@ -686,39 +686,39 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | f32 | 0.9964 | 15684.0 | 0.065 | 0.087 | 14985.8 | 0.068 | 0.099 | 0.209 | 8.08 |
-| hnswlib | f32 | 0.9908 | 21059.1 | 0.048 | 0.065 | 12894.6 | 0.078 | 0.103 | 0.273 | 8.17 |
-| **benodb** | **f32** | **0.9722** | **2155.1** | **0.464** | **0.576** | **1564.6** | **0.632** | **0.79** | **4.193** | **22.08** |
-| pgvector | f32 | 0.996 | 1302.7 | 0.762 | 0.967 | 1264.1 | 0.785 | 1.048 | 5.972 | 18.51 |
-| weaviate | f32 | 0.9916 | 1216.4 | 0.806 | 1.034 | 1136.7 | 0.863 | 1.078 | 3.83 | 5.2 |
-| qdrant | f32 | 1.0 | 1097.5 | 0.895 | 1.123 | 1011.8 | 0.978 | 1.192 | 0.654 | 5.2 |
-| lancedb | f32 | 0.9992 | 971.2 | 1.02 | 1.321 | 910.9 | 1.089 | 1.495 | 0.434 | 13.6 |
-| duckdb | f32 | 0.9912 | 880.3 | 1.111 | 1.52 | 798.0 | 1.233 | 1.625 | 1.294 | 5.98 |
-| opensearch | f32 | 0.974 | 765.5 | 1.304 | 1.571 | 649.8 | 1.535 | 1.845 | 3.507 | 32.26 |
-| milvus | f32 | 0.9958 | 730.1 | 1.347 | 1.704 | 585.5 | 1.685 | 2.053 | 8.157 | 5.2 |
+| hnswlib | f32 | 0.9914 | 20460.5 | 0.05 | 0.073 | 12479.3 | 0.08 | 0.113 | 0.349 | 8.17 |
+| faiss | f32 | 0.9964 | 15724.1 | 0.065 | 0.086 | 4751.8 | 0.068 | 0.097 | 0.204 | 8.08 |
+| **benodb** | **f32** | **0.9918** | **2117.8** | **0.466** | **0.591** | **1560.1** | **0.633** | **0.781** | **4.559** | **22.08** |
+| pgvector | f32 | 0.996 | 1308.9 | 0.76 | 0.963 | 1266.7 | 0.783 | 1.01 | 5.963 | 18.51 |
+| weaviate | f32 | 0.9912 | 1212.3 | 0.811 | 0.978 | 1148.2 | 0.865 | 1.063 | 4.026 | 5.2 |
+| qdrant | f32 | 1.0 | 1139.7 | 0.858 | 1.071 | 1058.8 | 0.932 | 1.17 | 0.656 | 5.2 |
+| lancedb | f32 | 0.9976 | 1081.9 | 0.918 | 1.087 | 1012.0 | 0.983 | 1.141 | 0.439 | 13.59 |
+| duckdb | f32 | 0.991 | 909.1 | 1.084 | 1.386 | 827.1 | 1.195 | 1.456 | 1.18 | 5.98 |
+| opensearch | f32 | 0.9722 | 748.8 | 1.284 | 2.057 | 639.7 | 1.504 | 2.286 | 3.898 | 32.26 |
+| milvus | f32 | 0.9968 | 727.2 | 1.363 | 1.712 | 581.8 | 1.683 | 2.367 | 8.881 | 5.2 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | sq | 0.9826 | 9966.1 | 0.1 | 0.124 | 9748.1 | 0.102 | 0.129 | 0.443 | 4.18 |
-| **benodb** | **sq** | **0.935** | **2378.7** | **0.415** | **0.528** | **1109.3** | **0.888** | **1.151** | **5.348** | **18.18** |
-| weaviate | sq | 0.9912 | 1177.4 | 0.829 | 1.305 | 1096.4 | 0.887 | 1.497 | 3.863 | 1.3 |
-| qdrant | sq | 1.0 | 1094.3 | 0.892 | 1.14 | 1001.5 | 0.984 | 1.235 | 0.653 | 1.3 |
-| milvus_hnsw | sq | 0.9856 | 706.9 | 1.391 | 1.76 | 574.7 | 1.713 | 2.302 | 8.755 | 5.2 |
-| lancedb | sq | 0.9534 | 548.3 | 1.789 | 2.48 | 552.1 | 1.795 | 2.196 | 0.468 | 7.91 |
+| faiss | sq | 0.9826 | 10107.0 | 0.099 | 0.119 | 9918.7 | 0.101 | 0.126 | 0.443 | 4.18 |
+| weaviate | sq | 0.9842 | 1209.2 | 0.816 | 1.011 | 1138.0 | 0.869 | 1.204 | 3.866 | 1.3 |
+| **benodb** | **sq** | **0.9922** | **2288.1** | **0.433** | **0.521** | **1097.8** | **0.906** | **1.061** | **4.951** | **18.18** |
+| qdrant | sq | 1.0 | 1129.1 | 0.869 | 1.082 | 1029.6 | 0.946 | 1.221 | 0.646 | 1.3 |
+| lancedb | sq | 0.9558 | 595.9 | 1.678 | 1.887 | 592.6 | 1.685 | 1.963 | 0.468 | 7.89 |
+| milvus_hnsw | sq | 0.9832 | 713.7 | 1.38 | 1.659 | 580.3 | 1.706 | 2.013 | 9.336 | 5.2 |
 
 #### BenoQuant, 4-bit Blocked8 rotation + 4-bit (`tq4`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq4** | **0.9108** | **2198.5** | **0.444** | **0.583** | **873.3** | **1.121** | **1.531** | **2.74** | **17.64** |
+| **benodb** | **tq4** | **0.9286** | **2268.4** | **0.437** | **0.518** | **895.7** | **1.112** | **1.236** | **2.433** | **17.64** |
 
 #### BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq8** | **0.936** | **2287.1** | **0.436** | **0.508** | **1114.1** | **0.895** | **0.995** | **3.789** | **18.32** |
+| **benodb** | **tq8** | **0.9556** | **2323.3** | **0.428** | **0.505** | **1095.3** | **0.908** | **1.031** | **3.69** | **18.32** |
 
 ### Vector — `mnist-784-euclidean`
 
@@ -726,39 +726,39 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | f32 | 0.9998 | 5359.8 | 0.177 | 0.318 | 5214.4 | 0.176 | 0.324 | 0.831 | 65.6 |
-| hnswlib | f32 | 1.0 | 4277.6 | 0.231 | 0.392 | 1903.8 | 0.519 | 0.696 | 1.742 | 65.69 |
-| pgvector | f32 | 1.0 | 926.1 | 1.06 | 1.691 | 870.2 | 1.114 | 1.848 | 11.779 | 166.35 |
-| weaviate | f32 | 0.9998 | 886.5 | 1.127 | 1.473 | 643.5 | 1.531 | 2.038 | 5.13 | 62.72 |
-| **benodb** | **f32** | **0.9894** | **853.6** | **1.175** | **1.424** | **604.6** | **1.656** | **1.948** | **2.683** | **194.93** |
-| lancedb | f32 | 0.9998 | 701.5 | 1.414 | 1.897 | 603.5 | 1.634 | 2.137 | 1.482 | 128.83 |
-| qdrant | f32 | 0.9998 | 711.0 | 1.391 | 1.847 | 535.6 | 1.864 | 2.283 | 2.904 | 62.72 |
-| milvus | f32 | 0.9996 | 608.9 | 1.627 | 2.075 | 474.7 | 2.089 | 2.564 | 10.551 | 62.72 |
-| duckdb | f32 | 0.998 | 435.6 | 2.269 | 3.489 | 317.2 | 2.96 | 4.532 | 2.655 | 65.22 |
-| opensearch | f32 | 1.0 | 318.7 | 3.102 | 5.037 | 250.8 | 3.927 | 6.108 | 8.448 | 137.32 |
+| faiss | f32 | 0.9998 | 5419.4 | 0.176 | 0.31 | 5275.4 | 0.175 | 0.323 | 0.833 | 65.6 |
+| hnswlib | f32 | 1.0 | 4585.8 | 0.215 | 0.376 | 2127.9 | 0.46 | 0.639 | 1.863 | 65.69 |
+| pgvector | f32 | 1.0 | 839.3 | 1.161 | 1.776 | 785.2 | 1.25 | 2.004 | 11.502 | 166.35 |
+| **benodb** | **f32** | **0.9892** | **1164.5** | **0.855** | **1.143** | **735.7** | **1.347** | **1.745** | **2.416** | **194.93** |
+| lancedb | f32 | 0.9998 | 714.8 | 1.393 | 1.726 | 603.0 | 1.648 | 2.109 | 1.513 | 128.83 |
+| weaviate | f32 | 1.0 | 832.6 | 1.196 | 1.597 | 599.4 | 1.647 | 2.275 | 5.171 | 62.72 |
+| qdrant | f32 | 1.0 | 734.9 | 1.355 | 1.774 | 558.2 | 1.792 | 2.244 | 2.99 | 62.72 |
+| milvus | f32 | 0.9996 | 552.7 | 1.78 | 2.545 | 431.5 | 2.278 | 3.184 | 10.633 | 62.72 |
+| duckdb | f32 | 0.998 | 449.6 | 2.202 | 2.829 | 348.2 | 2.833 | 3.726 | 2.479 | 65.22 |
+| opensearch | f32 | 1.0 | 285.3 | 3.355 | 6.113 | 230.1 | 4.216 | 6.864 | 8.531 | 137.32 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | sq | 0.9916 | 5413.7 | 0.19 | 0.259 | 5273.0 | 0.191 | 0.275 | 0.688 | 18.57 |
-| **benodb** | **sq** | **0.9894** | **1737.4** | **0.569** | **0.703** | **1012.6** | **0.983** | **1.172** | **5.371** | **147.9** |
-| lancedb | sq | 0.9996 | 824.4 | 1.195 | 1.538 | 693.1 | 1.419 | 1.845 | 0.883 | 81.79 |
-| qdrant | sq | 0.9936 | 923.0 | 1.064 | 1.449 | 682.8 | 1.45 | 1.764 | 2.871 | 15.68 |
-| weaviate | sq | 1.0 | 874.5 | 1.137 | 1.444 | 634.1 | 1.554 | 2.093 | 5.109 | 15.68 |
-| milvus_hnsw | sq | 0.9912 | 620.8 | 1.589 | 2.042 | 484.4 | 2.028 | 2.689 | 10.296 | 62.72 |
+| faiss | sq | 0.9916 | 5744.5 | 0.173 | 0.325 | 5593.2 | 0.173 | 0.299 | 0.788 | 18.57 |
+| **benodb** | **sq** | **0.9894** | **1604.0** | **0.619** | **0.753** | **940.8** | **1.054** | **1.272** | **4.336** | **147.9** |
+| lancedb | sq | 0.9998 | 860.5 | 1.158 | 1.446 | 716.3 | 1.388 | 1.768 | 0.892 | 81.79 |
+| qdrant | sq | 0.9936 | 890.2 | 1.105 | 1.46 | 653.1 | 1.509 | 2.021 | 2.949 | 15.68 |
+| weaviate | sq | 0.9998 | 851.5 | 1.172 | 1.599 | 628.4 | 1.567 | 2.147 | 5.138 | 15.68 |
+| milvus_hnsw | sq | 0.9912 | 581.4 | 1.671 | 2.599 | 459.4 | 2.103 | 3.304 | 10.391 | 62.72 |
 
 #### BenoQuant, 4-bit Blocked8 rotation + 4-bit (`tq4`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq4** | **0.9896** | **1110.8** | **0.862** | **1.373** | **485.0** | **2.006** | **3.152** | **5.425** | **140.09** |
+| **benodb** | **tq4** | **0.9896** | **1082.9** | **0.917** | **1.119** | **473.0** | **2.088** | **2.565** | **2.933** | **140.09** |
 
 #### BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq8** | **0.9888** | **1735.2** | **0.559** | **0.781** | **702.3** | **1.392** | **1.802** | **4.404** | **147.89** |
+| **benodb** | **tq8** | **0.9888** | **1691.1** | **0.586** | **0.706** | **693.1** | **1.429** | **1.658** | **2.498** | **147.89** |
 
 ### Vector — `nytimes-256-angular`
 
@@ -766,39 +766,39 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | f32 | 0.924 | 4685.0 | 0.212 | 0.295 | 4611.6 | 0.217 | 0.285 | 0.648 | 23.36 |
-| hnswlib | f32 | 0.924 | 4428.8 | 0.225 | 0.305 | 3093.1 | 0.323 | 0.398 | 1.059 | 23.45 |
-| **benodb** | **f32** | **0.9854** | **1267.1** | **0.782** | **0.927** | **1022.7** | **0.971** | **1.149** | **1.669** | **68.03** |
-| qdrant | f32 | 0.9988 | 902.2 | 1.089 | 1.367 | 700.8 | 1.405 | 1.657 | 1.649 | 20.48 |
-| weaviate | f32 | 0.9266 | 767.2 | 1.284 | 1.81 | 688.5 | 1.439 | 1.852 | 4.777 | 20.48 |
-| lancedb | f32 | 0.9258 | 730.2 | 1.342 | 1.872 | 668.1 | 1.469 | 2.019 | 0.959 | 44.26 |
-| pgvector | f32 | 0.9464 | 560.1 | 1.784 | 2.221 | 530.4 | 1.874 | 2.355 | 9.269 | 50.91 |
-| duckdb | f32 | 0.9196 | 541.7 | 1.832 | 2.373 | 474.5 | 2.102 | 2.569 | 2.82 | 21.71 |
-| milvus | f32 | 0.9472 | 583.3 | 1.7 | 2.098 | 469.1 | 2.105 | 2.524 | 10.635 | 20.48 |
-| opensearch | f32 | 0.9804 | 111.5 | 8.873 | 11.576 | 100.2 | 9.883 | 12.82 | 14.582 | 221.26 |
+| faiss | f32 | 0.924 | 4603.6 | 0.217 | 0.276 | 4520.5 | 0.22 | 0.275 | 0.643 | 23.36 |
+| hnswlib | f32 | 0.925 | 4598.1 | 0.217 | 0.3 | 3180.2 | 0.314 | 0.41 | 1.056 | 23.45 |
+| **benodb** | **f32** | **0.9962** | **1159.1** | **0.854** | **1.014** | **939.6** | **1.055** | **1.278** | **2.222** | **68.03** |
+| lancedb | f32 | 0.9224 | 797.3 | 1.249 | 1.486 | 725.4 | 1.369 | 1.705 | 0.965 | 44.25 |
+| weaviate | f32 | 0.9236 | 804.4 | 1.239 | 1.52 | 718.3 | 1.385 | 1.729 | 4.765 | 20.48 |
+| qdrant | f32 | 0.9988 | 896.7 | 1.102 | 1.378 | 639.1 | 1.58 | 1.848 | 1.506 | 20.48 |
+| pgvector | f32 | 0.9486 | 544.4 | 1.803 | 2.722 | 518.7 | 1.896 | 2.638 | 9.427 | 50.92 |
+| duckdb | f32 | 0.9188 | 560.9 | 1.77 | 2.2 | 486.4 | 2.036 | 2.481 | 2.451 | 21.71 |
+| milvus | f32 | 0.9428 | 576.9 | 1.716 | 2.164 | 468.3 | 2.095 | 2.72 | 10.817 | 20.48 |
+| opensearch | f32 | 0.9816 | 115.0 | 8.641 | 10.97 | 103.2 | 9.604 | 12.377 | 14.459 | 224.03 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | sq | 0.925 | 6343.8 | 0.158 | 0.2 | 6190.5 | 0.162 | 0.192 | 0.669 | 8.01 |
-| **benodb** | **sq** | **0.9854** | **1759.4** | **0.556** | **0.72** | **889.3** | **1.093** | **1.562** | **2.809** | **52.68** |
-| weaviate | sq | 0.927 | 766.1 | 1.287 | 1.785 | 678.7 | 1.448 | 1.998 | 4.82 | 5.12 |
-| qdrant | sq | 0.999 | 867.8 | 1.136 | 1.409 | 671.8 | 1.466 | 1.767 | 1.508 | 5.12 |
-| lancedb | sq | 0.9322 | 515.0 | 1.923 | 2.285 | 505.0 | 1.967 | 2.373 | 0.739 | 28.86 |
-| milvus_hnsw | sq | 0.9402 | 604.7 | 1.633 | 2.028 | 489.5 | 2.011 | 2.543 | 12.352 | 20.48 |
+| faiss | sq | 0.925 | 6286.1 | 0.159 | 0.186 | 6150.3 | 0.164 | 0.196 | 0.681 | 8.01 |
+| **benodb** | **sq** | **0.9962** | **1693.5** | **0.588** | **0.669** | **894.0** | **1.112** | **1.263** | **2.987** | **52.68** |
+| weaviate | sq | 0.9256 | 786.7 | 1.263 | 1.595 | 702.5 | 1.416 | 1.815 | 4.782 | 5.12 |
+| qdrant | sq | 0.9988 | 881.3 | 1.117 | 1.482 | 626.9 | 1.604 | 1.921 | 1.516 | 5.12 |
+| lancedb | sq | 0.9232 | 568.2 | 1.744 | 2.067 | 549.2 | 1.8 | 2.172 | 0.73 | 28.85 |
+| milvus_hnsw | sq | 0.9422 | 606.6 | 1.621 | 2.062 | 488.9 | 2.019 | 2.647 | 12.025 | 20.48 |
 
 #### BenoQuant, 4-bit Blocked8 rotation + 4-bit (`tq4`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq4** | **0.985** | **1456.1** | **0.674** | **0.837** | **683.9** | **1.435** | **1.926** | **1.858** | **50.15** |
+| **benodb** | **tq4** | **0.9958** | **1394.1** | **0.715** | **0.823** | **659.7** | **1.5** | **1.697** | **1.586** | **50.15** |
 
 #### BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq8** | **0.9856** | **1761.3** | **0.558** | **0.731** | **890.3** | **1.108** | **1.423** | **1.386** | **52.67** |
+| **benodb** | **tq8** | **0.9964** | **1735.7** | **0.573** | **0.648** | **910.1** | **1.09** | **1.284** | **1.513** | **52.67** |
 
 ### Vector — `sift-128-euclidean`
 
@@ -806,39 +806,39 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | f32 | 1.0 | 10509.2 | 0.094 | 0.133 | 10172.3 | 0.098 | 0.141 | 0.307 | 13.12 |
-| hnswlib | f32 | 1.0 | 11760.1 | 0.087 | 0.115 | 7180.3 | 0.14 | 0.172 | 0.426 | 13.21 |
-| **benodb** | **f32** | **0.997** | **2024.9** | **0.49** | **0.597** | **1485.9** | **0.671** | **0.801** | **1.176** | **37.24** |
-| pgvector | f32 | 0.9998 | 1261.2 | 0.79 | 1.055 | 1231.9 | 0.809 | 1.081 | 4.273 | 29.23 |
-| qdrant | f32 | 1.0 | 1058.9 | 0.923 | 1.226 | 959.1 | 1.019 | 1.291 | 0.84 | 10.24 |
-| weaviate | f32 | 1.0 | 1021.9 | 0.966 | 1.295 | 938.7 | 1.048 | 1.456 | 3.998 | 10.24 |
-| lancedb | f32 | 1.0 | 980.3 | 1.007 | 1.226 | 902.8 | 1.097 | 1.36 | 0.753 | 23.86 |
-| duckdb | f32 | 0.9986 | 779.3 | 1.274 | 1.693 | 690.1 | 1.433 | 1.926 | 2.0 | 11.53 |
-| milvus | f32 | 1.0 | 676.8 | 1.45 | 1.839 | 539.9 | 1.834 | 2.299 | 8.115 | 10.24 |
-| opensearch | f32 | 0.9998 | 497.0 | 1.949 | 3.173 | 450.8 | 2.1 | 4.59 | 3.612 | 28.38 |
+| faiss | f32 | 1.0 | 11382.8 | 0.088 | 0.115 | 10995.2 | 0.091 | 0.121 | 0.298 | 13.12 |
+| hnswlib | f32 | 0.998 | 12733.4 | 0.079 | 0.11 | 7835.7 | 0.127 | 0.164 | 0.422 | 13.21 |
+| **benodb** | **f32** | **0.997** | **1808.0** | **0.539** | **0.699** | **1373.2** | **0.709** | **0.975** | **0.953** | **37.24** |
+| pgvector | f32 | 1.0 | 1076.7 | 0.927 | 1.272 | 1055.2 | 0.954 | 1.294 | 4.207 | 29.22 |
+| qdrant | f32 | 1.0 | 1057.5 | 0.925 | 1.154 | 959.1 | 1.023 | 1.318 | 0.817 | 10.24 |
+| weaviate | f32 | 1.0 | 972.6 | 1.006 | 1.431 | 892.2 | 1.101 | 1.571 | 2.927 | 10.24 |
+| lancedb | f32 | 1.0 | 922.2 | 1.076 | 1.303 | 843.4 | 1.182 | 1.461 | 0.501 | 23.86 |
+| duckdb | f32 | 0.9984 | 807.3 | 1.234 | 1.536 | 720.6 | 1.382 | 1.665 | 1.544 | 11.53 |
+| milvus | f32 | 1.0 | 679.4 | 1.446 | 1.83 | 540.4 | 1.816 | 2.331 | 8.257 | 10.24 |
+| opensearch | f32 | 1.0 | 579.3 | 1.706 | 2.412 | 528.8 | 1.863 | 2.506 | 3.359 | 28.39 |
 
 #### Scalar-quantized, uniform 8-bit (`sq`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| faiss | sq | 0.9916 | 11355.2 | 0.089 | 0.11 | 10999.5 | 0.092 | 0.112 | 0.32 | 5.44 |
-| **benodb** | **sq** | **0.997** | **2257.7** | **0.445** | **0.541** | **1055.5** | **0.944** | **1.153** | **1.376** | **29.56** |
-| weaviate | sq | 1.0 | 1031.5 | 0.951 | 1.243 | 941.3 | 1.046 | 1.467 | 3.995 | 2.56 |
-| qdrant | sq | 1.0 | 1031.4 | 0.948 | 1.201 | 932.2 | 1.05 | 1.284 | 0.833 | 2.56 |
-| milvus_hnsw | sq | 0.9916 | 689.7 | 1.431 | 1.78 | 550.0 | 1.787 | 2.316 | 8.423 | 10.24 |
-| lancedb | sq | 1.0 | 559.6 | 1.77 | 2.326 | 549.6 | 1.788 | 2.381 | 0.45 | 16.19 |
+| faiss | sq | 0.9916 | 11663.2 | 0.087 | 0.106 | 11295.3 | 0.089 | 0.109 | 0.309 | 5.44 |
+| **benodb** | **sq** | **0.997** | **1988.9** | **0.499** | **0.565** | **1002.4** | **0.99** | **1.088** | **1.406** | **29.56** |
+| qdrant | sq | 1.0 | 1058.2 | 0.925 | 1.18 | 946.5 | 1.038 | 1.31 | 0.798 | 2.56 |
+| weaviate | sq | 1.0 | 968.2 | 1.01 | 1.473 | 881.1 | 1.091 | 1.708 | 4.018 | 2.56 |
+| lancedb | sq | 1.0 | 615.6 | 1.629 | 1.847 | 606.3 | 1.649 | 1.918 | 0.744 | 16.19 |
+| milvus_hnsw | sq | 0.9916 | 680.1 | 1.447 | 1.839 | 541.1 | 1.831 | 2.295 | 8.431 | 10.24 |
 
 #### BenoQuant, 4-bit Blocked8 rotation + 4-bit (`tq4`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq4** | **0.9974** | **1876.6** | **0.532** | **0.649** | **776.6** | **1.268** | **1.637** | **1.148** | **28.32** |
+| **benodb** | **tq4** | **0.9974** | **1820.1** | **0.546** | **0.638** | **806.5** | **1.231** | **1.531** | **1.021** | **28.32** |
 
 #### BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb** | **tq8** | **0.9974** | **2233.4** | **0.437** | **0.53** | **1036.3** | **0.936** | **1.63** | **1.037** | **29.56** |
+| **benodb** | **tq8** | **0.9974** | **2084.7** | **0.467** | **0.705** | **1014.2** | **0.957** | **1.502** | **1.067** | **29.56** |
 
 ## 10. Competitor Configurations (frame of reference)
 
