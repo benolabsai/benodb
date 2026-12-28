@@ -92,29 +92,23 @@ pub const DEFAULT_CLUSTER_COUNT: usize = 1024;
 /// `65536`–`131072`) while preserving the conservative default `4096` cap.
 pub const DEFAULT_CLUSTER_MAX_COUNT: usize = 4096;
 
-/// Upper bound on [`auto_cluster_count`], honoring `BDB_CLUSTER_MAX_COUNT`
-/// when set to an integer `>= 16`.
+/// Upper bound on [`auto_cluster_count`].
 pub fn max_auto_cluster_count() -> usize {
-    std::env::var("BDB_CLUSTER_MAX_COUNT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n >= 16)
-        .unwrap_or(DEFAULT_CLUSTER_MAX_COUNT)
+    DEFAULT_CLUSTER_MAX_COUNT
 }
 
 /// Choose a bounded Voronoi cluster count automatically from corpus row count.
 ///
-/// Uses a `0.5 * sqrt(n)` heuristic clamped to `[16, max_auto_cluster_count()]`
-/// (default `4096`, overridable via `BDB_CLUSTER_MAX_COUNT`) for tables with at
-/// least 16 rows (and `n.max(1)` for smaller tables). On 1M SIFT-128 (`m=0`),
-/// `k=500` stays near the Pareto knee between build time (~34s) and high-recall
-/// QPS (407 QPS at 0.99 R@10).
+/// Uses a `0.5 * sqrt(n)` heuristic clamped to `[16, DEFAULT_CLUSTER_MAX_COUNT]`
+/// for tables with at least 16 rows (and `n.max(1)` for smaller tables). On 1M
+/// SIFT-128 (`m=0`), `k=500` stays near the Pareto knee between build time
+/// (~34s) and high-recall QPS (407 QPS at 0.99 R@10).
 pub fn auto_cluster_count(row_count: u64) -> usize {
     if row_count <= 16 {
         return row_count.max(1) as usize;
     }
     let root = (0.5 * (row_count as f64).sqrt()).round() as usize;
-    root.clamp(16, max_auto_cluster_count())
+    root.clamp(16, DEFAULT_CLUSTER_MAX_COUNT)
 }
 
 /// Default HNSW graph degree.
@@ -129,14 +123,9 @@ pub const DEFAULT_CLUSTER_EF_CONSTRUCTION: usize = 200;
 /// and strictly respects cloud object storage single-PUT boundaries (e.g. AWS S3 5 GiB limit).
 pub const DEFAULT_TARGET_SHARD_BYTES: usize = 536_870_912;
 
-/// Get the target shard size in bytes from the environment (`BDB_INDEX_TARGET_SHARD_BYTES`)
-/// or fallback to [`DEFAULT_TARGET_SHARD_BYTES`].
+/// Target shard size in bytes ([`DEFAULT_TARGET_SHARD_BYTES`]).
 pub fn target_shard_bytes() -> usize {
-    std::env::var("BDB_INDEX_TARGET_SHARD_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_TARGET_SHARD_BYTES)
+    DEFAULT_TARGET_SHARD_BYTES
 }
 
 /// Rows sampled for global k-means training.
@@ -175,14 +164,9 @@ mod bucket_count_tests {
 }
 
 /// Root directory for the bucket and shard spill of a table level build.
-///
-/// At 100M the builder passes about 90 GB through this directory, so the system
-/// temp directory is a poor default on hosts where `/tmp` is a sized tmpfs.
-/// `BDB_CLUSTER_BUILD_TMPDIR` points it at the storage volume instead.
+/// Honors the standard OS `TMPDIR` via [`std::env::temp_dir`].
 fn build_spill_root() -> std::path::PathBuf {
-    std::env::var_os("BDB_CLUSTER_BUILD_TMPDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    std::env::temp_dir()
 }
 
 /// Remove spill directories left behind by a build that was killed outright.
@@ -233,35 +217,15 @@ fn available_spill_bytes(_path: &std::path::Path) -> Option<u64> {
 }
 
 fn build_bucket_count(total_vector_bytes: usize) -> usize {
-    if let Some(n) = std::env::var("BDB_CLUSTER_BUILD_BUCKETS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-    {
-        return n;
-    }
-    // Pass 3 reads one bucket file whole and then groups it, which duplicates
-    // its vectors on the heap. A fixed count of 64 put about 800 MB in each
-    // bucket for 100M x 128 dimensions, and the grouped copy doubled that on top
-    // of the graph builds. Sizing buckets to roughly 256 MB of spilled records
-    // keeps that transient to a few hundred megabytes regardless of table size.
+    // Sizing buckets to roughly 256 MB of spilled records keeps the grouped
+    // heap transient bounded regardless of table size.
     let target = 256 * 1024 * 1024;
     total_vector_bytes.div_ceil(target).clamp(64, 1024)
 }
 
 /// Number of buckets read, grouped, and built together.
-///
-/// The graph build is the long pole, and a bucket holds only
-/// `centroids / buckets` clusters, so one bucket at a time caps the phase at
-/// that many threads. Three buckets in flight gives the cores work while
-/// holding a few GB of grouped vectors, not the whole artifact.
 fn bucket_parallelism() -> usize {
-    std::env::var("BDB_CLUSTER_BUILD_PARALLEL_BUCKETS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(3)
-        .clamp(1, 8)
+    3
 }
 
 /// Per-node locator: which data file, and which row inside it.
@@ -306,96 +270,33 @@ pub enum ClusterSearchMode {
     Graph,
 }
 
-/// Parse `BDB_CLUSTER_SEARCH_MODE`. Unset or unrecognized values fall back to
-/// `Auto`. Pure so tests can assert the ladder without process global env.
-fn parse_search_mode(raw: Option<&str>) -> ClusterSearchMode {
-    match raw.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("graph") => ClusterSearchMode::Graph,
-        Some(v) if v.eq_ignore_ascii_case("codes") => ClusterSearchMode::Codes,
-        _ => ClusterSearchMode::Auto,
-    }
-}
-
-/// Resolved once per process. The mode exists for A/B benchmarking and is set
-/// before process start, so caching does not change that workflow; it removes
-/// an environment read and string compare from every search.
+/// Default cluster search mode (`Auto`: codes-first with graph fallback).
+/// Callers needing an explicit arm use [`ClusterIndex::search_with_mode`].
 pub(crate) fn configured_search_mode() -> ClusterSearchMode {
-    static CACHED: std::sync::OnceLock<ClusterSearchMode> = std::sync::OnceLock::new();
-    *CACHED
-        .get_or_init(|| parse_search_mode(std::env::var("BDB_CLUSTER_SEARCH_MODE").ok().as_deref()))
+    ClusterSearchMode::Auto
 }
 
-/// Parse an optional boolean ablation flag, falling back to `default` when unset or unrecognized.
-fn parse_bool_flag(raw: Option<&str>, default: bool) -> bool {
-    match raw.map(str::trim) {
-        Some(v)
-            if v == "0"
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("no") =>
-        {
-            false
-        }
-        Some(v)
-            if v == "1"
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("on")
-                || v.eq_ignore_ascii_case("yes") =>
-        {
-            true
-        }
-        _ => default,
-    }
-}
-
-/// Controls asynchronous `posix_fadvise` / `F_RDADVISE` page cache prefetching
-/// during cluster probing (`BDB_CLUSTER_PREFETCH=0` disables it for ablations).
+/// Controls asynchronous `posix_fadvise` / `F_RDADVISE` page cache prefetching.
 fn configured_prefetch_enabled() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_bool_flag(std::env::var("BDB_CLUSTER_PREFETCH").ok().as_deref(), true)
-    })
+    true
 }
 
-/// Controls selective `node_meta` hydration in Phase 3 (`BDB_CLUSTER_SELECTIVE_META=0`
-/// forces eager `node_meta` hydration for every probed cluster in Phase 2).
+/// Controls selective `node_meta` hydration for winning candidates only.
 fn configured_selective_meta_enabled() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_bool_flag(
-            std::env::var("BDB_CLUSTER_SELECTIVE_META").ok().as_deref(),
-            true,
-        )
-    })
+    true
 }
 
 /// Whether to probe page residency with `mincore` on each probed codes span.
-///
-/// Off by default, because it costs one syscall per probed cluster. It exists to
-/// size the streaming path: a reader that issues large reads only needs to fetch
-/// the bytes that are not already resident, and the ratio of resident to fault
-/// bytes is what decides whether streaming can pay at a given memory limit.
 #[cfg(unix)]
 fn configured_residency_probe_enabled() -> bool {
-    // One gate for every index family: see core::index::residency.
     super::residency::residency_probe_enabled()
 }
 
 /// Whether to warm non-resident local shard spans with coalesced sequential
-/// reads instead of letting them arrive as 4-KiB page faults (`BDB_CLUSTER_STREAMING=0`
-/// disables it for A/B ablations; defaults to enabled).
-///
-/// The measured motivation: in the out of core regime the device served 4.6 KiB
-/// requests at about 20,000 IOPS and 90 MB/s, with a queue depth near one, while
-/// the same device does 1,739 MB/s at QD1 on large sequential reads. Warming only
-/// the non-resident spans into the OS page cache keeps the `mmap` view zero-copy
-/// with zero duplicate anonymous heap retention.
+/// reads instead of letting them arrive as 4-KiB page faults.
 #[cfg(unix)]
 fn configured_streaming_enabled() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_bool_flag(std::env::var("BDB_CLUSTER_STREAMING").ok().as_deref(), true)
-    })
+    true
 }
 
 /// Byte slices of one cluster's blobs inside a Puffin container.
@@ -558,20 +459,11 @@ fn warm_shard_spans(file: &std::fs::File, spans: &[(usize, usize)]) -> std::io::
 /// already being reclaimed: the 16 GiB sweep measured 250 MB/s of refaults while
 /// the 8 GiB budget sat unused.
 ///
-/// `BDB_CLUSTER_CACHE_KIB` sets it directly. Otherwise a quarter of
-/// `BDB_CACHE_GB` when that is set, because the shard mappings share the same
-/// cap and page cache is the cheaper thing to lose. 256 MiB otherwise.
+/// Quarter of the resolved memory cache budget (`BDB_CACHE_GB`), because shard
+/// mappings share the same host RAM and OS page cache is cheaper to lose.
 fn cluster_cache_budget_kib() -> u64 {
-    fn from_env(name: &str) -> Option<u64> {
-        std::env::var(name).ok()?.trim().parse::<u64>().ok()
-    }
-    if let Some(kib) = from_env("BDB_CLUSTER_CACHE_KIB") {
-        return kib.max(1);
-    }
-    if let Some(gb) = from_env("BDB_CACHE_GB") {
-        return (gb.saturating_mul(1024 * 1024) / 4).max(1);
-    }
-    256 * 1024
+    let gb = crate::core::resources::cache_gb_from_env();
+    (gb.saturating_mul(1024 * 1024) / 4).max(1)
 }
 
 /// Cache key unifying full graphs, codes-only blobs, and per-cluster node
@@ -1399,7 +1291,7 @@ impl ClusterIndex {
             if free < needed as u64 {
                 anyhow::bail!(
                     "cluster build spills buckets and shards through {} and needs about {} \
-                     bytes, but only {} is available. Set BDB_CLUSTER_BUILD_TMPDIR to a \
+                     bytes, but only {} is available. Set TMPDIR to a \
                      directory on a filesystem with room, about 100 GB at 100M.",
                     spill_root.display(),
                     needed,
@@ -6696,17 +6588,7 @@ mod tests {
     }
 
     #[test]
-    fn ablation_bool_flag_parser_and_selective_meta_hydrates_fewer_clusters() {
-        assert!(parse_bool_flag(None, true));
-        assert!(!parse_bool_flag(None, false));
-        for truthy in ["1", "true", "ON", "yes", " True "] {
-            assert!(parse_bool_flag(Some(truthy), false));
-        }
-        for falsy in ["0", "false", "OFF", "no", " False "] {
-            assert!(!parse_bool_flag(Some(falsy), true));
-        }
-        assert!(parse_bool_flag(Some("unexpected"), true));
-
+    fn selective_meta_hydrates_fewer_clusters() {
         let records: Vec<(u32, u32, Vec<f32>)> = (0..180usize)
             .map(|i| {
                 let seg = (i % 3) as u32;

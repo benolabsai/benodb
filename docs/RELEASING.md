@@ -19,7 +19,7 @@ place operators can find.
 ## Durability model (read this before deploying)
 
 `WalDurability::Sync` gives **RPO = 0**; `WalDurability::Async` gives **RPO =
-one sync window** (`BDB_WAL_SYNC_BATCH_SIZE` batches or `BDB_WAL_SYNC_INTERVAL_MS`).
+one sync window** (`10` batches or `100` ms).
 
 Where the acknowledged bytes land depends on the table:
 

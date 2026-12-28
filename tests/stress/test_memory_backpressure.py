@@ -34,7 +34,6 @@ def test_low_ram_limit_pauses_without_oom(monkeypatch, table_uri, rows_of, rss_g
     # same session), the writer must fail open quickly rather than block.
     monkeypatch.setenv("BDB_MAX_INGEST_RAM_GB", "0.5")
     monkeypatch.setenv("BDB_INDEX_BUILD_CONCURRENCY", "1")
-    monkeypatch.setenv("BDB_INGEST_BACKPRESSURE_GRACE_SECS", "10")
 
     table = bdb.Table.create(
         table_uri,

@@ -14,7 +14,6 @@
 //! The counters are process wide atomics, reset by the benchmark harness before
 //! each pass through `bdb.reset_reader_stats()`.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Segment reads that reached the candidate read path.
@@ -237,17 +236,9 @@ impl ReaderCounters {
 
 /// Whether the reader is allowed to build a page skipping `RowSelection`.
 ///
-/// `BDB_READER_SKIP=0` forces a full selection, which is the control arm for
-/// the rerank I/O ablation: same quantizer, same projection, same candidate
-/// count, but every row group read to the end. Read once per process so a run
-/// cannot drift between arms mid pass.
+/// Whether reader-side row-group skipping is enabled (always `true`).
 pub fn skip_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("BDB_READER_SKIP")
-            .map(|value| value.trim() != "0")
-            .unwrap_or(true)
-    })
+    true
 }
 
 #[cfg(test)]

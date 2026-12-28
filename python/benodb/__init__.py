@@ -1421,8 +1421,7 @@ class Table:
 
         `mode` selects the graph backend:
           - ``"auto"`` (default): in-memory when the regional subgraph fits the
-            DRIFT memory budget (``BDB_DRIFT_MEMORY_MB``, else the derived
-            budget), else out-of-core.
+            derived graph memory budget, else out-of-core.
           - ``"in_memory"``: materialize the regional subgraph (fastest per hop).
           - ``"out_of_core"``: walk the mmap CSR directly (no materialization).
           - ``"cached"``: CSR backing with a bounded in-memory neighbor cache.
@@ -4450,9 +4449,8 @@ class Table:
             compact_after: run ``rewrite_data_files`` after the ingest so segment
                 and manifest counts stay bounded at TB scale.
             memory_budget_gb: return freed heap pages to the OS after a unit once
-                RSS exceeds this budget (GB). Falls back to the
-                ``BDB_INGEST_MEMORY_BUDGET_GB`` env var when unset; disabled if
-                neither is set.
+                RSS exceeds this budget (GB). Falls back to
+                ``BDB_MAX_INGEST_RAM_GB`` (or 80% of host/cgroup RAM) when unset.
             coordinate: multi-machine mode — claim units from a shared
                 object-store lease queue instead of a fixed local list. Run on N
                 machines with the same ``paths`` to split the work; a dead

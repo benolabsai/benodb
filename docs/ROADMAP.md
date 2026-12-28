@@ -55,7 +55,7 @@ BenoDB implements an **indexed, compute-disaggregated lakehouse architecture**:
 - **Ingest back-pressure liveness**:
   - The ingest RAM high-water mark is now baseline-relative (it bounds the
     engine's *growth* since the write began) with a bounded fail-open grace
-    (`BDB_INGEST_BACKPRESSURE_GRACE_SECS`, default 60s), so a writer can no
+    (60s default fail-open grace), so a writer can no
     longer block forever when process RSS is already at/above the cap for reasons
     the write cannot relieve.
 - **MCP Server (`contrib/benodb-mcp`)**:

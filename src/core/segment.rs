@@ -2007,25 +2007,11 @@ impl HybridSegmentWriter {
 /// physical bytes read per query. Values below 1 KiB are ignored so a typo
 /// cannot produce a pathological page index.
 fn data_page_size_limit() -> usize {
-    std::env::var("BDB_PARQUET_PAGE_BYTES")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|bytes| *bytes >= 1024)
-        .unwrap_or(32 * 1024)
+    32 * 1024
 }
 
-/// Row group size in rows, overridable for the rerank I/O ablation.
-///
-/// The unit is rows rather than bytes because `WriterProperties` counts rows,
-/// and the row width depends on the schema. A 128 dim uint8 vector plus an i64
-/// id is 136 bytes, so 3_942_449 rows lands near 512 MB; the ablation script
-/// converts from bytes when it needs a specific size.
 fn row_group_rows() -> usize {
-    std::env::var("BDB_PARQUET_ROW_GROUP_ROWS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|rows| *rows >= 1_000)
-        .unwrap_or(1_048_576)
+    1_048_576
 }
 
 #[cfg(test)]

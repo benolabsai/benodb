@@ -15,7 +15,6 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -54,23 +53,7 @@ pub enum RoutingPolicy {
 
 impl Default for RoutingPolicy {
     fn default() -> Self {
-        // Resolved once per process. `std::env::var` takes a global lock and
-        // allocates a String, and `route()` sits on the per-query path.
-        static DEFAULT_POLICY: OnceLock<RoutingPolicy> = OnceLock::new();
-        *DEFAULT_POLICY.get_or_init(|| {
-            let factor = std::env::var("BDB_ROUTING_ADAPTIVE_FACTOR")
-                .ok()
-                .and_then(|f| f.parse::<f32>().ok())
-                .unwrap_or(1.35);
-            match std::env::var("BDB_ROUTING_MODE") {
-                Ok(mode) => match mode.to_ascii_lowercase().as_str() {
-                    "global" | "pruning" => RoutingPolicy::GlobalPruning,
-                    "per_segment" | "targeting" => RoutingPolicy::PerSegmentTargeting,
-                    _ => RoutingPolicy::Adaptive { factor },
-                },
-                Err(_) => RoutingPolicy::Adaptive { factor },
-            }
-        })
+        RoutingPolicy::Adaptive { factor: 1.35 }
     }
 }
 
@@ -173,24 +156,10 @@ fn segment_centroid_radius(
 }
 
 /// Whether the Adaptive policy may cap how many segments one query fans out to.
-///
-/// Off by default, and it must stay off for any measurement that has to mean
-/// something. The cap is not a free optimization: it silently reduces the number
-/// of IVF lists a query visits, so it changes the operating point rather than the
-/// cost of reaching it. Measured on Cohere-10M (25 segments, 20-point grid,
-/// `ef=128 n_probe=4`): recall@10 fell from 0.7019 to 0.0618 — a ratio of 0.088
-/// against a capped-segment fraction of 2/25 = 0.08. The sweep was reporting the
-/// cap, not the index. Set `BDB_ROUTING_CAP_SEGMENTS=1` to opt in.
+/// Always disabled: capping silently lowers recall (measured 0.70 -> 0.06 on
+/// Cohere-10M).
 fn adaptive_segment_cap_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("BDB_ROUTING_CAP_SEGMENTS")
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref(),
-            Ok("1") | Ok("true") | Ok("yes")
-        )
-    })
+    false
 }
 
 /// Cap on how many segments one query may fan out to, applied only when

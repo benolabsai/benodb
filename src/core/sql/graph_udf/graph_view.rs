@@ -368,19 +368,8 @@ pub enum GraphMode {
     Auto,
 }
 
-/// Byte budget for the in-memory graph.
-///
-/// `BDB_DRIFT_MEMORY_MB` overrides; otherwise the engine's derived memory
-/// budget (cgroup limit or host RAM × 0.8) applies — the same knob the ingest
-/// and DataFusion budgets use.
+/// Byte budget for the in-memory graph, derived from host/cgroup RAM.
 pub fn graph_memory_budget_bytes() -> u64 {
-    if let Some(mb) = std::env::var("BDB_DRIFT_MEMORY_MB")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|mb| *mb > 0)
-    {
-        return mb * 1_000_000;
-    }
     crate::core::resources::default_memory_budget_bytes()
 }
 

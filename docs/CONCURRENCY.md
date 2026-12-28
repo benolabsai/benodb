@@ -59,7 +59,7 @@ BenoDB writes each incoming batch as a transaction-tagged Arrow IPC record (`ben
 
 Two `WalDurability` policies are supported via `BDB_WAL_DURABILITY` or `TableBuilder::with_durability(...)`:
 - **`sync` (Default, `WalDurability::Sync`)**: Runs `fdatasync` (`File::sync_data`, falling back to `File::sync_all`) on the WAL segment before acknowledging the write to the caller (`RPO = 0` for acknowledged writes). Failed syncs propagate as write errors rather than false acknowledgements.
-- **`async` (`WalDurability::Async`)**: Enqueues batches to the dedicated WAL worker channel and returns without waiting for disk sync. The worker flushes and syncs on either `BDB_WAL_SYNC_BATCH_SIZE` (`10` batches) or `BDB_WAL_SYNC_INTERVAL_MS` (`100` ms). Individual segments compact automatically above `BDB_WAL_COMPACT_MB` (`1024` MiB).
+- **`async` (`WalDurability::Async`)**: Enqueues batches to the dedicated WAL worker channel and returns without waiting for disk sync. The worker flushes and syncs every `10` batches or `100` ms. Individual segments compact automatically above `1024` MiB.
 
 ## Read Isolation
 

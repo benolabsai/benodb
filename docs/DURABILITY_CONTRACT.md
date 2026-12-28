@@ -54,7 +54,7 @@ rebuilds them without operator action:
 ## What is lost, and what you must provision
 
 * **`WalDurability::Async` unacked window.** The async policy batches syncs
-  (`BDB_WAL_SYNC_BATCH_SIZE`, `BDB_WAL_SYNC_INTERVAL_MS`). A kill loses the
+  (`10` batches or `100` ms). A kill loses the
   batches accepted since the last sync. That is the trade the policy sells:
   lower write latency, a nonzero recovery point objective. Use `sync` when a
   lost acknowledged write is unacceptable.
@@ -79,7 +79,7 @@ rebuilds them without operator action:
    immediately after open. Correctness never depends on it; recall and latency
    do.
 4. Size the temp volume for staging. Compaction and index builds write their
-   full working set through `<temp>`; `BDB_CLUSTER_BUILD_TMPDIR` redirects the
+   full working set through `<temp>`; `TMPDIR` redirects the
    cluster build spill to a storage volume when `/tmp` is a sized tmpfs.
 
 ## Boundary summary

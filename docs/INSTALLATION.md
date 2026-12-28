@@ -644,7 +644,7 @@ BDB_SEARCH_STORAGE_URI=file:///data/search \
 | `BDB_QDRANT_BIND` | `127.0.0.1` | Qdrant-compatible API bind address. |
 | `BDB_QDRANT_PORT` | `6333` | Qdrant-compatible API port. |
 | `BDB_CACHE_GB` | — | (inherited) read-cache size in GB. |
-| `BDB_WAL_SYNC_INTERVAL_MS` | — | (inherited) WAL sync interval. |
+| `BDB_WAL_DURABILITY` | `sync` | WAL flush durability (`sync` or `async`). |
 
 > **Security note:** `bdb-search` v1 has **no authentication** and binds to
 > `127.0.0.1` by default. If you expose it beyond localhost, place it behind a

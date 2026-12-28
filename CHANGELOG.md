@@ -31,6 +31,16 @@
     1M x 128-D until those call sites move to the same rule.
   - `table.stats()["hardware"]` reports `memory_bytes`, `cpus`,
     `memory_stream_gbs`, `storage_gen`, `cache_gb` and `search_p50_budget_ms`.
+- **Codes-first unified retrieval & budget-aware auto-clustering (`src/core/table/write.rs`, `src/core/table/read.rs`, `src/core/index/cluster_index.rs`, `src/core/index/memory.rs`)**:
+  - `auto_cluster_algorithm_for_budget` selects `f32` (`m=0`, capped at 256 MiB scan bytes) when `<= 0.5 * M`, else `tq8` (`<= 0.9 * M`), else `tq4`; cluster-missing errors fall back instead of silently returning empty hits.
+  - Delete-aware codes-only fast path (`ClusterDeleteSet`, 4-entry `delete_mask_cache`, `resolve_cluster_delete_set()` via `HybridReader::load_merged_deletes()`, fail-closed on missing `node_meta`).
+  - Exact scalar prefiltering on the codes-only path (`ClusterRowFilter::{Exclude, Allow}`, 16-entry `allow_mask_cache`, sparse `<= 25%` direct scan, zero-match cluster skip on S3, probe expansion).
+  - Staging/active write-buffer hits merge with `InMemoryVectorIndex::search_with_metric()`, and duplicate per-segment vector builds are skipped when a table-level cluster index covers the column (`BDB_KEEP_SEGMENT_VECTOR_INDEX=1` overrides).
+- **SIMD scan, FastScan, and HNSW traversal optimizations (`src/core/index/benoquant.rs`, `src/core/index/cluster_index.rs`, `src/core/index/hnsw_rs/arrow_hnsw.rs`)**:
+  - In-register `hsum256_ps`, 4-candidate batched AVX2+FMA and AVX-512F TQ8 L2 scans, and Apple Silicon / Graviton `aarch64` NEON parity (`vqtbl4q_u8` + `vfmsq_f32` + `prfm`).
+  - Two-stage integer TQ4 FastScan with runtime dispatch: 2-candidate batched AVX2 (`pshufb` + `maddubs`), 4-candidate batched AVX-512 VNNI (`_mm512_dpbusd_epi32`, 128 dims/load), 4-candidate batched ARM64 `dotprod` (`vdotq_s32`), and 4-candidate batched baseline ARM64 NEON (`vqtbl1q_u8` + `vmull_s8`). High-dimensional vectors (`dim >= 256`) automatically use `6 * sigma` Stage-1 pruning (`1.56x–1.72x` faster at 768-D, zero missed top-40 in testing) while `< 256-D` keeps exact deterministic L1 bounds — no env var required.
+  - `ClusterIndex::rank_probes` uses `select_nth_unstable_by` and sorts only the top `probes`.
+  - `ArrowHnsw` uses 8-byte `Copy` `Candidate { idx: u32, dist: f32 }`, a thread-local epoch-cleared `VisitedBitset`, cached `worst_dist`, look-ahead-2 prefetch (`_mm_prefetch` / `prfm`), pre-flattened layer-0 `(start, end)` ranges, and a uniform fixed-stride vector byte lookup fast path.
 - **Documentation and planning artifacts**: `docs/CONFIGURATION.md` section
   "Hardware Profile and Derived Retrieval Defaults" and
   `docs/RESOURCE_LIMITS.md` retrieval-plane table; `plans/hardware_profile_auto_scaling.md`
@@ -76,6 +86,12 @@
   triggering `EMFILE` under default `ulimit -n`.
 - **Segment write error context (`src/core/segment.rs`)**:
   `File::create(&tmp_path)` now includes `tmp_path` in the error context.
+- **Simplified `BDB_*` environment variable surface (`75 → 27` runtime vars, plus 3 test-only)**:
+  - Collapsed cache knobs (`BDB_BLOCK_CACHE_GB`, `BDB_CLUSTER_CACHE_KIB`, `BDB_CLUSTER_CACHE_CAPACITY`, `BDB_DISK_CACHE`) into `BDB_CACHE_GB` and `BDB_DISK_CACHE_GB` (`0` disables disk cache).
+  - Collapsed RAM knobs (`BDB_INGEST_MEMORY_BUDGET_GB`, `BDB_DATAFUSION_MEMORY_GB`, `BDB_DRIFT_MEMORY_MB`) into `BDB_MAX_INGEST_RAM_GB` and host/cgroup auto-detection.
+  - Removed internal A/B, ablation, and micro-tuning env vars (`BDB_CLUSTER_SEARCH_MODE`, `BDB_CLUSTER_PREFETCH`, `BDB_CLUSTER_SELECTIVE_META`, `BDB_CLUSTER_STREAMING`, `BDB_CLUSTER_BUILD_*`, `BDB_CLUSTER_MAX_COUNT`, `BDB_INDEX_TARGET_SHARD_BYTES`, `BDB_INDEX_RESIDENCY_PROBE`, `BDB_KEEP_SEGMENT_VECTOR_INDEX`, `BDB_DISABLE_IP_RESCORE`, `BDB_EMEANS`, `BDB_READER_SKIP`, `BDB_REFINE_FACTOR`, `BDB_ROUTING_*`, `BDB_AUTO_CLUSTER_ALGORITHM`, `BDB_AUTO_CLUSTER_MIN_ROWS`, `BDB_AUTO_WARMUP`, `BDB_HARDWARE_PROFILE`, `BDB_MEMORY_STREAM_GBS`, `BDB_BANDWIDTH_PROBE`, `BDB_SEARCH_P50_BUDGET_MS`, `BDB_PARQUET_*`, `BDB_TARGET_PARTITIONS`, `BDB_MANIFEST_MAX_FILES_BEFORE_CONSOLIDATION`, `BDB_INGEST_BACKPRESSURE_GRACE_SECS`, `BDB_STREAMING_FLUSH_INTERVAL_SECS`, `BDB_COORDINATOR_IDLE_TIMEOUT_SECS`, `BDB_MIN_FREE_DISK_GB`, `BDB_WAL_COMPACT_MB`, `BDB_WAL_LEASE_TTL_SECS`, `BDB_WAL_SYNC_*`), keeping proven defaults and typed API methods (`Table::set_auto_cluster_min_rows`, `ClusterIndex::search_with_mode`, builder methods).
+- **MCP manifest version & integration test (`contrib/benodb-mcp/server.json`, `tests/test_auto_cluster_index.rs`)**:
+  Bumped `contrib/benodb-mcp/server.json` to `0.21.0`, and updated `commit_builds_cluster_artifact_above_row_threshold` to opt in via `table.set_auto_cluster_index(true)` and `table.set_auto_cluster_min_rows(100)`.
 
 ## [0.20.3] - 2026-12-26
 

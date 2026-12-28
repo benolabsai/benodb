@@ -8,26 +8,20 @@ BenoDB is designed to be highly configurable through environment variables, runt
 
 | Variable | Description | Default |
 |:---|:---|:---|
-| `BDB_CACHE_GB` | Memory limit for vector (HNSW-IVF), inverted, and byte caches in GB. Derived from the effective memory budget: `clamp(M / 16 GiB, 1, 16)`. | Auto (1 GiB in a 16 GiB container, 16 GiB cap from 256 GiB up) |
-| `BDB_BLOCK_CACHE_GB` | Memory limit for decoded RecordBatch Hot Row Cache in GB. Derived: `clamp(M / 16 GiB, 1, 32)`. | Auto (1 GiB in a 16 GiB container, 8 GiB on a 128 GiB host) |
+| `BDB_CACHE_GB` | Single memory cache limit (GB) for vector (HNSW-IVF), inverted, byte, decoded RecordBatch block cache (default `clamp(M / 16 GiB, 1, 32)`), and `ClusterIndex` cache (`BDB_CACHE_GB / 4`). | Auto (`clamp(M / 16 GiB, 1, 16)`) |
+| `BDB_DISK_CACHE_GB` | On-disk budget (GB) for the secondary remote-object disk cache. Set `0` to disable. | `16` |
 | `BDB_DISK_CACHE_DIR` | Local disk directory used for caching remote index files. | `/tmp/hdb_cache` |
 | `BDB_CACHE_DIR` | Local directory for the layered-index cache when reading external (REST-catalog) tables. | `$TMPDIR/benostream_cache` |
 | `BDB_STORAGE_URI` | Default table/storage URI for the gateway and Iceberg REST binaries. | `file:///tmp` |
 | `BDB_CONFIG` | Path to a centralized `benostream.toml` configuration file. | None |
 | `BDB_MAX_CONCURRENCY` | Maximum concurrent segment reader threads per query. | Auto (min(cores, 64)) |
 | `RAYON_NUM_THREADS` | Global Rayon worker pool thread count for parallel index construction. | Auto (50% of CPU cores) |
-| `BDB_DATAFUSION_MEMORY_GB` | DataFusion query memory limit in GB; SQL sorts/joins spill to disk past it. | Half the effective memory budget |
-| `BDB_TARGET_PARTITIONS` | DataFusion target partition count for query execution. | Effective CPU budget (respects cgroup limits) |
 | `BDB_INDEX_BUILD_CONCURRENCY` | Maximum concurrent background index builds. Non-positive values are ignored. | One build per ~8 GB RAM, capped at CPU count, min 1 |
-| `BDB_MIN_FREE_DISK_GB` | Refuse a local flush that would drop free disk below this many GB. | `1.0` |
-| `BDB_CLUSTER_BUILD_PARALLEL_BUCKETS` | How many spill buckets the table level build reads, groups, and builds together. The graph build is the long pole and a 256 MB bucket holds only a handful of clusters, so one bucket at a time leaves most cores idle. Clamped to 1 through 8. | `3` |
-| `BDB_CLUSTER_BUILD_TMPDIR` | Directory for the table level index build's bucket and shard spill. Point it at the storage volume: a 100M build passes about 90 GB through it, and the builder refuses to start when the filesystem cannot hold roughly twice the raw vector bytes. Spill directories older than six hours are removed at start, which is what a killed build leaves behind. | `$TMPDIR` |
-| `BDB_CLUSTER_CACHE_KIB` | Unified byte budget (in KiB) for the table-level `ClusterIndex` cache holding flat `cluster-codes` blobs, winning `node_meta` tables, and fallback HNSW graphs. | `BDB_CACHE_GB / 4` (derived with `BDB_CACHE_GB`) |
-| `BDB_CLUSTER_SEARCH_MODE` | Controls table-level `ClusterIndex` query execution: `auto` (default) and `codes` scan flat `cluster-codes` blobs and selectively hydrate `node_meta` for winning clusters (falling back to HNSW graphs on legacy shards without `cluster-codes`); `graph` forces full HNSW graph traversal for A/B benchmarking. | `auto` |
+| `BDB_AUTO_CLUSTER_INDEX` | Opt-in process-wide switch (`1`/`true`/`on`/`yes`) for automatic table-level cluster index builds on commit. Per-table override: `Table::set_auto_cluster_index(bool)` / `Table::set_auto_cluster_min_rows(u64)`. | Off (`false`) |
 
 ### Hardware Profile and Derived Retrieval Defaults
 
-BenoDB detects a small hardware profile at startup and derives the retrieval-plane defaults from it, so the same binary sizes itself for a 16 GiB container and a 1 TiB host. Nothing needs to be configured for this to work, and every derived value keeps its environment override. The full matrix (2–32 cores × 16 GiB–1 TiB) is in [`plans/hardware_profile_auto_scaling.md`](https://github.com/benolabsai/benodb/blob/main/plans/hardware_profile_auto_scaling.md).
+BenoDB detects a small hardware profile at startup and derives the retrieval-plane defaults from it, so the same binary sizes itself for a 16 GiB container and a 1 TiB host. Nothing needs to be configured for this to work. The full matrix (2–32 cores × 16 GiB–1 TiB) is in [`plans/hardware_profile_auto_scaling.md`](https://github.com/benolabsai/benodb/blob/main/plans/hardware_profile_auto_scaling.md).
 
 | Fact | Source | Platforms |
 | :--- | :--- | :--- |
@@ -35,35 +29,18 @@ BenoDB detects a small hardware profile at startup and derives the retrieval-pla
 | Logical CPUs | `std::thread::available_parallelism()` (honours cgroup `cpu.max` and Windows job objects) | Linux, macOS, Windows |
 | Physical cores | `num_cpus::get_physical()` (includes Apple Silicon performance + efficiency cores) | Linux, macOS, Windows |
 | Sockets and NUMA nodes | `/sys/devices/system/cpu`, `/sys/devices/system/node` | Linux; other platforms report `1` |
-| Streaming memory bandwidth | 5 × 32 MiB read-only passes, fastest kept (`measure_stream_gbs`) | portable; no CPU model-number table |
+| Streaming memory bandwidth | Cached calibration entry at `$XDG_CACHE_HOME/benodb/hwcal` (30-day TTL), else DDR4-3200 baseline (`20.1 GB/s`) | portable; no CPU model-number table |
 | NVMe link generation | PCIe `current_link_speed` of the storage device | Linux sysfs; `0` (unknown) on macOS, Windows, and object storage |
 
-Memory bandwidth is measured rather than looked up: a model-number table covers a slice of x86 desktops and says nothing about ARM servers or Apple Silicon. The probe is opt-in (`BDB_BANDWIDTH_PROBE=1`) and its result is cached, so a machine pays for it once rather than once per start:
+**What the profile derives:**
 
-- **Cache file:** `$XDG_CACHE_HOME/benodb/hwcal` on Linux/macOS, `%LOCALAPPDATA%\benodb\hwcal` on Windows, else the system temp directory.
-- **Key:** `arch|os|physical cores|sockets|numa nodes|effective memory|storage gen`. A different machine, resized container, or different drive invalidates the entry.
-- **TTL:** 30 days, because DIMM population and BIOS memory training can change the number.
-- **Override:** anything pinned through the variables below wins over the cache and the probe.
+- **Segment IVF-HNSW probe count (`n_probe`).** Derived from the `5.0 ms` default latency budget and index shape:
+  `n_probe = clamp(round(budget_ms · 1e-3 · eff_bw · 1e9 / bytes_per_probe), 2, 32)`, snapped to the nearest multiple of 8, where `eff_bw = 0.2736 · memory_stream_gbs` and `bytes_per_probe = 0.63 · (rows / n_lists) · vector_bytes` (`vector_bytes` = 4·dim for `f32`, dim for `tq8`/`sq8`/`pq`, dim/2 for `tq4`). Halved while the probed working set exceeds half of `BDB_CACHE_GB`. `probes` in `vector_filter` overrides per query; filtered queries floor at 20.
+- **Default `ef_search`.** `clamp(4 · k, 32, 128)` when unset, with a floor of 100 for filtered queries.
+- **Auto cluster-artifact quantizer.** `f32` (`m=0`, capped at 256 MiB scan bytes) when `rows · (dim · 4 + 16) ≤ 0.5 · M`, else `tq8` when `rows · (dim + 16) ≤ 0.9 · M`, else `tq4`.
+- **Cache & memory budgets.** `BDB_CACHE_GB` and block cache derive from `M`; `ClusterIndex` cache is `BDB_CACHE_GB / 4`; DataFusion memory is `0.5 · M`; minimum free disk guard is `1.0 GiB`; cluster build spill honors standard `TMPDIR` (3 parallel buckets, 256 MiB auto-sized buckets, 512 MiB target shards, max 4,096 auto clusters).
 
-| Variable | Description | Default |
-| :--- | :--- | :--- |
-| `BDB_HARDWARE_PROFILE` | Named memory class instead of probing: `ddr4-2ch` (20.1 GB/s), `ddr5-4800-2ch` (30.2), `ddr5-5600-2ch` (35.2), `ddr5-6400-2ch` (40.2), `ddr5-8ch` (120.6). | unset (probe, then cache) |
-| `BDB_MEMORY_STREAM_GBS` | Explicit streaming bandwidth in GB/s; wins over every other source. | unset |
-| `BDB_BANDWIDTH_PROBE` | `1` measures the streaming bandwidth (5 x 32 MiB, fastest pass) and rewrites the cache; `0` skips the cache as well and uses the conservative DDR4-3200 baseline (20.1 GB/s). Unset uses a fresh cache entry, else the baseline. | unset |
-| `BDB_SEARCH_P50_BUDGET_MS` | Per-query latency budget (0.1–1000 ms) that the probe count is derived from. | `5.0` |
-| `BDB_AUTO_CLUSTER_ALGORITHM` | Quantizer for the auto-built cluster artifact: `tq8`, `sq8`, `tq4`. | auto (see below) |
-
-**What the profile changes:**
-
-- **Segment IVF-HNSW probe count (`n_probe`).** Derived from the budget and the index shape:
-  `n_probe = clamp(round(budget_ms · 1e-3 · eff_bw · 1e9 / bytes_per_probe), 2, 32)`, snapped to the nearest multiple of 8, where `eff_bw = 0.2736 · memory_stream_gbs` (measured random-access efficiency) and `bytes_per_probe = 0.63 · (rows / n_lists) · vector_bytes` (`vector_bytes` = 4·dim for `f32`, dim for `tq8`/`sq8`/`pq`, dim/2 for `tq4`). At 1M × 128-D f32 on DDR4-3200 this resolves to **16** probes, the measured optimum (293.2 QPS at 0.9735 recall against 87.8 QPS for the previous fixed 32); the same budget resolves to 24 on DDR5-4800 and 32 on DDR5-5600 and above. The count is halved while the probed working set would exceed half of `BDB_CACHE_GB`. `probes` in `vector_filter` still overrides per query; filtered queries floor at 20.
-- **Default `ef_search`.** `clamp(4 · k, 32, 128)` when the caller does not pass one, with a floor of 100 for filtered queries (replaces the fixed 40).
-- **Auto cluster-artifact quantizer.** `tq8` when `rows · (dim + 16) ≤ 0.9 · M`, otherwise `tq4`.
-- **Cache budgets.** `BDB_CACHE_GB` and `BDB_BLOCK_CACHE_GB` derive from `M` as listed in the table above; `BDB_CLUSTER_CACHE_KIB` stays a quarter of `BDB_CACHE_GB`.
-
-**Resolution order:** explicit knob (`probes`, `BDB_CACHE_GB`, …) → `BDB_MEMORY_STREAM_GBS` → `BDB_HARDWARE_PROFILE` → fresh calibration cache → conservative fallback (20.1 GB/s, the DDR4-3200 dual-channel baseline). The probe runs only on `BDB_BANDWIDTH_PROBE=1`; with it unset the baseline keeps `n_probe` deterministic across processes.
-
-**Inspecting the profile:** `table.stats()["hardware"]` reports `memory_bytes`, `cpus`, `memory_stream_gbs`, `storage_gen`, `cache_gb`, and `search_p50_budget_ms`, so a benchmark artifact states the machine class its defaults were derived on.
+**Inspecting the profile:** `table.stats()["hardware"]` reports `memory_bytes`, `cpus`, `memory_stream_gbs`, `storage_gen`, `cache_gb`, and `search_p50_budget_ms`.
 
 #### Concurrency Tuning: `BDB_MAX_CONCURRENCY` vs `RAYON_NUM_THREADS`
 
@@ -162,15 +139,8 @@ backward compatibility but ignored.
 | Variable | Description | Default |
 |:---|:---|:---|
 | `BDB_WAL_DIR` | Directory for the Write-Ahead Log (WAL) used for streaming recovery. | `{table_uri}/_wal` |
-| `BDB_WAL_DURABILITY` | WAL flush durability policy (`sync` for `fdatasync`/`fsync` per batch before ack; `async` for worker batch/interval sync). | `sync` |
-| `BDB_WAL_COMPACT_MB` | File size threshold in MB before triggering WAL log segment compaction. | `1024` (1 GB) |
-| `BDB_WAL_SYNC_BATCH_SIZE`| Appended operations batch size before triggering a WAL sync flush. | `10` |
-| `BDB_WAL_SYNC_INTERVAL_MS`| Maximum elapsed milliseconds between background WAL sync flushes. | `100` |
-| `BDB_STREAMING_FLUSH_INTERVAL_SECS`| Background timer interval in seconds to automatically flush write buffers to Iceberg snapshots. | None |
-| `BDB_MAX_INGEST_RAM_GB` | Ingest RAM high-water mark in GB; writers pause above it (with a fail-open grace) until background tasks reclaim memory. | 80% of available memory |
-| `BDB_INGEST_MEMORY_BUDGET_GB` | Heap-trim budget during bulk ingest: RSS above it triggers `malloc_trim` at unit boundaries. | 80% of available memory |
-| `BDB_INGEST_BACKPRESSURE_GRACE_SECS` | Fail-open grace before a stalled writer proceeds anyway. Non-positive or unparseable values fall back to the default. | `60` |
-| `BDB_MANIFEST_MAX_FILES_BEFORE_CONSOLIDATION` | Manifest files accumulated by the append-only fast path before a full consolidation commit. | `32` |
+| `BDB_WAL_DURABILITY` | WAL flush durability policy (`sync` for `fdatasync`/`fsync` per batch before ack; `async` for worker batch/interval sync every 10 batches or 100 ms; segments compact at 1024 MiB, lease TTL 120 s). | `sync` |
+| `BDB_MAX_INGEST_RAM_GB` | Single ingest RAM high-water mark and heap-trim budget in GB; writers pause above it (60 s fail-open grace) until background tasks reclaim memory. | 80% of available memory |
 | `BDB_VACUUM_MIN_FILE_AGE_SECS` | Minimum age before vacuum deletes an unreferenced file. `0` disables the grace period. | `60` |
 
 ### Vector Index, Quantization & Voronoi Sharding
@@ -179,7 +149,6 @@ backward compatibility but ignored.
 |:---|:---|:---|
 | `BDB_GPU_DEVICE` | Device or comma-separated pool for vector index builds and distance kernels: `auto`, `cpu`, `cuda[:N]`, `mps`, or `cuda:0,cuda:1`. A pool assigns one device per worker thread round-robin; a single HNSW search still runs on one device. | unset (`auto`) |
 | `BDB_NVRTC_PATH` | NVRTC library file or directory used to compile GPU kernels. | Auto-discovery (CUDA home, Python site-packages, `LD_LIBRARY_PATH`) |
-| `BDB_DRIFT_MEMORY_MB` | In-memory budget for graph-algorithm UDAF accumulators before they spill to the CSR index. | Engine memory budget |
 
 #### Out-of-Core Memory Management & Sharding APIs
 

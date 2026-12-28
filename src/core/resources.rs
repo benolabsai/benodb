@@ -267,16 +267,8 @@ pub const DATAFUSION_MEMORY_FRACTION: f64 = 0.5;
 /// Default DataFusion query memory limit in bytes.
 ///
 /// Derived from the effective memory so SQL sorts/joins/aggregations spill to
-/// disk instead of OOMing. `BDB_DATAFUSION_MEMORY_GB` overrides the derived
-/// default.
+/// disk instead of OOMing.
 pub fn default_datafusion_memory_bytes() -> u64 {
-    if let Some(gb) = std::env::var("BDB_DATAFUSION_MEMORY_GB")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|g| *g > 0.0)
-    {
-        return (gb * BYTES_PER_GIB) as u64;
-    }
     (effective_memory_bytes() as f64 * DATAFUSION_MEMORY_FRACTION) as u64
 }
 
@@ -463,18 +455,9 @@ pub fn free_disk_bytes_for_new_file(path: &std::path::Path) -> Option<u64> {
     }
 }
 
-/// Resolve the minimum-free-disk admission threshold in bytes.
-///
-/// Defaults to [`DEFAULT_MIN_FREE_DISK_GB`]; override with
-/// `BDB_MIN_FREE_DISK_GB`. A non-positive override is ignored so the guard is
-/// always active.
+/// Minimum-free-disk admission threshold in bytes ([`DEFAULT_MIN_FREE_DISK_GB`]).
 pub fn min_free_disk_bytes() -> u64 {
-    let gb = std::env::var("BDB_MIN_FREE_DISK_GB")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|g| *g > 0.0)
-        .unwrap_or(DEFAULT_MIN_FREE_DISK_GB);
-    (gb * 1024.0 * 1024.0 * 1024.0) as u64
+    (DEFAULT_MIN_FREE_DISK_GB * 1024.0 * 1024.0 * 1024.0) as u64
 }
 
 /// Enforce [`min_free_disk_bytes`] against a local path.
@@ -488,7 +471,7 @@ pub fn check_min_free_disk(path: &std::path::Path) -> Result<(), String> {
     };
     if free < min_bytes {
         return Err(format!(
-            "only {:.2} GiB free on {} — below the BDB_MIN_FREE_DISK_GB threshold ({:.2} GiB)",
+            "only {:.2} GiB free on {} — below the minimum free-disk threshold ({:.2} GiB)",
             free as f64 / BYTES_PER_GIB,
             path.display(),
             min_bytes as f64 / BYTES_PER_GIB
@@ -803,30 +786,6 @@ pub fn memory_stream_gbs() -> f32 {
 }
 
 fn resolve_memory_stream_gbs() -> f32 {
-    if let Some(v) = std::env::var("BDB_MEMORY_STREAM_GBS")
-        .ok()
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|v| (0.5..=2000.0).contains(v))
-    {
-        return v;
-    }
-    if let Some(v) = std::env::var("BDB_HARDWARE_PROFILE")
-        .ok()
-        .and_then(|s| stream_gbs_for_profile_name(&s))
-    {
-        return v;
-    }
-    match std::env::var("BDB_BANDWIDTH_PROBE").ok().as_deref() {
-        Some("0") | Some("false") | Some("off") => return STREAM_BASELINE_GBS,
-        Some("1") | Some("true") | Some("on") => {
-            if let Some(v) = measure_stream_gbs() {
-                write_calibration_cache(v);
-                return v;
-            }
-            return STREAM_BASELINE_GBS;
-        }
-        _ => {}
-    }
     if let Some(v) = read_calibration_cache() {
         return v;
     }
@@ -903,10 +862,6 @@ pub fn read_calibration_cache_at(path: &std::path::Path, key: &str) -> Option<f3
     }
 }
 
-fn write_calibration_cache(gbs: f32) {
-    write_calibration_cache_at(&calibration_cache_path(), &calibration_machine_key(), gbs);
-}
-
 /// Testable core of the cache write (atomic temp-file + rename so concurrent
 /// processes never leave a truncated `hwcal` file).
 pub fn write_calibration_cache_at(path: &std::path::Path, key: &str, gbs: f32) {
@@ -929,17 +884,9 @@ pub fn write_calibration_cache_at(path: &std::path::Path, key: &str, gbs: f32) {
     }
 }
 
-/// Per-query latency budget used when deriving `n_probe`
-/// (`BDB_SEARCH_P50_BUDGET_MS`, default 5 ms).
+/// Per-query latency budget used when deriving `n_probe` (ms).
 pub fn search_p50_budget_ms() -> f32 {
-    static CACHED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        std::env::var("BDB_SEARCH_P50_BUDGET_MS")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| (0.1..=1000.0).contains(v))
-            .unwrap_or(DEFAULT_SEARCH_P50_BUDGET_MS)
-    })
+    DEFAULT_SEARCH_P50_BUDGET_MS
 }
 
 /// `BDB_CACHE_GB` default: `clamp(M / 16 GiB, 1, 16)`.
@@ -1182,13 +1129,10 @@ mod tests {
 
     #[test]
     fn min_free_disk_default_is_active() {
-        // With no override the guard must still have a positive threshold.
-        if std::env::var("BDB_MIN_FREE_DISK_GB").is_err() {
-            assert_eq!(
-                min_free_disk_bytes(),
-                (DEFAULT_MIN_FREE_DISK_GB * 1024.0 * 1024.0 * 1024.0) as u64
-            );
-        }
+        assert_eq!(
+            min_free_disk_bytes(),
+            (DEFAULT_MIN_FREE_DISK_GB * 1024.0 * 1024.0 * 1024.0) as u64
+        );
     }
 
     #[cfg(unix)]

@@ -260,7 +260,7 @@ mod tests {
     fn policy_from_env_or_default_is_always_active() {
         // No explicit budget and (in the test env) no override: the policy must
         // still carry a positive, memory-derived budget rather than disabling.
-        if std::env::var("BDB_INGEST_MEMORY_BUDGET_GB").is_err() {
+        if std::env::var("BDB_MAX_INGEST_RAM_GB").is_err() {
             let p = HeapTrimPolicy::from_budget_or_env(None);
             assert!(p.budget_bytes() > 0);
         }

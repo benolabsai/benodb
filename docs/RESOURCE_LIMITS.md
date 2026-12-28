@@ -93,10 +93,9 @@ Let `M = effective_memory_bytes()` and `F = MEMORY_BUDGET_FRACTION = 0.8`.
 
 | Knob | Default | Role |
 | --- | --- | --- |
-| `BDB_MAX_INGEST_RAM_GB` | `F × M` (decimal GB) | **Admission.** `write_async` blocks before accepting more batches while RSS ≥ this. |
-| `BDB_INGEST_MEMORY_BUDGET_GB` | `F × M` (bytes) | **Reclamation.** At each committed ingest unit, if RSS ≥ this, the heap is trimmed and blocked writers are notified. |
+| `BDB_MAX_INGEST_RAM_GB` | `F × M` (decimal GB) | **Admission & reclamation.** `write_async` pauses while RSS ≥ this (60 s fail-open grace), and committed ingest units trim the heap and notify blocked writers above it. |
 | `BDB_INDEX_BUILD_CONCURRENCY` | `clamp(M / 8 GiB, 1, nproc)` | **Concurrency.** Caps how many segment index builds run at once, which caps peak RSS. |
-| `BDB_DATAFUSION_MEMORY_GB` | `DATAFUSION_MEMORY_FRACTION × M` (0.5) | **Query.** Caps DataFusion's working set for SQL sorts/joins/aggregations, which then spill to disk. Applied to `Table.execute_sql` (the graph-UDF path) and to `Session`. |
+| DataFusion memory limit *(internal)* | `DATAFUSION_MEMORY_FRACTION × M` (0.5) | **Query.** Caps DataFusion's working set for SQL sorts/joins/aggregations, which then spill to disk. |
 
 Each knob is independent: there is deliberately **no fixed percentage split**
 across the subsystems, so an operator can tune one to the actual workload
@@ -124,21 +123,20 @@ They reference the same `M`, so they move together:
 
 ### 3. Worked examples
 
-| Environment | `M` | `BDB_MAX_INGEST_RAM_GB` | `BDB_INGEST_MEMORY_BUDGET_GB` | `BDB_INDEX_BUILD_CONCURRENCY` |
-| --- | --- | --- | --- | --- |
-| 4 GB container | 4 GiB | ~3.4 GB | ~3.4 GB | 1 |
-| 16 GB container | 16 GiB | ~13.7 GB | ~13.7 GB | 2 |
-| 32 GB host | 32 GiB | ~27.5 GB | ~27.5 GB | 4 |
-| 128 GB host | 128 GiB | ~110 GB | ~110 GB | 16 (capped at `nproc`) |
+| Environment | `M` | `BDB_MAX_INGEST_RAM_GB` | `BDB_INDEX_BUILD_CONCURRENCY` |
+| --- | --- | --- | --- |
+| 4 GB container | 4 GiB | ~3.4 GB | 1 |
+| 16 GB container | 16 GiB | ~13.7 GB | 2 |
+| 32 GB host | 32 GiB | ~27.5 GB | 4 |
+| 128 GB host | 128 GiB | ~110 GB | 16 (capped at `nproc`) |
 
 ## Memory
 
 | Knob | Default | Effect |
 | --- | --- | --- |
-| `BDB_MAX_INGEST_RAM_GB` | `0.8 × effective memory` | Ingest RAM high-water mark. When RSS exceeds it, `write_async` blocks before accepting more batches and resumes the instant a background task frees memory (a segment index build finishing, or an ingest heap trim) — woken by `tokio::sync::Notify` with a 250 ms bounded fallback poll. |
-| `BDB_INGEST_MEMORY_BUDGET_GB` | `0.8 × effective memory` | Heap-trim budget. Returning freed pages to the OS is an allocator concern, so see `core::memory` for the rationale. Also settable per ingest via `IngestOptions::memory_budget_bytes` / `bdb table ingest --memory-budget-gb`. |
-| `BDB_INDEX_BUILD_CONCURRENCY` | `clamp(effective memory / 8 GiB, 1, nproc)` | Maximum concurrent segment index builds. Each build holds its segment's vectors plus the HNSW/IVF/quantizer structures — several GB at a 1 GB flush size. Unbounded, the runtime fans out one build per worker thread, which is what OOM-killed the Wikipedia load at 105 GB RSS. Always bounded; a non-positive value is ignored. |
-| `BDB_DATAFUSION_MEMORY_GB` | `0.5 × effective memory` | DataFusion query memory limit. SQL operators spill to disk at this limit instead of OOMing. Applied to `Table.execute_sql` — where the `subgraph`, `communities`, and BFS UDFs run — and to `Session` (which also accepts an explicit `limit_bytes`). Independent of the ingest budget; a non-positive value is ignored. |
+| `BDB_MAX_INGEST_RAM_GB` | `0.8 × effective memory` | Ingest RAM high-water mark and heap-trim budget. When RSS exceeds it, `write_async` blocks before accepting more batches and resumes when a background task frees memory (or trims the heap at an ingest unit boundary). Also settable per ingest via `IngestOptions::memory_budget_bytes` / `bdb table ingest --memory-budget-gb`. |
+| `BDB_INDEX_BUILD_CONCURRENCY` | `clamp(effective memory / 8 GiB, 1, nproc)` | Maximum concurrent segment index builds. Always bounded; a non-positive value is ignored. |
+| DataFusion memory limit *(internal)* | `0.5 × effective memory` | DataFusion query memory limit; SQL operators spill to disk past this limit instead of OOMing. |
 
 Observability: `bdb_ingest_rss_bytes`,
 `bdb_ingest_backpressure_pauses_total`,
@@ -148,9 +146,9 @@ build gate, not the CPU, is the throughput limit.
 
 ## Disk
 
-| Knob | Default | Effect |
+| Guard | Default | Effect |
 | --- | --- | --- |
-| `BDB_MIN_FREE_DISK_GB` | `1` | Free-space admission threshold for local (`file://`) tables. A write is refused with a descriptive error when the target filesystem is below it, so the failure happens *before* any bytes are written rather than mid-segment. Fail-open: if the free space cannot be queried, the write proceeds. A non-positive value is ignored. |
+| Minimum free disk *(internal)* | `1 GiB` | Free-space admission threshold for local (`file://`) tables. A write is refused before writing bytes when free space falls below it (fail-open if free space cannot be queried). |
 
 Observability: `bdb_free_disk_bytes`, sampled at each flush.
 
@@ -174,8 +172,8 @@ runtime's worker count:
 
 | Knob | Default | Effect |
 | --- | --- | --- |
-| `BDB_DRIFT_MEMORY_MB` | derived memory budget | Memory budget for drift search (`graph_view`). |
-| `BDB_MANIFEST_MAX_FILES_BEFORE_CONSOLIDATION` | `32` | Append-only manifest files accumulated before a full-rewrite consolidation. Bounds read cost while amortizing small appends. |
+| Graph memory budget *(internal)* | derived memory budget | Memory budget for drift search (`graph_view`). |
+| Manifest consolidation limit *(internal)* | `32` | Append-only manifest files accumulated before a full-rewrite consolidation. |
 | `BDB_VACUUM_MIN_FILE_AGE_SECS` | `60` | Grace period before vacuum may delete an unreferenced file; closes the GC-vs-writer race. `0` disables the grace period. |
 | `BDB_NVRTC_PATH` | auto-discovered | Explicit path (file or directory) to the CUDA NVRTC library for GPU index builds. |
 
@@ -186,14 +184,12 @@ The search path follows the same rule as the limits above: its defaults come fro
 [`docs/CONFIGURATION.md`](CONFIGURATION.md#hardware-profile-and-derived-retrieval-defaults)
 for the full description.
 
-| Knob | Default | Effect |
+| Setting | Default | Effect |
 | --- | --- | --- |
-| segment IVF-HNSW probe count (`n_probe`) | `round(budget_ms * eff_bw / bytes_per_probe)` clamped to 2..32, multiple of 8 | Cluster graphs probed per query; `probes` in `vector_filter` overrides. 16 at 1M x 128-D on DDR4-3200. |
+| segment IVF-HNSW probe count (`n_probe`) | `round(budget_ms * eff_bw / bytes_per_probe)` clamped to 2..32, multiple of 8 (`5.0 ms` default budget) | Cluster graphs probed per query; `probes` in `vector_filter` overrides. |
 | `ef_search` (when unset) | `clamp(4 * k, 32, 128)`; floor 100 with a filter | Search beam width. |
-| auto cluster-artifact quantizer | `tq8`, or `tq4` when `rows * (dim + 16) > 0.9 * M` | `BDB_AUTO_CLUSTER_ALGORITHM` overrides. |
-| `BDB_SEARCH_P50_BUDGET_MS` | `5.0` | Per-query latency budget the probe count is derived from. |
-| `BDB_MEMORY_STREAM_GBS` / `BDB_HARDWARE_PROFILE` | probe, then cached | Override the measured streaming bandwidth (GB/s, or a named class). |
-| `BDB_BANDWIDTH_PROBE` | unset (fresh cache, else baseline) | `1` measures bandwidth and rewrites the cache; `0` skips the cache too. |
+| auto cluster-artifact quantizer | `f32` (`<= 0.5 * M`, capped at 256 MiB scan bytes), else `tq8` (`<= 0.9 * M`), else `tq4` | Selected automatically from effective memory. |
+| streaming bandwidth | cached calibration entry, else `20.1 GB/s` baseline | Drives derived `n_probe`. |
 
 `table.stats()["hardware"]` reports the resolved profile (`memory_bytes`, `cpus`,
 `memory_stream_gbs`, `storage_gen`, `cache_gb`, `search_p50_budget_ms`).

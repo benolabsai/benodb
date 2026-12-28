@@ -419,11 +419,7 @@ impl Table {
         let mut trim_policy =
             crate::core::memory::HeapTrimPolicy::from_budget_or_env(options.memory_budget_bytes);
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
-        let idle_timeout_secs = std::env::var("BDB_COORDINATOR_IDLE_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(300);
+        let idle_timeout_secs = 300u64;
         let mut backoff_ms = 50u64;
         let mut last_progress_count = completed.len();
         let mut last_progress_at = std::time::Instant::now();

@@ -849,8 +849,8 @@ pub static EQUALITY_DELETE_CACHE: Lazy<
 /// Doris-inspired Block Cache for decoded RecordBatches.
 /// Bypasses Parquet decoding/decompression for frequently accessed blocks.
 pub static BLOCK_CACHE: Lazy<Cache<String, Arc<RecordBatch>>> = Lazy::new(|| {
-    // Memory-derived default (clamp(M/16 GiB, 1, 32)); BDB_BLOCK_CACHE_GB overrides.
-    let cache_gb: u64 = std::env::var("BDB_BLOCK_CACHE_GB")
+    // Memory-derived default (clamp(M/16 GiB, 1, 32)); BDB_CACHE_GB overrides.
+    let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)

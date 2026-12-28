@@ -887,10 +887,7 @@ impl Table {
                 .map(|p| p.batch.get_array_memory_size())
                 .sum();
 
-            let cache_gb: usize = std::env::var("BDB_CACHE_GB")
-                .unwrap_or_else(|_| "1".to_string())
-                .parse()
-                .unwrap_or(1);
+            let cache_gb = crate::core::resources::cache_gb_from_env() as usize;
             let limit_bytes = cache_gb * 1024 * 1024 * 1024;
 
             total_bytes > limit_bytes
@@ -986,18 +983,6 @@ impl Table {
     }
 
     fn auto_cluster_algorithm_for(rows: u64, dim: usize) -> crate::core::manifest::IndexAlgorithm {
-        use crate::core::manifest::IndexAlgorithm;
-        match std::env::var("BDB_AUTO_CLUSTER_ALGORITHM")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("f32") | Some("hnsw") | Some("hnsw_f32") => return IndexAlgorithm::hnsw(),
-            Some("sq8") | Some("sq") => return IndexAlgorithm::hnsw_sq8(),
-            Some("tq4") => return IndexAlgorithm::hnsw_tq4(),
-            Some("tq8") => return IndexAlgorithm::hnsw_tq8(),
-            _ => {}
-        }
         let memory_bytes = crate::core::resources::process_memory_budget_bytes();
         Self::auto_cluster_algorithm_for_budget(rows, dim, memory_bytes)
     }
@@ -1022,7 +1007,7 @@ impl Table {
         let manager = ManifestManager::new(self.store.clone(), "", &self.uri);
         let (manifest, entries, _version) = manager.load_latest_direct_full_arc().await?;
         let total_rows: u64 = entries.iter().map(|e| e.record_count.max(0) as u64).sum();
-        if total_rows < crate::core::config::auto_cluster_index_min_rows() {
+        if total_rows < self.get_auto_cluster_min_rows() {
             return Ok(());
         }
         let schema = self.arrow_schema();
@@ -1298,14 +1283,7 @@ impl Table {
     }
 
     fn keep_segment_vector_index_from_env() -> bool {
-        std::env::var("BDB_KEEP_SEGMENT_VECTOR_INDEX")
-            .ok()
-            .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
+        false
     }
 
     fn filter_segment_index_columns(

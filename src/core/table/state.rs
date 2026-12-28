@@ -77,6 +77,8 @@ pub(crate) struct TableIndexState {
     /// `0` = unset (fall back to `BDB_AUTO_CLUSTER_INDEX`, default off),
     /// `1` = explicitly disabled, `2` = explicitly enabled.
     pub auto_cluster_index: Arc<std::sync::atomic::AtomicU8>,
+    /// Row threshold at which automatic cluster index builds kick in.
+    pub auto_cluster_min_rows: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Catalog identity and synchronization state for a Table
@@ -225,6 +227,20 @@ impl Table {
             1 => false,
             _ => crate::core::config::auto_cluster_index_enabled(),
         }
+    }
+
+    /// Override the row threshold at which automatic cluster index builds kick in.
+    pub fn set_auto_cluster_min_rows(&self, min_rows: u64) {
+        self.indexing
+            .auto_cluster_min_rows
+            .store(min_rows.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Row threshold at which automatic cluster index builds kick in.
+    pub fn get_auto_cluster_min_rows(&self) -> u64 {
+        self.indexing
+            .auto_cluster_min_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_autocommit(&self, enabled: bool) {

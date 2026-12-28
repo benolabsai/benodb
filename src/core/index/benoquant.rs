@@ -646,8 +646,20 @@ struct FastScanU4Prepared {
     /// error between integer FastScan and exact `f32` TQ4 squared L2.
     err_dot: f32,
     err_quad: f32,
+    /// Per-dimension summed variance bounds for high-dim (`n >= 256`) `6 * sigma`
+    /// Stage-1 pruning (`sigma == 0.0` uses exact deterministic L1).
+    var_dot: f32,
+    var_quad: f32,
+    sigma: f32,
     packed_len: usize,
 }
+
+/// Apply `6 * sigma` RMS Stage-1 gating automatically for high-dimensional
+/// vectors (`dim >= 256`), where deterministic L1 error bounds scale as `O(n)`
+/// instead of `O(sqrt(n))` and trigger excessive Stage-2 `f32` verifications.
+/// Dimensions below 256 keep the exact deterministic L1 bound.
+const FASTSCAN_HIGH_DIM_SIGMA_MIN_DIM: usize = 256;
+const FASTSCAN_HIGH_DIM_SIGMA: f32 = 6.0;
 
 impl FastScanU4Prepared {
     fn build(
@@ -678,10 +690,16 @@ impl FastScanU4Prepared {
         let l2_step = ((l2_max - l2_min) / 127.0).max(1e-12);
         let mut levels_u8 = [0u8; 16];
         let mut levels_sq_u8 = [0u8; 16];
+        let mut l_err_max = 0.0f64;
+        let mut l2_err_max = 0.0f64;
         for k in 0..16 {
             let lv = levels[k];
             levels_u8[k] = ((lv - l_min) / l_step).round().clamp(0.0, 127.0) as u8;
             levels_sq_u8[k] = ((lv * lv - l2_min) / l2_step).round().clamp(0.0, 127.0) as u8;
+            let l_hat = (l_min as f64) + (levels_u8[k] as f64) * (l_step as f64);
+            let l2_hat = (l2_min as f64) + (levels_sq_u8[k] as f64) * (l2_step as f64);
+            l_err_max = l_err_max.max((lv as f64 - l_hat).abs());
+            l2_err_max = l2_err_max.max(((lv * lv) as f64 - l2_hat).abs());
         }
 
         // Quantize `q` (or `q * scale` when calibrated) into deinterleaved i8.
@@ -696,14 +714,19 @@ impl FastScanU4Prepared {
         let mut qs_hat_sum = 0.0f64;
         let mut qs_hat_abs_sum = 0.0f64;
         let mut qs_err_sum = 0.0f64;
+        let mut var_dot_sum = 0.0f64;
         for i in 0..n {
             let sc = calibration.map_or(1.0, |(_, s)| s[i]);
             let val = rotated_query[i] * sc;
             let qv = (val / qs_step).round().clamp(-127.0, 127.0) as i8;
             let hat = (qv as f32) * qs_step;
+            let diff = (val - hat) as f64;
             qs_hat_sum += hat as f64;
             qs_hat_abs_sum += hat.abs() as f64;
-            qs_err_sum += (val - hat).abs() as f64;
+            qs_err_sum += diff.abs();
+            let t1 = (l_max_abs as f64) * diff;
+            let t2 = l_err_max * (hat as f64);
+            var_dot_sum += (t1 * t1 + t2 * t2) / 3.0;
             if i & 1 == 0 {
                 qe_i8[i >> 1] = qv;
             } else {
@@ -712,7 +735,7 @@ impl FastScanU4Prepared {
         }
         let qs_l_min_sum = (l_min as f64 * qs_hat_sum) as f32;
         let err_dot =
-            ((l_max_abs as f64) * qs_err_sum + (0.5 * l_step as f64) * qs_hat_abs_sum) as f32;
+            ((l_max_abs as f64) * qs_err_sum + l_err_max * qs_hat_abs_sum) as f32;
 
         let (
             s2e_u8,
@@ -726,6 +749,7 @@ impl FastScanU4Prepared {
             const_b2,
             const_qb,
             err_quad,
+            var_quad,
         ) = if let Some((shift, scale)) = calibration {
             let mut s2e = vec![0u8; padded_bytes];
             let mut s2o = vec![0u8; padded_bytes];
@@ -749,19 +773,27 @@ impl FastScanU4Prepared {
             let mut sb_hat_sum = 0.0f64;
             let mut sb_hat_abs_sum = 0.0f64;
             let mut sb_err_sum = 0.0f64;
+            let mut var_quad_sum = 0.0f64;
             for i in 0..n {
                 let s2 = scale[i] * scale[i];
                 let s2q = (s2 / s2_step).round().clamp(0.0, 127.0) as u8;
                 let s2_hat = (s2q as f32) * s2_step;
+                let s2_diff = (s2 - s2_hat) as f64;
                 s2_hat_sum += s2_hat as f64;
-                s2_err_sum += (s2 - s2_hat).abs() as f64;
+                s2_err_sum += s2_diff.abs();
+                let s2_t1 = (l2_max as f64) * s2_diff;
+                let s2_t2 = l2_err_max * (s2_hat as f64);
 
                 let sb = 2.0 * scale[i] * shift[i];
                 let sbq = (sb / sb_step).round().clamp(-127.0, 127.0) as i8;
                 let sb_hat = (sbq as f32) * sb_step;
+                let sb_diff = (sb - sb_hat) as f64;
                 sb_hat_sum += sb_hat as f64;
                 sb_hat_abs_sum += sb_hat.abs() as f64;
-                sb_err_sum += (sb - sb_hat).abs() as f64;
+                sb_err_sum += sb_diff.abs();
+                let sb_t1 = (l_max_abs as f64) * sb_diff;
+                let sb_t2 = l_err_max * (sb_hat as f64);
+                var_quad_sum += (s2_t1 * s2_t1 + s2_t2 * s2_t2 + sb_t1 * sb_t1 + sb_t2 * sb_t2) / 3.0;
 
                 if i & 1 == 0 {
                     s2e[i >> 1] = s2q;
@@ -771,10 +803,8 @@ impl FastScanU4Prepared {
                     sbo[i >> 1] = sbq;
                 }
             }
-            let err_s2 =
-                (l2_max as f64) * s2_err_sum + (0.5 * l2_step as f64) * s2_hat_sum;
-            let err_sb =
-                (l_max_abs as f64) * sb_err_sum + (0.5 * l_step as f64) * sb_hat_abs_sum;
+            let err_s2 = (l2_max as f64) * s2_err_sum + l2_err_max * s2_hat_sum;
+            let err_sb = (l_max_abs as f64) * sb_err_sum + l_err_max * sb_hat_abs_sum;
             (
                 s2e,
                 s2o,
@@ -787,9 +817,11 @@ impl FastScanU4Prepared {
                 b2_sum as f32,
                 qb_sum as f32,
                 (err_s2 + err_sb) as f32,
+                var_quad_sum as f32,
             )
         } else {
-            let err_norm = (n as f64) * (0.5 * l2_step as f64);
+            let err_norm = (n as f64) * l2_err_max;
+            let var_norm = (n as f64) * (l2_err_max * l2_err_max) / 3.0;
             (
                 Vec::new(),
                 Vec::new(),
@@ -802,6 +834,7 @@ impl FastScanU4Prepared {
                 0.0,
                 0.0,
                 err_norm as f32,
+                var_norm as f32,
             )
         };
 
@@ -827,6 +860,13 @@ impl FastScanU4Prepared {
             const_qb,
             err_dot,
             err_quad,
+            var_dot: var_dot_sum as f32,
+            var_quad,
+            sigma: if n >= FASTSCAN_HIGH_DIM_SIGMA_MIN_DIM {
+                FASTSCAN_HIGH_DIM_SIGMA
+            } else {
+                0.0
+            },
             packed_len,
         }
     }
@@ -834,8 +874,13 @@ impl FastScanU4Prepared {
     #[inline]
     fn exact_margin(&self, alpha: f32) -> f32 {
         let a = alpha.abs();
-        // Small additive guard covers f32 rounding in dot/norm recombination.
-        2.0 * a * self.err_dot + a * a * self.err_quad + 1e-3
+        if self.sigma > 0.0 {
+            let a2 = a * a;
+            self.sigma * (4.0 * a2 * self.var_dot + a2 * a2 * self.var_quad).sqrt() + 1e-3
+        } else {
+            // Small additive guard covers f32 rounding in dot/norm recombination.
+            2.0 * a * self.err_dot + a * a * self.err_quad + 1e-3
+        }
     }
 }
 

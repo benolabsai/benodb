@@ -218,10 +218,7 @@ impl TableBuilder {
                     _ => crate::core::table::WalDurability::Sync,
                 })
                 .unwrap_or_default(),
-            streaming_flush_interval: std::env::var("BDB_STREAMING_FLUSH_INTERVAL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map(std::time::Duration::from_secs),
+            streaming_flush_interval: None,
             // Always active: an explicit `BDB_MAX_INGEST_RAM_GB` wins, otherwise
             // the high-water mark is 80% of the memory actually available to the
             // process (the container's cgroup limit when set, else host RAM).
@@ -232,9 +229,7 @@ impl TableBuilder {
                     .filter(|gb| *gb > 0.0)
                     .unwrap_or_else(crate::core::resources::default_max_ingest_ram_gb),
             ),
-            auto_warmup: std::env::var("BDB_AUTO_WARMUP")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+            auto_warmup: false,
         }
     }
 
@@ -618,6 +613,9 @@ impl TableBuilder {
                 indexed_through_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 defer_indexes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 auto_cluster_index: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                auto_cluster_min_rows: Arc::new(std::sync::atomic::AtomicU64::new(
+                    crate::core::config::DEFAULT_AUTO_CLUSTER_MIN_ROWS,
+                )),
             },
 
             catalog_state: crate::core::table::TableCatalogState {

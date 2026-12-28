@@ -52,13 +52,15 @@ Positional `command` is one of `ingest`, `query`, `compact`.
 | Variable | Effect |
 |---|---|
 | `BDB_CACHE_GB` | master cache cap. Cluster cache gets a quarter of it. Default derived as half of the envelope |
-| `BDB_CLUSTER_CACHE_KIB` | cluster cache budget directly, overrides the quarter rule |
-| `BDB_CLUSTER_PREFETCH=0` | disable the per query `posix_fadvise` span prefetch |
-| `BDB_CLUSTER_SELECTIVE_META=0` | hydrate `node_meta` for every probe instead of winners only |
-| `BDB_CLUSTER_SEARCH_MODE` | codes versus graph traversal arm |
-| `BDB_CLUSTER_STREAMING=1` | **explicit span reads** instead of page faults (this session's change; default off) |
-| `BDB_INDEX_RESIDENCY_PROBE=1` | `mincore` residency split per probed span (costs one syscall per miss; default off) |
-| `BDB_INDEX_TARGET_SHARD_BYTES` | Puffin shard size, default 536,870,912 (512 MiB) |
+> **Note:** As of v0.21.0, internal ablation env vars (`BDB_CLUSTER_CACHE_KIB`, `BDB_CLUSTER_PREFETCH`, `BDB_CLUSTER_SELECTIVE_META`, `BDB_CLUSTER_SEARCH_MODE`, `BDB_CLUSTER_STREAMING`, `BDB_INDEX_RESIDENCY_PROBE`, `BDB_INDEX_TARGET_SHARD_BYTES`, `BDB_CLUSTER_BUILD_TMPDIR`) were removed from the engine. Use `BDB_CACHE_GB` (cluster cache = `BDB_CACHE_GB / 4`), standard `TMPDIR`, and the Rust `ClusterIndex::search_with_mode` / `search_with_options` APIs instead. The table below is kept for historical context.
+
+| `BDB_CLUSTER_CACHE_KIB` *(removed)* | cluster cache budget (now `BDB_CACHE_GB / 4`) |
+| `BDB_CLUSTER_PREFETCH=0` *(removed)* | always enabled |
+| `BDB_CLUSTER_SELECTIVE_META=0` *(removed)* | always enabled |
+| `BDB_CLUSTER_SEARCH_MODE` *(removed)* | default `Auto`; use `search_with_mode` in Rust |
+| `BDB_CLUSTER_STREAMING=1` *(removed)* | always enabled |
+| `BDB_INDEX_RESIDENCY_PROBE=1` *(removed)* | disabled by default |
+| `BDB_INDEX_TARGET_SHARD_BYTES` *(removed)* | fixed 512 MiB default |
 | `BDB_ALLOW_UNVERIFIED=1` | let the harness write an artifact without a proven cgroup envelope |
 | `BDB_SSRF_ALLOW_HOSTS=localhost` | permit a loopback object store endpoint; the SSRF guard rejects it otherwise |
 | `AWS_ENDPOINT` | endpoint for the script's `boto3` client |
@@ -227,8 +229,8 @@ rm -rf benchmarks/scratch_100m
 - **`/tmp` is tmpfs here (61 GB), and a 100M cluster build spills about 112 GB.** The
   build fails fast with a shortage message rather than thrashing, but the cells will then
   run without an artifact and silently fall back to brute force scans, which look like a
-  stall. Always set `BDB_CLUSTER_BUILD_TMPDIR` to a directory on the real filesystem:
-  `export BDB_CLUSTER_BUILD_TMPDIR=$BIG/tmp`. This cost 33 minutes of a brute force cell
+  stall. Always set `TMPDIR` to a directory on the real filesystem:
+  `export TMPDIR=$BIG/tmp`. This cost 33 minutes of a brute force cell
   before it was noticed.
 
 - **The image is not the engine.** `docker-compose.neurips.yml` mounts `${WHEEL_DIR:-../dist}`

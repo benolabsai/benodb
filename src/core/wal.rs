@@ -215,14 +215,9 @@ fn unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Writer lease time-to-live, in seconds. Resolved once per process; the
-/// parser and its documentation live here next to the lease protocol.
+/// Writer lease time-to-live, in seconds.
 fn wal_lease_ttl_secs() -> u64 {
-    std::env::var("BDB_WAL_LEASE_TTL_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&v| v >= 1)
-        .unwrap_or(120)
+    120
 }
 
 /// Stable identifier for one staging directory.
@@ -2224,20 +2219,7 @@ impl Default for WalConfig {
 
 impl WalConfig {
     pub fn from_env() -> Self {
-        Self {
-            compact_threshold_mb: std::env::var("BDB_WAL_COMPACT_MB")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1024),
-            sync_batch_size: std::env::var("BDB_WAL_SYNC_BATCH_SIZE")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(10),
-            sync_interval_ms: std::env::var("BDB_WAL_SYNC_INTERVAL_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(100),
-        }
+        Self::default()
     }
 }
 

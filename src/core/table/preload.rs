@@ -66,13 +66,10 @@ impl Default for PreloadOptions {
 }
 
 impl PreloadOptions {
-    /// Budget derived from `BDB_CACHE_GB` (default 1 GiB), leaving the
-    /// disk cache to absorb the overflow.
+    /// Budget derived from `BDB_CACHE_GB` (or the memory-scaled default),
+    /// leaving the disk cache to absorb the overflow.
     pub fn from_env() -> Self {
-        let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1);
+        let cache_gb = crate::core::resources::cache_gb_from_env();
         Self {
             max_memory_bytes: cache_gb * 1024 * 1024 * 1024,
             ..Self::default()
