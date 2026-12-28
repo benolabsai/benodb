@@ -55,6 +55,7 @@ use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
+use roaring::RoaringBitmap;
 
 // `hnsw_ivf` defines its own L1/Hamming/Jaccard distance wrappers (the prelude
 // exports same-named types from `hnsw_rs::dist`); the graph variants are typed
@@ -994,8 +995,101 @@ pub struct ClusterIndex {
     inflight_codes: SingleFlight<usize>,
     inflight_meta: SingleFlight<usize>,
     inflight_clusters: SingleFlight<usize>,
+    /// Bounded cache of compiled per-cluster deleted `local_id` bitmaps keyed
+    /// by a [`ClusterDeleteSet`] fingerprint (most recent at the back).
+    delete_mask_cache: std::sync::Mutex<Vec<(u128, Arc<ClusterDeleteMask>)>>,
     /// Optional temporary directory backing memory-mapped build shards.
     pub _temp_dir: Option<std::path::PathBuf>,
+}
+
+/// Position-delete filter mapped to a [`ClusterIndex`]'s `segment_table`.
+///
+/// Keys are `segment_idx` (index into [`ClusterIndex::segment_table`]) and
+/// values are deleted row ids within that segment. Built from committed
+/// `Position` delete files and `DeletionVector`s; equality deletes are
+/// handled by the per-segment fallback path.
+#[derive(Debug, Clone)]
+pub struct ClusterDeleteSet {
+    by_segment: HashMap<u32, RoaringBitmap>,
+    fingerprint: u128,
+    total_deleted: u64,
+}
+
+impl ClusterDeleteSet {
+    /// Construct a delete set from `segment_idx -> deleted row_id bitmap`
+    /// entries and a collision-negligible fingerprint over the source delete
+    /// files. Empty bitmaps are dropped.
+    pub fn from_segment_bitmaps(
+        mut by_segment: HashMap<u32, RoaringBitmap>,
+        fingerprint: u128,
+    ) -> Self {
+        by_segment.retain(|_, bm| !bm.is_empty());
+        let total_deleted = by_segment.values().map(RoaringBitmap::len).sum();
+        Self {
+            by_segment,
+            fingerprint,
+            total_deleted,
+        }
+    }
+
+    /// Returns `true` when no row in `segment_table` is marked deleted.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.total_deleted == 0
+    }
+
+    /// Total deleted rows across `segment_table`.
+    #[inline]
+    pub fn total_deleted(&self) -> u64 {
+        self.total_deleted
+    }
+
+    /// Fingerprint identifying the exact set of delete files and mappings.
+    #[inline]
+    pub fn fingerprint(&self) -> u128 {
+        self.fingerprint
+    }
+
+    /// Returns `true` if `(segment_idx, row_id)` is marked deleted.
+    #[inline]
+    pub fn is_deleted(&self, segment_idx: u32, row_id: u32) -> bool {
+        self.by_segment
+            .get(&segment_idx)
+            .is_some_and(|bm| bm.contains(row_id))
+    }
+}
+
+/// Lazily compiled per-cluster deleted `local_id` bitmaps for one
+/// [`ClusterDeleteSet`] fingerprint.
+///
+/// Missing map key means the cluster has not yet been compiled against the
+/// delete set; `Some(None)` means compiled with zero deletes (so the cluster
+/// takes the untouched unfiltered fast loop); `Some(Some(bm))` holds deleted
+/// `local_id`s within that cluster.
+#[derive(Debug, Default)]
+struct ClusterDeleteMask {
+    by_cluster: std::sync::RwLock<HashMap<usize, Option<Arc<RoaringBitmap>>>>,
+}
+
+const DELETE_MASK_CACHE_CAP: usize = 4;
+
+fn compile_deleted_local_ids(
+    entries: &[NodeMeta],
+    delete_set: &ClusterDeleteSet,
+) -> Option<Arc<RoaringBitmap>> {
+    let mut bm = RoaringBitmap::new();
+    for (local_id, meta) in entries.iter().enumerate() {
+        if delete_set.is_deleted(meta.segment_idx, meta.row_id)
+            && let Ok(id) = u32::try_from(local_id)
+        {
+            bm.insert(id);
+        }
+    }
+    if bm.is_empty() {
+        None
+    } else {
+        Some(Arc::new(bm))
+    }
 }
 
 impl Drop for ClusterIndex {
@@ -1847,6 +1941,7 @@ impl ClusterIndex {
             inflight_codes: SingleFlight::default(),
             inflight_meta: SingleFlight::default(),
             inflight_clusters: SingleFlight::default(),
+            delete_mask_cache: std::sync::Mutex::new(Vec::new()),
             _temp_dir: None,
         })
     }
@@ -2463,9 +2558,118 @@ impl ClusterIndex {
             ef_search,
             mode,
             configured_selective_meta_enabled(),
+            None,
         )
     }
 
+    /// Search synchronously while excluding position-deleted rows supplied in
+    /// `deletes`. When `deletes` is `None` or empty, executes the untouched
+    /// zero-overhead fast path.
+    pub fn search_with_deletes(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        deletes: Option<&ClusterDeleteSet>,
+    ) -> Result<Vec<ScoredResult>> {
+        self.search_with_mode_and_deletes(
+            query,
+            k,
+            n_probe,
+            ef_search,
+            configured_search_mode(),
+            deletes,
+        )
+    }
+
+    /// Search synchronously with an explicit [`ClusterSearchMode`] and optional
+    /// position-delete filter.
+    pub fn search_with_mode_and_deletes(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        mode: ClusterSearchMode,
+        deletes: Option<&ClusterDeleteSet>,
+    ) -> Result<Vec<ScoredResult>> {
+        let active_deletes = deletes.filter(|d| !d.is_empty());
+        self.search_with_options(
+            query,
+            k,
+            n_probe,
+            ef_search,
+            mode,
+            configured_selective_meta_enabled(),
+            active_deletes,
+        )
+    }
+
+    fn delete_mask_for(&self, fingerprint: u128) -> Arc<ClusterDeleteMask> {
+        let mut cache = self
+            .delete_mask_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|(fp, _)| *fp == fingerprint) {
+            let entry = cache.remove(pos);
+            let mask = Arc::clone(&entry.1);
+            cache.push(entry);
+            return mask;
+        }
+        let mask = Arc::new(ClusterDeleteMask::default());
+        if cache.len() >= DELETE_MASK_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((fingerprint, Arc::clone(&mask)));
+        mask
+    }
+
+    fn missing_mask_clusters(&self, mask: &ClusterDeleteMask, cluster_ids: &[usize]) -> Vec<usize> {
+        let guard = mask.by_cluster.read().unwrap_or_else(|e| e.into_inner());
+        cluster_ids
+            .iter()
+            .copied()
+            .filter(|cid| !guard.contains_key(cid))
+            .collect()
+    }
+
+    fn resolve_cluster_delete_bitmap(
+        &self,
+        mask: &ClusterDeleteMask,
+        cluster_id: usize,
+        delete_set: &ClusterDeleteSet,
+    ) -> Option<Option<Arc<RoaringBitmap>>> {
+        if let Some(cached) = mask
+            .by_cluster
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cluster_id)
+            .cloned()
+        {
+            return Some(cached);
+        }
+
+        // Compile from `node_meta` (or the legacy cluster bundle when codes
+        // are absent). If neither is available, return `None` so the caller
+        // fails closed to segment scan rather than risking resurrecting a
+        // deleted row.
+        let compiled = if let Some(node_meta) = self.get_node_meta(cluster_id) {
+            compile_deleted_local_ids(&node_meta.entries, delete_set)
+        } else if let Some(cluster) = self.get_cluster(cluster_id) {
+            compile_deleted_local_ids(&cluster.node_meta, delete_set)
+        } else {
+            return None;
+        };
+
+        mask.by_cluster
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cluster_id, compiled.clone());
+        Some(compiled)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_with_options(
         &self,
         query: &[f32],
@@ -2474,6 +2678,7 @@ impl ClusterIndex {
         ef_search: Option<usize>,
         mode: ClusterSearchMode,
         selective_meta: bool,
+        deletes: Option<&ClusterDeleteSet>,
     ) -> Result<Vec<ScoredResult>> {
         if k == 0 || self.centroids.is_empty() || query.len() != self.dim {
             return Ok(Vec::new());
@@ -2488,6 +2693,14 @@ impl ClusterIndex {
         let ef = ef_search.unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
         let cluster_k = (k * 4).max(ef.min(k * 8));
         let prefer_codes = !matches!(mode, ClusterSearchMode::Graph);
+        let delete_mask = deletes.map(|d| self.delete_mask_for(d.fingerprint()));
+
+        if let Some(mask) = delete_mask.as_deref() {
+            let uncompiled = self.missing_mask_clusters(mask, &probe_ids);
+            if !uncompiled.is_empty() {
+                self.prefetch_node_meta(&uncompiled);
+            }
+        }
 
         let mut codes_heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
         let mut graph_candidates: Vec<ScoredResult> = Vec::new();
@@ -2506,6 +2719,18 @@ impl ClusterIndex {
                 self.prefetch_batch(next_batch, prefer_codes);
             }
             for &cluster_id in *batch {
+                let cluster_deleted = match (deletes, delete_mask.as_deref()) {
+                    (Some(d), Some(mask)) => {
+                        match self.resolve_cluster_delete_bitmap(mask, cluster_id, d) {
+                            Some(bm) => bm,
+                            None => {
+                                missing_clusters += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => None,
+                };
                 if !self.score_probed_cluster(
                     cluster_id,
                     query,
@@ -2515,6 +2740,8 @@ impl ClusterIndex {
                     cluster_k,
                     ef,
                     prefer_codes,
+                    deletes,
+                    cluster_deleted.as_deref(),
                     &mut codes_heap,
                     &mut graph_candidates,
                     &mut f32_scratch,
@@ -2523,6 +2750,7 @@ impl ClusterIndex {
                 }
                 if prefer_codes
                     && !selective_meta
+                    && deletes.is_none()
                     && !self.cache.contains_key(&ClusterCacheKey::Graph(cluster_id))
                 {
                     let _ = self.get_node_meta(cluster_id);
@@ -2585,12 +2813,61 @@ impl ClusterIndex {
         ef_search: Option<usize>,
         mode: ClusterSearchMode,
     ) -> Result<Vec<ScoredResult>> {
+        self.search_async_with_mode_and_deletes(store, query, k, n_probe, ef_search, mode, None)
+            .await
+    }
+
+    /// Async search while excluding position-deleted rows supplied in
+    /// `deletes`. When `deletes` is `None` or empty, executes the untouched
+    /// zero-overhead fast path with selective metadata hydration.
+    pub async fn search_async_with_deletes(
+        self: &Arc<Self>,
+        store: &std::sync::Arc<dyn object_store::ObjectStore>,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        deletes: Option<&ClusterDeleteSet>,
+    ) -> Result<Vec<ScoredResult>> {
+        self.search_async_with_mode_and_deletes(
+            store,
+            query,
+            k,
+            n_probe,
+            ef_search,
+            configured_search_mode(),
+            deletes,
+        )
+        .await
+    }
+
+    /// Async search with an explicit [`ClusterSearchMode`] and optional
+    /// position-delete filter.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_async_with_mode_and_deletes(
+        self: &Arc<Self>,
+        store: &std::sync::Arc<dyn object_store::ObjectStore>,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        mode: ClusterSearchMode,
+        deletes: Option<&ClusterDeleteSet>,
+    ) -> Result<Vec<ScoredResult>> {
+        let active_deletes = deletes.filter(|d| !d.is_empty());
         if k == 0 || self.centroids.is_empty() || query.len() != self.dim {
             return Ok(Vec::new());
         }
 
         if self.local_root.is_some() {
-            return self.search_with_mode(query, k, n_probe, ef_search, mode);
+            return self.search_with_mode_and_deletes(
+                query,
+                k,
+                n_probe,
+                ef_search,
+                mode,
+                active_deletes,
+            );
         }
 
         let probe_ids = self.rank_probes(query, n_probe);
@@ -2602,6 +2879,17 @@ impl ClusterIndex {
         let ef = ef_search.unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
         let cluster_k = (k * 4).max(ef.min(k * 8));
         let prefer_codes = !matches!(mode, ClusterSearchMode::Graph);
+        let delete_mask = active_deletes.map(|d| self.delete_mask_for(d.fingerprint()));
+
+        // Only hydrate `node_meta` for probed clusters not yet compiled into
+        // the cached mask for this delete snapshot; subsequent queries against
+        // the same delete set perform zero extra metadata GETs.
+        if let Some(mask) = delete_mask.as_deref() {
+            let uncompiled = self.missing_mask_clusters(mask, &probe_ids);
+            if !uncompiled.is_empty() {
+                self.hydrate_node_meta(store, &uncompiled).await;
+            }
+        }
 
         let mut codes_heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
         let mut graph_candidates: Vec<ScoredResult> = Vec::new();
@@ -2642,6 +2930,18 @@ impl ClusterIndex {
             }
 
             for &cluster_id in batch {
+                let cluster_deleted = match (active_deletes, delete_mask.as_deref()) {
+                    (Some(d), Some(mask)) => {
+                        match self.resolve_cluster_delete_bitmap(mask, cluster_id, d) {
+                            Some(bm) => bm,
+                            None => {
+                                missing_clusters += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => None,
+                };
                 if !self.score_probed_cluster(
                     cluster_id,
                     query,
@@ -2651,6 +2951,8 @@ impl ClusterIndex {
                     cluster_k,
                     ef,
                     prefer_codes,
+                    active_deletes,
+                    cluster_deleted.as_deref(),
                     &mut codes_heap,
                     &mut graph_candidates,
                     &mut f32_scratch,
@@ -2694,17 +2996,25 @@ impl ClusterIndex {
         cluster_k: usize,
         ef: usize,
         prefer_codes: bool,
+        deletes: Option<&ClusterDeleteSet>,
+        deleted_local_ids: Option<&RoaringBitmap>,
         codes_heap: &mut BinaryHeap<TopKCandidate>,
         graph_candidates: &mut Vec<ScoredResult>,
         f32_scratch: &mut Vec<f32>,
     ) -> bool {
         if prefer_codes && let Some(codes) = self.get_codes(cluster_id) {
+            if let Some(bm) = deleted_local_ids
+                && bm.len() as usize >= codes.num_vectors
+            {
+                return true;
+            }
             self.scan_cluster_codes(
                 cluster_id,
                 &codes,
                 query,
                 prepared_query,
                 k,
+                deleted_local_ids,
                 codes_heap,
                 f32_scratch,
             );
@@ -2721,18 +3031,48 @@ impl ClusterIndex {
         };
         let graph = &cluster.graph;
         let node_meta = &cluster.node_meta;
+        if let Some(bm) = deleted_local_ids
+            && bm.len() as usize >= node_meta.len()
+        {
+            return true;
+        }
         // The vectors this query could return from this cluster. Summed over
         // the probe set it is the coverage denominator, which is what makes
         // two clusterings comparable at equal work.
         stats::CLUSTER_CORPUS_ROWS.fetch_add(node_meta.len() as u64, AtomicOrdering::Relaxed);
-        let cluster_ef = ef.min((node_meta.len() * 3) / 4).max(cluster_k);
-        for neighbour in
-            graph.search_with_quantizer(fallback_query, prepared_query, cluster_k, cluster_ef, None)
+        let eff_cluster_k = if let Some(bm) = deleted_local_ids
+            && !node_meta.is_empty()
         {
+            let live_frac =
+                (1.0 - (bm.len() as f64 / node_meta.len() as f64)).max(0.05);
+            ((cluster_k as f64 / live_frac).ceil() as usize).min(node_meta.len())
+        } else {
+            cluster_k
+        };
+        let cluster_ef = ef.min((node_meta.len() * 3) / 4).max(eff_cluster_k);
+        for neighbour in graph.search_with_quantizer(
+            fallback_query,
+            prepared_query,
+            eff_cluster_k,
+            cluster_ef,
+            None,
+        ) {
             let local_id = neighbour.d_id;
+            if let Some(bm) = deleted_local_ids
+                && let Ok(id) = u32::try_from(local_id)
+                && bm.contains(id)
+            {
+                continue;
+            }
             let Some(meta) = node_meta.get(local_id) else {
                 continue;
             };
+            if deleted_local_ids.is_none()
+                && let Some(d) = deletes
+                && d.is_deleted(meta.segment_idx, meta.row_id)
+            {
+                continue;
+            }
             let Some(segment_id) = self.segment_table.get(meta.segment_idx as usize) else {
                 continue;
             };
@@ -2746,6 +3086,9 @@ impl ClusterIndex {
     }
 
     /// Linearly scan a cluster's flat `codes` blob into the global top-`k` heap.
+    ///
+    /// When `deleted_local_ids` is `None`, the hot inner loop is kept completely
+    /// branch-free of delete checks so unfiltered scans suffer zero QPS loss.
     #[allow(clippy::too_many_arguments)]
     fn scan_cluster_codes(
         &self,
@@ -2754,6 +3097,7 @@ impl ClusterIndex {
         query: &[f32],
         prepared_query: Option<&PreparedQuantizedQuery<'_>>,
         k: usize,
+        deleted_local_ids: Option<&RoaringBitmap>,
         heap: &mut BinaryHeap<TopKCandidate>,
         f32_scratch: &mut Vec<f32>,
     ) {
@@ -2777,17 +3121,36 @@ impl ClusterIndex {
         match prepared_query {
             Some(pq) => {
                 let initial_thresh = heap_threshold(heap, k);
-                pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
-                    push_top_k(
-                        heap,
-                        k,
-                        TopKCandidate {
-                            dist,
-                            cluster_id,
-                            local_id,
-                        },
-                    )
-                });
+                if let Some(deleted) = deleted_local_ids {
+                    pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
+                        if let Ok(id) = u32::try_from(local_id)
+                            && deleted.contains(id)
+                        {
+                            return heap_threshold(heap, k);
+                        }
+                        push_top_k(
+                            heap,
+                            k,
+                            TopKCandidate {
+                                dist,
+                                cluster_id,
+                                local_id,
+                            },
+                        )
+                    });
+                } else {
+                    pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
+                        push_top_k(
+                            heap,
+                            k,
+                            TopKCandidate {
+                                dist,
+                                cluster_id,
+                                local_id,
+                            },
+                        )
+                    });
+                }
             }
             None => {
                 let expected_bytes = self.dim.saturating_mul(4);
@@ -2804,6 +3167,112 @@ impl ClusterIndex {
                     }
                 };
                 let mut sq_thresh = to_sq_thresh(threshold);
+                if let Some(deleted) = deleted_local_ids {
+                    #[cfg(target_endian = "little")]
+                    {
+                        if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(data) {
+                            if is_l2 {
+                                for (local_id, vec_slice) in
+                                    all_f32.chunks_exact(self.dim).enumerate()
+                                {
+                                    if let Ok(id) = u32::try_from(local_id)
+                                        && deleted.contains(id)
+                                    {
+                                        continue;
+                                    }
+                                    let dist_sq = crate::core::index::distance::l2_distance_squared(
+                                        query, vec_slice,
+                                    );
+                                    if dist_sq <= sq_thresh {
+                                        let dist = dist_sq.max(0.0).sqrt();
+                                        if dist < threshold {
+                                            threshold = push_top_k(
+                                                heap,
+                                                k,
+                                                TopKCandidate {
+                                                    dist,
+                                                    cluster_id,
+                                                    local_id,
+                                                },
+                                            );
+                                            sq_thresh = to_sq_thresh(threshold);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (local_id, vec_slice) in
+                                    all_f32.chunks_exact(self.dim).enumerate()
+                                {
+                                    if let Ok(id) = u32::try_from(local_id)
+                                        && deleted.contains(id)
+                                    {
+                                        continue;
+                                    }
+                                    let dist = metric_distance(self.metric, query, vec_slice);
+                                    if dist < threshold {
+                                        threshold = push_top_k(
+                                            heap,
+                                            k,
+                                            TopKCandidate {
+                                                dist,
+                                                cluster_id,
+                                                local_id,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    f32_scratch.resize(self.dim, 0.0);
+                    for (local_id, raw) in data.chunks_exact(code_len).enumerate() {
+                        if let Ok(id) = u32::try_from(local_id)
+                            && deleted.contains(id)
+                        {
+                            continue;
+                        }
+                        let (chunks, _) = raw.as_chunks::<4>();
+                        for (dst, &chunk) in f32_scratch.iter_mut().zip(chunks) {
+                            *dst = f32::from_le_bytes(chunk);
+                        }
+                        if is_l2 {
+                            let dist_sq = crate::core::index::distance::l2_distance_squared(
+                                query,
+                                f32_scratch,
+                            );
+                            if dist_sq <= sq_thresh {
+                                let dist = dist_sq.max(0.0).sqrt();
+                                if dist < threshold {
+                                    threshold = push_top_k(
+                                        heap,
+                                        k,
+                                        TopKCandidate {
+                                            dist,
+                                            cluster_id,
+                                            local_id,
+                                        },
+                                    );
+                                    sq_thresh = to_sq_thresh(threshold);
+                                }
+                            }
+                        } else {
+                            let dist = metric_distance(self.metric, query, f32_scratch);
+                            if dist < threshold {
+                                threshold = push_top_k(
+                                    heap,
+                                    k,
+                                    TopKCandidate {
+                                        dist,
+                                        cluster_id,
+                                        local_id,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
                 #[cfg(target_endian = "little")]
                 {
                     if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(data) {
@@ -5834,7 +6303,7 @@ mod tests {
         )
         .unwrap();
         let selective_res = selective_idx
-            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, true)
+            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, true, None)
             .unwrap();
         assert_eq!(selective_res.len(), 2);
         let selective_meta_count = (0..8usize)
@@ -5856,7 +6325,7 @@ mod tests {
         )
         .unwrap();
         let eager_res = eager_idx
-            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, false)
+            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, false, None)
             .unwrap();
         assert_eq!(eager_res.len(), 2);
         let eager_meta_count = (0..8usize)
@@ -5998,7 +6467,7 @@ mod tests {
         // End-to-end codes search works identically through the local mmap + streaming path.
         let query = vec![0.5f32; dim];
         let hits = local_idx
-            .search_with_options(&query, 5, 6, Some(64), ClusterSearchMode::Codes, true)
+            .search_with_options(&query, 5, 6, Some(64), ClusterSearchMode::Codes, true, None)
             .unwrap();
         assert_eq!(hits.len(), 5);
     }
@@ -6057,6 +6526,7 @@ mod tests {
                 None,
                 ClusterSearchMode::Auto,
                 true,
+                None,
             )
             .unwrap();
         assert_eq!(hits.len(), 5);
@@ -6064,6 +6534,249 @@ mod tests {
             idx.get_cluster(hits[0].segment_id.parse().unwrap_or(0))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn f32_codes_only_search_excludes_position_deletes_and_full_clusters() {
+        let dim = 8usize;
+        // Two well-separated clusters: rows 0..10 near 0.0, rows 10..20 near 10.0.
+        let mut records = Vec::new();
+        for i in 0..10u32 {
+            records.push((0u32, i, vec![i as f32 * 0.1; dim]));
+        }
+        for i in 10..20u32 {
+            records.push((1u32, i, vec![10.0 + (i - 10) as f32 * 0.1; dim]));
+        }
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string(), "seg1".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            2,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let query = vec![0.0f32; dim];
+        let unfiltered = idx.search_with_deletes(&query, 3, 2, None, None).unwrap();
+        let unfiltered_rows: Vec<u32> = unfiltered.iter().map(|r| r.row_id).collect();
+        assert_eq!(unfiltered_rows, vec![0, 1, 2]);
+
+        // Empty delete set takes the untouched fast path and returns identical rows.
+        let empty = ClusterDeleteSet::from_segment_bitmaps(HashMap::new(), 1);
+        let with_empty = idx
+            .search_with_deletes(&query, 3, 2, None, Some(&empty))
+            .unwrap();
+        assert_eq!(
+            with_empty.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        // Delete nearest two rows (0, 2) -> surviving top-3 are (1, 3, 4).
+        let mut bm0 = RoaringBitmap::new();
+        bm0.insert(0);
+        bm0.insert(2);
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm0);
+        let deletes = ClusterDeleteSet::from_segment_bitmaps(by_seg, 2);
+        let filtered = idx
+            .search_with_deletes(&query, 3, 2, None, Some(&deletes))
+            .unwrap();
+        assert_eq!(
+            filtered.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+        // Cached mask populated for fingerprint 2.
+        assert_eq!(idx.delete_mask_cache.lock().unwrap().len(), 1);
+
+        // Delete the entire first cluster (all rows in seg0) -> spills into seg1 rows 10, 11, 12.
+        let mut bm_all = RoaringBitmap::new();
+        for r in 0..10u32 {
+            bm_all.insert(r);
+        }
+        let mut by_seg_full = HashMap::new();
+        by_seg_full.insert(0u32, bm_all);
+        let full_del = ClusterDeleteSet::from_segment_bitmaps(by_seg_full, 3);
+        let spilled = idx
+            .search_with_deletes(&query, 3, 2, None, Some(&full_del))
+            .unwrap();
+        assert_eq!(
+            spilled.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+    }
+
+    #[test]
+    fn tq8_codes_only_search_excludes_position_deletes() {
+        let dim = 16usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..120u32)
+            .map(|i| (0u32, i, vec![i as f32 / 120.0; dim]))
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            4,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let query = vec![0.5f32; dim];
+        let baseline = idx.search_with_deletes(&query, 5, 4, None, None).unwrap();
+        assert_eq!(baseline.len(), 5);
+
+        let mut bm = RoaringBitmap::new();
+        for r in &baseline {
+            bm.insert(r.row_id);
+        }
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm);
+        let deletes = ClusterDeleteSet::from_segment_bitmaps(by_seg, 99);
+
+        let after = idx
+            .search_with_deletes(&query, 5, 4, None, Some(&deletes))
+            .unwrap();
+        assert_eq!(after.len(), 5);
+        for hit in &after {
+            assert!(
+                !baseline.iter().any(|b| b.row_id == hit.row_id),
+                "deleted row {} resurrected from tq8 codes scan",
+                hit.row_id
+            );
+        }
+    }
+
+    #[test]
+    fn graph_mode_search_excludes_position_deletes_with_oversampling() {
+        let dim = 8usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..60u32)
+            .map(|i| (0u32, i, vec![i as f32 * 0.2; dim]))
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            2,
+            16,
+            64,
+        )
+        .unwrap();
+
+        let query = vec![0.0f32; dim];
+        let mut bm = RoaringBitmap::new();
+        for r in 0..10u32 {
+            bm.insert(r);
+        }
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm);
+        let deletes = ClusterDeleteSet::from_segment_bitmaps(by_seg, 42);
+
+        let after = idx
+            .search_with_mode_and_deletes(
+                &query,
+                5,
+                2,
+                Some(64),
+                ClusterSearchMode::Graph,
+                Some(&deletes),
+            )
+            .unwrap();
+        assert_eq!(after.len(), 5);
+        for hit in &after {
+            assert!(
+                hit.row_id >= 10,
+                "deleted row {} resurrected from graph fallback",
+                hit.row_id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_s3_search_async_excludes_position_deletes_and_caches_mask() {
+        let dim = 16usize;
+        let mut records = Vec::new();
+        for cluster_i in 0..4usize {
+            let center = (cluster_i as f32) * 50.0;
+            for j in 0..20usize {
+                let row = (cluster_i * 20 + j) as u32;
+                let seg = row % 2;
+                let v: Vec<f32> = (0..dim)
+                    .map(|d| center + (j as f32) * 0.05 + (d as f32) * 0.001)
+                    .collect();
+                records.push((seg, row, v));
+            }
+        }
+        let built = ClusterIndex::build_from_records_with_target(
+            records,
+            vec!["seg0".to_string(), "seg1".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            4,
+            0,
+            0,
+            8_000,
+        )
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let saved_paths = built
+            .save(store.clone(), "idx/del_cluster.puffin")
+            .await
+            .unwrap();
+        let remote = Arc::new(
+            ClusterIndex::load_sharded(store.clone(), &saved_paths, "embedding", 1)
+                .await
+                .unwrap(),
+        );
+
+        let query = vec![0.0f32; dim];
+        let baseline = remote
+            .search_async_with_deletes(&store, &query, 4, 4, None, None)
+            .await
+            .unwrap();
+        assert_eq!(baseline.len(), 4);
+
+        let mut by_seg: HashMap<u32, RoaringBitmap> = HashMap::new();
+        for hit in &baseline {
+            let seg_idx = if hit.segment_id == "seg0" { 0u32 } else { 1u32 };
+            by_seg.entry(seg_idx).or_default().insert(hit.row_id);
+        }
+        let deletes = ClusterDeleteSet::from_segment_bitmaps(by_seg, 777);
+
+        let after = remote
+            .search_async_with_deletes(&store, &query, 4, 4, None, Some(&deletes))
+            .await
+            .unwrap();
+        assert_eq!(after.len(), 4);
+        for hit in &after {
+            assert!(
+                !baseline
+                    .iter()
+                    .any(|b| b.segment_id == hit.segment_id && b.row_id == hit.row_id),
+                "deleted ({}, {}) resurrected from remote cluster search",
+                hit.segment_id,
+                hit.row_id
+            );
+        }
+        // Repeat query hits the cached delete mask.
+        let cached_after = remote
+            .search_async_with_deletes(&store, &query, 4, 4, None, Some(&deletes))
+            .await
+            .unwrap();
+        assert_eq!(
+            cached_after
+                .iter()
+                .map(|r| (r.segment_id.as_str(), r.row_id))
+                .collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|r| (r.segment_id.as_str(), r.row_id))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(remote.delete_mask_cache.lock().unwrap().len(), 1);
     }
 
     /// Wrap a single blob in a minimal Puffin container for reader tests.
