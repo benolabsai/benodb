@@ -54,6 +54,7 @@ async fn commit_builds_cluster_artifact_above_row_threshold() -> anyhow::Result<
     let uri = format!("file://{}", dir.path().display());
     let table = Table::new_async(uri).await?;
     table.set_autocommit(false);
+    table.set_auto_cluster_index(true);
     table
         .add_index(
             "embedding".to_string(),
