@@ -14,7 +14,6 @@ BenoDB is designed to be highly configurable through environment variables, runt
 | `BDB_CACHE_DIR` | Local directory for the layered-index cache when reading external (REST-catalog) tables. | `$TMPDIR/benostream_cache` |
 | `BDB_STORAGE_URI` | Default table/storage URI for the gateway and Iceberg REST binaries. | `file:///tmp` |
 | `BDB_CONFIG` | Path to a centralized `benostream.toml` configuration file. | None |
-| `BDB_MAX_CONCURRENCY` | Maximum concurrent segment reader threads per query. | Auto (min(cores, 64)) |
 | `RAYON_NUM_THREADS` | Global Rayon worker pool thread count for parallel index construction. | Auto (50% of CPU cores) |
 | `BDB_INDEX_BUILD_CONCURRENCY` | Maximum concurrent background index builds. Non-positive values are ignored. | One build per ~8 GB RAM, capped at CPU count, min 1 |
 | `BDB_AUTO_CLUSTER_INDEX` | Opt-in process-wide switch (`1`/`true`/`on`/`yes`) for automatic table-level cluster index builds on commit. Per-table override: `Table::set_auto_cluster_index(bool)` / `Table::set_auto_cluster_min_rows(u64)`. | Off (`false`) |
@@ -42,25 +41,20 @@ BenoDB detects a small hardware profile at startup and derives the retrieval-pla
 
 **Inspecting the profile:** `table.stats()["hardware"]` reports `memory_bytes`, `cpus`, `memory_stream_gbs`, `storage_gen`, `cache_gb`, and `search_p50_budget_ms`.
 
-#### Concurrency Tuning: `BDB_MAX_CONCURRENCY` vs `RAYON_NUM_THREADS`
-
-`BDB_MAX_CONCURRENCY` and `RAYON_NUM_THREADS` operate on different execution layers and should generally **not** be set to the same value:
+#### Concurrency Tuning (`RAYON_NUM_THREADS`)
 
 * **`RAYON_NUM_THREADS` (CPU-Bound Data Parallelism)**:
   * Governs Rayon's worker threadpool for compute-intensive tasks: AVX-512/NEON SIMD vector distance calculations, HNSW graph construction and deserialization, and Product Quantization (PQ) training.
   * **Rule**: Keep $\le$ physical CPU cores (typically `cores / 2` or `cores - 1`). Setting it higher causes OS thread context switching and CPU cache thrashing.
-* **`BDB_MAX_CONCURRENCY` (I/O-Bound Async Stream Concurrency)**:
-  * Governs Tokio async task concurrency for opening and streaming Parquet segments from local disk or remote object storage (`s3://`, `gs://`).
-  * Non-blocking I/O tasks spend most of their time awaiting network packets or disk blocks without consuming CPU.
-  * **Rule**: Can be $2\times$ to $4\times$ CPU cores (e.g. 8–32) for fast parallel segment fetching, bounded only by RAM memory buffer headroom.
+* Async segment-reader I/O concurrency is auto-sized by `auto_detect_parallel_readers` (`core::query`) based on available parallelism and does not require an environment variable.
 
 ##### Sizing & Tuning Matrix
 
-| Deployment Profile | Machine Specs | `RAYON_NUM_THREADS` | `BDB_MAX_CONCURRENCY` | Notes |
-|:---|:---|:---|:---|:---|
-| **Benchmark / Container** | 4 Cores, 4 GB RAM | `2` – `4` | `4` – `8` | Stable profile used in 100k & 1M OpenSearch benchmark. |
-| **Production Server** | 16 Cores, 32 GB RAM | `8` – `14` | `16` – `32` | High throughput for mixed scalar + vector queries. |
-| **Cloud Object Store (S3/GCS)** | 8 Cores, 32 GB RAM | `6` | `32` – `48` | High I/O concurrency hides cloud object storage latency. |
+| Deployment Profile | Machine Specs | `RAYON_NUM_THREADS` | Notes |
+|:---|:---|:---|:---|
+| **Benchmark / Container** | 4 Cores, 4 GB RAM | `2` – `4` | Stable profile used in 100k & 1M OpenSearch benchmark. |
+| **Production Server** | 16 Cores, 32 GB RAM | `8` – `14` | High throughput for mixed scalar + vector queries. |
+| **Cloud Object Store (S3/GCS)** | 8 Cores, 32 GB RAM | `6` | Leaves headroom for Tokio async I/O on cloud storage. |
 
 ### Security
 
