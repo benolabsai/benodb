@@ -931,13 +931,40 @@ impl Table {
     /// Runs once per column — an existing artifact (`Manifest::table_indexes`)
     /// skips the build. Opt-in via `BDB_AUTO_CLUSTER_INDEX=1` (default off);
     /// `BDB_AUTO_CLUSTER_MIN_ROWS` overrides the 250,000-row default.
-    /// Quantizer for the auto-built cluster artifact: `BDB_AUTO_CLUSTER_ALGORITHM`
-    /// (`tq8` default, `sq8`, `tq4`).
     /// Quantizer for the auto-built cluster artifact. `BDB_AUTO_CLUSTER_ALGORITHM`
-    /// wins when set; otherwise the widest 8-bit code that keeps the codes-only
-    /// artifact inside `0.9 x effective_memory_bytes()` is chosen (R5 in
-    /// plans/hardware_profile_auto_scaling.md): `tq8` when it fits, else `tq4`.
-    /// `f32` is never auto-selected here - the artifact exists to be small.
+    /// wins when set (`f32`/`hnsw`, `tq8`, `sq8`/`sq`, `tq4`); otherwise
+    /// uses a codes-first ladder against the stable startup memory budget:
+    /// exact `f32` codes (`IndexAlgorithm::hnsw()`, `m=0`) when
+    /// `rows * (dim * 4 + 16) <= 0.5 * M`, else `tq8` when
+    /// `rows * (dim + 16) <= 0.9 * M`, else `tq4`.
+    fn auto_cluster_algorithm_for_budget(
+        rows: u64,
+        dim: usize,
+        memory_bytes: u64,
+    ) -> crate::core::manifest::IndexAlgorithm {
+        use crate::core::manifest::IndexAlgorithm;
+        let dim = dim.max(1) as u64;
+        let f32_bytes = rows.saturating_mul(dim.saturating_mul(4).saturating_add(16));
+        let f32_limit = (memory_bytes as f64 * 0.5) as u64;
+        if f32_bytes <= f32_limit {
+            return IndexAlgorithm::hnsw();
+        }
+        let tq8_bytes = rows.saturating_mul(dim.saturating_add(16));
+        let tq8_limit = (memory_bytes as f64 * 0.9) as u64;
+        if tq8_bytes <= tq8_limit {
+            IndexAlgorithm::hnsw_tq8()
+        } else {
+            tracing::info!(
+                rows,
+                dim,
+                tq8_bytes,
+                tq8_limit,
+                "auto cluster index: tq8 artifact exceeds 0.9 x memory; choosing tq4"
+            );
+            IndexAlgorithm::hnsw_tq4()
+        }
+    }
+
     fn auto_cluster_algorithm_for(rows: u64, dim: usize) -> crate::core::manifest::IndexAlgorithm {
         use crate::core::manifest::IndexAlgorithm;
         match std::env::var("BDB_AUTO_CLUSTER_ALGORITHM")
@@ -945,27 +972,14 @@ impl Table {
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
+            Some("f32") | Some("hnsw") | Some("hnsw_f32") => return IndexAlgorithm::hnsw(),
             Some("sq8") | Some("sq") => return IndexAlgorithm::hnsw_sq8(),
             Some("tq4") => return IndexAlgorithm::hnsw_tq4(),
             Some("tq8") => return IndexAlgorithm::hnsw_tq8(),
             _ => {}
         }
-        let memory_bytes = crate::core::resources::effective_memory_bytes();
-        let dim = dim.max(1) as u64;
-        let tq8_bytes = rows.saturating_mul(dim + 16);
-        let limit = (memory_bytes as f64 * 0.9) as u64;
-        if tq8_bytes <= limit {
-            IndexAlgorithm::hnsw_tq8()
-        } else {
-            tracing::info!(
-                rows,
-                dim,
-                tq8_bytes,
-                limit,
-                "auto cluster index: tq8 artifact exceeds 0.9 x memory; choosing tq4"
-            );
-            IndexAlgorithm::hnsw_tq4()
-        }
+        let memory_bytes = crate::core::resources::process_memory_budget_bytes();
+        Self::auto_cluster_algorithm_for_budget(rows, dim, memory_bytes)
     }
 
     /// Dimension of a vector column (`FixedSizeList` size), or 0 when the type
@@ -2377,5 +2391,27 @@ mod auto_cluster_guard_tests {
         assert!(!is_vector_datatype(&DataType::Int64));
         assert!(!is_vector_datatype(&DataType::Utf8));
         assert!(!is_vector_datatype(&DataType::List(utf8_field)));
+    }
+
+    #[test]
+    fn auto_cluster_algorithm_selects_f32_tq8_tq4_by_budget() {
+        use super::Table;
+        use crate::core::manifest::IndexAlgorithm;
+        let gib = 1024u64 * 1024 * 1024;
+        // 1M x 128-D f32 codes ~= 528 MB -> fits inside 0.5 * 4 GiB = 2 GiB -> exact f32 codes.
+        assert_eq!(
+            Table::auto_cluster_algorithm_for_budget(1_000_000, 128, 4 * gib),
+            IndexAlgorithm::hnsw()
+        );
+        // 10M x 128-D: f32 ~= 5.3 GB (> 2 GiB), tq8 ~= 1.44 GB (<= 0.9 * 4 GiB) -> tq8.
+        assert_eq!(
+            Table::auto_cluster_algorithm_for_budget(10_000_000, 128, 4 * gib),
+            IndexAlgorithm::hnsw_tq8()
+        );
+        // 100M x 128-D: tq8 ~= 14.4 GB (> 0.9 * 4 GiB) -> tq4.
+        assert_eq!(
+            Table::auto_cluster_algorithm_for_budget(100_000_000, 128, 4 * gib),
+            IndexAlgorithm::hnsw_tq4()
+        );
     }
 }

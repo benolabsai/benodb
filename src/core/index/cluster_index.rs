@@ -2492,6 +2492,7 @@ impl ClusterIndex {
         let mut codes_heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
         let mut graph_candidates: Vec<ScoredResult> = Vec::new();
         let mut f32_scratch: Vec<f32> = Vec::new();
+        let mut missing_clusters: usize = 0;
 
         // Pipelined local prefetch: advise batch `i + 1` before scanning batch `i`,
         // overlapping NVMe readahead with CPU scoring.
@@ -2505,7 +2506,7 @@ impl ClusterIndex {
                 self.prefetch_batch(next_batch, prefer_codes);
             }
             for &cluster_id in *batch {
-                self.score_probed_cluster(
+                if !self.score_probed_cluster(
                     cluster_id,
                     query,
                     prepared_query.as_ref(),
@@ -2517,7 +2518,9 @@ impl ClusterIndex {
                     &mut codes_heap,
                     &mut graph_candidates,
                     &mut f32_scratch,
-                );
+                ) {
+                    missing_clusters += 1;
+                }
                 if prefer_codes
                     && !selective_meta
                     && !self.cache.contains_key(&ClusterCacheKey::Graph(cluster_id))
@@ -2525,6 +2528,12 @@ impl ClusterIndex {
                     let _ = self.get_node_meta(cluster_id);
                 }
             }
+        }
+
+        if missing_clusters > 0 {
+            anyhow::bail!(
+                "cluster_index: {missing_clusters} probed cluster(s) had neither valid codes nor graph"
+            );
         }
 
         // Phase 3 (selective metadata resolution): only load `node_meta` for the
@@ -2597,6 +2606,7 @@ impl ClusterIndex {
         let mut codes_heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
         let mut graph_candidates: Vec<ScoredResult> = Vec::new();
         let mut f32_scratch: Vec<f32> = Vec::new();
+        let mut missing_clusters: usize = 0;
 
         // Phase 1 + 2: Pipelined remote hydration and CPU scoring.
         // Spawn the next batch's S3 ranged GETs on the Tokio runtime before
@@ -2632,7 +2642,7 @@ impl ClusterIndex {
             }
 
             for &cluster_id in batch {
-                self.score_probed_cluster(
+                if !self.score_probed_cluster(
                     cluster_id,
                     query,
                     prepared_query.as_ref(),
@@ -2644,8 +2654,16 @@ impl ClusterIndex {
                     &mut codes_heap,
                     &mut graph_candidates,
                     &mut f32_scratch,
-                );
+                ) {
+                    missing_clusters += 1;
+                }
             }
+        }
+
+        if missing_clusters > 0 {
+            anyhow::bail!(
+                "cluster_index: {missing_clusters} probed cluster(s) had neither valid codes nor graph"
+            );
         }
 
         // Phase 3: Selective `node_meta` hydration for winning clusters only.
@@ -2660,6 +2678,11 @@ impl ClusterIndex {
 
     /// Score a single probed cluster via codes-only linear scan when available,
     /// falling back to HNSW graph traversal on legacy clusters or `Graph` mode.
+    ///
+    /// Returns `false` when neither valid codes nor a graph exist (e.g. an
+    /// `m == 0` codes-only cluster whose blob failed validation or hydration),
+    /// so the caller can surface an error and fall back to segment scan instead
+    /// of silently returning fewer results.
     #[allow(clippy::too_many_arguments)]
     fn score_probed_cluster(
         &self,
@@ -2674,7 +2697,7 @@ impl ClusterIndex {
         codes_heap: &mut BinaryHeap<TopKCandidate>,
         graph_candidates: &mut Vec<ScoredResult>,
         f32_scratch: &mut Vec<f32>,
-    ) {
+    ) -> bool {
         if prefer_codes && let Some(codes) = self.get_codes(cluster_id) {
             self.scan_cluster_codes(
                 cluster_id,
@@ -2685,11 +2708,16 @@ impl ClusterIndex {
                 codes_heap,
                 f32_scratch,
             );
-            return;
+            return true;
         }
 
         let Some(cluster) = self.get_cluster(cluster_id) else {
-            return;
+            tracing::warn!(
+                cluster_id,
+                prefer_codes,
+                "cluster_index: neither codes nor graph available for probed cluster"
+            );
+            return false;
         };
         let graph = &cluster.graph;
         let node_meta = &cluster.node_meta;
@@ -2714,6 +2742,7 @@ impl ClusterIndex {
                 score: neighbour.distance,
             });
         }
+        true
     }
 
     /// Linearly scan a cluster's flat `codes` blob into the global top-`k` heap.

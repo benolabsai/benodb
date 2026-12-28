@@ -921,7 +921,7 @@ impl Table {
                 let probes = vp
                     .probes
                     .unwrap_or_else(|| default_probes(index.centroids.len()));
-                let scored = self
+                match self
                     .search_cluster_index_with_rerank(
                         &index,
                         &vp.column,
@@ -935,25 +935,35 @@ impl Table {
                         iceberg_schema.clone(),
                         config.clone(),
                     )
-                    .await?;
-
-                let effective_refine = vp.refine_factor.unwrap_or_else(|| {
-                    index
-                        .quantizer
-                        .as_ref()
-                        .map_or(1, |q| q.default_refine_factor())
-                });
-                tracing::info!(
-                    column = %vp.column,
-                    probes = probes,
-                    refine_factor = effective_refine,
-                    hits = scored.len(),
-                    "cluster_index: served query from the table-level artifact"
-                );
-                let results = self
-                    .fetch_results_by_id_with_entries(scored, columns, &manifest, &all_entries)
-                    .await?;
-                return Ok(futures::stream::iter(results.into_iter().map(Ok)).boxed());
+                    .await
+                {
+                    Ok(scored) => {
+                        let effective_refine = vp.refine_factor.unwrap_or_else(|| {
+                            index
+                                .quantizer
+                                .as_ref()
+                                .map_or(1, |q| q.default_refine_factor())
+                        });
+                        tracing::info!(
+                            column = %vp.column,
+                            probes = probes,
+                            refine_factor = effective_refine,
+                            hits = scored.len(),
+                            "cluster_index: served query from the table-level artifact"
+                        );
+                        let results = self
+                            .fetch_results_by_id_with_entries(scored, columns, &manifest, &all_entries)
+                            .await?;
+                        return Ok(futures::stream::iter(results.into_iter().map(Ok)).boxed());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            column = %vp.column,
+                            error = %e,
+                            "cluster_index: query failed; falling back to per-segment scan"
+                        );
+                    }
+                }
             }
         }
 
