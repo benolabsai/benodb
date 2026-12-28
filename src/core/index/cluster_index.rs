@@ -88,8 +88,159 @@ pub const DEFAULT_CLUSTER_COUNT: usize = 1024;
 
 /// Upper bound on automatically selected cluster count.
 ///
-/// Conservative fixed `4096` cap for [`auto_cluster_count`].
-pub const DEFAULT_CLUSTER_MAX_COUNT: usize = 4096;
+/// Scales `0.5 * sqrt(n)` up to `65_536` clusters (saturating at ~17.2B rows)
+/// so 100M (`5,000`), 1B (`15,811`), and 10B (`50,000`) row tables stay near
+/// balanced cluster sizes instead of saturating at 4,096.
+pub const DEFAULT_CLUSTER_MAX_COUNT: usize = 65_536;
+
+/// Cluster count threshold above which [`ClusterIndex::rank_probes`] lazily
+/// builds a small in-memory navigable graph over centroids (`OnceLock`, zero
+/// on-disk format change) instead of scanning every centroid per query.
+pub const CENTROID_GRAPH_MIN_CLUSTERS: usize = 1_024;
+const CENTROID_GRAPH_DEGREE: usize = 16;
+
+/// Lightweight in-memory navigable graph over global cluster centroids.
+///
+/// Built lazily on first `rank_probes` when `centroids.len() >=
+/// CENTROID_GRAPH_MIN_CLUSTERS`. Uses flat CSR adjacency (`degree <= 16` per
+/// centroid) and greedy beam search so routing scales sublinearly at 100M–TB
+/// cluster counts with zero on-disk format change and zero extra S3 GETs.
+struct CentroidGraph {
+    /// Flat row-major neighbor lists: `offsets[i]..offsets[i+1]` holds node `i`.
+    offsets: Vec<u32>,
+    neighbors: Vec<u32>,
+}
+
+impl CentroidGraph {
+    fn build(centroids: &[Vec<f32>], metric: VectorMetric) -> Option<Self> {
+        let n = centroids.len();
+        if n < CENTROID_GRAPH_MIN_CLUSTERS {
+            return None;
+        }
+        let degree = CENTROID_GRAPH_DEGREE.min(n - 1);
+        // Sample a bounded candidate pool per node (fast build, good long-range
+        // connectivity across locality-ordered centroids).
+        let stride = (n / 64).max(1);
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut neighbors = Vec::with_capacity(n * degree);
+        offsets.push(0);
+
+        let mut cand: Vec<(u32, f32)> = Vec::with_capacity(128);
+        for i in 0..n {
+            cand.clear();
+            // Nearby centroids in locality order (local clustering) + strided
+            // long-range links (small-world navigation).
+            let local_radius = 16usize;
+            let lo = i.saturating_sub(local_radius);
+            let hi = (i + local_radius + 1).min(n);
+            for j in lo..hi {
+                if j != i {
+                    cand.push((j as u32, metric_distance(metric, &centroids[i], &centroids[j])));
+                }
+            }
+            let mut s = (i * 2654435761usize) % stride;
+            while s < n {
+                if s != i && !(lo..hi).contains(&s) {
+                    cand.push((s as u32, metric_distance(metric, &centroids[i], &centroids[s])));
+                }
+                s += stride;
+            }
+            if cand.len() > degree {
+                cand.select_nth_unstable_by(degree - 1, |a, b| a.1.total_cmp(&b.1));
+                cand.truncate(degree);
+            }
+            cand.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (nb, _) in &cand {
+                neighbors.push(*nb);
+            }
+            offsets.push(neighbors.len() as u32);
+        }
+        Some(Self { offsets, neighbors })
+    }
+
+    /// Greedy beam search returning up to `probes` closest centroid IDs,
+    /// sorted by ascending distance.
+    fn search(
+        &self,
+        centroids: &[Vec<f32>],
+        metric: VectorMetric,
+        query: &[f32],
+        probes: usize,
+    ) -> Vec<usize> {
+        use std::cmp::Reverse;
+        let n = centroids.len();
+        let ef = (probes.saturating_mul(4)).max(64).min(n);
+        let mut visited = vec![false; n];
+        // Min-heap of frontier candidates; max-heap of best `ef` results.
+        #[derive(Clone, Copy)]
+        struct OrdNode(u32, f32);
+        impl PartialEq for OrdNode {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.to_bits() == other.1.to_bits() && self.0 == other.0
+            }
+        }
+        impl Eq for OrdNode {}
+        impl PartialOrd for OrdNode {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for OrdNode {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.1.total_cmp(&other.1).then_with(|| self.0.cmp(&other.0))
+            }
+        }
+
+        let mut frontier: BinaryHeap<Reverse<OrdNode>> = BinaryHeap::with_capacity(ef);
+        let mut best: BinaryHeap<OrdNode> = BinaryHeap::with_capacity(ef + 1);
+
+        // Seed with evenly spaced entry points so search never gets trapped in
+        // a single disconnected region.
+        let seeds = 8usize.min(n);
+        let step = (n / seeds).max(1);
+        for s in 0..seeds {
+            let idx = (s * step).min(n - 1);
+            if !visited[idx] {
+                visited[idx] = true;
+                let d = metric_distance(metric, query, &centroids[idx]);
+                let node = OrdNode(idx as u32, d);
+                frontier.push(Reverse(node));
+                best.push(node);
+            }
+        }
+
+        while let Some(Reverse(curr)) = frontier.pop() {
+            let worst = best.peek().map_or(f32::INFINITY, |b| b.1);
+            if best.len() >= ef && curr.1 > worst {
+                break;
+            }
+            let start = self.offsets[curr.0 as usize] as usize;
+            let end = self.offsets[curr.0 as usize + 1] as usize;
+            for &nb in &self.neighbors[start..end] {
+                let nb_idx = nb as usize;
+                if visited[nb_idx] {
+                    continue;
+                }
+                visited[nb_idx] = true;
+                let d = metric_distance(metric, query, &centroids[nb_idx]);
+                let worst = best.peek().map_or(f32::INFINITY, |b| b.1);
+                if best.len() < ef || d < worst {
+                    let node = OrdNode(nb, d);
+                    frontier.push(Reverse(node));
+                    best.push(node);
+                    if best.len() > ef {
+                        best.pop();
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<OrdNode> = best.into_vec();
+        out.sort_unstable();
+        out.truncate(probes);
+        out.into_iter().map(|node| node.0 as usize).collect()
+    }
+}
 
 /// Choose a bounded Voronoi cluster count automatically from corpus row count.
 ///
@@ -830,6 +981,9 @@ pub struct ClusterIndex {
     pub metric: VectorMetric,
     /// Global centroids, one per cluster.
     pub centroids: Vec<Vec<f32>>,
+    /// Lazily constructed in-memory centroid routing graph (built only when
+    /// `centroids.len() >= CENTROID_GRAPH_MIN_CLUSTERS`).
+    centroid_graph: std::sync::OnceLock<Option<CentroidGraph>>,
     /// Quantizer used for the graph codes, if any.
     pub quantizer: Option<QuantizerImpl>,
     /// `segment_idx -> segment_id`.
@@ -1858,6 +2012,7 @@ impl ClusterIndex {
             dim,
             metric,
             centroids,
+            centroid_graph: std::sync::OnceLock::new(),
             quantizer,
             segment_table,
             manifest_version,
@@ -3696,13 +3851,25 @@ impl ClusterIndex {
     /// Shared by `search` and by the remote hydration, so the clusters fetched
     /// are exactly the clusters read.
     fn rank_probes(&self, query: &[f32], n_probe: usize) -> Vec<usize> {
+        let total = self.centroids.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let probes = n_probe.clamp(1, total);
+        if total >= CENTROID_GRAPH_MIN_CLUSTERS && probes * 4 < total {
+            let graph = self
+                .centroid_graph
+                .get_or_init(|| CentroidGraph::build(&self.centroids, self.metric));
+            if let Some(g) = graph {
+                return g.search(&self.centroids, self.metric, query, probes);
+            }
+        }
         let mut cluster_distances: Vec<(usize, f32)> = self
             .centroids
             .iter()
             .enumerate()
             .map(|(i, c)| (i, metric_distance(self.metric, query, c)))
             .collect();
-        let probes = n_probe.clamp(1, cluster_distances.len());
         if probes < cluster_distances.len() {
             cluster_distances.select_nth_unstable_by(probes - 1, |a, b| a.1.total_cmp(&b.1));
             cluster_distances.truncate(probes);
@@ -6713,7 +6880,51 @@ mod tests {
         assert_eq!(auto_cluster_count(20_000), 71);
         assert_eq!(auto_cluster_count(1_000_000), 500);
         assert_eq!(auto_cluster_count(10_000_000), 1_581);
-        assert_eq!(auto_cluster_count(100_000_000), 4_096);
+        assert_eq!(auto_cluster_count(100_000_000), 5_000);
+        assert_eq!(auto_cluster_count(1_000_000_000), 15_811);
+        assert_eq!(auto_cluster_count(10_000_000_000), 50_000);
+        assert_eq!(auto_cluster_count(20_000_000_000), DEFAULT_CLUSTER_MAX_COUNT);
+    }
+
+    #[test]
+    fn centroid_graph_routes_high_recall_for_large_k() {
+        let k = CENTROID_GRAPH_MIN_CLUSTERS;
+        let dim = 16usize;
+        let mut rng_state: u64 = 0xCE07_0001;
+        let mut rand_f32 = || {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng_state >> 33) as f32 / (1u32 << 31) as f32) * 2.0 - 1.0
+        };
+        let mut centroids: Vec<Vec<f32>> = (0..k)
+            .map(|_| (0..dim).map(|_| rand_f32()).collect())
+            .collect();
+        order_centroids_by_locality(&mut centroids);
+        let graph = CentroidGraph::build(&centroids, VectorMetric::L2).unwrap();
+
+        let probes = 16usize;
+        let mut total_hits = 0usize;
+        let n_queries = 10usize;
+        for q_idx in 0..n_queries {
+            let mut q = centroids[q_idx * 97].clone();
+            for x in &mut q {
+                *x += rand_f32() * 0.05;
+            }
+            let got = graph.search(&centroids, VectorMetric::L2, &q, probes);
+            assert_eq!(got.len(), probes);
+            let mut exact: Vec<(usize, f32)> = centroids
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, metric_distance(VectorMetric::L2, &q, c)))
+                .collect();
+            exact.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let exact_ids: Vec<usize> = exact.iter().take(probes).map(|(i, _)| *i).collect();
+            total_hits += exact_ids.iter().filter(|id| got.contains(id)).count();
+        }
+        let recall = total_hits as f32 / (n_queries * probes) as f32;
+        assert!(
+            recall >= 0.75,
+            "centroid graph recall@{probes} too low: {recall:.3}"
+        );
     }
 
     #[test]

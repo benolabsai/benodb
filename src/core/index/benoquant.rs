@@ -4081,6 +4081,361 @@ unsafe fn l2_sq_f32_u4_neon(
 
 /// ARM64 NEON dot product and decoded squared norm for 4-bit nibble-packed
 /// BenoQuant codes.
+/// 4-candidate batched ARM64 NEON dot/norm scan over packed 4-bit codes
+/// (uniform TQ4 Cosine / InnerProduct).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_dot_norm_u4_codes_neon<F>(
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    packed_len: usize,
+    encoder_dim: usize,
+    inv_scale: f32,
+    offset: f32,
+    q_norm_sq: f32,
+    is_ip: bool,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::aarch64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = rotated_query.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let n = rotated_query.len().min(packed_len.saturating_mul(2));
+        let mask_0f = vdup_n_u8(0x0F);
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) pf,
+                    options(nostack, readonly, preserves_flags)
+                );
+                if code_len > 64 {
+                    core::arch::asm!(
+                        "prfm pldl1keep, [{ptr}]",
+                        ptr = in(reg) pf.add(64),
+                        options(nostack, readonly, preserves_flags)
+                    );
+                }
+            }
+            let (n0, a0) = split_u4_code(
+                codes.get_unchecked(local_id * code_len..(local_id + 1) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let (n1, a1) = split_u4_code(
+                codes.get_unchecked((local_id + 1) * code_len..(local_id + 2) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let (n2, a2) = split_u4_code(
+                codes.get_unchecked((local_id + 2) * code_len..(local_id + 3) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let (n3, a3) = split_u4_code(
+                codes.get_unchecked((local_id + 3) * code_len..(local_id + 4) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let steps = [a0 * inv_scale, a1 * inv_scale, a2 * inv_scale, a3 * inv_scale];
+            let bases = [a0 * offset, a1 * offset, a2 * offset, a3 * offset];
+            let sv0 = vdupq_n_f32(steps[0]);
+            let bv0 = vdupq_n_f32(bases[0]);
+            let sv1 = vdupq_n_f32(steps[1]);
+            let bv1 = vdupq_n_f32(bases[1]);
+            let sv2 = vdupq_n_f32(steps[2]);
+            let bv2 = vdupq_n_f32(bases[2]);
+            let sv3 = vdupq_n_f32(steps[3]);
+            let bv3 = vdupq_n_f32(bases[3]);
+            let ptrs = [n0.as_ptr(), n1.as_ptr(), n2.as_ptr(), n3.as_ptr()];
+
+            let (mut d0, mut d1, mut d2, mut d3) = (
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+            );
+            let (mut m0, mut m1, mut m2, mut m3) = (
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+                vdupq_n_f32(0.0),
+            );
+            let mut byte_i = 0usize;
+            let mut dim_i = 0usize;
+            while dim_i + 16 <= n && byte_i + 8 <= packed_len {
+                let q0 = vld1q_f32(q_ptr.add(dim_i));
+                let q1 = vld1q_f32(q_ptr.add(dim_i + 4));
+                let q2 = vld1q_f32(q_ptr.add(dim_i + 8));
+                let q3 = vld1q_f32(q_ptr.add(dim_i + 12));
+                macro_rules! u4_cand {
+                    ($p:expr, $sv:expr, $bv:expr, $dot:expr, $norm:expr) => {{
+                        let packed = vld1_u8($p.add(byte_i));
+                        let lo = vand_u8(packed, mask_0f);
+                        let hi = vshr_n_u8::<4>(packed);
+                        let f16 = vmovl_u8(vzip1_u8(lo, hi));
+                        let n16 = vmovl_u8(vzip2_u8(lo, hi));
+                        let dec0 =
+                            vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16))), $sv);
+                        let dec1 =
+                            vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16))), $sv);
+                        let dec2 =
+                            vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16))), $sv);
+                        let dec3 =
+                            vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16))), $sv);
+                        $dot = vfmaq_f32($dot, q0, dec0);
+                        $dot = vfmaq_f32($dot, q1, dec1);
+                        $dot = vfmaq_f32($dot, q2, dec2);
+                        $dot = vfmaq_f32($dot, q3, dec3);
+                        $norm = vfmaq_f32($norm, dec0, dec0);
+                        $norm = vfmaq_f32($norm, dec1, dec1);
+                        $norm = vfmaq_f32($norm, dec2, dec2);
+                        $norm = vfmaq_f32($norm, dec3, dec3);
+                    }};
+                }
+                u4_cand!(ptrs[0], sv0, bv0, d0, m0);
+                u4_cand!(ptrs[1], sv1, bv1, d1, m1);
+                u4_cand!(ptrs[2], sv2, bv2, d2, m2);
+                u4_cand!(ptrs[3], sv3, bv3, d3, m3);
+                byte_i += 8;
+                dim_i += 16;
+            }
+            let mut dots = [
+                vaddvq_f32(d0),
+                vaddvq_f32(d1),
+                vaddvq_f32(d2),
+                vaddvq_f32(d3),
+            ];
+            let mut norms = [
+                vaddvq_f32(m0),
+                vaddvq_f32(m1),
+                vaddvq_f32(m2),
+                vaddvq_f32(m3),
+            ];
+            while dim_i < n && byte_i < packed_len {
+                let q_lo = *q_ptr.add(dim_i);
+                for lane in 0..4 {
+                    let b = *ptrs[lane].add(byte_i);
+                    let dl = ((b & 0x0F) as f32) * steps[lane] + bases[lane];
+                    dots[lane] += q_lo * dl;
+                    norms[lane] += dl * dl;
+                }
+                dim_i += 1;
+                if dim_i < n {
+                    let q_hi = *q_ptr.add(dim_i);
+                    for lane in 0..4 {
+                        let b = *ptrs[lane].add(byte_i);
+                        let dh = (((b >> 4) & 0x0F) as f32) * steps[lane] + bases[lane];
+                        dots[lane] += q_hi * dh;
+                        norms[lane] += dh * dh;
+                    }
+                    dim_i += 1;
+                }
+                byte_i += 1;
+            }
+            for lane in 0..4 {
+                let dist = tq8_cosine_or_ip(is_ip, dots[lane], q_norm_sq, norms[lane]);
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist);
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let (nibble_bytes, alpha) = split_u4_code(
+                codes.get_unchecked(local_id * code_len..(local_id + 1) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let (dot, v_norm_sq) =
+                dot_norm_f32_u4_neon(rotated_query, nibble_bytes, alpha * inv_scale, alpha * offset);
+            let dist = tq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched AVX2+FMA dot/norm scan over packed 4-bit codes
+/// (uniform TQ4 Cosine / InnerProduct).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_dot_norm_u4_codes_avx2<F>(
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    packed_len: usize,
+    encoder_dim: usize,
+    inv_scale: f32,
+    offset: f32,
+    q_norm_sq: f32,
+    is_ip: bool,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = rotated_query.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let n = rotated_query.len().min(packed_len.saturating_mul(2));
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(code_len) as *const i8, _MM_HINT_T0);
+                if code_len > 64 {
+                    _mm_prefetch(pf.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 64) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let (n0, a0) = split_u4_code(
+                codes.get_unchecked(local_id * code_len..(local_id + 1) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let (n1, a1) = split_u4_code(
+                codes.get_unchecked((local_id + 1) * code_len..(local_id + 2) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let (n2, a2) = split_u4_code(
+                codes.get_unchecked((local_id + 2) * code_len..(local_id + 3) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let (n3, a3) = split_u4_code(
+                codes.get_unchecked((local_id + 3) * code_len..(local_id + 4) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let steps = [a0 * inv_scale, a1 * inv_scale, a2 * inv_scale, a3 * inv_scale];
+            let bases = [a0 * offset, a1 * offset, a2 * offset, a3 * offset];
+            let sv0 = _mm256_set1_ps(steps[0]);
+            let bv0 = _mm256_set1_ps(bases[0]);
+            let sv1 = _mm256_set1_ps(steps[1]);
+            let bv1 = _mm256_set1_ps(bases[1]);
+            let sv2 = _mm256_set1_ps(steps[2]);
+            let bv2 = _mm256_set1_ps(bases[2]);
+            let sv3 = _mm256_set1_ps(steps[3]);
+            let bv3 = _mm256_set1_ps(bases[3]);
+            let ptrs = [n0.as_ptr(), n1.as_ptr(), n2.as_ptr(), n3.as_ptr()];
+
+            let (mut d0, mut d1, mut d2, mut d3) = (
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+            );
+            let (mut m0, mut m1, mut m2, mut m3) = (
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+            );
+            let mut byte_i = 0usize;
+            let mut dim_i = 0usize;
+            while dim_i + 16 <= n && byte_i + 8 <= packed_len {
+                let q0 = _mm256_loadu_ps(q_ptr.add(dim_i));
+                let q1 = _mm256_loadu_ps(q_ptr.add(dim_i + 8));
+                macro_rules! u4_cand {
+                    ($p:expr, $sv:expr, $bv:expr, $dot:expr, $norm:expr) => {{
+                        let packed = _mm_loadl_epi64($p.add(byte_i) as *const __m128i);
+                        let lo = _mm_and_si128(packed, mask_0f);
+                        let hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask_0f);
+                        let interleaved = _mm_unpacklo_epi8(lo, hi);
+                        let dec0 = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(interleaved)),
+                            $sv,
+                            $bv,
+                        );
+                        $dot = _mm256_fmadd_ps(q0, dec0, $dot);
+                        $norm = _mm256_fmadd_ps(dec0, dec0, $norm);
+                        let dec1 = _mm256_fmadd_ps(
+                            _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(
+                                interleaved,
+                            ))),
+                            $sv,
+                            $bv,
+                        );
+                        $dot = _mm256_fmadd_ps(q1, dec1, $dot);
+                        $norm = _mm256_fmadd_ps(dec1, dec1, $norm);
+                    }};
+                }
+                u4_cand!(ptrs[0], sv0, bv0, d0, m0);
+                u4_cand!(ptrs[1], sv1, bv1, d1, m1);
+                u4_cand!(ptrs[2], sv2, bv2, d2, m2);
+                u4_cand!(ptrs[3], sv3, bv3, d3, m3);
+                byte_i += 8;
+                dim_i += 16;
+            }
+            let mut dots = [hsum256_ps(d0), hsum256_ps(d1), hsum256_ps(d2), hsum256_ps(d3)];
+            let mut norms = [hsum256_ps(m0), hsum256_ps(m1), hsum256_ps(m2), hsum256_ps(m3)];
+            while dim_i < n && byte_i < packed_len {
+                let q_lo = *q_ptr.add(dim_i);
+                for lane in 0..4 {
+                    let b = *ptrs[lane].add(byte_i);
+                    let dl = ((b & 0x0F) as f32) * steps[lane] + bases[lane];
+                    dots[lane] += q_lo * dl;
+                    norms[lane] += dl * dl;
+                }
+                dim_i += 1;
+                if dim_i < n {
+                    let q_hi = *q_ptr.add(dim_i);
+                    for lane in 0..4 {
+                        let b = *ptrs[lane].add(byte_i);
+                        let dh = (((b >> 4) & 0x0F) as f32) * steps[lane] + bases[lane];
+                        dots[lane] += q_hi * dh;
+                        norms[lane] += dh * dh;
+                    }
+                    dim_i += 1;
+                }
+                byte_i += 1;
+            }
+            for lane in 0..4 {
+                let dist = tq8_cosine_or_ip(is_ip, dots[lane], q_norm_sq, norms[lane]);
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist);
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let (nibble_bytes, alpha) = split_u4_code(
+                codes.get_unchecked(local_id * code_len..(local_id + 1) * code_len),
+                packed_len,
+                encoder_dim,
+            );
+            let (dot, v_norm_sq) =
+                dot_norm_f32_u4_avx2(rotated_query, nibble_bytes, alpha * inv_scale, alpha * offset);
+            let dist = tq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+            }
+            local_id += 1;
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn dot_norm_f32_u4_neon(
@@ -7502,30 +7857,21 @@ impl<'a> PreparedBenoQuantQuery<'a> {
             if self.encoder.bits == 4 {
                 let packed_len = n.div_ceil(2);
                 if is_cosine {
-                    for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                        let (nibble_bytes, alpha) =
-                            split_u4_code(code, packed_len, self.encoder.dim);
-                        let step = alpha * self.inv_scale;
-                        let base = alpha * self.encoder.offset;
-                        // SAFETY: NEON is mandatory baseline on aarch64.
-                        let (dot, v_norm_sq) = unsafe {
-                            dot_norm_f32_u4_neon(&self.rotated_query, nibble_bytes, step, base)
-                        };
-                        let dist = if self.metric == VectorMetric::InnerProduct {
-                            // True MIPS ranking (issue #150): higher dot wins, so the
-                            // distance is negative dot; Cosine keeps the angular conversion.
-                            -dot
-                        } else {
-                            let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                            if denom > 1e-12 {
-                                (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
-                            } else {
-                                1.0
-                            }
-                        };
-                        if dist.is_finite() && dist < threshold {
-                            threshold = on_hit(local_id, dist);
-                        }
+                    // SAFETY: NEON is mandatory baseline on aarch64 and `packed_len <= code_len`.
+                    unsafe {
+                        scan_dot_norm_u4_codes_neon(
+                            &self.rotated_query,
+                            codes,
+                            code_len,
+                            packed_len,
+                            self.encoder.dim,
+                            self.inv_scale,
+                            self.encoder.offset,
+                            self.q_norm_sq,
+                            self.metric == VectorMetric::InnerProduct,
+                            threshold,
+                            &mut on_hit,
+                        );
                     }
                 } else {
                     let mut raw_sq_threshold = raw_sq_threshold_for(threshold, self.inv_n);
@@ -7588,35 +7934,21 @@ impl<'a> PreparedBenoQuantQuery<'a> {
                     if use_avx2 {
                         #[cfg(target_arch = "x86_64")]
                         {
-                            for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                                let (nibble_bytes, alpha) =
-                                    split_u4_code(code, packed_len, self.encoder.dim);
-                                let step = alpha * self.inv_scale;
-                                let base = alpha * self.encoder.offset;
-                                // SAFETY: `avx2` and `fma` were verified above.
-                                let (dot, v_norm_sq) = unsafe {
-                                    dot_norm_f32_u4_avx2(
-                                        &self.rotated_query,
-                                        nibble_bytes,
-                                        step,
-                                        base,
-                                    )
-                                };
-                                let dist = if self.metric == VectorMetric::InnerProduct {
-                                    // True MIPS ranking (issue #150): higher dot wins, so the
-                                    // distance is negative dot; Cosine keeps the angular conversion.
-                                    -dot
-                                } else {
-                                    let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                                    if denom > 1e-12 {
-                                        (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
-                                    } else {
-                                        1.0
-                                    }
-                                };
-                                if dist.is_finite() && dist < threshold {
-                                    threshold = on_hit(local_id, dist);
-                                }
+                            // SAFETY: `avx2` and `fma` were verified above.
+                            unsafe {
+                                scan_dot_norm_u4_codes_avx2(
+                                    &self.rotated_query,
+                                    codes,
+                                    code_len,
+                                    packed_len,
+                                    self.encoder.dim,
+                                    self.inv_scale,
+                                    self.encoder.offset,
+                                    self.q_norm_sq,
+                                    self.metric == VectorMetric::InnerProduct,
+                                    threshold,
+                                    &mut on_hit,
+                                );
                             }
                             return;
                         }
@@ -9457,6 +9789,64 @@ mod tests {
                     let mut v_norm_sq = 0.0f32;
                     for j in 0..count {
                         let dec = (code[j] as f32) * prep.inv_scale + prep.encoder.offset;
+                        dot += prep.rotated_query[j] * dec;
+                        v_norm_sq += dec * dec;
+                    }
+                    let exp = tq8_cosine_or_ip(
+                        metric == VectorMetric::InnerProduct,
+                        dot,
+                        prep.q_norm_sq,
+                        v_norm_sq,
+                    );
+                    assert!(
+                        (dist - exp).abs() <= exp.abs() * 1e-4 + 1e-4,
+                        "metric={metric:?} dim={dim} id={id}: scan {dist} != exp {exp}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_benoquant_u4_dot_norm_batched_covers_tails_and_mips() {
+        for dim in [15usize, 16, 17, 64, 128, 131] {
+            let mut rng_state: u64 = 0x5180_4444 + dim as u64;
+            let mut rand_f32 = || {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((rng_state >> 33) as f32 / (1u32 << 31) as f32) * 4.0 - 2.0
+            };
+            let vectors: Vec<Vec<f32>> = (0..7)
+                .map(|_| (0..dim).map(|_| rand_f32()).collect())
+                .collect();
+            let q = vectors[3].clone();
+
+            for metric in [VectorMetric::Cosine, VectorMetric::InnerProduct] {
+                let mut enc = BenoQuantEncoder::train(&vectors, 4, metric).unwrap();
+                enc.levels.clear(); // Exercise uniform TQ4 dot/norm batched path.
+                let encoded: Vec<Vec<u8>> = vectors.iter().map(|v| enc.encode(v)).collect();
+                let code_len = encoded[0].len();
+                let mut flat = Vec::with_capacity(encoded.len() * code_len);
+                for c in &encoded {
+                    flat.extend_from_slice(c);
+                }
+                let prep = enc.prepare_query(&q, metric);
+                let mut scanned = Vec::new();
+                prep.scan_codes(&flat, code_len, f32::INFINITY, |id, dist| {
+                    scanned.push((id, dist));
+                    f32::INFINITY
+                });
+                assert_eq!(scanned.len(), vectors.len(), "metric={metric:?} dim={dim}");
+                let packed_len = prep.rotated_query.len().div_ceil(2);
+                for (id, dist) in scanned {
+                    let (nb, alpha) = split_u4_code(&encoded[id], packed_len, enc.dim);
+                    let step = alpha * prep.inv_scale;
+                    let base = alpha * prep.encoder.offset;
+                    let mut dot = 0.0f32;
+                    let mut v_norm_sq = 0.0f32;
+                    for j in 0..prep.rotated_query.len().min(nb.len() * 2) {
+                        let b = nb[j / 2];
+                        let qv = if j % 2 == 0 { b & 0x0F } else { (b >> 4) & 0x0F };
+                        let dec = (qv as f32) * step + base;
                         dot += prep.rotated_query[j] * dec;
                         v_norm_sq += dec * dec;
                     }

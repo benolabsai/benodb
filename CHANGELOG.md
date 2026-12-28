@@ -57,7 +57,25 @@
   - 4-candidate batched AVX2+FMA, AVX-512F (16-lane), and ARM64 NEON SQ8
     scans with software prefetch (`_mm_prefetch` / `prfm pldl1keep`) for L2,
     Cosine/InnerProduct, and L1 (reusing `hsum256_ps`), with tail and
-    multi-metric unit coverage.
+    multi-metric unit coverage (AVX2 20k×128-D L2: `1.29x` full / `1.66x`
+    tight; 5k×768-D L2: `1.34x` at `19.23 GB/s`).
+  - 4-candidate batched TQ8 Cosine/InnerProduct scans (AVX-512F, AVX2+FMA,
+    ARM64 NEON) and TQ4 Cosine/InnerProduct scans (AVX2+FMA, ARM64 NEON) with
+    prefetch (AVX2 20k×128-D TQ8: `9.11 GB/s` Cosine, `10.68 GB/s` IP; TQ4:
+    `2.85 GB/s` Cosine, `3.22 GB/s` IP).
+  - 4-candidate batched PQ ADC scan (`k == 256` fast path) with prefetch across
+    L2, Cosine/InnerProduct, and L1 in `src/core/index/pq.rs` (AVX2 20k×128-D
+    `m=16`: `106.7 µs` tight L2, `102.1 µs` L1).
+  - Shrank `TopKCandidate` from `24 B` to `12 B` (`u32` IDs with compile-time
+    size assertion) and added look-ahead prefetch in sparse-allow
+    `scan_cluster_codes` loops.
+  - Added lazy in-memory `CentroidGraph` (`CENTROID_GRAPH_MIN_CLUSTERS =
+    1_024`, CSR degree `<= 16`, zero on-disk format change) in
+    `ClusterIndex::rank_probes` for 100M–TB cluster counts.
+  - Switched `TableVectorRouter` segment-fallback probe budgets in
+    `src/core/table/read.rs` to `derived_router_probes()` backed by
+    `derived_probes_for_index` (respecting `allowed_seg_ids`, floor 20 when
+    filtered).
   - Two-stage integer TQ4 FastScan with runtime dispatch: 2-candidate batched
     AVX2 (`pshufb` + `maddubs`), 4-candidate batched AVX-512 VNNI
     (`_mm512_dpbusd_epi32`, 128 dims/load), 4-candidate batched ARM64
@@ -134,6 +152,12 @@
 - **Default `ef_search`**: `clamp(4 * k, 32, 128)` when unset, with a floor
   of 100 for filtered queries, replacing the fixed 40 / 100
   (`src/core/index/hnsw_ivf.rs`, `src/core/index/cluster_index.rs`).
+- **Raised `DEFAULT_CLUSTER_MAX_COUNT` (`4,096 → 65,536`)
+  (`src/core/index/cluster_index.rs`, `docs/CONFIGURATION.md`)**:
+  `auto_cluster_count` now scales `0.5 * sqrt(n)` through 100M (`5,000`), 1B
+  (`15,811`), and 10B (`50,000`) rows before capping at `65,536` (~17.2B
+  rows). Documented all 27 runtime `BDB_*` vars, `DEFAULT_CLUSTER_MAX_COUNT`,
+  and `CentroidGraph` in `docs/CONFIGURATION.md`.
 - **Auto cluster-artifact quantizer**: `f32` (`m=0`, capped at 256 MiB scan
   bytes) when `<= 0.5 * M`, else `tq8` (`<= 0.9 * M`), else `tq4`
   (`src/core/table/write.rs`).

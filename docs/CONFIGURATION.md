@@ -38,13 +38,15 @@ BenoDB detects a small hardware profile at startup and derives the retrieval-pla
 - **Default `ef_search`.** `clamp(4 · k, 32, 256).max(k)` when unset, with a floor of 100 for filtered queries.
 - **Auto cluster-artifact quantizer.** `f32` (`m=0`, capped at 256 MiB scan bytes) when `rows · (dim · 4 + 16) ≤ 0.5 · M`, else `tq8` when `rows · (dim + 16) ≤ 0.9 · M`, else `tq4`.
 - **Cache & memory budgets.** `BDB_CACHE_GB` and block cache derive from `M`; `ClusterIndex` cache is `BDB_CACHE_GB / 4`; DataFusion memory is `0.5 · M`; minimum free disk guard is `1.0 GiB`; cluster build spill honors standard `TMPDIR` (3 parallel buckets, 256 MiB auto-sized buckets, 512 MiB target shards).
-- **Auto cluster count (`DEFAULT_CLUSTER_MAX_COUNT = 4096`).** `auto_cluster_count(rows)` uses `clamp(round(0.5 · sqrt(rows)), 16, 4096)` (or `rows.max(1)` for `<= 16` rows). It saturates at **~67.1M rows** (`0.5 · sqrt(67,108,864) = 4,096`):
+- **Auto cluster count (`DEFAULT_CLUSTER_MAX_COUNT = 65,536`).** `auto_cluster_count(rows)` uses `clamp(round(0.5 · sqrt(rows)), 16, 65_536)` (or `rows.max(1)` for `<= 16` rows). It saturates at **~17.2B rows**:
   - **1M rows:** `500` clusters (~2,000 rows/cluster)
   - **10M rows:** `1,581` clusters (~6,325 rows/cluster)
-  - **100M rows:** capped at `4,096` (~24,414 rows/cluster)
-  - **1B rows:** capped at `4,096` (~244,141 rows/cluster; unclamped `0.5 · sqrt(n)` would be `15,811`)
-  - **10B rows:** capped at `4,096` (~2.44M rows/cluster; unclamped would be `50,000`)
-  - **When to override:** Above ~100M rows (especially when each cluster's codes exceed your target read/cache granularity), pass an explicit `k` to `table.rebuild_cluster_index(column=..., k=...)` (e.g. `16_384`–`65_536`) or raise `DEFAULT_CLUSTER_MAX_COUNT` in `src/core/index/cluster_index.rs` for TB-scale auto builds.
+  - **100M rows:** `5,000` clusters (~20,000 rows/cluster)
+  - **1B rows:** `15,811` clusters (~63,247 rows/cluster)
+  - **10B rows:** `50,000` clusters (~200,000 rows/cluster)
+  - **20B+ rows:** capped at `65,536`
+  - **Centroid routing:** For `k >= 1,024` (`CENTROID_GRAPH_MIN_CLUSTERS`), `ClusterIndex::rank_probes` lazily builds an in-memory navigable centroid graph (`OnceLock`, zero on-disk format change) when `n_probe * 4 < k`.
+  - **Override:** Pass an explicit `k` to `table.rebuild_cluster_index(column=..., k=...)` whenever you want a fixed cluster count independent of `auto_cluster_count`.
 
 **Inspecting the profile:** `table.stats()["hardware"]` reports `memory_bytes`, `cpus`, `memory_stream_gbs`, `storage_gen`, `cache_gb`, and `search_p50_budget_ms`.
 
