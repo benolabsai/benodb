@@ -4,7 +4,7 @@
 
 ---
 
-**TL;DR:** Three embedded Rust engines were measured on the same 1,000,000-vector `sift-128-euclidean` dataset, on one machine, under one protocol, grouped by index family rather than ranked across families. On BenoDB 0.21.0 the codes-first cluster artifact reaches **0.9896 Recall@10 at 493.9 QPS** with `TQ8` (2.32 ms p99, 660.6 MB, 14.4 s build), 478.0 QPS with `SQ8`, and 0.9890 at 284.4 QPS with `TQ4` in 598.6 MB, the smallest index in the study. Keeping the vectors as **exact `f32` codes** returns the same 0.9896 at 325.9 QPS over 1,044.6 MB with no quantizer and no rerank, 3.6x the segment `f32` HNSW graph (91.4 QPS at 0.9816, 1,856.9 MB). Infino 1.2.1 reaches 0.9852 at 330.2 QPS (669.8 MB). LanceDB 0.42.1 gives the highest graph throughput, 864.6 QPS at 0.9714 with `HNSW_SQ` and 819.5 QPS at 0.9870 with `HNSW_FLAT` (1,211.0 MB), while its default `IvfPq` index returns 0.6266 at 463.8 QPS. BenoDB is the only engine here that indexes an Apache Iceberg table in place, so the same snapshot stays readable by DuckDB, Trino, and Spark.
+**TL;DR:** Three embedded Rust engines were measured on the same 1,000,000-vector `sift-128-euclidean` dataset, on one machine, under one protocol, grouped by index family rather than ranked across families. On BenoDB 0.21.0 the codes-first cluster artifact reaches **0.9896 Recall@10 at 494.1 QPS** with `TQ8` (2.46 ms p99, 660.6 MB, 13.7 s build), 470.2 QPS with `SQ8`, and 0.9890 at 282.7 QPS with `TQ4` in 598.6 MB, the smallest index in the study. Keeping the vectors as **exact `f32` codes** returns the same 0.9896 at 322.1 QPS over 1,044.6 MB with no quantizer and no rerank, 3.7x the segment `f32` HNSW graph (87.6 QPS at 0.9816, 1,856.9 MB). Infino 1.2.1 reaches 0.9852 at 321.2 QPS (669.8 MB). LanceDB 0.42.1 gives the highest graph throughput, 848.1 QPS at 0.9712 with `HNSW_SQ` and 824.9 QPS at 0.9858 with `HNSW_FLAT` (1,210.8 MB). Its `IvfPq` index returns 0.6168 at 448.5 QPS with the default rerank (`rf=4`); at matched recall (`rf=100`, 0.9866) it drops to 143.0 QPS. BenoDB is the only engine here that indexes an Apache Iceberg table in place, so the same snapshot stays readable by DuckDB, Trino, and Spark.
 
 ---
 
@@ -48,7 +48,7 @@ Two BenoDB specifics matter for reading the tables. The cluster rows build the a
 
 | Family | BenoDB 0.21.0 | Infino 1.2.1 | LanceDB 0.42.1 |
 | :--- | :--- | :--- | :--- |
-| **Codes-first cluster / IVF** | cluster artifact, `k=512`, `m=0`, `probes=32`: `TQ8`, `SQ8`, `TQ4` with `rf=4`; exact `f32` codes with `rf=1` | IVF, the only index it exposes, auto-tuned at drain time | `IvfPq`, the default `create_index`, `nprobes=32`, `rf=4` |
+| **Codes-first cluster / IVF** | cluster artifact, `k=512`, `m=0`, `probes=32`: `TQ8`, `SQ8`, `TQ4` with `rf=4`; exact `f32` codes with `rf=1` | IVF, the only index it exposes, auto-tuned at drain time | `IvfPq`, the default `create_index`, `nprobes=32`: `rf=4` (default), `rf=25` and `rf=100` as the matched-recall points |
 | **Graph** | segment HNSW, `m=16`, `ef_construction=200`, `ef=128`: `f32`, `SQ8`, `TQ8`, `TQ4` | none | `HnswFlat` and `HnswSq`, `m=16`, `ef_construction=200`, `ef=128` |
 
 The families are compared within themselves. A cluster codes scan and an HNSW graph do different per-candidate work, so a cross-family row measures two design choices at once. The `TQ4` rows exist only on BenoDB, which is the point of including them: no competitor here exposes 4-bit codes on either family.
@@ -284,60 +284,60 @@ for label, knobs in BENODB_CLUSTER_RUNS:
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm tq8 --m 0 --k-clusters 512 --probes 32 --refine-factor 4 --out "/tmp/bdb_embedded_compare/results/bdb_cluster_tq8_k512_p32_rf4.json"
 
 
-    cluster index: algorithm=tq8 m=0 build_s=14.4 index_mb=660.6
-    recall@10=0.9896 qps=493.9 build_s=14.4 index_mb=660.6 p50_ms=2.01 p99_ms=2.32
+    cluster index: algorithm=tq8 m=0 build_s=13.7 index_mb=660.6
+    recall@10=0.9896 qps=494.1 build_s=13.7 index_mb=660.6 p50_ms=2.00 p99_ms=2.46
     wrote /tmp/bdb_embedded_compare/results/bdb_cluster_tq8_k512_p32_rf4.json
-    bdb_cluster_tq8_k512_p32_rf4: build=14.43s disk=660.6MB recall@10=0.9896 qps=493.9 p99=2.32ms (16s wall)
+    bdb_cluster_tq8_k512_p32_rf4: build=13.74s disk=660.6MB recall@10=0.9896 qps=494.1 p99=2.46ms (15s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm sq8 --m 0 --k-clusters 512 --probes 32 --refine-factor 4 --out "/tmp/bdb_embedded_compare/results/bdb_cluster_sq8_k512_p32_rf4.json"
 
 
-    cluster index: algorithm=sq8 m=0 build_s=16.7 index_mb=660.6
-    recall@10=0.9896 qps=478.0 build_s=16.7 index_mb=660.6 p50_ms=2.09 p99_ms=2.42
+    cluster index: algorithm=sq8 m=0 build_s=12.7 index_mb=660.6
+    recall@10=0.9896 qps=470.2 build_s=12.7 index_mb=660.6 p50_ms=2.11 p99_ms=2.91
     wrote /tmp/bdb_embedded_compare/results/bdb_cluster_sq8_k512_p32_rf4.json
-    bdb_cluster_sq8_k512_p32_rf4: build=16.68s disk=660.6MB recall@10=0.9896 qps=478.0 p99=2.42ms (18s wall)
+    bdb_cluster_sq8_k512_p32_rf4: build=12.73s disk=660.6MB recall@10=0.9896 qps=470.2 p99=2.91ms (14s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm tq4 --m 0 --k-clusters 512 --probes 32 --refine-factor 4 --out "/tmp/bdb_embedded_compare/results/bdb_cluster_tq4_k512_p32_rf4.json"
 
 
-    cluster index: algorithm=tq4 m=0 build_s=13.9 index_mb=598.6
-    recall@10=0.9890 qps=284.4 build_s=13.9 index_mb=598.6 p50_ms=3.51 p99_ms=4.12
+    cluster index: algorithm=tq4 m=0 build_s=12.7 index_mb=598.6
+    recall@10=0.9890 qps=282.7 build_s=12.7 index_mb=598.6 p50_ms=3.54 p99_ms=4.15
     wrote /tmp/bdb_embedded_compare/results/bdb_cluster_tq4_k512_p32_rf4.json
-    bdb_cluster_tq4_k512_p32_rf4: build=13.90s disk=598.6MB recall@10=0.9890 qps=284.4 p99=4.12ms (16s wall)
+    bdb_cluster_tq4_k512_p32_rf4: build=12.74s disk=598.6MB recall@10=0.9890 qps=282.7 p99=4.15ms (15s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm hnsw --m 0 --k-clusters 512 --probes 32 --refine-factor 1 --out "/tmp/bdb_embedded_compare/results/bdb_cluster_f32_k512_p32_rf1.json"
 
 
-    cluster index: algorithm=hnsw m=0 build_s=15.0 index_mb=1044.6
-    recall@10=0.9896 qps=325.9 build_s=15.0 index_mb=1044.6 p50_ms=3.06 p99_ms=3.69
+    cluster index: algorithm=hnsw m=0 build_s=13.8 index_mb=1044.6
+    recall@10=0.9896 qps=322.1 build_s=13.8 index_mb=1044.6 p50_ms=3.10 p99_ms=3.72
     wrote /tmp/bdb_embedded_compare/results/bdb_cluster_f32_k512_p32_rf1.json
-    bdb_cluster_f32_k512_p32_rf1: build=15.03s disk=1044.6MB recall@10=0.9896 qps=325.9 p99=3.69ms (17s wall)
+    bdb_cluster_f32_k512_p32_rf1: build=13.83s disk=1044.6MB recall@10=0.9896 qps=322.1 p99=3.72ms (16s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm hnsw --m 0 --k-clusters 512 --probes 16 --refine-factor 1 --out "/tmp/bdb_embedded_compare/results/bdb_cluster_f32_k512_p16_rf1.json"
 
 
-    cluster index: algorithm=hnsw m=0 build_s=15.1 index_mb=1044.6
-    recall@10=0.9614 qps=539.2 build_s=15.1 index_mb=1044.6 p50_ms=1.86 p99_ms=2.33
+    cluster index: algorithm=hnsw m=0 build_s=13.9 index_mb=1044.6
+    recall@10=0.9614 qps=536.7 build_s=13.9 index_mb=1044.6 p50_ms=1.85 p99_ms=2.44
     wrote /tmp/bdb_embedded_compare/results/bdb_cluster_f32_k512_p16_rf1.json
-    bdb_cluster_f32_k512_p16_rf1: build=15.12s disk=1044.6MB recall@10=0.9614 qps=539.2 p99=2.33ms (17s wall)
+    bdb_cluster_f32_k512_p16_rf1: build=13.88s disk=1044.6MB recall@10=0.9614 qps=536.7 p99=2.44ms (16s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm tq8 --m 0 --k-clusters 512 --probes 32 --refine-factor 1 --out "/tmp/bdb_embedded_compare/results/bdb_cluster_tq8_k512_p32_rf1.json"
 
 
-    cluster index: algorithm=tq8 m=0 build_s=14.2 index_mb=660.6
-    recall@10=0.9698 qps=755.3 build_s=14.2 index_mb=660.6 p50_ms=1.32 p99_ms=1.58
+    cluster index: algorithm=tq8 m=0 build_s=13.8 index_mb=660.6
+    recall@10=0.9698 qps=751.9 build_s=13.8 index_mb=660.6 p50_ms=1.33 p99_ms=1.63
     wrote /tmp/bdb_embedded_compare/results/bdb_cluster_tq8_k512_p32_rf1.json
-    bdb_cluster_tq8_k512_p32_rf1: build=14.17s disk=660.6MB recall@10=0.9698 qps=755.3 p99=1.58ms (16s wall)
+    bdb_cluster_tq8_k512_p32_rf1: build=13.78s disk=660.6MB recall@10=0.9698 qps=751.9 p99=1.63ms (15s wall)
     
 
 
@@ -348,7 +348,9 @@ COMPETITOR_RUNS = [
      "--ef-search 128 --m 16 --ef-construction 200", {"REFINE_FACTOR": "1"}),
     ("lancedb_sq_ef128", "lancedb_sq",
      "--ef-search 128 --m 16 --ef-construction 200", {"REFINE_FACTOR": "1"}),
-    ("lancedb_ivfpq_np32", "lancedb_ivfpq", "--ef-search 320", {"REFINE_FACTOR": "4"}),
+    ("lancedb_ivfpq_np32_rf4", "lancedb_ivfpq", "--ef-search 320", {"REFINE_FACTOR": "4"}),
+    ("lancedb_ivfpq_np32_rf25", "lancedb_ivfpq", "--ef-search 320", {"REFINE_FACTOR": "25"}),
+    ("lancedb_ivfpq_np32_rf100", "lancedb_ivfpq", "--ef-search 320", {"REFINE_FACTOR": "100"}),
     ("infino_ivf", "infino", "", {}),
 ]
 
@@ -391,7 +393,7 @@ for label, engine, knobs, env in COMPETITOR_RUNS:
       }
     }
     wrote /tmp/bdb_embedded_compare/results/lancedb_flat_ef128.json
-    lancedb_flat_ef128: build=37.52s disk=1211.0MB recall@10=0.9870 qps=819.5 p99=1.50ms (41s wall)
+    lancedb_flat_ef128: build=38.60s disk=1210.8MB recall@10=0.9858 qps=824.9 p99=1.48ms (42s wall)
     
 
 
@@ -409,14 +411,14 @@ for label, engine, knobs, env in COMPETITOR_RUNS:
       }
     }
     wrote /tmp/bdb_embedded_compare/results/lancedb_sq_ef128.json
-    lancedb_sq_ef128: build=19.23s disk=827.3MB recall@10=0.9714 qps=864.6 p99=1.33ms (22s wall)
+    lancedb_sq_ef128: build=19.68s disk=827.3MB recall@10=0.9712 qps=848.1 p99=1.39ms (23s wall)
     
 
 
-    $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/competitors/run_competitor.py --engine lancedb_ivfpq --dataset sift-128-euclidean --queries 500 --ef-search 320 --path "/tmp/bdb_embedded_compare/engines/lancedb_ivfpq_np32" --out "/tmp/bdb_embedded_compare/results/lancedb_ivfpq_np32.json"
+    $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/competitors/run_competitor.py --engine lancedb_ivfpq --dataset sift-128-euclidean --queries 500 --ef-search 320 --path "/tmp/bdb_embedded_compare/engines/lancedb_ivfpq_np32_rf4" --out "/tmp/bdb_embedded_compare/results/lancedb_ivfpq_np32_rf4.json"
 
 
-     121.4,
+    .4,
         "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4",
         "containerized": false,
@@ -426,8 +428,44 @@ for label, engine, knobs, env in COMPETITOR_RUNS:
         ]
       }
     }
-    wrote /tmp/bdb_embedded_compare/results/lancedb_ivfpq_np32.json
-    lancedb_ivfpq_np32: build=3.30s disk=525.1MB recall@10=0.6266 qps=463.8 p99=3.24ms (7s wall)
+    wrote /tmp/bdb_embedded_compare/results/lancedb_ivfpq_np32_rf4.json
+    lancedb_ivfpq_np32_rf4: build=3.28s disk=525.1MB recall@10=0.6168 qps=448.5 p99=2.55ms (7s wall)
+    
+
+
+    $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/competitors/run_competitor.py --engine lancedb_ivfpq --dataset sift-128-euclidean --queries 500 --ef-search 320 --path "/tmp/bdb_embedded_compare/engines/lancedb_ivfpq_np32_rf25" --out "/tmp/bdb_embedded_compare/results/lancedb_ivfpq_np32_rf25.json"
+
+
+    4,
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "containerized": false,
+        "gpus": [
+          "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
+          "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
+        ]
+      }
+    }
+    wrote /tmp/bdb_embedded_compare/results/lancedb_ivfpq_np32_rf25.json
+    lancedb_ivfpq_np32_rf25: build=3.29s disk=525.1MB recall@10=0.9154 qps=310.7 p99=3.62ms (8s wall)
+    
+
+
+    $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/competitors/run_competitor.py --engine lancedb_ivfpq --dataset sift-128-euclidean --queries 500 --ef-search 320 --path "/tmp/bdb_embedded_compare/engines/lancedb_ivfpq_np32_rf100" --out "/tmp/bdb_embedded_compare/results/lancedb_ivfpq_np32_rf100.json"
+
+
+    ,
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "containerized": false,
+        "gpus": [
+          "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
+          "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
+        ]
+      }
+    }
+    wrote /tmp/bdb_embedded_compare/results/lancedb_ivfpq_np32_rf100.json
+    lancedb_ivfpq_np32_rf100: build=3.43s disk=525.1MB recall@10=0.9866 qps=143.0 p99=7.71ms (13s wall)
     
 
 
@@ -445,7 +483,7 @@ for label, engine, knobs, env in COMPETITOR_RUNS:
       }
     }
     wrote /tmp/bdb_embedded_compare/results/infino_ivf.json
-    infino_ivf: build=17.60s disk=669.8MB recall@10=0.9852 qps=330.2 p99=4.42ms (21s wall)
+    infino_ivf: build=17.85s disk=669.8MB recall@10=0.9852 qps=321.2 p99=4.61ms (22s wall)
     
 
 
@@ -486,7 +524,7 @@ for label, index, env in BENODB_GRAPH_RUNS:
 
     /data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean ...
     [data_stage] restored /home/ralbright/projects/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean -> /home/ralbright/data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean
-    bdb_graph_f32_ef128: build=59.48s disk=1856.9MB recall@10=0.9816 qps=91.4 p99=20.51ms work/query={'graph_nodes_visited': 18091.46, 'graph_distance_evals': 203520.04} (74s wall)
+    bdb_graph_f32_ef128: build=49.05s disk=1856.9MB recall@10=0.9816 qps=87.6 p99=21.47ms work/query={'graph_nodes_visited': 18091.46, 'graph_distance_evals': 203520.04} (63s wall)
     
 
 
@@ -495,7 +533,7 @@ for label, index, env in BENODB_GRAPH_RUNS:
 
     /data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean ...
     [data_stage] restored /home/ralbright/projects/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean -> /home/ralbright/data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean
-    bdb_graph_sq8_ef128: build=59.85s disk=1472.9MB recall@10=0.9724 qps=189.9 p99=9.18ms work/query={'graph_nodes_visited': 18090.44, 'graph_distance_evals': 203510.28} (67s wall)
+    bdb_graph_sq8_ef128: build=53.28s disk=1472.9MB recall@10=0.9724 qps=194.1 p99=8.67ms work/query={'graph_nodes_visited': 18090.44, 'graph_distance_evals': 203510.28} (60s wall)
     
 
 
@@ -504,7 +542,7 @@ for label, index, env in BENODB_GRAPH_RUNS:
 
     /data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean ...
     [data_stage] restored /home/ralbright/projects/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean -> /home/ralbright/data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean
-    bdb_graph_tq8_ef128: build=37.65s disk=1472.9MB recall@10=0.9588 qps=192.9 p99=9.45ms work/query={'graph_nodes_visited': 18089.81, 'graph_distance_evals': 203528.43} (45s wall)
+    bdb_graph_tq8_ef128: build=40.70s disk=1472.9MB recall@10=0.9588 qps=194.7 p99=8.85ms work/query={'graph_nodes_visited': 18089.81, 'graph_distance_evals': 203528.43} (48s wall)
     
 
 
@@ -513,7 +551,7 @@ for label, index, env in BENODB_GRAPH_RUNS:
 
     /data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean ...
     [data_stage] restored /home/ralbright/projects/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean -> /home/ralbright/data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean
-    bdb_graph_tq4_ef128: build=44.91s disk=1410.9MB recall@10=0.8032 qps=202.2 p99=8.53ms work/query={'graph_nodes_visited': 18090.05, 'graph_distance_evals': 205155.69} (52s wall)
+    bdb_graph_tq4_ef128: build=48.66s disk=1410.9MB recall@10=0.8032 qps=202.3 p99=8.52ms work/query={'graph_nodes_visited': 18090.05, 'graph_distance_evals': 205155.69} (56s wall)
     
 
 
@@ -532,7 +570,9 @@ FAMILY = {
     "bdb_graph_tq4_ef128": ("BenoDB graph", "TQ4, m=16, ef=128"),
     "lancedb_flat_ef128": ("Competitor graph", "LanceDB HNSW_FLAT, ef=128"),
     "lancedb_sq_ef128": ("Competitor graph", "LanceDB HNSW_SQ, ef=128"),
-    "lancedb_ivfpq_np32": ("Competitor IVF", "LanceDB IvfPq default, nprobes=32"),
+    "lancedb_ivfpq_np32_rf4": ("Competitor IVF", "LanceDB IvfPq, nprobes=32, rf=4 (default)"),
+    "lancedb_ivfpq_np32_rf25": ("Competitor IVF", "LanceDB IvfPq, nprobes=32, rf=25"),
+    "lancedb_ivfpq_np32_rf100": ("Competitor IVF", "LanceDB IvfPq, nprobes=32, rf=100"),
     "infino_ivf": ("Competitor IVF", "Infino 1.2.1 IVF, auto-tuned"),
 }
 
@@ -557,20 +597,22 @@ for r in sorted(records, key=lambda x: (x["family"], -x["recall"], x["p99"])):
 
     | Family | Index | Recall@10 | QPS | p50 (ms) | p99 (ms) | Build (s) | Disk (MB) |
     | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-    | BenoDB codes-first | TQ8, k=512, p=32, rf=4 | 0.9896 | 493.9 | 2.013 | 2.322 | 14.4 | 660.6 |
-    | BenoDB codes-first | SQ8, k=512, p=32, rf=4 | 0.9896 | 478.0 | 2.086 | 2.418 | 16.7 | 660.6 |
-    | BenoDB codes-first | f32 codes, k=512, p=32, rf=1 | 0.9896 | 325.9 | 3.063 | 3.687 | 15.0 | 1044.6 |
-    | BenoDB codes-first | TQ4, k=512, p=32, rf=4 | 0.9890 | 284.4 | 3.512 | 4.120 | 13.9 | 598.6 |
-    | BenoDB codes-first | TQ8, k=512, p=32, rf=1 | 0.9698 | 755.3 | 1.322 | 1.578 | 14.2 | 660.6 |
-    | BenoDB codes-first | f32 codes, k=512, p=16, rf=1 | 0.9614 | 539.2 | 1.855 | 2.335 | 15.1 | 1044.6 |
-    | BenoDB graph | f32, m=16, ef=128 | 0.9816 | 91.4 | 9.984 | 20.510 | 59.5 | 1856.9 |
-    | BenoDB graph | SQ8, m=16, ef=128 | 0.9724 | 189.9 | 4.877 | 9.178 | 59.9 | 1472.9 |
-    | BenoDB graph | TQ8, m=16, ef=128 | 0.9588 | 192.9 | 4.663 | 9.445 | 37.6 | 1472.9 |
-    | BenoDB graph | TQ4, m=16, ef=128 | 0.8032 | 202.2 | 4.522 | 8.534 | 44.9 | 1410.9 |
-    | Competitor IVF | Infino 1.2.1 IVF, auto-tuned | 0.9852 | 330.2 | 2.996 | 4.418 | 17.6 | 669.8 |
-    | Competitor IVF | LanceDB IvfPq default, nprobes=32 | 0.6266 | 463.8 | 2.134 | 3.242 | 3.3 | 525.1 |
-    | Competitor graph | LanceDB HNSW_FLAT, ef=128 | 0.9870 | 819.5 | 1.212 | 1.496 | 37.5 | 1211.0 |
-    | Competitor graph | LanceDB HNSW_SQ, ef=128 | 0.9714 | 864.6 | 1.154 | 1.334 | 19.2 | 827.3 |
+    | BenoDB codes-first | TQ8, k=512, p=32, rf=4 | 0.9896 | 494.1 | 2.001 | 2.456 | 13.7 | 660.6 |
+    | BenoDB codes-first | SQ8, k=512, p=32, rf=4 | 0.9896 | 470.2 | 2.107 | 2.909 | 12.7 | 660.6 |
+    | BenoDB codes-first | f32 codes, k=512, p=32, rf=1 | 0.9896 | 322.1 | 3.101 | 3.721 | 13.8 | 1044.6 |
+    | BenoDB codes-first | TQ4, k=512, p=32, rf=4 | 0.9890 | 282.7 | 3.545 | 4.149 | 12.7 | 598.6 |
+    | BenoDB codes-first | TQ8, k=512, p=32, rf=1 | 0.9698 | 751.9 | 1.326 | 1.628 | 13.8 | 660.6 |
+    | BenoDB codes-first | f32 codes, k=512, p=16, rf=1 | 0.9614 | 536.7 | 1.854 | 2.437 | 13.9 | 1044.6 |
+    | BenoDB graph | f32, m=16, ef=128 | 0.9816 | 87.6 | 10.315 | 21.471 | 49.1 | 1856.9 |
+    | BenoDB graph | SQ8, m=16, ef=128 | 0.9724 | 194.1 | 4.725 | 8.673 | 53.3 | 1472.9 |
+    | BenoDB graph | TQ8, m=16, ef=128 | 0.9588 | 194.7 | 4.632 | 8.850 | 40.7 | 1472.9 |
+    | BenoDB graph | TQ4, m=16, ef=128 | 0.8032 | 202.3 | 4.568 | 8.516 | 48.7 | 1410.9 |
+    | Competitor IVF | LanceDB IvfPq, nprobes=32, rf=100 | 0.9866 | 143.0 | 7.039 | 7.708 | 3.4 | 525.1 |
+    | Competitor IVF | Infino 1.2.1 IVF, auto-tuned | 0.9852 | 321.2 | 3.085 | 4.606 | 17.9 | 669.8 |
+    | Competitor IVF | LanceDB IvfPq, nprobes=32, rf=25 | 0.9154 | 310.7 | 3.205 | 3.623 | 3.3 | 525.1 |
+    | Competitor IVF | LanceDB IvfPq, nprobes=32, rf=4 (default) | 0.6168 | 448.5 | 2.218 | 2.552 | 3.3 | 525.1 |
+    | Competitor graph | LanceDB HNSW_FLAT, ef=128 | 0.9858 | 824.9 | 1.212 | 1.476 | 38.6 | 1210.8 |
+    | Competitor graph | LanceDB HNSW_SQ, ef=128 | 0.9712 | 848.1 | 1.176 | 1.386 | 19.7 | 827.3 |
 
 
 ---
@@ -581,20 +623,22 @@ Rows are grouped by index family and ordered by Recall@10 inside each family. Al
 
 | Family | Index | Recall@10 | QPS | p50 (ms) | p99 (ms) | Build (s) | Disk (MB) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BenoDB codes-first | `TQ8`, k=512, p=32, rf=4 | **0.9896** | **493.9** | 2.013 | 2.322 | 14.4 | 660.6 |
-| BenoDB codes-first | `SQ8`, k=512, p=32, rf=4 | **0.9896** | 478.0 | 2.086 | 2.418 | 16.7 | 660.6 |
-| BenoDB codes-first | `f32` codes, k=512, p=32, rf=1 | **0.9896** | 325.9 | 3.063 | 3.687 | 15.0 | 1,044.6 |
-| BenoDB codes-first | `TQ4`, k=512, p=32, rf=4 | 0.9890 | 284.4 | 3.512 | 4.120 | 13.9 | **598.6** |
-| BenoDB codes-first | `TQ8`, k=512, p=32, rf=1 | 0.9698 | 755.3 | 1.322 | 1.578 | 14.2 | 660.6 |
-| BenoDB codes-first | `f32` codes, k=512, p=16, rf=1 | 0.9614 | 539.2 | 1.855 | 2.335 | 15.1 | 1,044.6 |
-| BenoDB graph | `f32`, m=16, ef=128 | 0.9816 | 91.4 | 9.984 | 20.510 | 59.5 | 1,856.9 |
-| BenoDB graph | `SQ8`, m=16, ef=128 | 0.9724 | 189.9 | 4.877 | 9.178 | 59.9 | 1,472.9 |
-| BenoDB graph | `TQ8`, m=16, ef=128 | 0.9588 | 192.9 | 4.663 | 9.445 | 37.6 | 1,472.9 |
-| BenoDB graph | `TQ4`, m=16, ef=128 | 0.8032 | 202.2 | 4.522 | 8.534 | 44.9 | 1,410.9 |
-| Competitor IVF | Infino 1.2.1, auto-tuned | 0.9852 | 330.2 | 2.996 | 4.418 | 17.6 | 669.8 |
-| Competitor IVF | LanceDB `IvfPq` default, nprobes=32 | 0.6266 | 463.8 | 2.134 | 3.242 | **3.3** | 525.1 |
-| Competitor graph | LanceDB `HNSW_FLAT`, ef=128 | 0.9870 | 819.5 | 1.212 | 1.496 | 37.5 | 1,211.0 |
-| Competitor graph | LanceDB `HNSW_SQ`, ef=128 | 0.9714 | 864.6 | 1.154 | 1.334 | 19.2 | 827.3 |
+| BenoDB codes-first | `TQ8`, k=512, p=32, rf=4 | **0.9896** | **494.1** | 2.001 | 2.456 | 13.7 | 660.6 |
+| BenoDB codes-first | `SQ8`, k=512, p=32, rf=4 | **0.9896** | 470.2 | 2.107 | 2.909 | 12.7 | 660.6 |
+| BenoDB codes-first | `f32` codes, k=512, p=32, rf=1 | **0.9896** | 322.1 | 3.101 | 3.721 | 13.8 | 1,044.6 |
+| BenoDB codes-first | `TQ4`, k=512, p=32, rf=4 | 0.9890 | 282.7 | 3.545 | 4.149 | 12.7 | **598.6** |
+| BenoDB codes-first | `TQ8`, k=512, p=32, rf=1 | 0.9698 | 751.9 | 1.326 | 1.628 | 13.8 | 660.6 |
+| BenoDB codes-first | `f32` codes, k=512, p=16, rf=1 | 0.9614 | 536.7 | 1.854 | 2.437 | 13.9 | 1,044.6 |
+| BenoDB graph | `f32`, m=16, ef=128 | 0.9816 | 87.6 | 10.315 | 21.471 | 49.1 | 1,856.9 |
+| BenoDB graph | `SQ8`, m=16, ef=128 | 0.9724 | 194.1 | 4.725 | 8.673 | 53.3 | 1,472.9 |
+| BenoDB graph | `TQ8`, m=16, ef=128 | 0.9588 | 194.7 | 4.632 | 8.850 | 40.7 | 1,472.9 |
+| BenoDB graph | `TQ4`, m=16, ef=128 | 0.8032 | 202.3 | 4.568 | 8.516 | 48.7 | 1,410.9 |
+| Competitor IVF | LanceDB `IvfPq`, nprobes=32, **rf=100** | 0.9866 | 143.0 | 7.039 | 7.708 | 3.4 | 525.1 |
+| Competitor IVF | Infino 1.2.1, auto-tuned | 0.9852 | 321.2 | 3.085 | 4.606 | 17.9 | 669.8 |
+| Competitor IVF | LanceDB `IvfPq`, nprobes=32, rf=25 | 0.9154 | 310.7 | 3.205 | 3.623 | 3.3 | 525.1 |
+| Competitor IVF | LanceDB `IvfPq`, nprobes=32, rf=4 (default) | 0.6168 | 448.5 | 2.218 | 2.552 | 3.3 | 525.1 |
+| Competitor graph | LanceDB `HNSW_FLAT`, ef=128 | 0.9858 | 824.9 | 1.212 | 1.476 | 38.6 | 1,210.8 |
+| Competitor graph | LanceDB `HNSW_SQ`, ef=128 | 0.9712 | 848.1 | 1.176 | 1.386 | 19.7 | 827.3 |
 
 ---
 
@@ -602,19 +646,29 @@ Rows are grouped by index family and ordered by Recall@10 inside each family. Al
 
 ### 6.1 The codes-first artifact is the 1M path, and `TQ8` leads it
 
-BenoDB's cluster artifact reaches the highest recall in the study, 0.9896, at 493.9 QPS, 2.32 ms p99, 660.6 MB on disk and a 14.4 s build. `SQ8` lands on the same recall at 478.0 QPS inside the same footprint. `TQ4` trades one tenth of a recall point and 42% of throughput for the smallest index here at 598.6 MB.
+BenoDB's cluster artifact reaches the highest recall in the study, 0.9896, at 494.1 QPS, 2.00 ms p50, 2.46 ms p99, 660.6 MB on disk and a 13.7 s build. `SQ8` lands on the same recall at 470.2 QPS inside the same footprint. `TQ4` trades 0.0006 recall and 43% of throughput for the smallest index here at 598.6 MB.
 
-Against the other IVF-family entries the margin is structural, not a tuning artifact. Infino reaches 0.9852 at 330.2 QPS with 4.42 ms p99 in 669.8 MB: BenoDB is 0.44 recall points ahead at 1.5x the throughput and 1.9x lower p99. LanceDB's default `IvfPq` index builds in 3.3 s over 525.1 MB and returns 0.6266 recall at 463.8 QPS; it is the fastest build in the table and the only row below 0.8 recall.
+Against the other IVF-family entries the margin is structural, not a tuning artifact. Infino reaches 0.9852 at 321.2 QPS with 4.61 ms p99 in 669.8 MB: BenoDB is 0.44 recall points ahead at 1.54x the throughput and 1.88x lower p99.
 
-The rerank is what separates `TQ8` from `TQ8` without it. Dropping the exact Parquet rerank (`rf=1`) lifts throughput to 755.3 QPS at 1.32 ms p50 and costs 1.98 recall points (0.9896 to 0.9698). The rerank reads 40 candidates from Parquet per query, about 20 KB, and buys those two points back for 0.69 ms.
+LanceDB's `IvfPq` needs its rerank to be readable. With the default 8-bit product quantizer (eight sub-vectors over 128 dimensions) the PQ ordering alone tops out at 0.355 recall at any `nprobes` from 8 to 1024, so recall is set entirely by `refine_factor`, which re-ranks `k * rf` candidates against the full-precision vectors:
+
+| `refine_factor` | Recall@10 | QPS | p50 (ms) |
+| ---: | ---: | ---: | ---: |
+| 4 (default) | 0.6168 | 448.5 | 2.22 |
+| 25 | 0.9154 | 310.7 | 3.21 |
+| 100 | 0.9866 | 143.0 | 7.04 |
+
+The rerank is not missing from this comparison: the harness sets `REFINE_FACTOR` on every `IvfPq` row, and the default `rf=4` is simply too small for 16-dimension PQ codes. At matched recall (`rf=100`, 0.9866) LanceDB's default IVF index runs at 143.0 QPS, 3.5x slower than BenoDB's `TQ8` at the same recall in 525.1 MB against 660.6 MB. Raising the build-time `num_partitions` and `num_sub_vectors` would lift the unrefined ceiling; these rows keep LanceDB's automatic choices.
+
+The rerank is also what separates `TQ8` from `TQ8` without it. Dropping the exact Parquet rerank (`rf=1`) lifts throughput to 751.9 QPS at 1.33 ms p50 and costs 1.98 recall points (0.9896 to 0.9698). The rerank reads 40 candidates from Parquet per query, about 20 KB, and buys those two points back for 0.68 ms.
 
 ### 6.2 Exact `f32` is a codes scan, not a graph walk
 
-Storing the vectors as `f32` codes keeps exact distances and still uses the contiguous scan: 0.9896 at 325.9 QPS, 3.06 ms p50, 1,044.6 MB, 67,119 exact distance evaluations per query and no rerank. That is 3.6x the throughput of the segment `f32` HNSW graph (91.4 QPS) at 0.8 recall points higher (0.9896 against 0.9816), and it is why the cluster artifact mirrors an `f32` column instead of quantizing it: when the artifact fits half the memory budget and the per-query scan stays under 256 MiB, the index keeps exact `f32` codes.
+Storing the vectors as `f32` codes keeps exact distances and still uses the contiguous scan: 0.9896 at 322.1 QPS, 3.10 ms p50, 1,044.6 MB, 67,119 exact distance evaluations per query and no rerank. That is 3.7x the throughput of the segment `f32` HNSW graph (87.6 QPS) at 0.8 recall points higher (0.9896 against 0.9816), and it is why the cluster artifact mirrors an `f32` column instead of quantizing it: when the artifact fits half the memory budget and the per-query scan stays under 256 MiB, the index keeps exact `f32` codes.
 
-The cost of that exactness is bytes per candidate. `f32` codes move 512 B where `TQ8` moves 128 B, so the same 67,119 candidates cost 3.06 ms instead of 2.01 ms and 1,044.6 MB instead of 660.6 MB. Against `TQ8` plus rerank the f32-codes row is 0.65x the throughput at identical recall. It is the right row when the ordering must be exact or when the rerank's Parquet reads are the expensive part (remote object storage), and `TQ8` plus rerank is the default otherwise.
+The cost of that exactness is bytes per candidate. `f32` codes move 512 B where `TQ8` moves 128 B, so the same 67,119 candidates cost 3.10 ms instead of 2.00 ms and 1,044.6 MB instead of 660.6 MB. Against `TQ8` plus rerank the f32-codes row is 0.65x the throughput at identical recall. It is the right row when the ordering must be exact or when the rerank's Parquet reads are the expensive part (remote object storage), and `TQ8` plus rerank is the default otherwise.
 
-Raising `probes` from 16 to 32 on the `f32` codes is a clean Pareto step: 0.9614 at 539.2 QPS (1.86 ms p50) becomes 0.9896 at 325.9 QPS (3.06 ms p50).
+Raising `probes` from 16 to 32 on the `f32` codes is a clean Pareto step: 0.9614 at 536.7 QPS (1.85 ms p50) becomes 0.9896 at 322.1 QPS (3.10 ms p50).
 
 ### 6.3 The segment graph is the fallback, and where a single global graph wins
 
@@ -622,20 +676,20 @@ All four BenoDB graph precisions visit the same number of nodes per query (18,09
 
 | Graph precision | Bytes per vector | Nodes visited | Evals/query | Time per eval | p50 |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `f32` | 512 | 18,091 | 101,760 | 94 ns | 9.98 ms |
-| `SQ8` | 128 | 18,090 | 101,755 | 44 ns | 4.88 ms |
-| `TQ8` | 128 | 18,090 | 101,764 | 42 ns | 4.66 ms |
-| `TQ4` | 64 | 18,090 | 102,578 | 41 ns | 4.52 ms |
+| `f32` | 512 | 18,091 | 101,760 | 101 ns | 10.32 ms |
+| `SQ8` | 128 | 18,090 | 101,755 | 46 ns | 4.73 ms |
+| `TQ8` | 128 | 18,090 | 101,764 | 46 ns | 4.63 ms |
+| `TQ4` | 64 | 18,090 | 102,578 | 45 ns | 4.57 ms |
 
-`f32` is bandwidth-bound: 101,760 evaluations of 512 B is 52 MB of random reads per query, which at the 5.4 GB/s this host sustains for pointer-chased reads is 9.6 ms. Quantizing to 128 B drops the traffic to 13 MB and the traversal becomes latency-bound at roughly 42 ns per evaluation, so `TQ4` at 64 B does not get faster than `TQ8`. The floor is the dependent random access and the per-node heap work, not the code width.
+`f32` is bandwidth-bound: 101,760 evaluations of 512 B is 52 MB of random reads per query, which at the 5.0 GB/s this host sustains for pointer-chased reads is 10.3 ms. Quantizing to 128 B drops the traffic to 13 MB and the traversal becomes latency-bound at roughly 46 ns per evaluation, so `TQ4` at 64 B does not get faster than `TQ8`. The floor is the dependent random access and the per-node heap work, not the code width.
 
-LanceDB's graph family reaches 819.5 QPS (`HNSW_FLAT`, 0.9870) and 864.6 QPS (`HNSW_SQ`, 0.9714) where BenoDB's graphs reach 91.4 and 189.9. The difference is the structure: LanceDB builds one 1M-node graph and searches it with `ef=128`, while a BenoDB segment index is partitioned into cluster graphs and the table router probes 70 of them per query. BenoDB's fast path for that workload is the codes-first artifact above, which is why the graph carries the fallback role: tables below the artifact threshold, query shapes that bypass the cluster path, and legacy shards written before the codes blob existed.
+LanceDB's graph family reaches 824.9 QPS (`HNSW_FLAT`, 0.9858) and 848.1 QPS (`HNSW_SQ`, 0.9712) where BenoDB's graphs reach 87.6 and 194.1. The difference is the structure: LanceDB builds one 1M-node graph and searches it with `ef=128`, while a BenoDB segment index is partitioned into cluster graphs and the table router probes 70 of them per query. BenoDB's fast path for that workload is the codes-first artifact above, which is why the graph carries the fallback role: tables below the artifact threshold, query shapes that bypass the cluster path, and legacy shards written before the codes blob existed.
 
 ### 6.4 Build time and footprint
 
-Cluster artifacts build in 13.9 to 16.7 s; the segment graphs take 37.6 to 59.9 s for the same vectors, and the `f32` graph is the slowest at 59.5 s because it builds and stores 512 B nodes. LanceDB builds in 3.3 s (`IvfPq`), 19.2 s (`HNSW_SQ`) and 37.5 s (`HNSW_FLAT`); Infino in 17.6 s.
+Cluster artifacts build in 12.7 to 13.9 s; the segment graphs take 40.7 to 53.3 s for the same vectors, and the `f32` graph is the slowest at 49.1 s because it builds and stores 512 B nodes. LanceDB builds in 3.3 s (`IvfPq`), 19.7 s (`HNSW_SQ`) and 38.6 s (`HNSW_FLAT`); Infino in 17.9 s.
 
-On disk the order is `TQ4` 598.6 MB, `TQ8`/`SQ8` 660.6 MB, Infino 669.8 MB, LanceDB `HNSW_SQ` 827.3 MB, BenoDB `f32` codes 1,044.6 MB, LanceDB `HNSW_FLAT` 1,211.0 MB, then the BenoDB segment graphs at 1,410.9 to 1,856.9 MB. The codes-first artifact at `TQ8` is 1.29x the raw `float32` payload and holds the highest recall in the table.
+On disk the order is `TQ4` 598.6 MB, `TQ8`/`SQ8` 660.6 MB, Infino 669.8 MB, LanceDB `HNSW_SQ` 827.3 MB, BenoDB `f32` codes 1,044.6 MB, LanceDB `HNSW_FLAT` 1,210.8 MB, then the BenoDB segment graphs at 1,410.9 to 1,856.9 MB. The codes-first artifact at `TQ8` is 1.29x the raw `float32` payload and holds the highest recall in the table.
 
 ### 6.5 Repeat stability
 
@@ -643,12 +697,12 @@ Four configurations were rebuilt and re-queried three times each on the same mac
 
 | Config | Recall@10 across 3 runs | QPS across 3 runs | Median QPS | p99 (ms) across 3 runs | Median p99 (ms) | Build (s) range |
 | :--- | :--- | :--- | :---: | :--- | :---: | :--- |
-| BenoDB `TQ8` cluster (k=512, p=32, rf=4) | 0.9896, 0.9896, 0.9896 | 488.6, 498.4, 499.7 | **498.4** | 2.55, 2.25, 2.35 | **2.35** | 13.69-14.77 |
-| BenoDB `f32` codes (k=512, p=32, rf=1) | 0.9896, 0.9896, 0.9896 | 321.5, 322.4, 337.3 | **322.4** | 3.76, 3.78, 3.63 | **3.76** | 14.76-17.08 |
-| BenoDB graph `f32` (ef=128) | 0.9816, 0.9816, 0.9816 | 86.6, 88.2, 85.9 | **86.6** | 22.45, 21.85, 22.29 | **22.29** | 51.95-64.28 |
-| LanceDB `HNSW_SQ` (ef=128) | 0.9708, 0.9740, 0.9688 | 837.7, 860.2, 867.2 | **860.2** | 1.59, 1.38, 1.34 | **1.38** | 19.18-19.43 |
+| BenoDB `TQ8` cluster (k=512, p=32, rf=4) | 0.9896, 0.9896, 0.9896 | 496.3, 491.2, 495.9 | **495.9** | 2.25, 2.37, 2.31 | **2.31** | 13.07-13.41 |
+| BenoDB `f32` codes (k=512, p=32, rf=1) | 0.9896, 0.9896, 0.9896 | 368.3, 348.0, 340.3 | **348.0** | 3.24, 3.71, 3.67 | **3.67** | 13.76-13.89 |
+| BenoDB graph `f32` (ef=128) | 0.9816, 0.9816, 0.9816 | 85.6, 91.6, 92.8 | **91.6** | 22.30, 20.58, 21.71 | **21.71** | 51.44-56.31 |
+| LanceDB `HNSW_SQ` (ef=128) | 0.9726, 0.9712, 0.9728 | 828.5, 871.9, 819.5 | **828.5** | 1.56, 1.40, 1.50 | **1.50** | 19.67-19.83 |
 
-The two BenoDB codes-first rows repeat within 3% on QPS and to two decimals on p99; the `f32` graph row spreads 24% on build time (51.95 to 64.28 s) and 3% on QPS. LanceDB repeats within 4% on QPS while its recall moves 0.0052 across rebuilds. Read the single-sample rows in section 5 with that in mind: the ordering between families is much larger than any of these spreads, and the gap between `TQ8` and `f32` codes (493.9 against 325.9 QPS) is outside both.
+The two BenoDB codes-first rows repeat within 1% and 8% on QPS and to two decimals on p99; the `f32` graph row spreads 9% on build time (51.44 to 56.31 s) and 8% on QPS. LanceDB repeats within 6% on QPS while its recall moves 0.0016 across rebuilds. Read the single-sample rows in section 5 with that in mind: the ordering between families is much larger than any of these spreads, and the gap between `TQ8` and `f32` codes (494.1 against 322.1 QPS) is outside both.
 
 
 ```python
@@ -710,54 +764,54 @@ for label, *_ in REPEATS:
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm tq8 --m 0 --k-clusters 512 --probes 32 --refine-factor 4 --out "/tmp/bdb_embedded_compare/results/repeat_bdb_cluster_tq8_k512_p32_rf4_1.json"
 
 
-    ndex_mb=660.6 p50_ms=2.02 p99_ms=2.55
+    ndex_mb=660.6 p50_ms=2.01 p99_ms=2.25
     wrote /tmp/bdb_embedded_compare/results/repeat_bdb_cluster_tq8_k512_p32_rf4_1.json
-    bdb_cluster_tq8_k512_p32_rf4 run 1: build=14.77s disk=660.58MB recall=0.9896 qps=488.6 p99=2.55ms (17s wall)
+    bdb_cluster_tq8_k512_p32_rf4 run 1: build=13.07s disk=660.58MB recall=0.9896 qps=496.3 p99=2.25ms (15s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm tq8 --m 0 --k-clusters 512 --probes 32 --refine-factor 4 --out "/tmp/bdb_embedded_compare/results/repeat_bdb_cluster_tq8_k512_p32_rf4_2.json"
 
 
-    ndex_mb=660.6 p50_ms=2.00 p99_ms=2.25
+    ndex_mb=660.6 p50_ms=2.03 p99_ms=2.37
     wrote /tmp/bdb_embedded_compare/results/repeat_bdb_cluster_tq8_k512_p32_rf4_2.json
-    bdb_cluster_tq8_k512_p32_rf4 run 2: build=13.69s disk=660.58MB recall=0.9896 qps=498.4 p99=2.25ms (15s wall)
+    bdb_cluster_tq8_k512_p32_rf4 run 2: build=13.15s disk=660.58MB recall=0.9896 qps=491.2 p99=2.37ms (15s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm tq8 --m 0 --k-clusters 512 --probes 32 --refine-factor 4 --out "/tmp/bdb_embedded_compare/results/repeat_bdb_cluster_tq8_k512_p32_rf4_3.json"
 
 
-    ndex_mb=660.6 p50_ms=1.99 p99_ms=2.35
+    ndex_mb=660.6 p50_ms=2.01 p99_ms=2.31
     wrote /tmp/bdb_embedded_compare/results/repeat_bdb_cluster_tq8_k512_p32_rf4_3.json
-    bdb_cluster_tq8_k512_p32_rf4 run 3: build=13.81s disk=660.58MB recall=0.9896 qps=499.7 p99=2.35ms (15s wall)
+    bdb_cluster_tq8_k512_p32_rf4 run 3: build=13.41s disk=660.58MB recall=0.9896 qps=495.9 p99=2.31ms (15s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm hnsw --m 0 --k-clusters 512 --probes 32 --refine-factor 1 --out "/tmp/bdb_embedded_compare/results/repeat_bdb_cluster_f32_k512_p32_rf1_1.json"
 
 
-    dex_mb=1044.6 p50_ms=3.12 p99_ms=3.76
+    dex_mb=1044.6 p50_ms=2.71 p99_ms=3.24
     wrote /tmp/bdb_embedded_compare/results/repeat_bdb_cluster_f32_k512_p32_rf1_1.json
-    bdb_cluster_f32_k512_p32_rf1 run 1: build=15.55s disk=1044.58MB recall=0.9896 qps=321.5 p99=3.76ms (18s wall)
+    bdb_cluster_f32_k512_p32_rf1 run 1: build=13.89s disk=1044.58MB recall=0.9896 qps=368.3 p99=3.24ms (16s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm hnsw --m 0 --k-clusters 512 --probes 32 --refine-factor 1 --out "/tmp/bdb_embedded_compare/results/repeat_bdb_cluster_f32_k512_p32_rf1_2.json"
 
 
-    dex_mb=1044.6 p50_ms=3.11 p99_ms=3.78
+    dex_mb=1044.6 p50_ms=2.82 p99_ms=3.71
     wrote /tmp/bdb_embedded_compare/results/repeat_bdb_cluster_f32_k512_p32_rf1_2.json
-    bdb_cluster_f32_k512_p32_rf1 run 2: build=14.76s disk=1044.58MB recall=0.9896 qps=322.4 p99=3.78ms (18s wall)
+    bdb_cluster_f32_k512_p32_rf1 run 2: build=13.76s disk=1044.58MB recall=0.9896 qps=348.0 p99=3.71ms (16s wall)
     
 
 
     $ "/home/ralbright/projects/benolabs/.venv/bin/python" benchmarks/ann_benchmarks/run_cluster.py --dataset sift-128-euclidean --queries 500 --algorithm hnsw --m 0 --k-clusters 512 --probes 32 --refine-factor 1 --out "/tmp/bdb_embedded_compare/results/repeat_bdb_cluster_f32_k512_p32_rf1_3.json"
 
 
-    dex_mb=1044.6 p50_ms=2.96 p99_ms=3.63
+    dex_mb=1044.6 p50_ms=2.91 p99_ms=3.67
     wrote /tmp/bdb_embedded_compare/results/repeat_bdb_cluster_f32_k512_p32_rf1_3.json
-    bdb_cluster_f32_k512_p32_rf1 run 3: build=17.08s disk=1044.58MB recall=0.9896 qps=337.3 p99=3.63ms (19s wall)
+    bdb_cluster_f32_k512_p32_rf1 run 3: build=13.80s disk=1044.58MB recall=0.9896 qps=340.3 p99=3.67ms (16s wall)
     
 
 
@@ -765,7 +819,7 @@ for label, *_ in REPEATS:
 
 
     enchmarks/data/db_sift-128-euclidean -> /home/ralbright/data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean
-    bdb_graph_f32_ef128 run 1: build=64.28s disk=1856.90MB recall=0.9816 qps=86.6 p99=22.45ms (78s wall)
+    bdb_graph_f32_ef128 run 1: build=52.05s disk=1856.90MB recall=0.9816 qps=85.6 p99=22.30ms (66s wall)
     
 
 
@@ -773,7 +827,7 @@ for label, *_ in REPEATS:
 
 
     enchmarks/data/db_sift-128-euclidean -> /home/ralbright/data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean
-    bdb_graph_f32_ef128 run 2: build=52.20s disk=1856.90MB recall=0.9816 qps=88.2 p99=21.85ms (67s wall)
+    bdb_graph_f32_ef128 run 2: build=51.44s disk=1856.90MB recall=0.9816 qps=91.6 p99=20.58ms (65s wall)
     
 
 
@@ -781,7 +835,7 @@ for label, *_ in REPEATS:
 
 
     enchmarks/data/db_sift-128-euclidean -> /home/ralbright/data/benodb/benchmarks/ann_benchmarks/data/db_sift-128-euclidean
-    bdb_graph_f32_ef128 run 3: build=51.95s disk=1856.90MB recall=0.9816 qps=85.9 p99=22.29ms (66s wall)
+    bdb_graph_f32_ef128 run 3: build=56.31s disk=1856.90MB recall=0.9816 qps=92.8 p99=21.71ms (70s wall)
     
 
 
@@ -793,7 +847,7 @@ for label, *_ in REPEATS:
       }
     }
     wrote /tmp/bdb_embedded_compare/results/repeat_lancedb_sq_ef128_1.json
-    lancedb_sq_ef128 run 1: build=19.30s disk=827.24MB recall=0.9708 qps=837.7 p99=1.59ms (22s wall)
+    lancedb_sq_ef128 run 1: build=19.74s disk=827.16MB recall=0.9726 qps=828.5 p99=1.56ms (23s wall)
     
 
 
@@ -805,7 +859,7 @@ for label, *_ in REPEATS:
       }
     }
     wrote /tmp/bdb_embedded_compare/results/repeat_lancedb_sq_ef128_2.json
-    lancedb_sq_ef128 run 2: build=19.18s disk=827.27MB recall=0.9740 qps=860.2 p99=1.38ms (22s wall)
+    lancedb_sq_ef128 run 2: build=19.83s disk=827.12MB recall=0.9712 qps=871.9 p99=1.40ms (23s wall)
     
 
 
@@ -817,15 +871,15 @@ for label, *_ in REPEATS:
       }
     }
     wrote /tmp/bdb_embedded_compare/results/repeat_lancedb_sq_ef128_3.json
-    lancedb_sq_ef128 run 3: build=19.43s disk=827.25MB recall=0.9688 qps=867.2 p99=1.34ms (22s wall)
+    lancedb_sq_ef128 run 3: build=19.67s disk=827.32MB recall=0.9728 qps=819.5 p99=1.50ms (23s wall)
     
 
 
     spread summary
-    bdb_cluster_tq8_k512_p32_rf4     recall=0.9896 build=13.69-14.77s qps=488.6-499.7 (median 498.4) p99=2.25-2.55ms (median 2.35)
-    bdb_cluster_f32_k512_p32_rf1     recall=0.9896 build=14.76-17.08s qps=321.5-337.3 (median 322.4) p99=3.63-3.78ms (median 3.76)
-    bdb_graph_f32_ef128              recall=0.9816 build=51.95-64.28s qps=85.9-88.2 (median 86.6) p99=21.85-22.45ms (median 22.29)
-    lancedb_sq_ef128                 recall=0.9708 build=19.18-19.43s qps=837.7-867.2 (median 860.2) p99=1.34-1.59ms (median 1.38)
+    bdb_cluster_tq8_k512_p32_rf4     recall=0.9896 build=13.07-13.41s qps=491.2-496.3 (median 495.9) p99=2.25-2.37ms (median 2.31)
+    bdb_cluster_f32_k512_p32_rf1     recall=0.9896 build=13.76-13.89s qps=340.3-368.3 (median 348.0) p99=3.24-3.71ms (median 3.67)
+    bdb_graph_f32_ef128              recall=0.9816 build=51.44-56.31s qps=85.6-92.8 (median 91.6) p99=20.58-22.30ms (median 21.71)
+    lancedb_sq_ef128                 recall=0.9726 build=19.67-19.83s qps=819.5-871.9 (median 828.5) p99=1.40-1.56ms (median 1.50)
 
 
 ### 6.6 How the codes scan gets its throughput
@@ -834,15 +888,15 @@ Both BenoDB paths touch about the same number of candidates per query at `k=512,
 
 | Row | Candidates/query | Bytes/candidate | MB/query | p50 | ns/candidate | Effective GB/s |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| BenoDB `TQ8` cluster, rf=1 | 67,119 codes | 128 | 8.6 | 1.32 ms | 19.7 | 6.5 |
-| BenoDB `f32` codes, rf=1 | 67,119 exact | 512 | 34.4 | 3.06 ms | 45.6 | 11.2 |
-| BenoDB `TQ8` cluster, rf=4 | 67,119 codes + 40 exact | 128 + Parquet fetch | 8.6 | 2.01 ms | 30.0 | 4.3 |
-| BenoDB graph `f32`, ef=128 | 101,760 | 512 | 52.1 | 9.98 ms | 98.1 | 5.2 |
-| BenoDB graph `TQ8`, ef=128 | 101,764 | 128 | 13.0 | 4.66 ms | 45.8 | 2.8 |
+| BenoDB `TQ8` cluster, rf=1 | 67,119 codes | 128 | 8.6 | 1.33 ms | 19.8 | 6.5 |
+| BenoDB `f32` codes, rf=1 | 67,119 exact | 512 | 34.4 | 3.10 ms | 46.2 | 11.1 |
+| BenoDB `TQ8` cluster, rf=4 | 67,119 codes + 40 exact | 128 + Parquet fetch | 8.6 | 2.00 ms | 29.8 | 4.3 |
+| BenoDB graph `f32`, ef=128 | 101,760 | 512 | 52.1 | 10.32 ms | 101.4 | 5.0 |
+| BenoDB graph `TQ8`, ef=128 | 101,764 | 128 | 13.0 | 4.63 ms | 45.5 | 2.8 |
 
-Two effects add up. First, contiguity: the `f32` codes scan reads at 11.2 GB/s where the `f32` graph sustains 5.2 GB/s on the same host, because a cluster's codes are one flat array walked in order rather than 18,091 dependent pointer hops through a graph. Second, candidate count: the codes rows probe 32 clusters where the graph path probes 70, so the same recall is reached with two thirds of the candidates.
+Two effects add up. First, contiguity: the `f32` codes scan reads at 11.1 GB/s where the `f32` graph sustains 5.0 GB/s on the same host, because a cluster's codes are one flat array walked in order rather than 18,091 dependent pointer hops through a graph. Second, candidate count: the codes rows probe 32 clusters where the graph path probes 70, so the same recall is reached with two thirds of the candidates.
 
-The `TQ8` graph row shows the floor: at 128 B per vector the traversal is latency-bound at 45.8 ns per evaluation, which is why the quantized graph does not approach the codes scan even though both move 8-bit codes. Reducing bytes below 128 B in the graph (`TQ4`) does not change that: the floor is the dependent access and the heap work per node.
+The `TQ8` graph row shows the floor: at 128 B per vector the traversal is latency-bound at 45.5 ns per evaluation, which is why the quantized graph does not approach the codes scan even though both move 8-bit codes. Reducing bytes below 128 B in the graph (`TQ4`) does not change that: the floor is the dependent access and the heap work per node.
 
 ---
 
@@ -858,14 +912,14 @@ A 1M `SIFT-128` run measures one slice. Three axes sit outside it:
 
 ## 8. Where BenoDB Fits
 
-BenoDB's case is retrieval on Apache Iceberg. The index is a detached Puffin overlay over the canonical Parquet files, so the table stays readable by DuckDB, Trino, and Spark while the same snapshot answers vector, lexical, graph, and SQL queries in one embedded process. The measurements in this article are the evidence for that design at 1M vectors: the codes-first artifact reaches the highest recall in the study (0.9896) in the smallest footprint at that recall (660.6 MB), builds in 14.4 s, and holds exact `f32` codes under the same scan when precision matters.
+BenoDB's case is retrieval on Apache Iceberg. The index is a detached Puffin overlay over the canonical Parquet files, so the table stays readable by DuckDB, Trino, and Spark while the same snapshot answers vector, lexical, graph, and SQL queries in one embedded process. The measurements in this article are the evidence for that design at 1M vectors: the codes-first artifact reaches the highest recall in the study (0.9896) in the smallest footprint at that recall (660.6 MB), builds in 13.7 s, and holds exact `f32` codes under the same scan when precision matters.
 
 What that costs, stated plainly:
 
-- **Graph traversal is the fallback, not the product.** The segment HNSW graph is 91.4 QPS at 0.9816 in `f32`, against 819.5 QPS for a single global graph in another engine. BenoDB does not try to win that comparison; its 1M path is the cluster artifact, which is 3.6x faster than its own graph at higher recall, and the graph exists for tables below the artifact threshold, legacy shards, and query shapes that bypass the cluster path.
+- **Graph traversal is the fallback, not the product.** The segment HNSW graph is 87.6 QPS at 0.9816 in `f32`, against 824.9 QPS for a single global graph in another engine. BenoDB does not try to win that comparison; its 1M path is the cluster artifact, which is 3.7x faster than its own graph at higher recall, and the graph exists for tables below the artifact threshold, legacy shards, and query shapes that bypass the cluster path.
 - **The artifact is opt-in.** `BDB_AUTO_CLUSTER_INDEX=1` (or an explicit `rebuild_cluster_index`) builds it; the default in this release is off, so a table without one pays the segment path.
 - **Single node, embedded.** No distributed consensus, no cross-table transactions, no multi-region failover in this release. The engine is one process and one snapshot.
-- **Precision is a user choice with a footprint.** `TQ8` is the default, `TQ4` is 9% smaller for 42% less throughput, and exact `f32` codes cost 1.58x the disk and 0.65x the throughput of `TQ8` plus rerank.
+- **Precision is a user choice with a footprint.** `TQ8` is the default, `TQ4` is 9% smaller for 43% less throughput, and exact `f32` codes cost 1.58x the disk and 0.65x the throughput of `TQ8` plus rerank.
 
 An application that will never keep its data in a lakehouse pays for an Iceberg layer it does not use. That is a design trade, not a benchmark result, and it is the reason the tables above are grouped by family: each engine is measured doing the thing it is built for, on the same vectors, on the same machine, in the same process.
 

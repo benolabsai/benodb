@@ -13,17 +13,17 @@
 | index | m=16, ef_construction=200, ef_search=320, metric=l2, nlist=1024, nprobe=0, pq_m=16, pq_nbits=8, refine=False, mmap_invlists=False |
 | queries | 500 |
 | k | 10 |
-| build_s | 3.33 |
+| build_s | 3.278 |
 | index_mb | 525.06 |
-| recall_at_k | 0.6144 |
-| pure_index_qps | 466.4 |
+| recall_at_k | 0.6168 |
+| pure_index_qps | 456.9 |
 | refine_factor | 4 |
-| pure_p50_ms | 2.157 |
-| pure_p99_ms | 2.475 |
-| full_row_qps | 457.1 |
-| full_p50_ms | 2.183 |
-| full_p99_ms | 2.633 |
-| qps | 457.1 |
-| p50_ms | 2.183 |
-| p99_ms | 2.633 |
+| pure_p50_ms | 2.182 |
+| pure_p99_ms | 2.588 |
+| full_row_qps | 448.5 |
+| full_p50_ms | 2.218 |
+| full_p99_ms | 2.552 |
+| qps | 448.5 |
+| p50_ms | 2.218 |
+| p99_ms | 2.552 |
 | env | cpu_model=AMD Ryzen 9 5900XT 16-Core Processor, cores=32, ram_gb=121.4, host_cores=32, host_ram_gb=121.4, os=Linux-7.0.0-48-generic-x86_64-with-glibc2.43, python=3.14.4, containerized=False, gpus=['NVIDIA GeForce RTX 5070 Ti, 16303 MiB', 'NVIDIA GeForce RTX 5070 Ti, 16303 MiB'] |

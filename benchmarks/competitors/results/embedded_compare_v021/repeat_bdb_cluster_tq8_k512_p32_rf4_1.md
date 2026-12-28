@@ -6,12 +6,12 @@
 | dim | 128 |
 | queries | 500 |
 | k | 10 |
-| build_s | 14.765 |
+| build_s | 13.066 |
 | index_mb | 660.58 |
 | recall_at_k | 0.9896 |
-| qps | 488.6 |
-| p50_ms | 2.016 |
-| p99_ms | 2.553 |
+| qps | 496.3 |
+| p50_ms | 2.015 |
+| p99_ms | 2.249 |
 | codes_decoded / query | 67119.07 |
 | candidates_produced / query | 40.0 |
 | exact_distance_evals / query | 40.0 |
