@@ -527,9 +527,7 @@ def write_index_mode(db_path: str, mode: str, idx_type: str, args) -> None:
         "dataset": getattr(args, "dataset", None),
         "flush_every": getattr(args, "flush_every", None),
         "parquet_page_bytes": parquet_page_bytes(),
-        "parquet_row_group_rows": int(
-            os.environ.get("BDB_PARQUET_ROW_GROUP_ROWS", "1048576") or 1048576
-        ),
+        "parquet_row_group_rows": 1048576,
         "cache_gb": getattr(args, "cache_gb", None),
         "index_compaction": bool(getattr(args, "index_compaction", False)),
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -866,11 +864,13 @@ def search_pass(table, args, queries, gt_indices, ef_search: int, n_probe: int, 
         "k": args.k,
         "threads": workers,
         "evict": evict_mode,
+        # Cluster ablation env vars were removed in v0.21.0; keep schema keys
+        # reflecting fixed engine defaults for compatibility with saved reports.
         "cluster_ablation": {
-            "search_mode": os.environ.get("BDB_CLUSTER_SEARCH_MODE", "auto").strip().lower(),
-            "prefetch": os.environ.get("BDB_CLUSTER_PREFETCH", "1").strip().lower(),
-            "selective_meta": os.environ.get("BDB_CLUSTER_SELECTIVE_META", "1").strip().lower(),
-            "cluster_cache_kib": os.environ.get("BDB_CLUSTER_CACHE_KIB", "").strip() or None,
+            "search_mode": "auto",
+            "prefetch": "1",
+            "selective_meta": "1",
+            "cluster_cache_kib": None,
         },
         "ef_search": ef_search,
         "n_probe": n_probe,
@@ -951,19 +951,12 @@ def git_state() -> dict:
 
 
 def parquet_page_bytes() -> int:
-    """The Parquet data page size the writer will use for this run.
+    """The Parquet data page size the writer uses (32 KB tuned for rerank).
 
-    The default of 32 KB is what the rerank path is tuned for. The environment
-    override exists so the page size ablation can write the same corpus at
-    several page sizes and compare the physical bytes read per query, which is
-    the measurement the paper's central claim currently lacks.
+    The v0.21.0 env simplification removed the `BDB_PARQUET_PAGE_BYTES`
+    override; this returns the engine default.
     """
-    raw = os.environ.get("BDB_PARQUET_PAGE_BYTES", "").strip()
-    try:
-        value = int(raw)
-    except ValueError:
-        return 32 * 1024
-    return value if value >= 1024 else 32 * 1024
+    return 32 * 1024
 
 
 def aggregate_repeats(runs: list) -> dict:
@@ -1709,7 +1702,6 @@ def main():
     apply_hardware(args)
 
     # The table is local, so a second on-disk copy of every index is pure waste.
-    os.environ.setdefault("BDB_DISK_CACHE", "off")
     os.environ.setdefault("BDB_DISK_CACHE_GB", "0")
     os.environ["BDB_CACHE_GB"] = str(args.cache_gb)
 
@@ -1991,10 +1983,8 @@ def main():
                 "queries": args.queries,
                 "repeat": args.repeat,
                 "parquet_page_bytes": parquet_page_bytes(),
-                "parquet_row_group_rows": int(
-                    os.environ.get("BDB_PARQUET_ROW_GROUP_ROWS", "1048576") or 1048576
-                ),
-                "reader_skip": os.environ.get("BDB_READER_SKIP", "1") != "0",
+                "parquet_row_group_rows": 1048576,
+                "reader_skip": True,
                 "reused_index": bool(args.skip_reindex),
                 "allow_dirty": bool(args.allow_dirty),
             },

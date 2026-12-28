@@ -2,9 +2,8 @@
 # Warm measurement for the Table 8 arms, one cell per harness invocation so the
 # untimed warmup applies to that cell's own probe count.
 #
-# BDB_CLUSTER_STREAMING is deliberately left at its default, which is enabled.
-# The A/B ablation arm (streaming off, the 4-KiB page fault path) is not what
-# Table 8 measures; those rows are warmed page cache serving.
+# Streaming is always enabled (no env toggle as of v0.21.0).
+# Table 8 measures warmed page cache serving rather than a 4-KiB fault ablation.
 set -uo pipefail
 
 PY=${PY:-/tmp/venv-t8/bin/python}

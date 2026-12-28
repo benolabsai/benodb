@@ -67,8 +67,8 @@ fi
 say "=== artifact files ==="
 find "$DB" -name '*.puffin' | wc -l
 
-say "=== cache budget under ${MEM} (default derivation) ==="
-echo "BDB_CACHE_GB=${BDB_CACHE_GB:-unset} BDB_CLUSTER_CACHE_KIB=${BDB_CLUSTER_CACHE_KIB:-unset}"
+say "=== cache budget under ${MEM} (default derivation; cluster cache = BDB_CACHE_GB / 4) ==="
+echo "BDB_CACHE_GB=${BDB_CACHE_GB:-unset}"
 
 say "=== thrash cell inside scope MemoryMax=$MEM probes=$PROBES queries=$NQ ==="
 sync
@@ -77,8 +77,6 @@ IOSTAT_PID=$!
 systemd-run --user --scope --unit=bdb-step1-$$ \
   -p MemoryMax="$MEM" -p MemorySwapMax=0 -p CPUQuota=800% --quiet \
   env PYTHONPATH="$PYTHONPATH" \
-      BDB_INDEX_RESIDENCY_PROBE="${BDB_INDEX_RESIDENCY_PROBE:-0}" \
-      BDB_CLUSTER_STREAMING="${BDB_CLUSTER_STREAMING:-0}" \
   "$PY" "$BENCH/thrash_cell.py" "$DB" "$QF" "$DIM" "$PROBES" "$NQ" "${THREADS:-1}" "${WARMUP:-0}"
 RC=$?
 kill "$IOSTAT_PID" 2>/dev/null

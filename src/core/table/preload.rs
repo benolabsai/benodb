@@ -495,7 +495,7 @@ impl Table {
                     _ => requested,
                 };
                 let probes_to_run = requested.min(budget_clusters);
-                let search_mode = crate::core::index::cluster_index::configured_search_mode();
+                let search_mode = crate::core::index::cluster_index::ClusterSearchMode::Auto;
                 for step in 0..probes_to_run {
                     if let Some(centroid) = ci.centroids.get(step * stride) {
                         if ci

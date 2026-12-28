@@ -72,7 +72,7 @@ Positional `command` is one of `ingest`, `query`, `compact`.
 | Script | Arguments / env |
 |---|---|
 | `thrash_cell.py` | `db query_file dim probes nqueries [threads] [warmup]` |
-| `step1_thrash.sh` | env `MEM` (scope memory), `PROBES`, `NQ`, `THREADS`, `WARMUP`, `SKIP_REBUILD`, `DIM`, `K`, `BDB_CLUSTER_STREAMING`, `BDB_INDEX_RESIDENCY_PROBE` |
+| `step1_thrash.sh` | env `MEM` (scope memory), `PROBES`, `NQ`, `THREADS`, `WARMUP`, `SKIP_REBUILD`, `DIM`, `K` |
 | `id_equality.py` | `db query_file dim probes nqueries out.json`, then `--compare left.json right.json` |
 | `warm_twice.py` | `db query_file dim probes [k] [--no-rebuild]` |
 | `cluster_reuse.py` | `db query_file dim probes nqueries k_clusters [capacity]` |

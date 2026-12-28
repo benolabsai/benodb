@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Dump per query result ids so two access strategies can be compared.
 
-Run twice with identical arguments, once with `BDB_CLUSTER_STREAMING=0` and once
-with `1`, then compare the two JSON files. The streaming path is only admissible
-if the ids are identical: the candidate set is a union over probed clusters, so
-the storage access mechanism must not change which rows win.
+Run twice with identical arguments (e.g. across two builds or cache states)
+and compare the two JSON files. The candidate set is a union over probed
+clusters, so the storage access mechanism must not change which rows win.
 
-    BDB_CLUSTER_STREAMING=0 python id_equality.py db queries.u8bin 128 64 20 off.json
-    BDB_CLUSTER_STREAMING=1 python id_equality.py db queries.u8bin 128 64 20 on.json
-    python id_equality.py --compare off.json on.json
+    python id_equality.py db queries.u8bin 128 64 20 left.json
+    python id_equality.py db queries.u8bin 128 64 20 right.json
+    python id_equality.py --compare left.json right.json
 """
 import json
 import os
@@ -75,7 +74,7 @@ def dump(db: str, qf: str, dim: int, probes: int, nq: int, out: str) -> int:
         "db": db,
         "queries": nq,
         "probes": probes,
-        "streaming": os.environ.get("BDB_CLUSTER_STREAMING", "0"),
+        "streaming": "always",
         "ids": ids,
     }
     with open(out, "w", encoding="utf-8") as f:
