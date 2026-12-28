@@ -224,6 +224,39 @@ rm -rf benchmarks/scratch_100m
 | `cluster_span_fault_bytes` per query near 400 MB | the bytes per query arithmetic holds at 100M |
 | `aqu-sz` rising on the on arm at c=8 | the device, not the CPU, is the wall at serving concurrency |
 
+## Regenerating `BENCHMARK_REPORT.md` for a release
+
+`benchmarks/generate_summary.py` scans the artifacts under `benchmarks/**/results/` and
+rewrites `benchmarks/results/BENCHMARK_REPORT.md`, stamping the engine version and a
+session id. `session_provenance.py verify` fails on a report that mixes sessions, so a
+release report means re-running the whole sweep on an idle host — not splicing single
+sections:
+
+1. competitor envelope: `benchmarks/competitors/docker_bench.sh --cpus 8 --mem 16g`
+   (add `--gpu` on the GPU host)
+2. published envelopes: `benchmarks/rerun_all_envelopes.sh all` (BigANN 10M, Cohere 10M,
+   MuSiQue parity; `--hardware d8lds --strict-hardware` refuses to run unconstrained)
+3. single-host suites: `benchmarks/ann_benchmarks/run.py`, `benchmarks/graph/`,
+   `benchmarks/sql/`, BEIR, production concurrency + soak
+4. `python3 benchmarks/generate_summary.py` then
+   `python3 benchmarks/session_provenance.py verify`
+
+Release delta against the previous generation (baseline read out of git, so no copy of
+the old report is needed):
+
+```zsh
+python3 benchmarks/report_delta.py \
+  --baseline git:<previous-release-rev>:benchmarks/results/BENCHMARK_REPORT.md \
+  --new benchmarks/results/BENCHMARK_REPORT.md \
+  --out benchmarks/results/BENCHMARK_DELTA_v0.19.1_to_v0.21.0.md \
+  --json benchmarks/results/BENCHMARK_DELTA_v0.19.1_to_v0.21.0.json
+```
+
+The delta pairs tables by `(section, header tuple)` and rows by the cells before the first
+metric column, so rows that share a quantizer but differ in `ef_search`/`n_probe`/`rf`
+stay distinct. A baseline table whose headers changed is listed under "Baseline tables
+with no matching table in the new report" rather than silently reporting zeros.
+
 ## Gotchas that cost time
 
 - **`/tmp` is tmpfs here (61 GB), and a 100M cluster build spills about 112 GB.** The
