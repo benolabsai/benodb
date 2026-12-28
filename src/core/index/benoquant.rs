@@ -999,6 +999,450 @@ unsafe fn l2_sq_f32_u8_avx2(q_scaled: &[f32], code: &[u8]) -> f32 {
     }
 }
 
+#[inline(always)]
+fn tq8_cosine_or_ip(is_ip: bool, dot: f32, q_norm_sq: f32, v_norm_sq: f32) -> f32 {
+    if is_ip {
+        -dot
+    } else {
+        let denom = (q_norm_sq * v_norm_sq).sqrt();
+        if denom > 1e-12 {
+            (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// 4-candidate batched AVX-512F dot/norm scan over contiguous TQ8 codes for
+/// Cosine and InnerProduct.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_dot_norm_u8_codes_avx512<F>(
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    count: usize,
+    inv_scale: f32,
+    offset: f32,
+    q_norm_sq: f32,
+    is_ip: bool,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = rotated_query.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let scale_v = _mm512_set1_ps(inv_scale);
+        let off_v = _mm512_set1_ps(offset);
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(code_len) as *const i8, _MM_HINT_T0);
+                if code_len > 64 {
+                    _mm_prefetch(pf.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 64) as *const i8, _MM_HINT_T0);
+                }
+                if code_len > 128 {
+                    _mm_prefetch(pf.add(128) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 128) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut dot0 = _mm512_setzero_ps();
+            let mut dot1 = _mm512_setzero_ps();
+            let mut dot2 = _mm512_setzero_ps();
+            let mut dot3 = _mm512_setzero_ps();
+            let mut norm0 = _mm512_setzero_ps();
+            let mut norm1 = _mm512_setzero_ps();
+            let mut norm2 = _mm512_setzero_ps();
+            let mut norm3 = _mm512_setzero_ps();
+            let mut i = 0usize;
+            while i + 16 <= count {
+                let qv = _mm512_loadu_ps(q_ptr.add(i));
+
+                let d0 = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c0.add(i) as *const __m128i,
+                    ))),
+                    scale_v,
+                    off_v,
+                );
+                dot0 = _mm512_fmadd_ps(qv, d0, dot0);
+                norm0 = _mm512_fmadd_ps(d0, d0, norm0);
+
+                let d1 = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c1.add(i) as *const __m128i,
+                    ))),
+                    scale_v,
+                    off_v,
+                );
+                dot1 = _mm512_fmadd_ps(qv, d1, dot1);
+                norm1 = _mm512_fmadd_ps(d1, d1, norm1);
+
+                let d2 = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c2.add(i) as *const __m128i,
+                    ))),
+                    scale_v,
+                    off_v,
+                );
+                dot2 = _mm512_fmadd_ps(qv, d2, dot2);
+                norm2 = _mm512_fmadd_ps(d2, d2, norm2);
+
+                let d3 = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c3.add(i) as *const __m128i,
+                    ))),
+                    scale_v,
+                    off_v,
+                );
+                dot3 = _mm512_fmadd_ps(qv, d3, dot3);
+                norm3 = _mm512_fmadd_ps(d3, d3, norm3);
+
+                i += 16;
+            }
+            let mut dots = [
+                _mm512_reduce_add_ps(dot0),
+                _mm512_reduce_add_ps(dot1),
+                _mm512_reduce_add_ps(dot2),
+                _mm512_reduce_add_ps(dot3),
+            ];
+            let mut norms = [
+                _mm512_reduce_add_ps(norm0),
+                _mm512_reduce_add_ps(norm1),
+                _mm512_reduce_add_ps(norm2),
+                _mm512_reduce_add_ps(norm3),
+            ];
+            while i < count {
+                let q = *q_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    let dec = (*cp.add(i) as f32) * inv_scale + offset;
+                    dots[lane] += q * dec;
+                    norms[lane] += dec * dec;
+                }
+                i += 1;
+            }
+            for lane in 0..4 {
+                let dist = tq8_cosine_or_ip(is_ip, dots[lane], q_norm_sq, norms[lane]);
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist);
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let c = base_ptr.add(local_id * code_len);
+            let mut dot_acc = _mm512_setzero_ps();
+            let mut norm_acc = _mm512_setzero_ps();
+            let mut i = 0usize;
+            while i + 16 <= count {
+                let qv = _mm512_loadu_ps(q_ptr.add(i));
+                let dec = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c.add(i) as *const __m128i,
+                    ))),
+                    scale_v,
+                    off_v,
+                );
+                dot_acc = _mm512_fmadd_ps(qv, dec, dot_acc);
+                norm_acc = _mm512_fmadd_ps(dec, dec, norm_acc);
+                i += 16;
+            }
+            let mut dot = _mm512_reduce_add_ps(dot_acc);
+            let mut v_norm_sq = _mm512_reduce_add_ps(norm_acc);
+            while i < count {
+                let dec = (*c.add(i) as f32) * inv_scale + offset;
+                dot += *q_ptr.add(i) * dec;
+                v_norm_sq += dec * dec;
+                i += 1;
+            }
+            let dist = tq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched AVX2+FMA dot/norm scan over contiguous TQ8 codes for
+/// Cosine and InnerProduct.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_dot_norm_u8_codes_avx2<F>(
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    count: usize,
+    inv_scale: f32,
+    offset: f32,
+    q_norm_sq: f32,
+    is_ip: bool,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = rotated_query.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let scale_v = _mm256_set1_ps(inv_scale);
+        let off_v = _mm256_set1_ps(offset);
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(code_len) as *const i8, _MM_HINT_T0);
+                if code_len > 64 {
+                    _mm_prefetch(pf.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 64) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut dot0 = _mm256_setzero_ps();
+            let mut dot1 = _mm256_setzero_ps();
+            let mut dot2 = _mm256_setzero_ps();
+            let mut dot3 = _mm256_setzero_ps();
+            let mut norm0 = _mm256_setzero_ps();
+            let mut norm1 = _mm256_setzero_ps();
+            let mut norm2 = _mm256_setzero_ps();
+            let mut norm3 = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i + 8 <= count {
+                let qv = _mm256_loadu_ps(q_ptr.add(i));
+
+                let d0 = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c0.add(i) as *const __m128i,
+                    ))),
+                    scale_v,
+                    off_v,
+                );
+                dot0 = _mm256_fmadd_ps(qv, d0, dot0);
+                norm0 = _mm256_fmadd_ps(d0, d0, norm0);
+
+                let d1 = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c1.add(i) as *const __m128i,
+                    ))),
+                    scale_v,
+                    off_v,
+                );
+                dot1 = _mm256_fmadd_ps(qv, d1, dot1);
+                norm1 = _mm256_fmadd_ps(d1, d1, norm1);
+
+                let d2 = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c2.add(i) as *const __m128i,
+                    ))),
+                    scale_v,
+                    off_v,
+                );
+                dot2 = _mm256_fmadd_ps(qv, d2, dot2);
+                norm2 = _mm256_fmadd_ps(d2, d2, norm2);
+
+                let d3 = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c3.add(i) as *const __m128i,
+                    ))),
+                    scale_v,
+                    off_v,
+                );
+                dot3 = _mm256_fmadd_ps(qv, d3, dot3);
+                norm3 = _mm256_fmadd_ps(d3, d3, norm3);
+
+                i += 8;
+            }
+            let mut dots = [
+                hsum256_ps(dot0),
+                hsum256_ps(dot1),
+                hsum256_ps(dot2),
+                hsum256_ps(dot3),
+            ];
+            let mut norms = [
+                hsum256_ps(norm0),
+                hsum256_ps(norm1),
+                hsum256_ps(norm2),
+                hsum256_ps(norm3),
+            ];
+            while i < count {
+                let q = *q_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    let dec = (*cp.add(i) as f32) * inv_scale + offset;
+                    dots[lane] += q * dec;
+                    norms[lane] += dec * dec;
+                }
+                i += 1;
+            }
+            for lane in 0..4 {
+                let dist = tq8_cosine_or_ip(is_ip, dots[lane], q_norm_sq, norms[lane]);
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist);
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let code = codes.get_unchecked(local_id * code_len..local_id * code_len + count);
+            let (dot, v_norm_sq) = dot_norm_f32_u8_avx2(rotated_query, code, inv_scale, offset);
+            let dist = tq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched ARM64 NEON dot/norm scan over contiguous TQ8 codes for
+/// Cosine and InnerProduct.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_dot_norm_u8_codes_neon<F>(
+    rotated_query: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    count: usize,
+    inv_scale: f32,
+    offset: f32,
+    q_norm_sq: f32,
+    is_ip: bool,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::aarch64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = rotated_query.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let scale_v = vdupq_n_f32(inv_scale);
+        let off_v = vdupq_n_f32(offset);
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) pf,
+                    options(nostack, readonly, preserves_flags)
+                );
+                if code_len > 64 {
+                    core::arch::asm!(
+                        "prfm pldl1keep, [{ptr}]",
+                        ptr = in(reg) pf.add(64),
+                        options(nostack, readonly, preserves_flags)
+                    );
+                }
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut dot0 = vdupq_n_f32(0.0);
+            let mut dot1 = vdupq_n_f32(0.0);
+            let mut dot2 = vdupq_n_f32(0.0);
+            let mut dot3 = vdupq_n_f32(0.0);
+            let mut norm0 = vdupq_n_f32(0.0);
+            let mut norm1 = vdupq_n_f32(0.0);
+            let mut norm2 = vdupq_n_f32(0.0);
+            let mut norm3 = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i + 8 <= count {
+                let q0 = vld1q_f32(q_ptr.add(i));
+                let q1 = vld1q_f32(q_ptr.add(i + 4));
+                macro_rules! dn_cand {
+                    ($c:expr, $dot:expr, $norm:expr) => {{
+                        let c16 = vmovl_u8(vld1_u8($c.add(i)));
+                        let dec0 =
+                            vfmaq_f32(off_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16))), scale_v);
+                        let dec1 = vfmaq_f32(
+                            off_v,
+                            vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16))),
+                            scale_v,
+                        );
+                        $dot = vfmaq_f32($dot, q0, dec0);
+                        $dot = vfmaq_f32($dot, q1, dec1);
+                        $norm = vfmaq_f32($norm, dec0, dec0);
+                        $norm = vfmaq_f32($norm, dec1, dec1);
+                    }};
+                }
+                dn_cand!(c0, dot0, norm0);
+                dn_cand!(c1, dot1, norm1);
+                dn_cand!(c2, dot2, norm2);
+                dn_cand!(c3, dot3, norm3);
+                i += 8;
+            }
+            let mut dots = [
+                vaddvq_f32(dot0),
+                vaddvq_f32(dot1),
+                vaddvq_f32(dot2),
+                vaddvq_f32(dot3),
+            ];
+            let mut norms = [
+                vaddvq_f32(norm0),
+                vaddvq_f32(norm1),
+                vaddvq_f32(norm2),
+                vaddvq_f32(norm3),
+            ];
+            while i < count {
+                let q = *q_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    let dec = (*cp.add(i) as f32) * inv_scale + offset;
+                    dots[lane] += q * dec;
+                    norms[lane] += dec * dec;
+                }
+                i += 1;
+            }
+            for lane in 0..4 {
+                let dist = tq8_cosine_or_ip(is_ip, dots[lane], q_norm_sq, norms[lane]);
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist);
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let code = codes.get_unchecked(local_id * code_len..local_id * code_len + count);
+            let (dot, v_norm_sq) = dot_norm_f32_u8_neon(rotated_query, code, inv_scale, offset);
+            let dist = tq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+            }
+            local_id += 1;
+        }
+    }
+}
+
 /// Feature-tagged AVX-512F driver for [`PreparedBenoQuantQuery::scan_l2_u8_codes`].
 ///
 /// Batches 4 candidates per loop at 16 `f32` lanes per register, keeping four
@@ -7106,31 +7550,20 @@ impl<'a> PreparedBenoQuantQuery<'a> {
             } else if is_cosine {
                 let count = n.min(code_len);
                 let rq = &self.rotated_query[..count];
-                for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                    // SAFETY: NEON is mandatory baseline on aarch64.
-                    let (dot, v_norm_sq) = unsafe {
-                        dot_norm_f32_u8_neon(
-                            rq,
-                            &code[..count],
-                            self.inv_scale,
-                            self.encoder.offset,
-                        )
-                    };
-                    let dist = if self.metric == VectorMetric::InnerProduct {
-                        // True MIPS ranking (issue #150): higher dot wins, so the
-                        // distance is negative dot; Cosine keeps the angular conversion.
-                        -dot
-                    } else {
-                        let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                        if denom > 1e-12 {
-                            (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
-                        } else {
-                            1.0
-                        }
-                    };
-                    if dist.is_finite() && dist < threshold {
-                        threshold = on_hit(local_id, dist);
-                    }
+                // SAFETY: NEON is mandatory baseline on aarch64 and `count <= code_len`.
+                unsafe {
+                    scan_dot_norm_u8_codes_neon(
+                        rq,
+                        codes,
+                        code_len,
+                        count,
+                        self.inv_scale,
+                        self.encoder.offset,
+                        self.q_norm_sq,
+                        self.metric == VectorMetric::InnerProduct,
+                        threshold,
+                        &mut on_hit,
+                    );
                 }
             } else {
                 for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
@@ -7215,38 +7648,48 @@ impl<'a> PreparedBenoQuantQuery<'a> {
                         }
                     }
                 }
-            } else if is_cosine && use_avx2 {
+            } else if is_cosine {
                 #[cfg(target_arch = "x86_64")]
                 {
                     let count = n.min(code_len);
                     let rq = &self.rotated_query[..count];
-                    for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                        // SAFETY: `avx2` and `fma` were verified above.
-                        let (dot, v_norm_sq) = unsafe {
-                            dot_norm_f32_u8_avx2(
+                    let is_ip = self.metric == VectorMetric::InnerProduct;
+                    if is_x86_feature_detected!("avx512f") {
+                        // SAFETY: `avx512f` verified above and `count <= code_len`.
+                        unsafe {
+                            scan_dot_norm_u8_codes_avx512(
                                 rq,
-                                &code[..count],
+                                codes,
+                                code_len,
+                                count,
                                 self.inv_scale,
                                 self.encoder.offset,
-                            )
-                        };
-                        let dist = if self.metric == VectorMetric::InnerProduct {
-                            // True MIPS ranking (issue #150): higher dot wins, so the
-                            // distance is negative dot; Cosine keeps the angular conversion.
-                            -dot
-                        } else {
-                            let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                            if denom > 1e-12 {
-                                (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
-                            } else {
-                                1.0
-                            }
-                        };
-                        if dist.is_finite() && dist < threshold {
-                            threshold = on_hit(local_id, dist);
+                                self.q_norm_sq,
+                                is_ip,
+                                threshold,
+                                &mut on_hit,
+                            );
                         }
+                        return;
                     }
-                    return;
+                    if use_avx2 {
+                        // SAFETY: `avx2` and `fma` were verified above and `count <= code_len`.
+                        unsafe {
+                            scan_dot_norm_u8_codes_avx2(
+                                rq,
+                                codes,
+                                code_len,
+                                count,
+                                self.inv_scale,
+                                self.encoder.offset,
+                                self.q_norm_sq,
+                                is_ip,
+                                threshold,
+                                &mut on_hit,
+                            );
+                        }
+                        return;
+                    }
                 }
             }
 
@@ -8975,6 +9418,59 @@ mod tests {
                     .max(0.0)
                     .sqrt();
                 assert!((d - exp).abs() <= exp * 1e-4 + 1e-4, "avx2_cal dim={dim} id={id}: {d} != {exp}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_benoquant_u8_dot_norm_batched_covers_tails_and_mips() {
+        for dim in [15usize, 16, 17, 64, 128, 131] {
+            let mut rng_state: u64 = 0x5180_9999 + dim as u64;
+            let mut rand_f32 = || {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((rng_state >> 33) as f32 / (1u32 << 31) as f32) * 4.0 - 2.0
+            };
+            let vectors: Vec<Vec<f32>> = (0..7)
+                .map(|_| (0..dim).map(|_| rand_f32()).collect())
+                .collect();
+            let q = vectors[3].clone();
+
+            for metric in [VectorMetric::Cosine, VectorMetric::InnerProduct] {
+                let enc = BenoQuantEncoder::train(&vectors, 8, metric).unwrap();
+                let encoded: Vec<Vec<u8>> = vectors.iter().map(|v| enc.encode(v)).collect();
+                let code_len = encoded[0].len();
+                let mut flat = Vec::with_capacity(encoded.len() * code_len);
+                for c in &encoded {
+                    flat.extend_from_slice(c);
+                }
+                let prep = enc.prepare_query(&q, metric);
+                let mut scanned = Vec::new();
+                prep.scan_codes(&flat, code_len, f32::INFINITY, |id, dist| {
+                    scanned.push((id, dist));
+                    f32::INFINITY
+                });
+                assert_eq!(scanned.len(), vectors.len(), "metric={metric:?} dim={dim}");
+                let count = prep.rotated_query.len().min(code_len);
+                for (id, dist) in scanned {
+                    let code = &encoded[id][..count];
+                    let mut dot = 0.0f32;
+                    let mut v_norm_sq = 0.0f32;
+                    for j in 0..count {
+                        let dec = (code[j] as f32) * prep.inv_scale + prep.encoder.offset;
+                        dot += prep.rotated_query[j] * dec;
+                        v_norm_sq += dec * dec;
+                    }
+                    let exp = tq8_cosine_or_ip(
+                        metric == VectorMetric::InnerProduct,
+                        dot,
+                        prep.q_norm_sq,
+                        v_norm_sq,
+                    );
+                    assert!(
+                        (dist - exp).abs() <= exp.abs() * 1e-4 + 1e-4,
+                        "metric={metric:?} dim={dim} id={id}: scan {dist} != exp {exp}"
+                    );
+                }
             }
         }
     }

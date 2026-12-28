@@ -483,9 +483,10 @@ impl PreparedPqQuery {
         }
     }
 
-    /// High-throughput 4-way unrolled ADC lookup scan over contiguous PQ codes
-    /// of stride `code_len`. Uses squared-space early threshold pruning for L2
-    /// and a zero-clamp `k == 256` fast path to saturate L1 cache bandwidth.
+    /// High-throughput 4-candidate batched ADC lookup scan with software
+    /// prefetch over contiguous PQ codes of stride `code_len`. Uses
+    /// squared-space early threshold pruning for L2 and a zero-clamp `k == 256`
+    /// fast path to maximize L1 cache ILP.
     pub fn scan_codes<F>(
         &self,
         codes: &[u8],
@@ -500,7 +501,40 @@ impl PreparedPqQuery {
         }
         let n_sub = self.m.min(code_len);
         let fast_256 = self.k == 256 && self.lut.len() >= n_sub.saturating_mul(256);
+        let num_vecs = codes.len() / code_len;
+        let base_ptr = codes.as_ptr();
         let mut threshold = initial_threshold;
+
+        #[inline(always)]
+        fn prefetch_pq(ptr: *const u8, len: usize) {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                if len > 64 {
+                    std::arch::x86_64::_mm_prefetch(
+                        ptr.add(64) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) ptr,
+                    options(nostack, readonly, preserves_flags)
+                );
+                if len > 64 {
+                    core::arch::asm!(
+                        "prfm pldl1keep, [{ptr}]",
+                        ptr = in(reg) ptr.add(64),
+                        options(nostack, readonly, preserves_flags)
+                    );
+                }
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let _ = (ptr, len);
+        }
 
         match self.metric {
             crate::core::index::VectorMetric::Cosine
@@ -508,22 +542,26 @@ impl PreparedPqQuery {
                 let fast_cos_256 = fast_256 && self.v_norm_lut.len() >= n_sub.saturating_mul(256);
                 let lut = self.lut.as_slice();
                 let v_lut = self.v_norm_lut.as_slice();
-                for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                    let (dot, v_norm_sq) = if fast_cos_256 {
-                        let mut d0 = 0.0f32;
-                        let mut d1 = 0.0f32;
-                        let mut d2 = 0.0f32;
-                        let mut d3 = 0.0f32;
-                        let mut v0 = 0.0f32;
-                        let mut v1 = 0.0f32;
-                        let mut v2 = 0.0f32;
-                        let mut v3 = 0.0f32;
-                        let mut i = 0usize;
-                        while i + 4 <= n_sub {
-                            let i0 = (i << 8) + code[i] as usize;
-                            let i1 = ((i + 1) << 8) + code[i + 1] as usize;
-                            let i2 = ((i + 2) << 8) + code[i + 2] as usize;
-                            let i3 = ((i + 3) << 8) + code[i + 3] as usize;
+                let mut local_id = 0usize;
+                if fast_cos_256 {
+                    while local_id + 4 <= num_vecs {
+                        if local_id + 12 <= num_vecs {
+                            let pf = unsafe { base_ptr.add((local_id + 8) * code_len) };
+                            prefetch_pq(pf, code_len);
+                            prefetch_pq(unsafe { pf.add(code_len) }, code_len);
+                        }
+                        let c0 = &codes[local_id * code_len..][..n_sub];
+                        let c1 = &codes[(local_id + 1) * code_len..][..n_sub];
+                        let c2 = &codes[(local_id + 2) * code_len..][..n_sub];
+                        let c3 = &codes[(local_id + 3) * code_len..][..n_sub];
+                        let (mut d0, mut d1, mut d2, mut d3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        let (mut v0, mut v1, mut v2, mut v3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for i in 0..n_sub {
+                            let off = i << 8;
+                            let i0 = off + c0[i] as usize;
+                            let i1 = off + c1[i] as usize;
+                            let i2 = off + c2[i] as usize;
+                            let i3 = off + c3[i] as usize;
                             d0 += lut[i0];
                             d1 += lut[i1];
                             d2 += lut[i2];
@@ -532,21 +570,38 @@ impl PreparedPqQuery {
                             v1 += v_lut[i1];
                             v2 += v_lut[i2];
                             v3 += v_lut[i3];
-                            i += 4;
                         }
-                        let mut dot = (d0 + d1) + (d2 + d3);
-                        let mut v_sq = (v0 + v1) + (v2 + v3);
-                        while i < n_sub {
-                            let idx = (i << 8) + code[i] as usize;
+                        for (lane, (dot, v_sq)) in
+                            [(d0, v0), (d1, v1), (d2, v2), (d3, v3)].into_iter().enumerate()
+                        {
+                            let denom = (self.q_norm_sq * v_sq).sqrt();
+                            let dist = if denom > 1e-12 {
+                                (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+                            } else {
+                                1.0
+                            };
+                            if dist.is_finite() && dist < threshold {
+                                threshold = on_hit(local_id + lane, dist);
+                            }
+                        }
+                        local_id += 4;
+                    }
+                }
+                while local_id < num_vecs {
+                    let code = &codes[local_id * code_len..][..n_sub];
+                    let (dot, v_norm_sq) = if fast_cos_256 {
+                        let mut dot = 0.0f32;
+                        let mut v_sq = 0.0f32;
+                        for (i, &c) in code.iter().enumerate() {
+                            let idx = (i << 8) + c as usize;
                             dot += lut[idx];
                             v_sq += v_lut[idx];
-                            i += 1;
                         }
                         (dot, v_sq)
                     } else {
                         let mut dot = 0.0f32;
                         let mut v_sq = 0.0f32;
-                        for (i, &c) in code[..n_sub].iter().enumerate() {
+                        for (i, &c) in code.iter().enumerate() {
                             let idx = i * self.k + (c as usize).min(self.k - 1);
                             if let (Some(&d), Some(&v2)) = (lut.get(idx), v_lut.get(idx)) {
                                 dot += d;
@@ -564,33 +619,50 @@ impl PreparedPqQuery {
                     if dist.is_finite() && dist < threshold {
                         threshold = on_hit(local_id, dist);
                     }
+                    local_id += 1;
                 }
             }
             crate::core::index::VectorMetric::L1 => {
                 let lut = self.lut.as_slice();
-                for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                    let dist = if fast_256 {
-                        let mut s0 = 0.0f32;
-                        let mut s1 = 0.0f32;
-                        let mut s2 = 0.0f32;
-                        let mut s3 = 0.0f32;
-                        let mut i = 0usize;
-                        while i + 4 <= n_sub {
-                            s0 += lut[(i << 8) + code[i] as usize];
-                            s1 += lut[((i + 1) << 8) + code[i + 1] as usize];
-                            s2 += lut[((i + 2) << 8) + code[i + 2] as usize];
-                            s3 += lut[((i + 3) << 8) + code[i + 3] as usize];
-                            i += 4;
+                let mut local_id = 0usize;
+                if fast_256 {
+                    while local_id + 4 <= num_vecs {
+                        if local_id + 12 <= num_vecs {
+                            let pf = unsafe { base_ptr.add((local_id + 8) * code_len) };
+                            prefetch_pq(pf, code_len);
+                            prefetch_pq(unsafe { pf.add(code_len) }, code_len);
                         }
-                        let mut total = (s0 + s1) + (s2 + s3);
-                        while i < n_sub {
-                            total += lut[(i << 8) + code[i] as usize];
-                            i += 1;
+                        let c0 = &codes[local_id * code_len..][..n_sub];
+                        let c1 = &codes[(local_id + 1) * code_len..][..n_sub];
+                        let c2 = &codes[(local_id + 2) * code_len..][..n_sub];
+                        let c3 = &codes[(local_id + 3) * code_len..][..n_sub];
+                        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for i in 0..n_sub {
+                            let off = i << 8;
+                            s0 += lut[off + c0[i] as usize];
+                            s1 += lut[off + c1[i] as usize];
+                            s2 += lut[off + c2[i] as usize];
+                            s3 += lut[off + c3[i] as usize];
+                        }
+                        for (lane, dist) in [s0, s1, s2, s3].into_iter().enumerate() {
+                            if dist.is_finite() && dist < threshold {
+                                threshold = on_hit(local_id + lane, dist.max(0.0));
+                            }
+                        }
+                        local_id += 4;
+                    }
+                }
+                while local_id < num_vecs {
+                    let code = &codes[local_id * code_len..][..n_sub];
+                    let dist = if fast_256 {
+                        let mut total = 0.0f32;
+                        for (i, &c) in code.iter().enumerate() {
+                            total += lut[(i << 8) + c as usize];
                         }
                         total
                     } else {
                         let mut total = 0.0f32;
-                        for (i, &c) in code[..n_sub].iter().enumerate() {
+                        for (i, &c) in code.iter().enumerate() {
                             let idx = i * self.k + (c as usize).min(self.k - 1);
                             if let Some(&val) = lut.get(idx) {
                                 total += val;
@@ -601,6 +673,7 @@ impl PreparedPqQuery {
                     if dist.is_finite() && dist < threshold {
                         threshold = on_hit(local_id, dist.max(0.0));
                     }
+                    local_id += 1;
                 }
             }
             _ => {
@@ -613,29 +686,49 @@ impl PreparedPqQuery {
                     }
                 };
                 let mut sq_thresh = to_sq_thresh(threshold);
-                for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                    let dist_sq = if fast_256 {
-                        let mut s0 = 0.0f32;
-                        let mut s1 = 0.0f32;
-                        let mut s2 = 0.0f32;
-                        let mut s3 = 0.0f32;
-                        let mut i = 0usize;
-                        while i + 4 <= n_sub {
-                            s0 += lut[(i << 8) + code[i] as usize];
-                            s1 += lut[((i + 1) << 8) + code[i + 1] as usize];
-                            s2 += lut[((i + 2) << 8) + code[i + 2] as usize];
-                            s3 += lut[((i + 3) << 8) + code[i + 3] as usize];
-                            i += 4;
+                let mut local_id = 0usize;
+                if fast_256 {
+                    while local_id + 4 <= num_vecs {
+                        if local_id + 12 <= num_vecs {
+                            let pf = unsafe { base_ptr.add((local_id + 8) * code_len) };
+                            prefetch_pq(pf, code_len);
+                            prefetch_pq(unsafe { pf.add(code_len) }, code_len);
                         }
-                        let mut total = (s0 + s1) + (s2 + s3);
-                        while i < n_sub {
-                            total += lut[(i << 8) + code[i] as usize];
-                            i += 1;
+                        let c0 = &codes[local_id * code_len..][..n_sub];
+                        let c1 = &codes[(local_id + 1) * code_len..][..n_sub];
+                        let c2 = &codes[(local_id + 2) * code_len..][..n_sub];
+                        let c3 = &codes[(local_id + 3) * code_len..][..n_sub];
+                        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for i in 0..n_sub {
+                            let off = i << 8;
+                            s0 += lut[off + c0[i] as usize];
+                            s1 += lut[off + c1[i] as usize];
+                            s2 += lut[off + c2[i] as usize];
+                            s3 += lut[off + c3[i] as usize];
+                        }
+                        for (lane, dist_sq) in [s0, s1, s2, s3].into_iter().enumerate() {
+                            if dist_sq <= sq_thresh {
+                                let dist = dist_sq.max(0.0).sqrt();
+                                if dist.is_finite() && dist < threshold {
+                                    threshold = on_hit(local_id + lane, dist);
+                                    sq_thresh = to_sq_thresh(threshold);
+                                }
+                            }
+                        }
+                        local_id += 4;
+                    }
+                }
+                while local_id < num_vecs {
+                    let code = &codes[local_id * code_len..][..n_sub];
+                    let dist_sq = if fast_256 {
+                        let mut total = 0.0f32;
+                        for (i, &c) in code.iter().enumerate() {
+                            total += lut[(i << 8) + c as usize];
                         }
                         total
                     } else {
                         let mut total = 0.0f32;
-                        for (i, &c) in code[..n_sub].iter().enumerate() {
+                        for (i, &c) in code.iter().enumerate() {
                             let idx = i * self.k + (c as usize).min(self.k - 1);
                             if let Some(&val) = lut.get(idx) {
                                 total += val;
@@ -650,6 +743,7 @@ impl PreparedPqQuery {
                             sq_thresh = to_sq_thresh(threshold);
                         }
                     }
+                    local_id += 1;
                 }
             }
         }
@@ -826,7 +920,7 @@ mod tests {
     #[test]
     fn test_pq_scan_codes_matches_distance() {
         let dim = 32;
-        let vectors: Vec<Vec<f32>> = (0..300)
+        let vectors: Vec<Vec<f32>> = (0..303)
             .map(|i| {
                 (0..dim)
                     .map(|d| ((i * 17 + d * 31) % 97) as f32 * 0.1 - 4.0)
