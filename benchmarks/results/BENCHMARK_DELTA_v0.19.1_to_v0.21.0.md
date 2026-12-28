@@ -2,7 +2,7 @@
 
 - Baseline: git:b3921615:benchmarks/results/BENCHMARK_REPORT.md
 - Baseline engine: 0.19.1 (generated 2026-12-15 15:50:54 UTC)
-- New engine: 0.21.0 (generated 2026-12-28 16:57:01 UTC)
+- New engine: 0.21.0 (generated 2026-12-28 16:58:39 UTC)
 - Matched metric cells: 2055
 
 ## BenoDB improvements (>= 5%)
