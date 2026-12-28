@@ -933,25 +933,45 @@ impl Table {
     /// `BDB_AUTO_CLUSTER_MIN_ROWS` overrides the 250,000-row default.
     /// Quantizer for the auto-built cluster artifact. `BDB_AUTO_CLUSTER_ALGORITHM`
     /// wins when set (`f32`/`hnsw`, `tq8`, `sq8`/`sq`, `tq4`); otherwise
-    /// uses a codes-first ladder against the stable startup memory budget:
+    /// uses a codes-first ladder against the stable startup memory budget and
+    /// a per-query scan-bytes cap (256 MiB):
     /// exact `f32` codes (`IndexAlgorithm::hnsw()`, `m=0`) when
-    /// `rows * (dim * 4 + 16) <= 0.5 * M`, else `tq8` when
-    /// `rows * (dim + 16) <= 0.9 * M`, else `tq4`.
+    /// `rows * (dim * 4 + 16) <= 0.5 * M` **and** estimated linear scan bytes
+    /// per query (`f32_bytes * default_probes(n_lists) / n_lists`) <= 256 MiB,
+    /// else `tq8` when `rows * (dim + 16) <= 0.9 * M`, else `tq4`.
     fn auto_cluster_algorithm_for_budget(
         rows: u64,
         dim: usize,
         memory_bytes: u64,
     ) -> crate::core::manifest::IndexAlgorithm {
         use crate::core::manifest::IndexAlgorithm;
+        const MAX_AUTO_F32_SCAN_BYTES: u64 = 256 * 1024 * 1024;
         let dim = dim.max(1) as u64;
         let f32_bytes = rows.saturating_mul(dim.saturating_mul(4).saturating_add(16));
         let f32_limit = (memory_bytes as f64 * 0.5) as u64;
-        if f32_bytes <= f32_limit {
+        let n_lists = crate::core::index::cluster_index::auto_cluster_count(rows).max(1) as u64;
+        let probes = (((n_lists as f64).sqrt() as u64) * 5)
+            .max(16)
+            .min(n_lists);
+        let est_f32_scan_bytes = f32_bytes
+            .saturating_mul(probes)
+            .checked_div(n_lists)
+            .unwrap_or(f32_bytes);
+        if f32_bytes <= f32_limit && est_f32_scan_bytes <= MAX_AUTO_F32_SCAN_BYTES {
             return IndexAlgorithm::hnsw();
         }
         let tq8_bytes = rows.saturating_mul(dim.saturating_add(16));
         let tq8_limit = (memory_bytes as f64 * 0.9) as u64;
         if tq8_bytes <= tq8_limit {
+            if f32_bytes <= f32_limit {
+                tracing::info!(
+                    rows,
+                    dim,
+                    est_f32_scan_bytes,
+                    max_scan_bytes = MAX_AUTO_F32_SCAN_BYTES,
+                    "auto cluster index: f32 per-query scan exceeds 256 MiB; choosing tq8"
+                );
+            }
             IndexAlgorithm::hnsw_tq8()
         } else {
             tracing::info!(
@@ -1277,6 +1297,47 @@ impl Table {
         }
     }
 
+    fn keep_segment_vector_index_from_env() -> bool {
+        std::env::var("BDB_KEEP_SEGMENT_VECTOR_INDEX")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    }
+
+    fn filter_segment_index_columns(
+        index_all: bool,
+        index_cols: Vec<String>,
+        schema_cols: impl IntoIterator<Item = String>,
+        clustered_vector_cols: &std::collections::HashSet<String>,
+        keep_duplicates: bool,
+    ) -> (bool, Vec<String>) {
+        if keep_duplicates || clustered_vector_cols.is_empty() {
+            return (index_all, index_cols);
+        }
+        if index_all {
+            let mut cols: Vec<String> = schema_cols
+                .into_iter()
+                .filter(|c| !clustered_vector_cols.contains(c))
+                .collect();
+            for c in index_cols {
+                if !clustered_vector_cols.contains(&c) && !cols.contains(&c) {
+                    cols.push(c);
+                }
+            }
+            (false, cols)
+        } else {
+            let cols = index_cols
+                .into_iter()
+                .filter(|c| !clustered_vector_cols.contains(c))
+                .collect();
+            (false, cols)
+        }
+    }
+
     async fn spawn_pending_index_builds(
         &self,
         pending_builds: Vec<PendingIndexBuild>,
@@ -1290,8 +1351,8 @@ impl Table {
             .strip_prefix("file://")
             .unwrap_or(&self.uri)
             .to_string();
-        let index_cols_cap = self.indexing.index_columns.read().clone();
-        let index_all_flag = self.indexing.index_all;
+        let raw_index_cols = self.indexing.index_columns.read().clone();
+        let raw_index_all = self.indexing.index_all;
         let index_configs_cap = self.indexing.index_configs.read().clone();
         let default_device_cap = self.indexing.default_device.read().clone();
         let pk_cap = self.schema_state.primary_key.read().clone();
@@ -1299,6 +1360,48 @@ impl Table {
         let spec_cap = self.schema_state.partition_spec.clone();
         let memory_reclaimed_cap = self.resource_limits.memory_reclaimed.clone();
         let manifest_manager_cap = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let keep_duplicates = Self::keep_segment_vector_index_from_env();
+        let clustered_vector_cols: std::collections::HashSet<String> = if keep_duplicates {
+            std::collections::HashSet::new()
+        } else {
+            manifest_manager_cap
+                .load_latest()
+                .await
+                .ok()
+                .map(|(m, _)| {
+                    m.table_indexes
+                        .into_iter()
+                        .filter(|t| t.index_category == "vector")
+                        .map(|t| t.column_name)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let schema_cols: Vec<String> = if raw_index_all && !clustered_vector_cols.is_empty() {
+            self.arrow_schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (index_all_flag, index_cols_cap) = Self::filter_segment_index_columns(
+            raw_index_all,
+            raw_index_cols,
+            schema_cols,
+            &clustered_vector_cols,
+            keep_duplicates,
+        );
+        if !clustered_vector_cols.is_empty() {
+            tracing::info!(
+                skipped_vector_columns = ?clustered_vector_cols,
+                "skipping duplicate per-segment vector index builds for columns backed by ClusterIndex (set BDB_KEEP_SEGMENT_VECTOR_INDEX=1 to override)"
+            );
+        }
+        if !index_all_flag && index_cols_cap.is_empty() && pk_cap.is_empty() {
+            return Ok(());
+        }
         // The originating writer's fencing identity, captured once and moved
         // into every background task: a stale process whose namespace was
         // taken over must not keep mutating the manifest.
@@ -2398,10 +2501,16 @@ mod auto_cluster_guard_tests {
         use super::Table;
         use crate::core::manifest::IndexAlgorithm;
         let gib = 1024u64 * 1024 * 1024;
-        // 1M x 128-D f32 codes ~= 528 MB -> fits inside 0.5 * 4 GiB = 2 GiB -> exact f32 codes.
+        // 1M x 128-D f32 codes ~= 528 MB, est scan ~= 116 MiB (<= 256 MiB) -> exact f32 codes.
         assert_eq!(
             Table::auto_cluster_algorithm_for_budget(1_000_000, 128, 4 * gib),
             IndexAlgorithm::hnsw()
+        );
+        // 1M x 1536-D on 32 GiB RAM: f32 fits in RAM (6.16 GB <= 16 GiB),
+        // but est linear scan ~= 1.35 GB (> 256 MiB cap) -> drops to tq8.
+        assert_eq!(
+            Table::auto_cluster_algorithm_for_budget(1_000_000, 1536, 32 * gib),
+            IndexAlgorithm::hnsw_tq8()
         );
         // 10M x 128-D: f32 ~= 5.3 GB (> 2 GiB), tq8 ~= 1.44 GB (<= 0.9 * 4 GiB) -> tq8.
         assert_eq!(
@@ -2413,5 +2522,46 @@ mod auto_cluster_guard_tests {
             Table::auto_cluster_algorithm_for_budget(100_000_000, 128, 4 * gib),
             IndexAlgorithm::hnsw_tq4()
         );
+    }
+
+    #[test]
+    fn filter_segment_index_columns_skips_clustered_vector_cols_only() {
+        use super::Table;
+        use std::collections::HashSet;
+
+        let clustered: HashSet<String> = ["emb".to_string()].into_iter().collect();
+
+        // Explicit column list: drop only `emb`, retain scalar `id` and `body`.
+        let (all, cols) = Table::filter_segment_index_columns(
+            false,
+            vec!["id".to_string(), "emb".to_string(), "body".to_string()],
+            Vec::<String>::new(),
+            &clustered,
+            false,
+        );
+        assert!(!all);
+        assert_eq!(cols, vec!["id", "body"]);
+
+        // `index_all = true`: expands to remaining schema columns excluding `emb`.
+        let (all, cols) = Table::filter_segment_index_columns(
+            true,
+            Vec::new(),
+            vec!["id".to_string(), "emb".to_string(), "title".to_string()],
+            &clustered,
+            false,
+        );
+        assert!(!all);
+        assert_eq!(cols, vec!["id", "title"]);
+
+        // Explicit override keeps duplicates untouched.
+        let (all, cols) = Table::filter_segment_index_columns(
+            true,
+            vec!["emb".to_string()],
+            vec!["id".to_string(), "emb".to_string()],
+            &clustered,
+            true,
+        );
+        assert!(all);
+        assert_eq!(cols, vec!["emb"]);
     }
 }
