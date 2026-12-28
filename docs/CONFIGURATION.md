@@ -35,11 +35,30 @@ BenoDB detects a small hardware profile at startup and derives the retrieval-pla
 
 - **Segment IVF-HNSW probe count (`n_probe`).** Derived from the `5.0 ms` default latency budget and index shape:
   `n_probe = clamp(round(budget_ms · 1e-3 · eff_bw · 1e9 / bytes_per_probe), 2, 32)`, snapped to the nearest multiple of 8, where `eff_bw = 0.2736 · memory_stream_gbs` and `bytes_per_probe = 0.63 · (rows / n_lists) · vector_bytes` (`vector_bytes` = 4·dim for `f32`, dim for `tq8`/`sq8`/`pq`, dim/2 for `tq4`). Halved while the probed working set exceeds half of `BDB_CACHE_GB`. `probes` in `vector_filter` overrides per query; filtered queries floor at 20.
-- **Default `ef_search`.** `clamp(4 · k, 32, 128)` when unset, with a floor of 100 for filtered queries.
+- **Default `ef_search`.** `clamp(4 · k, 32, 256).max(k)` when unset, with a floor of 100 for filtered queries.
 - **Auto cluster-artifact quantizer.** `f32` (`m=0`, capped at 256 MiB scan bytes) when `rows · (dim · 4 + 16) ≤ 0.5 · M`, else `tq8` when `rows · (dim + 16) ≤ 0.9 · M`, else `tq4`.
-- **Cache & memory budgets.** `BDB_CACHE_GB` and block cache derive from `M`; `ClusterIndex` cache is `BDB_CACHE_GB / 4`; DataFusion memory is `0.5 · M`; minimum free disk guard is `1.0 GiB`; cluster build spill honors standard `TMPDIR` (3 parallel buckets, 256 MiB auto-sized buckets, 512 MiB target shards, max 4,096 auto clusters).
+- **Cache & memory budgets.** `BDB_CACHE_GB` and block cache derive from `M`; `ClusterIndex` cache is `BDB_CACHE_GB / 4`; DataFusion memory is `0.5 · M`; minimum free disk guard is `1.0 GiB`; cluster build spill honors standard `TMPDIR` (3 parallel buckets, 256 MiB auto-sized buckets, 512 MiB target shards).
+- **Auto cluster count (`DEFAULT_CLUSTER_MAX_COUNT = 4096`).** `auto_cluster_count(rows)` uses `clamp(round(0.5 · sqrt(rows)), 16, 4096)` (or `rows.max(1)` for `<= 16` rows). It saturates at **~67.1M rows** (`0.5 · sqrt(67,108,864) = 4,096`):
+  - **1M rows:** `500` clusters (~2,000 rows/cluster)
+  - **10M rows:** `1,581` clusters (~6,325 rows/cluster)
+  - **100M rows:** capped at `4,096` (~24,414 rows/cluster)
+  - **1B rows:** capped at `4,096` (~244,141 rows/cluster; unclamped `0.5 · sqrt(n)` would be `15,811`)
+  - **10B rows:** capped at `4,096` (~2.44M rows/cluster; unclamped would be `50,000`)
+  - **When to override:** Above ~100M rows (especially when each cluster's codes exceed your target read/cache granularity), pass an explicit `k` to `table.rebuild_cluster_index(column=..., k=...)` (e.g. `16_384`–`65_536`) or raise `DEFAULT_CLUSTER_MAX_COUNT` in `src/core/index/cluster_index.rs` for TB-scale auto builds.
 
 **Inspecting the profile:** `table.stats()["hardware"]` reports `memory_bytes`, `cpus`, `memory_stream_gbs`, `storage_gen`, `cache_gb`, and `search_p50_budget_ms`.
+
+#### Detailed Usage Guidance: Core Runtime Variables
+
+- **`BDB_CACHE_GB`** *(positive integer, default `clamp(M / 16 GiB, 1, 16)`)* — Master in-memory cache ceiling. Controls the `ClusterIndex` cache (`BDB_CACHE_GB / 4`), vector/inverted/byte caches, and (when set explicitly) bounds overall resident cache usage. Leave unset on standard hosts; set explicitly in shared containers where you want a predictable cap below cgroup limits.
+- **`BDB_DISK_CACHE_GB`** *(integer `>= 0`, default `16`)* — On-disk cache cap for remote object-store index blobs (`s3://`, `gs://`, `az://`). Local `file://` tables are always served in place without copying. Set `0` to disable disk caching on ephemeral/stateless nodes or small disks.
+- **`BDB_DISK_CACHE_DIR`** *(path, default `/tmp/hdb_cache`)* — Location for `BDB_DISK_CACHE_GB`. Point this at local NVMe scratch when `/tmp` is RAM-backed `tmpfs`.
+- **`BDB_CACHE_DIR`** *(path, default `$TMPDIR/benostream_cache`)* — Layered-index cache directory for external REST-catalog tables. Point at fast local disk (not `tmpfs`) for large remote catalogs.
+- **`BDB_STORAGE_URI`** *(URI, default `file:///tmp`)* — Default table/storage root read by the `gateway`, `iceberg_rest`, and `setup_test_data` binaries when no URI is passed explicitly.
+- **`BDB_CONFIG`** *(path, default unset)* — Explicit path to `benostream.toml`, overriding `./benostream.toml` and `~/.benostream/config.toml`.
+- **`BDB_INDEX_BUILD_CONCURRENCY`** *(positive integer, default `clamp(M / 8 GiB, 1, cpus)`)* — Caps concurrent background index builds (non-positive or invalid values are ignored). Lower to `1`–`2` during heavy ingest to reserve RAM and I/O for writers.
+- **`BDB_AUTO_CLUSTER_INDEX`** *(`1`/`true`/`on`/`yes`, default off)* — Process-wide opt-in for building a table-level `ClusterIndex` automatically on commit once a table reaches `auto_cluster_min_rows` (default `250,000`). Keep off during bulk backfills; prefer per-table `Table::set_auto_cluster_index(true)` / `table.auto_cluster_index = True` for targeted tables.
+- **`TMPDIR`** *(standard OS env var)* — Used by cluster index builds and Puffin extraction for spill files. On Linux hosts where `/tmp` is `tmpfs`, set `TMPDIR` to a real disk before building 10M+–100M+ vector artifacts.
 
 #### Concurrency Tuning (`RAYON_NUM_THREADS`)
 
@@ -93,6 +112,7 @@ construction (`create_object_store` in `src/core/storage.rs`). `file://` and
 | Variable | Description | Default |
 |:---|:---|:---|
 | `BDB_SSRF_ALLOW_HOSTS` | Test-only escape hatch: comma-separated list of **loopback** hosts the guard may reach, e.g. `127.0.0.1,localhost,::1`. An entry that is not loopback (a private, link-local, or public address) is ignored, so the override can never reach an internal network. Every accepted host logs a warning naming this variable. Intended for integration tests that point a client at a local container. | unset |
+| `BDB_RESIDENCY_ALLOWLIST` | Comma-separated, case-insensitive region tokens (e.g. `us-east-1,us-west-2` or `eu-`). When set, **fails closed** on any remote object-store or catalog endpoint whose host does not contain one of the listed tokens (or cannot be parsed). Set an explicit regional `AWS_ENDPOINT_URL` so the pin has a concrete host to check. | unset (no pin) |
 
 ```bash
 # Point the Glue client at the AWS Emulator on loopback (test only).
@@ -132,17 +152,18 @@ backward compatibility but ignored.
 
 | Variable | Description | Default |
 |:---|:---|:---|
-| `BDB_WAL_DIR` | Directory for the Write-Ahead Log (WAL) used for streaming recovery. | `{table_uri}/_wal` |
-| `BDB_WAL_DURABILITY` | WAL flush durability policy (`sync` for `fdatasync`/`fsync` per batch before ack; `async` for worker batch/interval sync every 10 batches or 100 ms; segments compact at 1024 MiB, lease TTL 120 s). | `sync` |
-| `BDB_MAX_INGEST_RAM_GB` | Single ingest RAM high-water mark and heap-trim budget in GB; writers pause above it (60 s fail-open grace) until background tasks reclaim memory. | 80% of available memory |
-| `BDB_VACUUM_MIN_FILE_AGE_SECS` | Minimum age before vacuum deletes an unreferenced file. `0` disables the grace period. | `60` |
+| `BDB_WAL_DIR` | Directory for the Write-Ahead Log (WAL) used for streaming recovery. Point to fast local disk on high-write single-node ingests, or leave unset to keep WAL alongside the table (`{table_uri}/_wal`). Note: if `BDB_WAL_DIR` is placed on local disk for an object-store table, recovery is local to that host unless mirrored. | `{table_uri}/_wal` |
+| `BDB_WAL_DURABILITY` | WAL flush durability policy: `sync` (default — `fdatasync`/`fsync` per batch before ack) or `async` (background worker syncs every 10 batches or 100 ms; higher throughput, but un-synced tail batches can be lost on crash). Segments compact at 1024 MiB; lease TTL is 120 s. | `sync` |
+| `BDB_MAX_INGEST_RAM_GB` | Positive float/int high-water mark and heap-trim budget in GB (read once per process). Writers pause above it (60 s fail-open grace) and trim freed heap pages after each committed unit until RSS drops. Lower this on shared hosts or during multi-worker Python ingest (e.g. `--workers 4`) to prevent OOM kills. | 80% of effective memory `M` |
+| `BDB_VACUUM_MIN_FILE_AGE_SECS` | Non-negative integer grace period (seconds) before `vacuum` deletes an unreferenced file. Keep `>= 60` in production so concurrent readers/writers are not raced; set `0` only in single-process tests or offline cleanup. | `60` |
+| `BDB_ALLOW_NON_CAS_COORDINATION` | Set `1` or `true` to allow `ObjectStoreCoordinator` to fall back to unconditional lease release when the backing store lacks conditional update (CAS). Safe **only** for a single process coordinating against itself; never enable across independent hosts sharing storage. | off (`false`, fails closed) |
 
 ### Vector Index, Quantization & Voronoi Sharding
 
 | Variable | Description | Default |
 |:---|:---|:---|
-| `BDB_GPU_DEVICE` | Device or comma-separated pool for vector index builds and distance kernels: `auto`, `cpu`, `cuda[:N]`, `mps`, or `cuda:0,cuda:1`. A pool assigns one device per worker thread round-robin; a single HNSW search still runs on one device. | unset (`auto`) |
-| `BDB_NVRTC_PATH` | NVRTC library file or directory used to compile GPU kernels. | Auto-discovery (CUDA home, Python site-packages, `LD_LIBRARY_PATH`) |
+| `BDB_GPU_DEVICE` | Device or comma-separated pool for vector index builds and distance kernels: `auto`, `cpu`, `cuda[:N]`, `mps`, or `cuda:0,cuda:1`. A pool assigns one device per worker thread round-robin; a single HNSW search still runs on one device. Force `cpu` to avoid GPU init/memory overhead in short-lived CLI jobs or CPU-only containers. | unset (`auto`) |
+| `BDB_NVRTC_PATH` | Explicit `libnvrtc` shared library file or directory used to compile CUDA kernels when auto-discovery (`CUDA_HOME`, Python site-packages, `LD_LIBRARY_PATH`) cannot locate it. Leave unset on standard CUDA or CPU installs. | Auto-discovery |
 
 #### Out-of-Core Memory Management & Sharding APIs
 
@@ -162,6 +183,7 @@ For massive datasets exceeding RAM (such as 10M–100M+ vectors):
 | `BDB_CATALOG_NAMESPACE` | Default namespace for unqualified tables. | None |
 | `BDB_CATALOG_CREDENTIAL` | Vendor credential (`client_id:client_secret`, or the provider's equivalent). | None |
 | `BDB_CATALOG_TOKEN` | Bearer token for catalog requests. | None |
+| `BDB_CATALOG_TIMEOUT_SECS` | Positive integer HTTP request timeout (seconds) for catalog clients; connect timeout is capped at `min(timeout, 10)` s. Raise on high-latency or heavily loaded remote catalogs; invalid/zero values fall back to `30`. | `30` |
 
 See [Catalog Usage](CATALOG_USAGE.md) and `benostream.toml` below for the full
 catalog configuration surface.
@@ -191,6 +213,14 @@ for the full table.
 
 ### Server binaries
 
+The Iceberg REST catalog (`iceberg_rest`) and development PoC gateway (`gateway`) read these variables:
+
+| Variable | Description | Default |
+|:---|:---|:---|
+| `BDB_ICEBERG_REST_BIND` | Socket address (`ip:port`) for `iceberg_rest` (if unset, binds `127.0.0.1:$PORT`, default port `8181`). Non-loopback binds **require** `BDB_API_KEY` or `BDB_JWT_SECRET`, or the binary exits with status `2`. | `127.0.0.1:8181` |
+| `BDB_GATEWAY_ALLOW_DEV` | Explicit opt-in (`1`, `true`, or `yes`) required to start the unauthenticated development PoC `gateway` binary. Without it, `gateway` exits with status `2`. Use `benodb-search` or `benodb-flight` in production. | off (refuses to start) |
+| `BDB_GATEWAY_BIND` | Loopback socket address (`ip:port`) for the dev `gateway` binary. Non-loopback addresses are rejected (exit `2`). | `127.0.0.1:3000` |
+
 The Flight SQL server (`benodb-flight`) has its own variables:
 
 | Variable | Description | Default |
@@ -211,13 +241,13 @@ See the [Flight SQL README](https://github.com/benolabsai/benodb/blob/main/serve
 |:---|:---|:---|
 | `AWS_ENDPOINT_URL` | Custom S3 endpoint URL (used for RustFS, LocalStack, Ceph). | AWS default |
 | `JAEGER_ENABLED` | Enable distributed OpenTelemetry tracing via Jaeger / OTLP. | `false` |
-| `BDB_METRICS_BIND` | Bind address for the embedded/Flight metrics HTTP listener. | `127.0.0.1` |
+| `BDB_METRICS_BIND` | Bind address for the embedded/Flight metrics HTTP listener (keep `127.0.0.1` unless scraped from a trusted private network or behind auth). | `127.0.0.1` |
 | `BDB_METRICS_PORT` | Port for the embedded/Flight metrics HTTP listener. | `9090` |
 | `BDB_METRICS_PUBLIC` | Exempt `/metrics` from auth (for an internal Prometheus scraper). | `false` |
 | `BDB_OTLP_ENDPOINT` | OTLP/HTTP metrics endpoint (e.g. `http://localhost:4318`). The pusher appends `/v1/metrics` and is disabled when unset. | None |
-| `BDB_OTLP_HEADERS` | Comma-separated `key=value` headers for the OTLP push (for example an auth token). | None |
-| `BDB_OTLP_INTERVAL_SECS` | OTLP push period in seconds. | `15` |
-| `BDB_SERVICE_NAME` | `service.name` resource attribute on exported metrics. | `benodb` |
+| `BDB_OTLP_HEADERS` | Comma-separated `key=value` headers for the OTLP push (e.g. `Authorization=Bearer <token>`). | None |
+| `BDB_OTLP_INTERVAL_SECS` | OTLP push interval in seconds. Tune higher (e.g. `60`) to lower collector load or lower (e.g. `5`) for short-lived jobs. | `15` |
+| `BDB_SERVICE_NAME` | `service.name` resource attribute attached to exported metrics (useful for distinguishing ingest workers from query servers). | `benodb` |
 
 ### Development, Test & Benchmark Variables
 
