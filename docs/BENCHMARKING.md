@@ -311,7 +311,7 @@ See [`../benchmarks/beir/`](https://github.com/benolabsai/benodb/tree/main/bench
 
 `--cpus` sets `OMP/MKL/OPENBLAS/NUMEXPR_NUM_THREADS`; `--mem` sets the container
 cgroup `deploy.resources.limits.memory`. The BenoDB side is constrained by
-`RAYON_NUM_THREADS`, `BDB_MAX_CONCURRENCY`, and the ingest RAM backpressure
+`RAYON_NUM_THREADS`, `BDB_INDEX_BUILD_CONCURRENCY`, and the ingest RAM backpressure
 (see [`RESOURCE_LIMITS.md`](RESOURCE_LIMITS.md)).
 
 > **`RLIMIT_AS` is not applied to GPU engines.** `RLIMIT_AS` limits *virtual*

@@ -115,16 +115,16 @@ file paths).
 
 BenoDB decouples I/O stream concurrency from CPU compute parallelism:
 
-1. **I/O Pipeline (`BDB_MAX_CONCURRENCY`)**: Tokio asynchronously pulls up to $N$ Parquet segments concurrently via non-blocking streams (`buffer_unordered`). Non-blocking tasks spend the majority of their time awaiting network packets or NVMe block reads without consuming CPU cores.
+1. **I/O Pipeline (auto-sized)**: Tokio asynchronously pulls Parquet segments concurrently via non-blocking streams (`buffer_unordered`), bounded automatically by `auto_detect_parallel_readers` (`core::query`). Non-blocking tasks spend the majority of their time awaiting network packets or NVMe block reads without consuming CPU cores.
 2. **Compute Pipeline (`RAYON_NUM_THREADS`)**: As segment buffers arrive in memory, Rayon parallelizes CPU-intensive SIMD distance metrics, HNSW graph deserialization, and scalar filters across dedicated OS worker threads.
 
 ### Sizing & Tuning Matrix
 
-| Deployment Profile | Machine Specs | `RAYON_NUM_THREADS` (Compute) | `BDB_MAX_CONCURRENCY` (I/O) | Focus |
-|:---|:---|:---|:---|:---|
-| **Benchmark / Container** | 4 Cores, 4 GB RAM | `2` – `4` | `4` – `8` | Low memory footprint, zero cache thrashing. |
-| **Production Server** | 16 Cores, 32 GB RAM | `8` – `14` | `16` – `32` | High-throughput mixed analytics and hybrid search. |
-| **Cloud Object Store (S3/GCS)** | 8 Cores, 32 GB RAM | `6` | `32` – `48` | High I/O concurrency to hide cloud network latency. |
+| Deployment Profile | Machine Specs | `RAYON_NUM_THREADS` (Compute) | Focus |
+|:---|:---|:---|:---|
+| **Benchmark / Container** | 4 Cores, 4 GB RAM | `2` – `4` | Low memory footprint, zero cache thrashing. |
+| **Production Server** | 16 Cores, 32 GB RAM | `8` – `14` | High-throughput mixed analytics and hybrid search. |
+| **Cloud Object Store (S3/GCS)** | 8 Cores, 32 GB RAM | `6` | Leaves headroom for Tokio async I/O to hide cloud network latency. |
 
 ## Embedded Thread-Safety Contract
 

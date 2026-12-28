@@ -203,10 +203,8 @@ harness sets the BenoDB knobs from `--cores` / `--ram-gb`:
 | Env var | Value | Purpose |
 |---|---|---|
 | `RAYON_NUM_THREADS` | `cores` | data-parallel CPU |
-| `BDB_MAX_CONCURRENCY` | `cores` | query concurrency cap |
 | `BDB_INDEX_BUILD_CONCURRENCY` | `cores` | index build fan-out |
-| `BDB_MAX_INGEST_RAM_GB` | `0.8 * ram_gb` | ingest memory ceiling |
-| `BDB_MAX_INGEST_RAM_GB` | `0.8 * ram_gb` | ingest working set and heap-trim budget |
+| `BDB_MAX_INGEST_RAM_GB` | `0.8 * ram_gb` | ingest memory ceiling and heap-trim budget |
 | DataFusion memory limit *(internal)* | `0.5 * ram_gb` | SQL operator memory |
 
 For the competitor, enforce the same envelope with the process's cgroup, or
