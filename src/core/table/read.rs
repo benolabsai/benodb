@@ -169,6 +169,59 @@ fn default_probes(n_lists: usize) -> usize {
         .min(n_lists)
 }
 
+/// Derive the global probe budget for [`TableVectorRouter`] on the per-segment
+/// HNSW-IVF fallback path using the hardware profile and latency budget.
+///
+/// Only centroids and rows belonging to `allowed_seg_ids` are counted so
+/// partition- or stats-pruned queries stay accurate. Filtered queries apply the
+/// same `max(20).min(n_lists)` floor as `scan/mod.rs`.
+fn derived_router_probes(
+    entries: &[ManifestEntry],
+    column: &str,
+    router: &crate::core::index::vector_router::TableVectorRouter,
+    allowed_seg_ids: &HashSet<String>,
+    filtered: bool,
+) -> usize {
+    let n_lists: usize = router
+        .segment_indices
+        .iter()
+        .filter(|(seg, _)| allowed_seg_ids.contains(seg))
+        .map(|(_, indices)| indices.len())
+        .sum();
+    if n_lists == 0 {
+        return 0;
+    }
+    let routed_segs: HashSet<&str> = router
+        .segment_indices
+        .iter()
+        .filter(|(seg, _)| allowed_seg_ids.contains(seg))
+        .map(|(seg, _)| seg.as_str())
+        .collect();
+    let rows: usize = entries
+        .iter()
+        .filter(|e| routed_segs.contains(crate::core::segment::segment_id_from_path(&e.file_path)))
+        .map(|e| e.record_count.max(0) as usize)
+        .sum();
+    let algorithm = entries
+        .iter()
+        .flat_map(|e| &e.index_files)
+        .find(|idx| idx.index_category == "vector" && idx.column_name == column)
+        .map(|idx| idx.algorithm.as_str())
+        .unwrap_or("hnsw_f32");
+    let derived = crate::core::resources::derived_probes_for_index(
+        n_lists,
+        rows,
+        algorithm,
+        router.dim,
+        1, // router allocates one global probe budget across all routed segments
+    );
+    if filtered {
+        derived.max(20).min(n_lists)
+    } else {
+        derived
+    }
+}
+
 fn merge_cluster_and_buffer_batches(
     batches: Vec<RecordBatch>,
     columns: Option<&[&str]>,
@@ -1295,7 +1348,18 @@ impl Table {
                 if vp.candidate_segments.is_none()
                     && let Ok(Some(router)) = self.ensure_vector_router(&vp.column).await
                 {
-                    let probes = vp.probes.unwrap_or_else(|| default_probes(router.len()));
+                    let probes = vp.probes.unwrap_or_else(|| {
+                        derived_router_probes(
+                            &entries_after_filter,
+                            &vp.column,
+                            &router,
+                            &allowed_seg_ids,
+                            expr.is_some(),
+                        )
+                    });
+                    if probes == 0 {
+                        continue;
+                    }
                     let plan = match &vp.query {
                         crate::core::index::VectorValue::Float32(q_f32) => {
                             Some(router.route_allowed(q_f32, probes, Some(&allowed_seg_ids)))
@@ -2956,10 +3020,18 @@ impl Table {
         if params.candidate_segments.is_none()
             && let Ok(Some(router)) = self.ensure_vector_router(&params.column).await
         {
-            let probes = params
-                .probes
-                .unwrap_or_else(|| default_probes(router.len()));
-            if let crate::core::index::VectorValue::Float32(q_f32) = &params.query {
+            let probes = params.probes.unwrap_or_else(|| {
+                derived_router_probes(
+                    &entries_after_filter,
+                    &params.column,
+                    &router,
+                    &allowed_seg_ids,
+                    filter.is_some(),
+                )
+            });
+            if probes > 0
+                && let crate::core::index::VectorValue::Float32(q_f32) = &params.query
+            {
                 let plan = router.route_allowed(q_f32, probes, Some(&allowed_seg_ids));
                 if !plan.candidate_segments.is_empty() {
                     let routed: HashSet<String> = router
@@ -3620,5 +3692,64 @@ mod cluster_delete_gate_tests {
             .downcast_ref::<Int32Array>()
             .unwrap();
         assert_eq!(ids.values(), &[99, 20, 100]);
+    }
+
+    #[test]
+    fn derived_router_probes_caps_fanout_and_respects_allowed_segments() {
+        use super::{HashSet, ManifestEntry, default_probes, derived_router_probes};
+        use crate::core::index::VectorMetric;
+        use crate::core::index::vector_router::{CentroidRecord, TableVectorRouter};
+        use crate::core::manifest::IndexFile;
+
+        let dim = 128;
+        let mut records = Vec::new();
+        let mut entries = Vec::new();
+        for seg in 0..10 {
+            let seg_id = format!("seg_{seg}");
+            for cid in 0..20 {
+                records.push(CentroidRecord {
+                    segment_id: seg_id.clone(),
+                    cluster_id: cid,
+                    centroid: vec![0.0; dim],
+                });
+            }
+            entries.push(ManifestEntry {
+                file_path: format!("{seg_id}.parquet"),
+                record_count: 100_000,
+                index_files: vec![IndexFile {
+                    index_category: "vector".to_string(),
+                    column_name: "embedding".to_string(),
+                    algorithm: "hnsw_f32".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+        let router = TableVectorRouter::new(dim, VectorMetric::L2, records);
+        let all_allowed: HashSet<String> = (0..10).map(|s| format!("seg_{s}")).collect();
+
+        let unfiltered =
+            derived_router_probes(&entries, "embedding", &router, &all_allowed, false);
+        assert!(
+            (2..=32).contains(&unfiltered),
+            "expected bounded router probes, got {unfiltered}"
+        );
+        assert!(
+            unfiltered < default_probes(router.len()),
+            "router probes {unfiltered} must beat sqrt*5 default {}",
+            default_probes(router.len())
+        );
+
+        let filtered = derived_router_probes(&entries, "embedding", &router, &all_allowed, true);
+        assert!(
+            (20..=32).contains(&filtered),
+            "expected filtered router floor [20, 32], got {filtered}"
+        );
+
+        let none_allowed = HashSet::new();
+        assert_eq!(
+            derived_router_probes(&entries, "embedding", &router, &none_allowed, false),
+            0
+        );
     }
 }
