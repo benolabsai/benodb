@@ -86,9 +86,26 @@ use parquet::file::reader::FileReader;
 /// Default number of global clusters when the caller does not choose one.
 pub const DEFAULT_CLUSTER_COUNT: usize = 1024;
 
+/// Default upper bound on automatically selected cluster count.
+///
+/// Overridable via `BDB_CLUSTER_MAX_COUNT` for TB-scale tables (e.g.
+/// `65536`–`131072`) while preserving the conservative default `4096` cap.
+pub const DEFAULT_CLUSTER_MAX_COUNT: usize = 4096;
+
+/// Upper bound on [`auto_cluster_count`], honoring `BDB_CLUSTER_MAX_COUNT`
+/// when set to an integer `>= 16`.
+pub fn max_auto_cluster_count() -> usize {
+    std::env::var("BDB_CLUSTER_MAX_COUNT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 16)
+        .unwrap_or(DEFAULT_CLUSTER_MAX_COUNT)
+}
+
 /// Choose a bounded Voronoi cluster count automatically from corpus row count.
 ///
-/// Uses a `0.5 * sqrt(n)` heuristic clamped to `[16, 4096]` for tables with at
+/// Uses a `0.5 * sqrt(n)` heuristic clamped to `[16, max_auto_cluster_count()]`
+/// (default `4096`, overridable via `BDB_CLUSTER_MAX_COUNT`) for tables with at
 /// least 16 rows (and `n.max(1)` for smaller tables). On 1M SIFT-128 (`m=0`),
 /// `k=500` stays near the Pareto knee between build time (~34s) and high-recall
 /// QPS (407 QPS at 0.99 R@10).
@@ -97,7 +114,7 @@ pub fn auto_cluster_count(row_count: u64) -> usize {
         return row_count.max(1) as usize;
     }
     let root = (0.5 * (row_count as f64).sqrt()).round() as usize;
-    root.clamp(16, 4096)
+    root.clamp(16, max_auto_cluster_count())
 }
 
 /// Default HNSW graph degree.

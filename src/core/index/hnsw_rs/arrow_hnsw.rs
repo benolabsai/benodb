@@ -137,6 +137,13 @@ pub struct ArrowHnsw<T: ArrowType, D: Distance<T>> {
     l0_offsets: arrow::buffer::OffsetBuffer<i32>,
     l1_offsets: arrow::buffer::OffsetBuffer<i32>,
     neighbors_flat: Arc<UInt32Array>,
+    /// Pre-flattened `(start, end)` ranges into `neighbors_flat` for layer 0,
+    /// bypassing the `l0_offsets -> l1_offsets` double indirection during beam search.
+    layer0_ranges: Box<[(u32, u32)]>,
+    /// Base byte offset and uniform byte stride when `vector_array` is dense,
+    /// non-null, and fixed-width (`vec_stride == 0` disables the fast path).
+    vec_base_offset: usize,
+    vec_stride: usize,
     dimension: usize,
     entry_point: usize,
     max_layer: u8,
@@ -373,6 +380,49 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
                 .clone(),
         );
 
+        // Precompute flat layer-0 `(start, end)` ranges into `neighbors_flat`.
+        let num_nodes = neighbors_array.len();
+        let flat_len = neighbors_flat.len();
+        let mut layer0_ranges = Vec::with_capacity(num_nodes);
+        for point_idx in 0..num_nodes {
+            let l1_start = l0_offsets[point_idx] as usize;
+            let l1_end = l0_offsets[point_idx + 1] as usize;
+            if l1_start < l1_end {
+                let u_start = l1_offsets[l1_start] as usize;
+                let u_end = l1_offsets[l1_start + 1] as usize;
+                if u_start <= u_end && u_end <= flat_len {
+                    layer0_ranges.push((u_start as u32, u_end as u32));
+                } else {
+                    layer0_ranges.push((0, 0));
+                }
+            } else {
+                layer0_ranges.push((0, 0));
+            }
+        }
+        let layer0_ranges = layer0_ranges.into_boxed_slice();
+
+        // Detect uniform fixed-width non-null vectors so hot lookups avoid
+        // repeated `BinaryArray` offset loads and bounds slicing.
+        let (vec_base_offset, vec_stride) = if vector_array.null_count() == 0
+            && !vector_array.is_empty()
+        {
+            let offsets = vector_array.value_offsets();
+            let base = offsets[0] as usize;
+            let stride = vector_array.value(0).len();
+            let uniform = stride > 0
+                && offsets.windows(2).all(|w| (w[1] - w[0]) as usize == stride)
+                && base
+                    .checked_add(vector_array.len().saturating_mul(stride))
+                    .is_some_and(|end| end <= vector_array.value_data().len());
+            if uniform {
+                (base, stride)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+
         // Assume all vectors have the same dimension
         let dimension = if vector_array.len() > 0 {
             let b = vector_array.value(0);
@@ -402,11 +452,33 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
             l0_offsets,
             l1_offsets,
             neighbors_flat,
+            layer0_ranges,
+            vec_base_offset,
+            vec_stride,
             dimension,
             entry_point,
             max_layer,
             _marker: std::marker::PhantomData,
         })
+    }
+
+    #[inline]
+    fn vector_bytes(&self, idx: usize) -> &[u8] {
+        if self.vec_stride != 0 {
+            let start = self.vec_base_offset + idx * self.vec_stride;
+            &self.vector_array.value_data()[start..start + self.vec_stride]
+        } else {
+            self.vector_array.value(idx)
+        }
+    }
+
+    #[inline]
+    fn layer0_neighbors(&self, point_idx: usize) -> &[u32] {
+        if let Some(&(start, end)) = self.layer0_ranges.get(point_idx) {
+            &self.neighbors_flat.values()[start as usize..end as usize]
+        } else {
+            &[]
+        }
     }
 
     /// Decode the value stored for `idx`.
@@ -415,12 +487,12 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
     /// contiguous `&[T]` for fixed-width types, so variable-length values (e.g.
     /// `SparseVector`) must be decoded.
     pub fn get_vector(&self, idx: usize) -> Vec<T> {
-        let bytes = self.vector_array.value(idx);
+        let bytes = self.vector_bytes(idx);
         T::from_bytes(bytes)
     }
 
     pub fn get_vector_slice<'a>(&'a self, idx: usize, scratch: &'a mut Vec<T>) -> &'a [T] {
-        let bytes = self.vector_array.value(idx);
+        let bytes = self.vector_bytes(idx);
         if let Some(s) = T::slice_from_bytes(bytes) {
             s
         } else {
@@ -433,6 +505,10 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
     where
         F: FnMut(&[u32]),
     {
+        if layer == 0 {
+            f(self.layer0_neighbors(point_idx));
+            return;
+        }
         let l1_start = self.l0_offsets[point_idx] as usize;
         let l1_end = self.l0_offsets[point_idx + 1] as usize;
         let l1_len = l1_end - l1_start;
@@ -521,15 +597,15 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
 
                 // Look-ahead-2 software prefetch matching Lance's HNSW loop.
                 if let Some(&p0) = unvisited.first() {
-                    prefetch_bytes(self.vector_array.value(p0));
+                    prefetch_bytes(self.vector_bytes(p0));
                 }
                 if let Some(&p1) = unvisited.get(1) {
-                    prefetch_bytes(self.vector_array.value(p1));
+                    prefetch_bytes(self.vector_bytes(p1));
                 }
 
                 for (pos, &e_idx) in unvisited.iter().enumerate() {
                     if let Some(&pf) = unvisited.get(pos + 2) {
-                        prefetch_bytes(self.vector_array.value(pf));
+                        prefetch_bytes(self.vector_bytes(pf));
                     }
                     let v_slice = self.get_vector_slice(e_idx, &mut scratch);
                     let e_dist = score_fn(v_slice);
