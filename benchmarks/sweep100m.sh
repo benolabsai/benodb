@@ -1,5 +1,6 @@
 #!/bin/bash
-# Measure one 100M index directory across the memory limits, both access arms.
+# Measure one 100M index directory across the memory limits (streaming is
+# always enabled as of v0.21.0).
 #
 # The index lives in its own directory per encoding, so a TQ4 arm and an SQ8 arm
 # can sit side by side and neither rebuild disturbs the other:
@@ -8,8 +9,8 @@
 #   DB_DIR=scratch_100m/db_tq4   ./sweep100m.sh    # TQ4, about 64 B per vector
 #
 # Measurement options are held fixed so the two arms are comparable, and match
-# the 20M gate protocol: WARMUP=80, NQ=100, THREADS=8, PROBES=16, residency
-# probe on, artifact evicted and sync'd before each pass.
+# the 20M gate protocol: WARMUP=80, NQ=100, THREADS=8, PROBES=16, artifact
+# evicted and sync'd before each pass.
 set -uo pipefail
 
 B=/home/ralbright/projects/benodb/benchmarks
@@ -39,12 +40,9 @@ fi
 say "artifacts: $(find "$DB_DIR" -name '*.puffin' | wc -l), segments: $(find "$DB_DIR" -name '*.parquet' | wc -l)"
 
 for mem in $MEM_LIST; do
-  for arm in 0 1; do
-    say "--- $LABEL mem=$mem streaming=$arm probes=$PROBES ---"
-    MEM="$mem" SKIP_REBUILD=1 PROBES="$PROBES" WARMUP="$WARMUP" NQ="$NQ" THREADS="$THREADS" \
-      BDB_CLUSTER_STREAMING="$arm" BDB_INDEX_RESIDENCY_PROBE=1 \
-      "$B/step1_thrash.sh" 2>&1 \
-      | grep -E '"qps"|"p50_ms"|"p99_ms"|"bytes_per_query"|"rchar_per_query"|"syscalls_per_query"|"stream_reads"|"stream_bytes"|"stream_resident_skips"|"cluster_span_resident_bytes"|"cluster_span_fault_bytes"|"warmup_queries"|"threads"'
-  done
+  say "--- $LABEL mem=$mem probes=$PROBES ---"
+  MEM="$mem" SKIP_REBUILD=1 PROBES="$PROBES" WARMUP="$WARMUP" NQ="$NQ" THREADS="$THREADS" \
+    "$B/step1_thrash.sh" 2>&1 \
+    | grep -E '"qps"|"p50_ms"|"p99_ms"|"bytes_per_query"|"rchar_per_query"|"syscalls_per_query"|"stream_reads"|"stream_bytes"|"stream_resident_skips"|"cluster_span_resident_bytes"|"cluster_span_fault_bytes"|"warmup_queries"|"threads"'
 done
 say "=== $LABEL sweep complete ==="

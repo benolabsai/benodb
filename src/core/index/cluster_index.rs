@@ -86,16 +86,10 @@ use parquet::file::reader::FileReader;
 /// Default number of global clusters when the caller does not choose one.
 pub const DEFAULT_CLUSTER_COUNT: usize = 1024;
 
-/// Default upper bound on automatically selected cluster count.
+/// Upper bound on automatically selected cluster count.
 ///
-/// Overridable via `BDB_CLUSTER_MAX_COUNT` for TB-scale tables (e.g.
-/// `65536`–`131072`) while preserving the conservative default `4096` cap.
+/// Conservative fixed `4096` cap for [`auto_cluster_count`].
 pub const DEFAULT_CLUSTER_MAX_COUNT: usize = 4096;
-
-/// Upper bound on [`auto_cluster_count`].
-pub fn max_auto_cluster_count() -> usize {
-    DEFAULT_CLUSTER_MAX_COUNT
-}
 
 /// Choose a bounded Voronoi cluster count automatically from corpus row count.
 ///
@@ -268,35 +262,6 @@ pub enum ClusterSearchMode {
     /// Force full HNSW graph deserialization and beam traversal (useful for A/B
     /// benchmarking against codes-only search on the same artifact).
     Graph,
-}
-
-/// Default cluster search mode (`Auto`: codes-first with graph fallback).
-/// Callers needing an explicit arm use [`ClusterIndex::search_with_mode`].
-pub(crate) fn configured_search_mode() -> ClusterSearchMode {
-    ClusterSearchMode::Auto
-}
-
-/// Controls asynchronous `posix_fadvise` / `F_RDADVISE` page cache prefetching.
-fn configured_prefetch_enabled() -> bool {
-    true
-}
-
-/// Controls selective `node_meta` hydration for winning candidates only.
-fn configured_selective_meta_enabled() -> bool {
-    true
-}
-
-/// Whether to probe page residency with `mincore` on each probed codes span.
-#[cfg(unix)]
-fn configured_residency_probe_enabled() -> bool {
-    super::residency::residency_probe_enabled()
-}
-
-/// Whether to warm non-resident local shard spans with coalesced sequential
-/// reads instead of letting them arrive as 4-KiB page faults.
-#[cfg(unix)]
-fn configured_streaming_enabled() -> bool {
-    true
 }
 
 /// Byte slices of one cluster's blobs inside a Puffin container.
@@ -2507,7 +2472,7 @@ impl ClusterIndex {
     /// Uses the codes-only first stage with pipelined local prefetch whenever
     /// the artifact carries `cluster-codes` blobs (falling back transparently to
     /// HNSW graph traversal on legacy artifacts or when
-    /// `BDB_CLUSTER_SEARCH_MODE=graph`).
+    /// `ClusterSearchMode::Graph` is passed to [`Self::search_with_mode`]).
     pub fn search(
         &self,
         query: &[f32],
@@ -2515,7 +2480,7 @@ impl ClusterIndex {
         n_probe: usize,
         ef_search: Option<usize>,
     ) -> Result<Vec<ScoredResult>> {
-        self.search_with_mode(query, k, n_probe, ef_search, configured_search_mode())
+        self.search_with_mode(query, k, n_probe, ef_search, ClusterSearchMode::Auto)
     }
 
     /// Search synchronously with an explicit [`ClusterSearchMode`].
@@ -2527,15 +2492,7 @@ impl ClusterIndex {
         ef_search: Option<usize>,
         mode: ClusterSearchMode,
     ) -> Result<Vec<ScoredResult>> {
-        self.search_with_options(
-            query,
-            k,
-            n_probe,
-            ef_search,
-            mode,
-            configured_selective_meta_enabled(),
-            None,
-        )
+        self.search_with_options(query, k, n_probe, ef_search, mode, true, None)
     }
 
     /// Search synchronously while excluding position-deleted rows supplied in
@@ -2554,7 +2511,7 @@ impl ClusterIndex {
             k,
             n_probe,
             ef_search,
-            configured_search_mode(),
+            ClusterSearchMode::Auto,
             deletes,
         )
     }
@@ -2594,15 +2551,7 @@ impl ClusterIndex {
             Some(ClusterRowFilter::Allow(a)) if a.is_empty() => return Ok(Vec::new()),
             other => other,
         };
-        self.search_with_options(
-            query,
-            k,
-            n_probe,
-            ef_search,
-            mode,
-            configured_selective_meta_enabled(),
-            active_filter,
-        )
+        self.search_with_options(query, k, n_probe, ef_search, mode, true, active_filter)
     }
 
     fn row_mask_for(
@@ -2864,7 +2813,7 @@ impl ClusterIndex {
             k,
             n_probe,
             ef_search,
-            configured_search_mode(),
+            ClusterSearchMode::Auto,
         )
         .await
     }
@@ -2901,7 +2850,7 @@ impl ClusterIndex {
             k,
             n_probe,
             ef_search,
-            configured_search_mode(),
+            ClusterSearchMode::Auto,
             deletes,
         )
         .await
@@ -3763,7 +3712,7 @@ impl ClusterIndex {
     /// For callers that invoke `hydrate_for_query` followed by synchronous
     /// `search`, this hydrates codes + metadata (skipping the HNSW graph blob)
     /// whenever the artifact carries `cluster-codes` blobs, and falls back to
-    /// graph + metadata on legacy artifacts or `BDB_CLUSTER_SEARCH_MODE=graph`.
+    /// graph + metadata on legacy artifacts.
     /// Callers with an `Arc<ClusterIndex>` should prefer [`Self::search_async`],
     /// which pipelines codes hydration and skips `node_meta` for non-winning
     /// clusters altogether.
@@ -3784,27 +3733,22 @@ impl ClusterIndex {
     ///
     /// Fetches touched shards concurrently with singleflight request
     /// deduplication across concurrent queries. When `cluster-codes` blobs are
-    /// present and `BDB_CLUSTER_SEARCH_MODE != graph`, fetches codes and
-    /// `node_meta` only (never the HNSW graph).
+    /// present, fetches codes and `node_meta` only (never the HNSW graph).
     pub async fn hydrate_clusters(
         &self,
         store: &std::sync::Arc<dyn object_store::ObjectStore>,
         cluster_ids: &[usize],
     ) {
-        let prefer_codes = !matches!(configured_search_mode(), ClusterSearchMode::Graph);
-        self.hydrate_probe_batch(store, cluster_ids, prefer_codes)
-            .await;
-        if prefer_codes {
-            // Ensure `node_meta` is resident for any codes-only cluster so a
-            // subsequent synchronous `search()` can resolve winners immediately.
-            let codes_clusters: Vec<usize> = cluster_ids
-                .iter()
-                .copied()
-                .filter(|cid| self.cache.contains_key(&ClusterCacheKey::Codes(*cid)))
-                .collect();
-            if !codes_clusters.is_empty() {
-                self.hydrate_node_meta(store, &codes_clusters).await;
-            }
+        self.hydrate_probe_batch(store, cluster_ids, true).await;
+        // Ensure `node_meta` is resident for any codes-only cluster so a
+        // subsequent synchronous `search()` can resolve winners immediately.
+        let codes_clusters: Vec<usize> = cluster_ids
+            .iter()
+            .copied()
+            .filter(|cid| self.cache.contains_key(&ClusterCacheKey::Codes(*cid)))
+            .collect();
+        if !codes_clusters.is_empty() {
+            self.hydrate_node_meta(store, &codes_clusters).await;
         }
     }
 
@@ -3883,17 +3827,8 @@ impl ClusterIndex {
         }
 
         if !codes_ids.is_empty() {
-            if !configured_selective_meta_enabled() {
-                let meta_ids = codes_ids.clone();
-                futures::future::join(
-                    self.hydrate_shard_codes(store, shard_idx, &path, &slices, codes_ids),
-                    self.hydrate_node_meta(store, &meta_ids),
-                )
+            self.hydrate_shard_codes(store, shard_idx, &path, &slices, codes_ids)
                 .await;
-            } else {
-                self.hydrate_shard_codes(store, shard_idx, &path, &slices, codes_ids)
-                    .await;
-            }
         }
         if !graph_ids.is_empty() {
             self.hydrate_shard_graphs(store, shard_idx, &path, &slices, graph_ids)
@@ -4362,11 +4297,9 @@ impl ClusterIndex {
     fn prefetch_batch(&self, cluster_ids: &[usize], prefer_codes: bool) {
         #[cfg(unix)]
         {
-            if !configured_prefetch_enabled() || self.local_root.is_none() || cluster_ids.is_empty()
-            {
+            if self.local_root.is_none() || cluster_ids.is_empty() {
                 return;
             }
-            let selective_meta = configured_selective_meta_enabled();
             let mut per_shard: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
             for &cluster_id in cluster_ids {
                 let Some(&shard_idx) = self.cluster_to_shard.get(&cluster_id) else {
@@ -4381,16 +4314,6 @@ impl ClusterIndex {
                 if prefer_codes && let Some(codes_range) = slices.codes {
                     if !self.cache.contains_key(&ClusterCacheKey::Codes(cluster_id)) {
                         per_shard.entry(shard_idx).or_default().push(codes_range);
-                    }
-                    if !selective_meta
-                        && !self
-                            .cache
-                            .contains_key(&ClusterCacheKey::NodeMeta(cluster_id))
-                    {
-                        per_shard
-                            .entry(shard_idx)
-                            .or_default()
-                            .push(slices.node_meta);
                     }
                     continue;
                 }
@@ -4409,7 +4332,7 @@ impl ClusterIndex {
 
     /// Advise the page cache for winning clusters' `node_meta` blobs only.
     fn prefetch_node_meta(&self, cluster_ids: &[usize]) {
-        if !configured_prefetch_enabled() || self.local_root.is_none() || cluster_ids.is_empty() {
+        if self.local_root.is_none() || cluster_ids.is_empty() {
             return;
         }
         let mut per_shard: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
@@ -4549,22 +4472,14 @@ impl ClusterIndex {
             if self.local_root.is_none() {
                 return;
             }
-            let streaming = configured_streaming_enabled();
-            let probe = configured_residency_probe_enabled();
-            if !streaming && !(probe && record_residency) {
-                return;
-            }
-            let Some(residency) = probe_span_residency(slice, file_off, streaming) else {
+            let Some(residency) = probe_span_residency(slice, file_off, true) else {
                 return;
             };
-            if record_residency && (probe || streaming) {
+            if record_residency {
                 stats::CLUSTER_SPAN_RESIDENT_BYTES
                     .fetch_add(residency.resident_bytes, AtomicOrdering::Relaxed);
                 stats::CLUSTER_SPAN_FAULT_BYTES
                     .fetch_add(residency.fault_bytes, AtomicOrdering::Relaxed);
-            }
-            if !streaming {
-                return;
             }
             if residency.missing_runs.is_empty() {
                 stats::CLUSTER_STREAM_RESIDENT_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -4601,7 +4516,7 @@ impl ClusterIndex {
     fn warm_local_slice(&self, slice: &[u8], shard_idx: usize, file_off: usize) {
         #[cfg(unix)]
         {
-            if self.local_root.is_none() || !configured_streaming_enabled() {
+            if self.local_root.is_none() {
                 return;
             }
             let Some(residency) = probe_span_residency(slice, file_off, true) else {

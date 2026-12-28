@@ -39,12 +39,12 @@ def cache_gib(mem_gib: float) -> float:
 
 
 def cluster_cache_mib(mem_gib: float) -> float:
-    """R3: BDB_CLUSTER_CACHE_KIB = BDB_CACHE_GB / 4."""
+    """R3: cluster cache budget = BDB_CACHE_GB / 4."""
     return cache_gib(mem_gib) * 1024.0 / 4.0
 
 
 def block_cache_gib(mem_gib: float) -> float:
-    """R3: BDB_BLOCK_CACHE_GB = clamp(M/16, 0.25, 32)."""
+    """R3: internal block cache budget = clamp(M/16, 0.25, 32)."""
     return clamp(mem_gib / 16.0, 0.25, 32.0)
 
 
@@ -260,7 +260,7 @@ def table_f() -> str:
 # measured ratio of bytes actually evaluated to probes x cluster rows x vector bytes.
 RANDOM_EFFICIENCY = 5.5 / 20.1
 EVAL_FRACTION = 0.63
-TARGET_P50_MS = 5.0   # default per-query latency budget; BDB_SEARCH_P50_BUDGET_MS
+TARGET_P50_MS = 5.0   # default per-query latency budget (ms)
 
 
 def eff_bw_gbs(stream_gbs: float) -> float:

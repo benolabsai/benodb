@@ -6,10 +6,10 @@ cluster cache have anything to reuse between queries? If probe sets are drawn
 uniformly from the index, the expected overlap between consecutive queries is
 `n_p^2 / k`, which at k=512, n_p=16 is half a cluster out of sixteen.
 
-Run it with a cache deliberately smaller than the index (set
-`BDB_CLUSTER_CACHE_KIB` in the environment), otherwise every cluster fits, the
-hit rate approaches 100 percent, and the number measures capacity rather than
-reuse.
+Run it with a cache deliberately smaller than the index (set `BDB_CACHE_GB` in
+the environment; the cluster cache receives `BDB_CACHE_GB / 4`), otherwise every
+cluster fits, the hit rate approaches 100 percent, and the number measures
+capacity rather than reuse.
 
 The comparison is against an LRU simulation over uniform probe draws with the
 same capacity the cache reports, so the measured hit rate is checked against the
@@ -64,7 +64,7 @@ if capacity == 0:
     capacity = 32
     print(
         "note: cache entries gauge is 0 (hydration path only), simulating at"
-        f" capacity={capacity}; set BDB_CLUSTER_CACHE_KIB small to match",
+        f" capacity={capacity}; set BDB_CACHE_GB small to match",
         file=sys.stderr,
     )
 measured = hits / probes if probes else float("nan")
@@ -95,7 +95,7 @@ print(
             "queries": N_QUERIES,
             "k_clusters": K_CLUSTERS,
             "cache_capacity_clusters": capacity,
-            "cache_kib_env": os.environ.get("BDB_CLUSTER_CACHE_KIB"),
+            "cache_gb_env": os.environ.get("BDB_CACHE_GB"),
             "hits": hits,
             "fills": fills,
             "measured_hit_rate": round(measured, 4),
@@ -110,7 +110,7 @@ if probes == 0:
     sys.exit(2)
 if capacity == 0:
     print("INCONCLUSIVE: cache reports zero resident clusters; shrink or raise")
-    print("  BDB_CLUSTER_CACHE_KIB so capacity is observable.")
+    print("  BDB_CACHE_GB so capacity is observable.")
     sys.exit(2)
 if measured > simulated * 1.5 + 0.02:
     print("REUSE: measured hit rate is well above the uniform-draw null, so the")

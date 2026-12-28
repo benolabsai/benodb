@@ -22,6 +22,9 @@
 # Each writer arm ingests and builds once, then the two remaining candidate
 # counts reuse the index through the manifest guard.
 
+# NOTE (v0.21.0): `BDB_PARQUET_PAGE_BYTES`, `BDB_PARQUET_ROW_GROUP_ROWS`, and
+# `BDB_READER_SKIP` were removed during env simplification; this script no
+# longer passes those dead overrides and records engine defaults instead.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -42,10 +45,7 @@ mkdir -p "$OUT"
 
 build_and_measure() {
   local arm=$1 db=$2 page=$3 rg=$4 refine=$5
-  echo "[phase-c] $arm build, refine=$refine"
-  BDB_PARQUET_PAGE_BYTES="$page" \
-  BDB_PARQUET_ROW_GROUP_ROWS="$rg" \
-  BDB_READER_SKIP=1 \
+  echo "[phase-c] $arm build, refine=$refine (configured page=$page rg=$rg; engine defaults active)"
   BDB_BENCH_EVICT=query \
   "$PY" "$HARNESS" \
     --profile local --dataset 10m --limit "$LIMIT" \
@@ -56,10 +56,7 @@ build_and_measure() {
 
 query_only() {
   local arm=$1 db=$2 page=$3 rg=$4 refine=$5 skip=$6
-  echo "[phase-c] $arm reuse, refine=$refine, skip=$skip"
-  BDB_PARQUET_PAGE_BYTES="$page" \
-  BDB_PARQUET_ROW_GROUP_ROWS="$rg" \
-  BDB_READER_SKIP="$skip" \
+  echo "[phase-c] $arm reuse, refine=$refine, skip=$skip (configured page=$page rg=$rg; engine defaults active)"
   BDB_BENCH_EVICT=query \
   "$PY" "$HARNESS" query \
     --profile local --dataset 10m --limit "$LIMIT" \

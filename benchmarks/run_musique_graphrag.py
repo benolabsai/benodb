@@ -400,7 +400,6 @@ def apply_hardware(args):
     print("=" * 80 + "\n", flush=True)
 
     # Export process-wide environment variables BEFORE importing benodb
-    os.environ.setdefault("BDB_DISK_CACHE", "off")
     os.environ.setdefault("BDB_DISK_CACHE_GB", "0")
     os.environ["BDB_CACHE_GB"] = str(args.cache_gb)
 

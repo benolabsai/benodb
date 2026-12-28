@@ -2551,7 +2551,7 @@ impl Table {
                 k_fetch,
                 probes,
                 ef_search,
-                crate::core::index::cluster_index::configured_search_mode(),
+                crate::core::index::cluster_index::ClusterSearchMode::Auto,
                 row_filter,
             )
             .await?;
