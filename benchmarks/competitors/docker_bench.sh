@@ -26,6 +26,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
+# Host-side helper scripts run through the project venv when it exists; a
+# checkout without a repo-local .venv falls back to the system python3.
+PY="$REPO/.venv/bin/python"
+[[ -x "$PY" ]] || PY="$(command -v python3)"
 COMPOSE=(-f "$HERE/docker-compose.bench.yml")
 
 CPUS=8
@@ -159,7 +163,7 @@ if [[ "$BUILD_WHEEL" == "1" ]]; then
   # Build a manylinux_2_28 wheel so it loads on the slim runner image (whose
   # glibc is older than a bleeding-edge host's). Requires `maturin[zig]`.
   echo "building abi3 manylinux_2_28 wheel ..."
-  ( cd "$REPO" && PATH="$REPO/.venv/bin:$PATH" maturin build --release --zig --compatibility manylinux_2_28 -o dist )
+  ( cd "$REPO" && PATH="$(dirname "$PY"):$PATH" maturin build --release --zig --compatibility manylinux_2_28 -o dist )
 fi
 
 # --- Server engines under the shared envelope ------------------------------- #
@@ -209,7 +213,7 @@ if [[ "$WORKLOAD" == "graph" ]]; then
     echo "using graph edge list: $base (dataset=$GRAPH_DATASET)"
   else
     # A synthetic edge list, mounted into the runner at /opt/bench/data.
-    "$REPO/.venv/bin/python" - "$HERE/data/graph_edges.txt" "$GRAPH_NODES" "$GRAPH_EDGES_COUNT" <<'PY'
+    "$PY" - "$HERE/data/graph_edges.txt" "$GRAPH_NODES" "$GRAPH_EDGES_COUNT" <<'PY'
 import random, sys
 path, nodes, edges = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 random.seed(42)
@@ -250,7 +254,7 @@ elif [[ "$WORKLOAD" == "sql" ]]; then
     export SQL_DATASET="${SQL_DATASET:-${base%.parquet}}"
     echo "using sql parquet: $base (dataset=$SQL_DATASET)"
   else
-    "$REPO/.venv/bin/python" - "$HERE/data/sql_t/data.parquet" "$SQL_ROWS" <<'PY'
+    "$PY" - "$HERE/data/sql_t/data.parquet" "$SQL_ROWS" <<'PY'
 import sys
 import numpy as np
 import pyarrow as pa
@@ -320,7 +324,7 @@ rollup="$HERE/results/rollup.md"
   echo ""
   echo "| Engine | Device | Dataset | Recall@k | QPS | p50 (ms) | p99 (ms) | Build (s) | Index (MB) |"
   echo "|---|---|---|---|---|---|---|---|---|"
-  "$REPO/.venv/bin/python" - "$HERE/results" "$RUN_START" <<'PY'
+  "$PY" - "$HERE/results" "$RUN_START" <<'PY'
 import glob, json, os, sys
 rows = []
 run_start = int(sys.argv[2])

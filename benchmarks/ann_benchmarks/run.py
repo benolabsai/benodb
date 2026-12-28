@@ -49,6 +49,13 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# In the competitor runner image this file is flattened to /opt/bench/ann_benchmarks.py
+# and data_stage.py is mounted beside it, so the sibling directory matters too.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _cand in (_HERE, os.path.dirname(_HERE)):
+    if os.path.exists(os.path.join(_cand, "data_stage.py")):
+        sys.path.insert(0, _cand)
+        break
 from data_stage import stage_data_dir  # noqa: E402
 
 ANN_BASE = "http://ann-benchmarks.com"
@@ -236,8 +243,16 @@ def main() -> None:
 
     db_path = os.path.join(CACHE_DIR, f"db_{args.dataset}")
     # Tables moved to the archive disk sit behind a symlink; stage the table
-    # back to local disk for the run (restored to the archive on exit).
-    stage_data_dir(db_path)
+    # back to local disk for the run (restored to the archive on exit). Inside
+    # the competitor runner the archive path is not mounted, so a dangling link
+    # is redirected to a container-local build directory instead of unlinking
+    # the host's link.
+    if os.path.islink(db_path) and not os.path.isdir(db_path):
+        import tempfile
+
+        db_path = os.path.join(tempfile.gettempdir(), f"db_{args.dataset}")
+    else:
+        stage_data_dir(db_path)
     if os.path.exists(db_path):
         shutil.rmtree(db_path)
 
