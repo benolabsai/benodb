@@ -23,6 +23,67 @@ pub enum MergeMode {
 }
 
 impl Table {
+    /// Merge (Upsert) Arrow `RecordBatch`es into the table.
+    ///
+    /// Explicit Arrow-named alias for [`Self::merge`].
+    pub fn merge_arrow(
+        &self,
+        batches: Vec<RecordBatch>,
+        key_column: &str,
+        mode: MergeMode,
+    ) -> Result<()> {
+        self.merge(batches, key_column, mode)
+    }
+
+    /// Merge (Upsert) a native Rust [`polars::prelude::DataFrame`] into the table
+    /// via the zero-copy Arrow C Data Interface (`--features polars`).
+    #[cfg(feature = "polars")]
+    pub fn merge_polars(
+        &self,
+        df: &mut polars::prelude::DataFrame,
+        key_column: &str,
+        mode: MergeMode,
+    ) -> Result<()> {
+        use anyhow::Context;
+
+        df.align_chunks_par();
+        let n_chunks = df.n_chunks();
+        let mut batches = Vec::with_capacity(n_chunks);
+        for chunk_idx in 0..n_chunks {
+            let mut fields = Vec::with_capacity(df.width());
+            let mut arrays = Vec::with_capacity(df.width());
+            for col in df.get_columns() {
+                let series = col.as_materialized_series();
+                let polars_arr = series.chunks()[chunk_idx].clone();
+                let (c_arr, c_schema) = polars_arrow::ffi::export_array_to_c(polars_arr);
+                // Safety: `c_arr` and `c_schema` are freshly exported by `polars_arrow::ffi`
+                // and share the standard Arrow C Data Interface ABI with `arrow::ffi`.
+                let arrow_arr = unsafe {
+                    let ffi_arr = std::mem::transmute::<
+                        polars_arrow::ffi::ArrowArray,
+                        arrow::ffi::FFI_ArrowArray,
+                    >(c_arr);
+                    let ffi_schema = std::mem::transmute::<
+                        polars_arrow::ffi::ArrowSchema,
+                        arrow::ffi::FFI_ArrowSchema,
+                    >(c_schema);
+                    arrow::ffi::from_ffi(ffi_arr, &ffi_schema)
+                        .with_context(|| format!("Arrow FFI import failed for column '{}'", col.name()))?
+                };
+                let arrow_data = arrow::array::make_array(arrow_arr);
+                fields.push(arrow::datatypes::Field::new(
+                    col.name().as_str(),
+                    arrow_data.data_type().clone(),
+                    arrow_data.null_count() > 0,
+                ));
+                arrays.push(arrow_data);
+            }
+            let schema = Arc::new(arrow::datatypes::Schema::new(fields));
+            batches.push(RecordBatch::try_new(schema, arrays)?);
+        }
+        self.merge(batches, key_column, mode)
+    }
+
     /// Merge (Upsert) batches into the table
     pub fn merge(
         &self,
@@ -244,5 +305,78 @@ impl Table {
             }
             merge_res
         })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    fn make_batch(ids: Vec<i64>, vals: Vec<&str>) -> Result<RecordBatch> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(vals)),
+            ],
+        )?)
+    }
+
+    #[test]
+    fn test_merge_arrow_upsert_mor() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let uri = tmp.path().to_str().unwrap();
+        let initial = make_batch(vec![1, 2], vec!["a", "b"])?;
+        let table = Table::create(uri.to_string(), initial.schema())?;
+        table.write(vec![initial])?;
+        table.commit()?;
+
+        let delta = make_batch(vec![2, 3], vec!["b_updated", "c"])?;
+        table.merge_arrow(vec![delta], "id", MergeMode::MergeOnRead)?;
+        table.commit()?;
+
+        let out = table.read(None, None)?;
+        let total: usize = out.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 3);
+        let mut by_id = std::collections::BTreeMap::new();
+        for b in &out {
+            let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let vals = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+            for i in 0..b.num_rows() {
+                by_id.insert(ids.value(i), vals.value(i).to_string());
+            }
+        }
+        assert_eq!(by_id.get(&1).map(String::as_str), Some("a"));
+        assert_eq!(by_id.get(&2).map(String::as_str), Some("b_updated"));
+        assert_eq!(by_id.get(&3).map(String::as_str), Some("c"));
+        Ok(())
+    }
+
+    #[cfg(feature = "polars")]
+    #[test]
+    fn test_merge_polars_upsert_mor() -> Result<()> {
+        use polars::prelude::*;
+
+        let tmp = tempfile::tempdir()?;
+        let uri = tmp.path().to_str().unwrap();
+        let initial = make_batch(vec![1, 2], vec!["a", "b"])?;
+        let table = Table::create(uri.to_string(), initial.schema())?;
+        table.write(vec![initial])?;
+        table.commit()?;
+
+        let mut df = df!("id" => [2i64, 3i64], "val" => ["b_pl", "c_pl"])?;
+        table.merge_polars(&mut df, "id", MergeMode::MergeOnRead)?;
+        table.commit()?;
+
+        let out = table.read(None, None)?;
+        let total: usize = out.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 3);
+        Ok(())
     }
 }

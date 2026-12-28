@@ -859,10 +859,15 @@ class LanceDbAdapter(VectorAdapter):
     """
 
     def __init__(self, index_type: str = "hnsw_flat") -> None:
-        name = "lancedb" if index_type in ("hnsw_flat", "flat") else "lancedb_sq"
+        if index_type in ("hnsw_flat", "flat"):
+            name, precision = "lancedb", "f32"
+        elif index_type in ("ivf_pq", "ivfpq"):
+            name, precision = "lancedb_ivfpq", "pq"
+        else:
+            name, precision = "lancedb_sq", "sq"
         super().__init__(name=name, module="lancedb")
         self.index_type = index_type
-        self.index_precision = "f32" if index_type in ("hnsw_flat", "flat") else "sq"
+        self.index_precision = precision
 
     def build(self, train, params, ctx):
         import lancedb
@@ -1654,6 +1659,8 @@ def vector_adapters() -> dict[str, VectorAdapter]:
         # LanceDB HNSW: uncompressed float32 (HnswFlat) and scalar-quantized (HnswSq)
         "lancedb": LanceDbAdapter("hnsw_flat"),
         "lancedb_sq": LanceDbAdapter("hnsw_sq"),
+        # LanceDB's default create_index() index (IVF + product quantization)
+        "lancedb_ivfpq": LanceDbAdapter("ivf_pq"),
         "infino": InfinoAdapter(),
         "opensearch": OpenSearchAdapter(),
         "qdrant": QdrantAdapter("flat"),

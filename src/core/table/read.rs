@@ -111,6 +111,55 @@ fn reorder_by_rank(batch: RecordBatch, rank_by_score: &HashMap<u32, usize>) -> R
 /// `sqrt(n_lists) * 5`, clamped to `[16, n_lists]`. The old fixed default of
 /// 16 probed only ~36% of a 44-cluster index and capped `lastfm-64-dot` recall
 /// at 0.90; probing 33 recovers 0.987.
+enum ClusterDeleteResolution {
+    None,
+    PositionDeletes(Arc<crate::core::index::cluster_index::ClusterDeleteSet>),
+    UnsupportedFallback,
+}
+
+enum ClusterRowFilterResolution {
+    None,
+    Empty,
+    Filter(Arc<crate::core::index::cluster_index::ClusterRowFilter>),
+    UnsupportedFallback,
+}
+
+/// Returns `true` when all manifest and per-entry delete files are position
+/// deletes or deletion vectors attached to at least one manifest entry.
+/// Equality deletes and unlinked manifest delete files bypass `ClusterIndex`.
+fn cluster_index_deletes_supported(
+    manifest: &crate::core::manifest::Manifest,
+    all_entries: &[ManifestEntry],
+) -> bool {
+    if manifest.delete_files.is_empty() && all_entries.iter().all(|e| e.delete_files.is_empty()) {
+        return true;
+    }
+    let mut attached_paths: HashSet<&str> = HashSet::new();
+    for entry in all_entries {
+        for df in &entry.delete_files {
+            if matches!(
+                df.content,
+                crate::core::manifest::DeleteContent::Equality { .. }
+            ) {
+                return false;
+            }
+            attached_paths.insert(df.file_path.as_str());
+        }
+    }
+    for df in &manifest.delete_files {
+        if matches!(
+            df.content,
+            crate::core::manifest::DeleteContent::Equality { .. }
+        ) {
+            return false;
+        }
+        if !attached_paths.contains(df.file_path.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
 fn default_probes(n_lists: usize) -> usize {
     if n_lists == 0 {
         return 16;
@@ -120,6 +169,96 @@ fn default_probes(n_lists: usize) -> usize {
         .min(n_lists)
 }
 
+fn merge_cluster_and_buffer_batches(
+    batches: Vec<RecordBatch>,
+    columns: Option<&[&str]>,
+    table_schema: &arrow::datatypes::SchemaRef,
+    k: usize,
+) -> Result<RecordBatch> {
+    let mut expected_fields: Vec<std::sync::Arc<arrow::datatypes::Field>> =
+        if let Some(cols) = columns {
+            cols.iter()
+                .filter_map(|name| {
+                    table_schema
+                        .column_with_name(name)
+                        .map(|(_, f)| std::sync::Arc::new(f.clone()))
+                })
+                .collect()
+        } else {
+            table_schema
+                .fields()
+                .iter()
+                .map(|f| std::sync::Arc::new(f.as_ref().clone()))
+                .collect()
+        };
+    if !expected_fields.iter().any(|f| f.name() == "distance") {
+        expected_fields.push(std::sync::Arc::new(arrow::datatypes::Field::new(
+            "distance",
+            arrow::datatypes::DataType::Float32,
+            false,
+        )));
+    }
+    let expected_schema = std::sync::Arc::new(arrow::datatypes::Schema::new(expected_fields));
+
+    let mut conformed = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        if batch.schema() == expected_schema {
+            conformed.push(batch);
+            continue;
+        }
+        let mut new_columns = Vec::with_capacity(expected_schema.fields().len());
+        for field in expected_schema.fields() {
+            if let Some(col) = batch.column_by_name(field.name()) {
+                if col.data_type() != field.data_type() {
+                    new_columns.push(arrow::compute::cast(col, field.data_type())?);
+                } else {
+                    new_columns.push(col.clone());
+                }
+            } else {
+                new_columns.push(arrow::array::new_null_array(
+                    field.data_type(),
+                    batch.num_rows(),
+                ));
+            }
+        }
+        conformed.push(RecordBatch::try_new(expected_schema.clone(), new_columns)?);
+    }
+
+    let combined = arrow::compute::concat_batches(&expected_schema, &conformed)?;
+    if combined.num_rows() <= 1 && combined.num_rows() <= k {
+        return Ok(combined);
+    }
+    let dist_col = combined
+        .column_by_name("distance")
+        .and_then(|c| c.as_any().downcast_ref::<arrow::array::Float32Array>())
+        .ok_or_else(|| anyhow::anyhow!("distance column missing or not Float32"))?;
+    let mut order: Vec<u32> = (0..combined.num_rows() as u32).collect();
+    order.sort_by(|&a, &b| {
+        let da = if dist_col.is_null(a as usize) {
+            f32::INFINITY
+        } else {
+            dist_col.value(a as usize)
+        };
+        let db = if dist_col.is_null(b as usize) {
+            f32::INFINITY
+        } else {
+            dist_col.value(b as usize)
+        };
+        da.total_cmp(&db)
+    });
+    order.truncate(k);
+    let idx_arr = arrow::array::UInt32Array::from(order);
+    let taken_cols = combined
+        .columns()
+        .iter()
+        .map(|c| arrow::compute::take(c.as_ref(), &idx_arr, None))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(expected_schema, taken_cols)?)
+}
+
 fn search_memory_buffer_batches(
     batches: &[RecordBatch],
     mem_idx: &crate::core::index::memory::InMemoryVectorIndex,
@@ -127,6 +266,38 @@ fn search_memory_buffer_batches(
     expr: Option<&FilterExpr>,
     columns: Option<&[&str]>,
     table_schema: &arrow::datatypes::SchemaRef,
+) -> Result<Option<RecordBatch>> {
+    search_memory_buffer_batches_inner(batches, mem_idx, vs_params_list, expr, columns, table_schema, None)
+}
+
+fn search_memory_buffer_batches_with_metric(
+    batches: &[RecordBatch],
+    mem_idx: &crate::core::index::memory::InMemoryVectorIndex,
+    vs_params_list: &[VectorSearchParams],
+    metric: crate::core::index::VectorMetric,
+    expr: Option<&FilterExpr>,
+    columns: Option<&[&str]>,
+    table_schema: &arrow::datatypes::SchemaRef,
+) -> Result<Option<RecordBatch>> {
+    search_memory_buffer_batches_inner(
+        batches,
+        mem_idx,
+        vs_params_list,
+        expr,
+        columns,
+        table_schema,
+        Some(metric),
+    )
+}
+
+fn search_memory_buffer_batches_inner(
+    batches: &[RecordBatch],
+    mem_idx: &crate::core::index::memory::InMemoryVectorIndex,
+    vs_params_list: &[VectorSearchParams],
+    expr: Option<&FilterExpr>,
+    columns: Option<&[&str]>,
+    table_schema: &arrow::datatypes::SchemaRef,
+    metric: Option<crate::core::index::VectorMetric>,
 ) -> Result<Option<RecordBatch>> {
     if batches.is_empty() {
         return Ok(None);
@@ -167,7 +338,10 @@ fn search_memory_buffer_batches(
 
     let mut memory_hits = Vec::new();
     for vs_params in vs_params_list {
-        let hits = mem_idx.search(&vs_params.query, vs_params.k, filter_bitmap.as_ref());
+        let hits = match metric {
+            Some(m) => mem_idx.search_with_metric(&vs_params.query, vs_params.k, m, filter_bitmap.as_ref()),
+            None => mem_idx.search(&vs_params.query, vs_params.k, filter_bitmap.as_ref()),
+        };
         memory_hits.extend(hits);
     }
 
@@ -657,8 +831,8 @@ impl Table {
             // `{seg}.{col}.tq8.cluster_*.hnsw.graph`, so a `{seg}.{col}.cluster_*`
             // glob silently misses them and misreports a full scan.
             let mut access_mode = "Brute Force Scan (No Index)";
-            let has_deletes = !manifest.delete_files.is_empty()
-                || all_entries.iter().any(|e| !e.delete_files.is_empty());
+            let cluster_deletes_ok =
+                cluster_index_deletes_supported(&manifest, &all_entries);
             let current_segments = super::preload::bare_segment_ids(&all_entries);
             let algo_label = |alg: &str| match alg.strip_prefix("cluster_").unwrap_or(alg) {
                 "tq8" | "hnsw_tq8" => "HNSW-TQ8 Cluster Index",
@@ -669,7 +843,7 @@ impl Table {
             };
             for vs in vss {
                 if expr.is_none()
-                    && !has_deletes
+                    && cluster_deletes_ok
                     && let Some(tidx) = manifest.table_indexes.iter().find(|t| {
                         t.index_category == "vector"
                             && t.column_name == vs.column.as_str()
@@ -895,20 +1069,14 @@ impl Table {
         // column, one index call replaces the whole per-segment fan-out: the
         // artifact already holds every cluster whole, and its nodes carry
         // `(segment_id, row_id)`, so `fetch_results_by_id` hydrates the winners
-        // unchanged. Restricted to a single vector filter with no scalar
-        // predicate, no delete files on any entry, and no uncommitted/staging
-        // buffer rows, because the artifact has no scalar-filter or delete
-        // awareness and covers only persisted segments.
-        // The artifact is delete-unaware, so *any* delete state must disable the
-        // fast path: position deletes surface either in the authoritative
-        // manifest list (`manifest.delete_files`, which also carries equality
-        // deletes) or in the read-time derived per-entry view.
-        let has_deletes = !manifest.delete_files.is_empty()
-            || all_entries.iter().any(|e| !e.delete_files.is_empty());
-        if !has_deletes
-            && expr.is_none()
-            && staging_snap.is_none()
-            && active_snap.0.is_empty()
+        // unchanged. Position deletes, deletion vectors, and exact index-backed
+        // scalar predicates are filtered inside `ClusterIndex` before top-`k`
+        // selection, and uncommitted staging/active write-buffer batches are
+        // searched in the index's metric space and merged cleanly into top-`k`.
+        // Equality deletes, unlinked manifest deletes, non-exact predicates,
+        // and buffers lacking a matching-dimension memory index fall through to
+        // the per-segment path.
+        if cluster_index_deletes_supported(&manifest, &all_entries)
             && let Some(ref vps) = vector_filters
             && vps.len() == 1
         {
@@ -918,42 +1086,181 @@ impl Table {
                     .ensure_cluster_index_for(&vp.column, &manifest, &all_entries, version)
                     .await
             {
-                let probes = vp
-                    .probes
-                    .unwrap_or_else(|| default_probes(index.centroids.len()));
-                let scored = self
-                    .search_cluster_index_with_rerank(
-                        &index,
-                        &vp.column,
-                        q,
-                        vp.k,
-                        probes,
-                        vp.ef_search,
-                        vp.refine_factor,
-                        vp.use_mmap,
-                        &all_entries,
-                        iceberg_schema.clone(),
-                        config.clone(),
-                    )
-                    .await?;
-
-                let effective_refine = vp.refine_factor.unwrap_or_else(|| {
-                    index
-                        .quantizer
+                let has_staging = staging_snap.is_some();
+                let has_active = !active_snap.0.is_empty();
+                let has_buffer = has_staging || has_active;
+                let staging_ok = match &staging_snap {
+                    None => true,
+                    Some((_, Some(idx))) => idx.dim() == index.dim,
+                    Some((_, None)) => false,
+                };
+                let active_ok = !has_active
+                    || active_snap
+                        .1
                         .as_ref()
-                        .map_or(1, |q| q.default_refine_factor())
-                });
-                tracing::info!(
-                    column = %vp.column,
-                    probes = probes,
-                    refine_factor = effective_refine,
-                    hits = scored.len(),
-                    "cluster_index: served query from the table-level artifact"
-                );
-                let results = self
-                    .fetch_results_by_id_with_entries(scored, columns, &manifest, &all_entries)
-                    .await?;
-                return Ok(futures::stream::iter(results.into_iter().map(Ok)).boxed());
+                        .is_some_and(|idx| idx.dim() == index.dim);
+
+                if staging_ok && active_ok {
+                    let row_filter_opt = match self
+                        .resolve_cluster_row_filter(
+                            &index,
+                            &manifest,
+                            &all_entries,
+                            expr.as_ref(),
+                            iceberg_schema.as_ref(),
+                        )
+                        .await
+                    {
+                        Ok(ClusterRowFilterResolution::None) => Some((false, None)),
+                        Ok(ClusterRowFilterResolution::Empty) => Some((true, None)),
+                        Ok(ClusterRowFilterResolution::Filter(rf)) => Some((false, Some(rf))),
+                        Ok(ClusterRowFilterResolution::UnsupportedFallback) => None,
+                        Err(e) => {
+                            tracing::warn!(
+                                column = %vp.column,
+                                error = %e,
+                                "cluster_index: failed to resolve row filter; falling back to per-segment scan"
+                            );
+                            None
+                        }
+                    };
+                    if let Some((base_empty, row_filter)) = row_filter_opt {
+                        if base_empty && !has_buffer {
+                            return Ok(futures::stream::empty().boxed());
+                        }
+                        let probes = vp
+                            .probes
+                            .unwrap_or_else(|| default_probes(index.centroids.len()));
+                        let base_res = if base_empty {
+                            Ok(Vec::new())
+                        } else {
+                            self.search_cluster_index_with_rerank(
+                                &index,
+                                &vp.column,
+                                q,
+                                vp.k,
+                                probes,
+                                vp.ef_search,
+                                vp.refine_factor,
+                                vp.use_mmap,
+                                expr.as_ref(),
+                                row_filter.as_deref(),
+                                &all_entries,
+                                iceberg_schema.clone(),
+                                config.clone(),
+                            )
+                            .await
+                        };
+                        match base_res {
+                            Ok(scored) => {
+                                let effective_refine = vp.refine_factor.unwrap_or_else(|| {
+                                    index
+                                        .quantizer
+                                        .as_ref()
+                                        .map_or(1, |q| q.default_refine_factor())
+                                });
+                                let mut base_batches = if scored.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    self.fetch_results_by_id_with_entries(
+                                        scored,
+                                        columns,
+                                        &manifest,
+                                        &all_entries,
+                                    )
+                                    .await?
+                                };
+                                if !has_buffer {
+                                    tracing::info!(
+                                        column = %vp.column,
+                                        probes = probes,
+                                        refine_factor = effective_refine,
+                                        filtered = expr.is_some(),
+                                        hits = base_batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                                        "cluster_index: served query from the table-level artifact"
+                                    );
+                                    return Ok(futures::stream::iter(
+                                        base_batches.into_iter().map(Ok),
+                                    )
+                                    .boxed());
+                                }
+
+                                let table_schema = self.arrow_schema();
+                                let mut mem_batches = Vec::new();
+                                if let Some((ref staging_batches, Some(ref staging_idx))) =
+                                    staging_snap
+                                    && let Some(dist_batch) =
+                                        search_memory_buffer_batches_with_metric(
+                                            staging_batches,
+                                            staging_idx,
+                                            vps,
+                                            index.metric,
+                                            expr.as_ref(),
+                                            columns,
+                                            &table_schema,
+                                        )?
+                                {
+                                    mem_batches.push(dist_batch);
+                                }
+                                if let (ref active_batches, Some(ref active_idx)) = active_snap
+                                    && let Some(dist_batch) =
+                                        search_memory_buffer_batches_with_metric(
+                                            active_batches,
+                                            active_idx,
+                                            vps,
+                                            index.metric,
+                                            expr.as_ref(),
+                                            columns,
+                                            &table_schema,
+                                        )?
+                                {
+                                    mem_batches.push(dist_batch);
+                                }
+
+                                if mem_batches.is_empty() {
+                                    tracing::info!(
+                                        column = %vp.column,
+                                        probes = probes,
+                                        refine_factor = effective_refine,
+                                        filtered = expr.is_some(),
+                                        hits = base_batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                                        "cluster_index: served query from the table-level artifact"
+                                    );
+                                    return Ok(futures::stream::iter(
+                                        base_batches.into_iter().map(Ok),
+                                    )
+                                    .boxed());
+                                }
+
+                                base_batches.extend(mem_batches);
+                                let merged = merge_cluster_and_buffer_batches(
+                                    base_batches,
+                                    columns,
+                                    &table_schema,
+                                    vp.k,
+                                )?;
+                                tracing::info!(
+                                    column = %vp.column,
+                                    probes = probes,
+                                    refine_factor = effective_refine,
+                                    filtered = expr.is_some(),
+                                    buffered = true,
+                                    hits = merged.num_rows(),
+                                    "cluster_index: served query from the table-level artifact + write buffer"
+                                );
+                                return Ok(futures::stream::iter(std::iter::once(Ok(merged)))
+                                    .boxed());
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    column = %vp.column,
+                                    error = %e,
+                                    "cluster_index: query failed; falling back to per-segment scan"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1852,6 +2159,358 @@ impl Table {
     }
 
     /// Run Stage 1 retrieval over the table-level [`ClusterIndex`] (and any
+    /// Resolve position deletes and deletion vectors mapped into `index.segment_table`.
+    async fn resolve_cluster_delete_set(
+        &self,
+        index: &crate::core::index::cluster_index::ClusterIndex,
+        manifest: &crate::core::manifest::Manifest,
+        all_entries: &[ManifestEntry],
+        iceberg_schema: Option<&crate::core::manifest::Schema>,
+    ) -> Result<ClusterDeleteResolution> {
+        if manifest.delete_files.is_empty() && all_entries.iter().all(|e| e.delete_files.is_empty())
+        {
+            return Ok(ClusterDeleteResolution::None);
+        }
+        if !cluster_index_deletes_supported(manifest, all_entries) {
+            return Ok(ClusterDeleteResolution::UnsupportedFallback);
+        }
+
+        let (targets, fingerprint) = {
+            let seg_idx_by_id: HashMap<&str, u32> = index
+                .segment_table
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| u32::try_from(i).ok().map(|idx| (s.as_str(), idx)))
+                .collect();
+
+            let mut targets: Vec<(u32, ManifestEntry)> = Vec::new();
+            for entry in all_entries {
+                if entry.delete_files.is_empty() {
+                    continue;
+                }
+                let seg_id = crate::core::segment::segment_id_from_path(&entry.file_path);
+                if let Some(&seg_idx) = seg_idx_by_id.get(seg_id) {
+                    targets.push((seg_idx, entry.clone()));
+                }
+            }
+            if targets.is_empty() {
+                return Ok(ClusterDeleteResolution::None);
+            }
+            targets.sort_unstable_by_key(|(seg_idx, _)| *seg_idx);
+
+            // Build a deterministic 128-bit FNV-1a fingerprint over sorted
+            // `(segment_idx, unique delete file descriptors)` so `ClusterIndex` can
+            // reuse its compiled per-cluster `local_id` delete bitmaps across queries.
+            let mut h1: u64 = 0xcbf29ce484222325;
+            let mut h2: u64 = 0x84222325cbf29ce4;
+            let fold = |h1: &mut u64, h2: &mut u64, bytes: &[u8]| {
+                for &b in bytes {
+                    *h1 = (*h1 ^ (b as u64)).wrapping_mul(0x100000001b3);
+                    *h2 = (*h2 ^ (b as u64)).wrapping_mul(0x100000001b3);
+                }
+            };
+            for (seg_idx, entry) in &targets {
+                fold(&mut h1, &mut h2, &seg_idx.to_le_bytes());
+                let mut descriptors: Vec<(&str, &str, Option<i64>, Option<i64>)> = entry
+                    .delete_files
+                    .iter()
+                    .map(|df| match &df.content {
+                        crate::core::manifest::DeleteContent::DeletionVector {
+                            puffin_file_path,
+                            content_offset,
+                            content_size_in_bytes,
+                            ..
+                        } => (
+                            df.file_path.as_str(),
+                            puffin_file_path.as_str(),
+                            Some(*content_offset),
+                            Some(*content_size_in_bytes),
+                        ),
+                        _ => (df.file_path.as_str(), "", None, None),
+                    })
+                    .collect();
+                descriptors.sort_unstable();
+                descriptors.dedup();
+                for (fp, dv_path, off, sz) in descriptors {
+                    fold(&mut h1, &mut h2, fp.as_bytes());
+                    fold(&mut h1, &mut h2, &[0xff]);
+                    fold(&mut h1, &mut h2, dv_path.as_bytes());
+                    fold(&mut h1, &mut h2, &off.unwrap_or(-1).to_le_bytes());
+                    fold(&mut h1, &mut h2, &sz.unwrap_or(-1).to_le_bytes());
+                    fold(&mut h1, &mut h2, &[0xfe]);
+                }
+            }
+            let fingerprint = ((h1 as u128) << 64) | (h2 as u128);
+            (targets, fingerprint)
+        };
+
+        let store = self.store.clone();
+        let data_store = self.data_store.clone();
+        let base_uri = self.uri.clone();
+        let schema_cloned = iceberg_schema.cloned();
+
+        let loaded = futures::stream::iter(targets.into_iter().map(|(seg_idx, entry)| {
+            let store = store.clone();
+            let data_store = data_store.clone();
+            let base_uri = base_uri.clone();
+            let schema_cloned = schema_cloned.clone();
+            async move {
+                let seg_id = crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
+                let rel_parquet =
+                    crate::core::segment::relativize_against(&base_uri, &entry.file_path);
+                let rel_parent = rel_parquet
+                    .rfind('/')
+                    .map(|pos| &rel_parquet[..pos])
+                    .unwrap_or("");
+                let full_base_uri = if rel_parent.is_empty() {
+                    base_uri.clone()
+                } else {
+                    format!("{}/{}", base_uri.trim_end_matches('/'), rel_parent)
+                };
+                let cfg = crate::SegmentConfig::new(&full_base_uri, &seg_id)
+                    .with_parquet_path(rel_parquet)
+                    .with_data_store(data_store.unwrap_or_else(|| store.clone()))
+                    .with_delete_files(entry.delete_files)
+                    .with_index_files(entry.index_files)
+                    .with_record_count(entry.record_count as u64)
+                    .with_file_checksum(entry.file_checksum);
+                let mut reader = crate::core::reader::HybridReader::new(cfg, store, &base_uri);
+                if let Some(schema) = schema_cloned {
+                    reader = reader.with_iceberg_schema(schema);
+                }
+                let bm = reader.load_merged_deletes().await?;
+                Ok::<(u32, RoaringBitmap), anyhow::Error>((seg_idx, bm))
+            }
+        }))
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
+
+        let mut by_segment: HashMap<u32, RoaringBitmap> = HashMap::new();
+        for item in loaded {
+            let (seg_idx, bm) = item?;
+            if !bm.is_empty() {
+                by_segment
+                    .entry(seg_idx)
+                    .and_modify(|existing| *existing |= &bm)
+                    .or_insert(bm);
+            }
+        }
+        if by_segment.is_empty() {
+            Ok(ClusterDeleteResolution::None)
+        } else {
+            Ok(ClusterDeleteResolution::PositionDeletes(Arc::new(
+                crate::core::index::cluster_index::ClusterDeleteSet::from_segment_bitmaps(
+                    by_segment,
+                    fingerprint,
+                ),
+            )))
+        }
+    }
+
+    /// Resolve position deletes, deletion vectors, and optional exact scalar
+    /// prefilter bitmaps mapped into `index.segment_table`.
+    async fn resolve_cluster_row_filter(
+        &self,
+        index: &crate::core::index::cluster_index::ClusterIndex,
+        manifest: &crate::core::manifest::Manifest,
+        all_entries: &[ManifestEntry],
+        expr: Option<&FilterExpr>,
+        iceberg_schema: Option<&crate::core::manifest::Schema>,
+    ) -> Result<ClusterRowFilterResolution> {
+        if !cluster_index_deletes_supported(manifest, all_entries) {
+            return Ok(ClusterRowFilterResolution::UnsupportedFallback);
+        }
+
+        let Some(filter_expr) = expr else {
+            return match self
+                .resolve_cluster_delete_set(index, manifest, all_entries, iceberg_schema)
+                .await?
+            {
+                ClusterDeleteResolution::None => Ok(ClusterRowFilterResolution::None),
+                ClusterDeleteResolution::PositionDeletes(set) => Ok(
+                    ClusterRowFilterResolution::Filter(Arc::new(
+                        crate::core::index::cluster_index::ClusterRowFilter::Exclude(
+                            set.as_ref().clone(),
+                        ),
+                    )),
+                ),
+                ClusterDeleteResolution::UnsupportedFallback => {
+                    Ok(ClusterRowFilterResolution::UnsupportedFallback)
+                }
+            };
+        };
+
+        let (targets, fingerprint) = {
+            let surviving = QueryPlanner::new().prune_entries(all_entries, Some(filter_expr), None);
+            if surviving.is_empty() {
+                return Ok(ClusterRowFilterResolution::Empty);
+            }
+            let seg_idx_by_id: HashMap<&str, u32> = index
+                .segment_table
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| u32::try_from(i).ok().map(|idx| (s.as_str(), idx)))
+                .collect();
+
+            let mut targets: Vec<(u32, ManifestEntry)> = Vec::new();
+            for (entry, _) in surviving {
+                let seg_id = crate::core::segment::segment_id_from_path(&entry.file_path);
+                if let Some(&seg_idx) = seg_idx_by_id.get(seg_id) {
+                    targets.push((seg_idx, entry));
+                }
+            }
+            if targets.is_empty() {
+                // Every base segment in the cluster index was pruned; only delta
+                // segments can satisfy the predicate.
+                return Ok(ClusterRowFilterResolution::Filter(Arc::new(
+                    crate::core::index::cluster_index::ClusterRowFilter::Allow(
+                        crate::core::index::cluster_index::ClusterDeleteSet::from_segment_bitmaps(
+                            HashMap::new(),
+                            0,
+                        ),
+                    ),
+                )));
+            }
+            targets.sort_unstable_by_key(|(seg_idx, _)| *seg_idx);
+
+            let mut h1: u64 = 0xcbf29ce484222325;
+            let mut h2: u64 = 0x84222325cbf29ce4;
+            let fold = |h1: &mut u64, h2: &mut u64, bytes: &[u8]| {
+                for &b in bytes {
+                    *h1 = (*h1 ^ (b as u64)).wrapping_mul(0x100000001b3);
+                    *h2 = (*h2 ^ (b as u64)).wrapping_mul(0x100000001b3);
+                }
+            };
+            let expr_key = format!("{filter_expr:?}");
+            fold(&mut h1, &mut h2, expr_key.as_bytes());
+            fold(&mut h1, &mut h2, &[0xfd]);
+            for (seg_idx, entry) in &targets {
+                fold(&mut h1, &mut h2, &seg_idx.to_le_bytes());
+                fold(&mut h1, &mut h2, entry.file_path.as_bytes());
+                if let Some(ref c) = entry.file_checksum {
+                    fold(&mut h1, &mut h2, c.as_bytes());
+                }
+                let mut idx_paths: Vec<&str> = entry
+                    .index_files
+                    .iter()
+                    .map(|f| f.file_path.as_str())
+                    .collect();
+                idx_paths.sort_unstable();
+                idx_paths.dedup();
+                for p in idx_paths {
+                    fold(&mut h1, &mut h2, &[0xfc]);
+                    fold(&mut h1, &mut h2, p.as_bytes());
+                }
+                let mut del_paths: Vec<(&str, Option<i64>, Option<i64>)> = entry
+                    .delete_files
+                    .iter()
+                    .map(|df| match &df.content {
+                        crate::core::manifest::DeleteContent::DeletionVector {
+                            content_offset,
+                            content_size_in_bytes,
+                            ..
+                        } => (
+                            df.file_path.as_str(),
+                            Some(*content_offset),
+                            Some(*content_size_in_bytes),
+                        ),
+                        _ => (df.file_path.as_str(), None, None),
+                    })
+                    .collect();
+                del_paths.sort_unstable();
+                del_paths.dedup();
+                for (fp, off, sz) in del_paths {
+                    fold(&mut h1, &mut h2, &[0xfb]);
+                    fold(&mut h1, &mut h2, fp.as_bytes());
+                    fold(&mut h1, &mut h2, &off.unwrap_or(-1).to_le_bytes());
+                    fold(&mut h1, &mut h2, &sz.unwrap_or(-1).to_le_bytes());
+                }
+                fold(&mut h1, &mut h2, &[0xfe]);
+            }
+            let fingerprint = ((h1 as u128) << 64) | (h2 as u128);
+            (targets, fingerprint)
+        };
+
+        let store = self.store.clone();
+        let data_store = self.data_store.clone();
+        let base_uri = self.uri.clone();
+        let schema_cloned = iceberg_schema.cloned();
+        let expr_owned = filter_expr.clone();
+
+        let loaded = futures::stream::iter(targets.into_iter().map(|(seg_idx, entry)| {
+            let store = store.clone();
+            let data_store = data_store.clone();
+            let base_uri = base_uri.clone();
+            let schema_cloned = schema_cloned.clone();
+            let expr_owned = expr_owned.clone();
+            async move {
+                let seg_id = crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
+                let rel_parquet =
+                    crate::core::segment::relativize_against(&base_uri, &entry.file_path);
+                let rel_parent = rel_parquet
+                    .rfind('/')
+                    .map(|pos| &rel_parquet[..pos])
+                    .unwrap_or("");
+                let full_base_uri = if rel_parent.is_empty() {
+                    base_uri.clone()
+                } else {
+                    format!("{}/{}", base_uri.trim_end_matches('/'), rel_parent)
+                };
+                let has_deletes = !entry.delete_files.is_empty();
+                let cfg = crate::SegmentConfig::new(&full_base_uri, &seg_id)
+                    .with_parquet_path(rel_parquet)
+                    .with_data_store(data_store.unwrap_or_else(|| store.clone()))
+                    .with_delete_files(entry.delete_files)
+                    .with_index_files(entry.index_files)
+                    .with_record_count(entry.record_count as u64)
+                    .with_file_checksum(entry.file_checksum);
+                let mut reader = crate::core::reader::HybridReader::new(cfg, store, &base_uri);
+                if let Some(schema) = schema_cloned {
+                    reader = reader.with_iceberg_schema(schema);
+                }
+                let (bm_opt, exact) = reader
+                    .resolve_scalar_filter_bitmap_with_exactness(Some(&expr_owned))
+                    .await;
+                if !exact {
+                    return Ok::<Option<(u32, RoaringBitmap)>, anyhow::Error>(None);
+                }
+                let Some(mut bm) = bm_opt else {
+                    return Ok(None);
+                };
+                if has_deletes && !bm.is_empty() {
+                    let deleted = reader.load_merged_deletes().await?;
+                    bm -= &deleted;
+                }
+                Ok(Some((seg_idx, bm)))
+            }
+        }))
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
+
+        let mut by_segment: HashMap<u32, RoaringBitmap> = HashMap::new();
+        for item in loaded {
+            let Some((seg_idx, bm)) = item? else {
+                return Ok(ClusterRowFilterResolution::UnsupportedFallback);
+            };
+            if !bm.is_empty() {
+                by_segment
+                    .entry(seg_idx)
+                    .and_modify(|existing| *existing |= &bm)
+                    .or_insert(bm);
+            }
+        }
+        Ok(ClusterRowFilterResolution::Filter(Arc::new(
+            crate::core::index::cluster_index::ClusterRowFilter::Allow(
+                crate::core::index::cluster_index::ClusterDeleteSet::from_segment_bitmaps(
+                    by_segment,
+                    fingerprint,
+                ),
+            ),
+        )))
+    }
+
     /// uncompacted delta segments) followed by Stage 2 sparse Float32 Parquet
     /// rescoring when `refine_factor > 1`.
     #[allow(clippy::too_many_arguments)]
@@ -1865,6 +2524,8 @@ impl Table {
         ef_search: Option<usize>,
         refine_factor: Option<usize>,
         use_mmap: bool,
+        filter: Option<&FilterExpr>,
+        row_filter: Option<&crate::core::index::cluster_index::ClusterRowFilter>,
         all_entries: &[ManifestEntry],
         iceberg_schema: Option<crate::core::manifest::Schema>,
         config: QueryConfig,
@@ -1880,9 +2541,19 @@ impl Table {
             k
         };
 
-        // Stage 1: coarse quantized scan over the table-level ClusterIndex.
+        // Stage 1: coarse scan over the table-level ClusterIndex (excluding
+        // position-deleted rows or applying exact scalar prefilters before
+        // top-`k` selection when `row_filter` is set).
         let mut base_scored = index
-            .search_async(&self.store, query, k_fetch, probes, ef_search)
+            .search_async_with_mode_and_filter(
+                &self.store,
+                query,
+                k_fetch,
+                probes,
+                ef_search,
+                crate::core::index::cluster_index::configured_search_mode(),
+                row_filter,
+            )
             .await?;
 
         // Stage 2: sparse scatter-gather Float32 rescoring over Parquet pages.
@@ -1902,7 +2573,7 @@ impl Table {
 
         // Check for uncompacted delta segments (LSM two-tier retrieval).
         let base_seg_set: HashSet<&str> = index.segment_table.iter().map(|s| s.as_str()).collect();
-        let delta_entries: Vec<ManifestEntry> = all_entries
+        let raw_delta_entries: Vec<ManifestEntry> = all_entries
             .iter()
             .filter(|e| {
                 let name = e.file_path.rsplit('/').next().unwrap_or(&e.file_path);
@@ -1912,6 +2583,15 @@ impl Table {
             })
             .cloned()
             .collect();
+        let delta_entries: Vec<ManifestEntry> = if filter.is_some() {
+            QueryPlanner::new()
+                .prune_entries(&raw_delta_entries, filter, None)
+                .into_iter()
+                .map(|(e, _)| e)
+                .collect()
+        } else {
+            raw_delta_entries
+        };
 
         if delta_entries.is_empty() {
             return Ok(base_scored);
@@ -1929,7 +2609,7 @@ impl Table {
             index.metric,
             use_mmap,
         )
-        .with_filter(None)
+        .with_filter(filter.cloned())
         .with_ef_search(ef_search)
         .with_probes(Some(probes))
         .with_refine_factor(refine_factor)
@@ -2020,14 +2700,13 @@ impl Table {
             index: Arc<crate::core::index::ClusterIndex>,
             entries: Arc<Vec<ManifestEntry>>,
             iceberg_schema: Option<crate::core::manifest::Schema>,
+            row_filter: Option<Arc<crate::core::index::cluster_index::ClusterRowFilter>>,
         }
         let mut fast: Option<BatchFastPath> = None;
-        if filter.is_none() {
+        {
             let (manifest, all_entries, version) =
                 self.manifest_manager().load_latest_full_arc().await?;
-            let has_deletes = !manifest.delete_files.is_empty()
-                || all_entries.iter().any(|e| !e.delete_files.is_empty());
-            if !has_deletes
+            if cluster_index_deletes_supported(&manifest, &all_entries)
                 && let Ok(Some(index)) = self
                     .ensure_cluster_index_for(column, &manifest, &all_entries, version)
                     .await
@@ -2038,11 +2717,39 @@ impl Table {
                     .find(|s| s.schema_id == manifest.current_schema_id)
                     .or_else(|| manifest.schemas.last())
                     .cloned();
-                fast = Some(BatchFastPath {
-                    index,
-                    entries: all_entries,
-                    iceberg_schema,
-                });
+                let resolved = match self
+                    .resolve_cluster_row_filter(
+                        &index,
+                        &manifest,
+                        &all_entries,
+                        filter.as_ref(),
+                        iceberg_schema.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(ClusterRowFilterResolution::None) => Some(None),
+                    Ok(ClusterRowFilterResolution::Empty) => {
+                        return Ok(vec![Vec::new(); batch]);
+                    }
+                    Ok(ClusterRowFilterResolution::Filter(rf)) => Some(Some(rf)),
+                    Ok(ClusterRowFilterResolution::UnsupportedFallback) => None,
+                    Err(e) => {
+                        tracing::warn!(
+                            column = %column,
+                            error = %e,
+                            "cluster_index: failed to resolve row filter for batch search; falling back"
+                        );
+                        None
+                    }
+                };
+                if let Some(row_filter) = resolved {
+                    fast = Some(BatchFastPath {
+                        index,
+                        entries: all_entries,
+                        iceberg_schema,
+                        row_filter,
+                    });
+                }
             }
         }
         let fast = &fast;
@@ -2056,20 +2763,40 @@ impl Table {
             let row = &queries[b * dim..(b + 1) * dim];
             let res = if let Some(fast) = fast.as_ref() {
                 let probes = default_probes(fast.index.centroids.len());
-                self.search_cluster_index_with_rerank(
-                    &fast.index,
-                    column,
-                    row,
-                    k,
-                    probes,
-                    None,
-                    None,
-                    true,
-                    &fast.entries,
-                    fast.iceberg_schema.clone(),
-                    self.query_config.clone(),
-                )
-                .await
+                match self
+                    .search_cluster_index_with_rerank(
+                        &fast.index,
+                        column,
+                        row,
+                        k,
+                        probes,
+                        None,
+                        None,
+                        true,
+                        filter.as_ref(),
+                        fast.row_filter.as_deref(),
+                        &fast.entries,
+                        fast.iceberg_schema.clone(),
+                        self.query_config.clone(),
+                    )
+                    .await
+                {
+                    Ok(scored) => Ok(scored),
+                    Err(e) => {
+                        tracing::warn!(
+                            column = %column,
+                            error = %e,
+                            "cluster_index: batch row failed; falling back to single-query scan"
+                        );
+                        let params = crate::core::planner::VectorSearchParams::new(
+                            column,
+                            crate::core::index::VectorValue::Float32(row.to_vec()),
+                            k,
+                        );
+                        self.execute_vector_search_as_scored_filtered(params, filter.clone())
+                            .await
+                    }
+                }
             } else {
                 let params = crate::core::planner::VectorSearchParams::new(
                     column,
@@ -2127,47 +2854,83 @@ impl Table {
 
         // Table-level cluster index fast path (see `read_expr_stream_async`).
         //
-        // The artifact is delete-unaware, so any delete state must disable it.
-        // Position and equality deletes surface in the authoritative manifest
-        // list (`manifest.delete_files`) as well as in the read-time derived
-        // per-entry view; checking only the per-entry view let a delete that
-        // had not yet been linked to its segment entry route a scored query
-        // through the cluster index and return deleted rows.
+        // Position deletes, deletion vectors, and exact index-backed scalar
+        // predicates are filtered inside `ClusterIndex` before top-`k`
+        // selection; equality deletes, unlinked manifest deletes, and non-exact
+        // predicates still step aside to the per-segment path.
         //
         // This path reads committed manifest entries only, so it has no
         // staging or write-buffer rows that a fast path could omit; the
         // staging clause in `read_expr_stream_async` has no counterpart here.
-        let has_deletes = !manifest.delete_files.is_empty()
-            || all_entries.iter().any(|e| !e.delete_files.is_empty());
-        if filter.is_none()
-            && !has_deletes
+        if cluster_index_deletes_supported(&manifest, &all_entries)
             && let crate::core::index::VectorValue::Float32(q) = &params.query
             && let Ok(Some(index)) = self
                 .ensure_cluster_index_for(&params.column, &manifest, &all_entries, version)
                 .await
         {
-            let probes = params
-                .probes
-                .unwrap_or_else(|| default_probes(index.centroids.len()));
-            let scored = self
-                .search_cluster_index_with_rerank(
+            let resolved = match self
+                .resolve_cluster_row_filter(
                     &index,
-                    &params.column,
-                    q,
-                    params.k,
-                    probes,
-                    params.ef_search,
-                    params.refine_factor,
-                    params.use_mmap,
+                    &manifest,
                     &all_entries,
-                    iceberg_schema,
-                    self.query_config.clone(),
+                    filter.as_ref(),
+                    iceberg_schema.as_ref(),
                 )
-                .await?;
-
-            crate::telemetry::metrics::SEARCH_LATENCY_SECONDS
-                .observe(start_time.elapsed().as_secs_f64());
-            return Ok(scored);
+                .await
+            {
+                Ok(ClusterRowFilterResolution::None) => Some(None),
+                Ok(ClusterRowFilterResolution::Empty) => {
+                    crate::telemetry::metrics::SEARCH_LATENCY_SECONDS
+                        .observe(start_time.elapsed().as_secs_f64());
+                    return Ok(Vec::new());
+                }
+                Ok(ClusterRowFilterResolution::Filter(rf)) => Some(Some(rf)),
+                Ok(ClusterRowFilterResolution::UnsupportedFallback) => None,
+                Err(e) => {
+                    tracing::warn!(
+                        column = %params.column,
+                        error = %e,
+                        "cluster_index: failed to resolve row filter; falling back to per-segment scan"
+                    );
+                    None
+                }
+            };
+            if let Some(row_filter) = resolved {
+                let probes = params
+                    .probes
+                    .unwrap_or_else(|| default_probes(index.centroids.len()));
+                match self
+                    .search_cluster_index_with_rerank(
+                        &index,
+                        &params.column,
+                        q,
+                        params.k,
+                        probes,
+                        params.ef_search,
+                        params.refine_factor,
+                        params.use_mmap,
+                        filter.as_ref(),
+                        row_filter.as_deref(),
+                        &all_entries,
+                        iceberg_schema.clone(),
+                        self.query_config.clone(),
+                    )
+                    .await
+                {
+                    Ok(scored) => {
+                        crate::telemetry::metrics::SEARCH_LATENCY_SECONDS
+                            .observe(start_time.elapsed().as_secs_f64());
+                        return Ok(scored);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            column = %params.column,
+                            error = %e,
+                            "cluster_index: query failed; falling back to per-segment scan"
+                        );
+                    }
+                }
+            }
         }
 
         let planner = QueryPlanner::new();
@@ -2751,5 +3514,111 @@ impl Table {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cluster_delete_gate_tests {
+    use super::cluster_index_deletes_supported;
+    use crate::core::manifest::{DeleteContent, DeleteFile, Manifest, ManifestEntry};
+
+    fn make_df(path: &str, content: DeleteContent) -> DeleteFile {
+        DeleteFile {
+            file_path: path.to_string(),
+            content,
+            partition_values: Default::default(),
+            record_count: 1,
+            file_size_bytes: 16,
+        }
+    }
+
+    #[test]
+    fn cluster_delete_gate_accepts_attached_position_and_dv_only() {
+        let pos = make_df("del_pos.parquet", DeleteContent::Position);
+        let dv = make_df(
+            "del_dv.puffin",
+            DeleteContent::DeletionVector {
+                puffin_file_path: "del_dv.puffin".to_string(),
+                content_offset: 0,
+                content_size_in_bytes: 32,
+                referenced_data_file: Some("seg0.parquet".to_string()),
+            },
+        );
+        let eq = make_df(
+            "del_eq.parquet",
+            DeleteContent::Equality {
+                equality_ids: vec![1],
+            },
+        );
+
+        let mut manifest = Manifest::new(1, Vec::new(), None);
+        let mut entry = ManifestEntry {
+            file_path: "seg0.parquet".to_string(),
+            ..Default::default()
+        };
+
+        // Clean table.
+        assert!(cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+
+        // Attached position delete + DV.
+        manifest.delete_files = vec![pos.clone(), dv.clone()];
+        entry.delete_files = vec![pos.clone(), dv];
+        assert!(cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+
+        // Unlinked manifest position delete falls back.
+        let orphan = make_df("orphan.parquet", DeleteContent::Position);
+        manifest.delete_files.push(orphan);
+        assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+
+        // Equality delete falls back (both manifest and entry).
+        manifest.delete_files = vec![eq.clone()];
+        entry.delete_files = vec![pos];
+        assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+
+        manifest.delete_files.clear();
+        entry.delete_files = vec![eq];
+        assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+    }
+
+    #[test]
+    fn merge_cluster_and_buffer_batches_sorts_and_truncates() {
+        use super::merge_cluster_and_buffer_batches;
+        use arrow::array::{Float32Array, Int32Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+
+        let table_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("distance", DataType::Float32, false),
+        ]));
+        let base = RecordBatch::try_new(
+            batch_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(Float32Array::from(vec![1.5, 0.2])),
+            ],
+        )
+        .unwrap();
+        let buffer = RecordBatch::try_new(
+            batch_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![99, 100])),
+                Arc::new(Float32Array::from(vec![0.1, 0.8])),
+            ],
+        )
+        .unwrap();
+
+        let merged = merge_cluster_and_buffer_batches(vec![base, buffer], None, &table_schema, 3)
+            .unwrap();
+        assert_eq!(merged.num_rows(), 3);
+        let ids = merged
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[99, 20, 100]);
     }
 }

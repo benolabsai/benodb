@@ -214,13 +214,14 @@ pub(crate) fn ingest_backpressure_grace_secs() -> f64 {
 // BDB_AUTO_CLUSTER_INDEX / BDB_AUTO_CLUSTER_MIN_ROWS  (consumed by core::table)
 // ---------------------------------------------------------------------------
 
-/// Pure parser for the `BDB_AUTO_CLUSTER_INDEX` off switch: "0"/"off"/"false"/"no"
-/// disables the automatic table-level cluster index build.
-fn parse_auto_cluster_disabled(raw: Option<&str>) -> bool {
+/// Pure parser for the `BDB_AUTO_CLUSTER_INDEX` opt-in switch:
+/// "1"/"on"/"true"/"yes" enables automatic table-level cluster index builds.
+/// Defaults to **off** so bulk ingest commits never trigger unexpected rebuilds.
+fn parse_auto_cluster_enabled(raw: Option<&str>) -> bool {
     raw.map(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
+            "1" | "on" | "true" | "yes"
         )
     })
     .unwrap_or(false)
@@ -228,12 +229,12 @@ fn parse_auto_cluster_disabled(raw: Option<&str>) -> bool {
 
 /// Whether a vector-indexed table above the row threshold builds the
 /// table-level cluster index automatically on commit
-/// (docs/ARCHITECTURE.md, "Table-Level Cluster Indexing"). Default on;
-/// `BDB_AUTO_CLUSTER_INDEX=0` disables it. Resolved once per process.
+/// (docs/ARCHITECTURE.md, "Table-Level Cluster Indexing"). Default **off**
+/// (opt-in); set `BDB_AUTO_CLUSTER_INDEX=1` to enable. Resolved once per process.
 pub(crate) fn auto_cluster_index_enabled() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        !parse_auto_cluster_disabled(std::env::var("BDB_AUTO_CLUSTER_INDEX").ok().as_deref())
+        parse_auto_cluster_enabled(std::env::var("BDB_AUTO_CLUSTER_INDEX").ok().as_deref())
     })
 }
 
@@ -359,11 +360,14 @@ mod tests {
 
     #[test]
     fn auto_cluster_index_switches() {
-        assert!(!parse_auto_cluster_disabled(None));
-        assert!(!parse_auto_cluster_disabled(Some("1")));
-        assert!(parse_auto_cluster_disabled(Some("0")));
-        assert!(parse_auto_cluster_disabled(Some("off")));
-        assert!(parse_auto_cluster_disabled(Some(" FALSE ")));
+        assert!(!parse_auto_cluster_enabled(None));
+        assert!(!parse_auto_cluster_enabled(Some("0")));
+        assert!(!parse_auto_cluster_enabled(Some("off")));
+        assert!(!parse_auto_cluster_enabled(Some(" FALSE ")));
+        assert!(parse_auto_cluster_enabled(Some("1")));
+        assert!(parse_auto_cluster_enabled(Some("on")));
+        assert!(parse_auto_cluster_enabled(Some(" TRUE ")));
+        assert!(parse_auto_cluster_enabled(Some("yes")));
         assert_eq!(auto_cluster_min_rows(None), 250_000);
         assert_eq!(auto_cluster_min_rows(Some("1000")), 1000);
         assert_eq!(auto_cluster_min_rows(Some("0")), 250_000);

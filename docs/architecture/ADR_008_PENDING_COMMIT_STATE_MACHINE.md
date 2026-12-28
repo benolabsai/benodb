@@ -2,7 +2,7 @@
 
 > **Status: implemented (`v0.15.2`, Audit `M2`).**
 > Implemented across [`src/core/table/mod.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/table/mod.rs), [`write.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/table/write.rs), [`read.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/table/read.rs), [`stage.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/table/stage.rs), [`maintenance.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/table/maintenance.rs), [`builder.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/table/builder.rs), [`src/core/wal.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/wal.rs), [`src/core/metadata.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/metadata.rs), [`src/core/manifest/`](https://github.com/benolabsai/benodb/blob/main/src/core/manifest/manager/commit.rs), and [`src/core/catalog/rest.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/catalog/rest.rs).
-> Certified by [`tests/test_m2_commit_state_machine.rs`](https://github.com/benolabsai/benodb/blob/main/tests/test_m2_commit_state_machine.rs) (Pillars 1–9), [`docs/PRODUCTION_READINESS_ASSESSMENT.md`](https://benolabsai.com/docs/guides/production_readiness.html), and [`docs/RECOVERY_RUNBOOK.md`](https://benolabsai.com/docs/guides/recovery_runbook.html).
+> Certified by [`tests/test_m2_commit_state_machine.rs`](https://github.com/benolabsai/benodb/blob/main/tests/test_m2_commit_state_machine.rs) (Pillars 1–9), [`docs/PRODUCTION_READINESS_ASSESSMENT.md`](https://www.benolabsai.com/docs/guides/production_readiness.html), and [`docs/RECOVERY_RUNBOOK.md`](https://www.benolabsai.com/docs/guides/recovery_runbook.html).
 
 ---
 

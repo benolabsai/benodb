@@ -3552,6 +3552,27 @@ class Table:
             table = _coerce_arrow_to_schema(table, schema)
         return self._write_arrow(table, device=device)
 
+    def merge_arrow(
+        self,
+        arrow_table: Any,
+        key_column: Union[str, List[str]],
+        mode: Optional[Any] = None,
+        device: Optional[Any] = None,
+    ):
+        """Merge a PyArrow Table into the table (Upsert) without Pandas conversion."""
+        key_str = ",".join(key_column) if isinstance(key_column, list) else key_column
+        return self._inner.merge_arrow(arrow_table, key_str, mode, device=device)
+
+    def merge_polars(
+        self,
+        df: Any,
+        key_column: Union[str, List[str]],
+        mode: Optional[Any] = None,
+        device: Optional[Any] = None,
+    ):
+        """Merge a Polars DataFrame into the table via zero-copy Arrow."""
+        return self.merge_arrow(df.to_arrow(), key_column, mode, device=device)
+
     def upsert(self, data: Any, key_column: Union[str, List[str]], mode: str = "merge_on_read", device: Optional[Any] = None):
         """Update or insert data using a key column (or list of columns) to avoid duplicates."""
         from .benodb import PyMergeMode
@@ -3561,13 +3582,20 @@ class Table:
         if mode.lower() == "merge_on_write":
             enum_mode = PyMergeMode.MergeOnWrite
             
+        key_str = ",".join(key_column) if isinstance(key_column, list) else key_column
+
+        # Prefer zero-copy PyArrow / Polars paths over Pandas.
+        try:
+            import pyarrow as pa
+            if isinstance(data, pa.Table):
+                return self._inner.merge_arrow(data, key_str, enum_mode, device=device)
+        except ImportError:
+            pass
+        if type(data).__module__.startswith("polars") and hasattr(data, "to_arrow"):
+            return self._inner.merge_arrow(data.to_arrow(), key_str, enum_mode, device=device)
+            
         if isinstance(data, pd.DataFrame):
             processed_df = self._auto_vectorize(data)
-            # If key_column is a list, join it with commas for the Rust side (or update Rust to take list)
-            if isinstance(key_column, list):
-                key_str = ",".join(key_column)
-            else:
-                key_str = key_column
             return self._inner.merge_pandas(processed_df, key_str, enum_mode, device=device)
         
         df = pd.DataFrame(data)
@@ -4192,6 +4220,20 @@ class Table:
     @defer_indexes.setter
     def defer_indexes(self, value):
         self._inner.set_defer_indexes(bool(value))
+
+    @property
+    def auto_cluster_index(self):
+        """Whether automatic table-level cluster index builds run on commit.
+
+        Defaults to **False** (opt-in) so bulk ingest commits never trigger
+        unexpected rebuilds. Set ``table.auto_cluster_index = True`` or
+        ``BDB_AUTO_CLUSTER_INDEX=1`` to opt in.
+        """
+        return self._inner.get_auto_cluster_index()
+
+    @auto_cluster_index.setter
+    def auto_cluster_index(self, value):
+        self._inner.set_auto_cluster_index(bool(value))
 
     def build_deferred_indexes(self):
         """Build indexes skipped while ``defer_indexes`` was set (idempotent)."""

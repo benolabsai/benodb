@@ -887,7 +887,8 @@ impl HybridSegmentWriter {
         let vec_stats = self.compute_vector_stats(batch)?;
 
         // Write Data (Parquet) to temporary file
-        let file = File::create(&tmp_path).context("Failed to create temporary segment file")?;
+        let file = File::create(&tmp_path)
+            .with_context(|| format!("Failed to create temporary segment file: {tmp_path}"))?;
         let mut props_builder = parquet::file::properties::WriterProperties::builder()
             .set_compression(parquet::basic::Compression::UNCOMPRESSED)
             .set_dictionary_enabled(false)

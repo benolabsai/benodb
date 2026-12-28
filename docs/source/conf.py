@@ -36,10 +36,12 @@ author = 'Beno Labs and BenoDB Contributors'
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
 
+# sphinx.ext.viewcode is deliberately absent: it emits _modules/*.html source
+# listings that duplicate the rendered API pages (Search Console reported them
+# as "Duplicate without user-selected canonical").
 extensions = [
     'sphinx.ext.autodoc',
     'sphinx.ext.napoleon',
-    'sphinx.ext.viewcode',
     'myst_parser',
     'sphinx_copybutton',
     'sphinx_design',
@@ -79,6 +81,13 @@ myst_heading_anchors = 4
 
 html_theme = 'furo'
 html_static_path = ['_static']
+
+# Do not publish the raw sources. Sphinx otherwise copies every page's
+# .md/.rst into _sources/ and renders a "View this page" link to it on every
+# page, so search engines index the raw copy as a duplicate of the HTML page.
+# benolabs/website/urls.py answers any leftover _sources/ URL with 410 Gone.
+html_copy_source = False
+html_show_sourcelink = False
 
 # The documentation always renders the site's light theme (see _static/custom.css).
 # Pin both syntax-highlighting styles to the light style so Furo's dark Pygments

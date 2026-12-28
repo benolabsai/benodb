@@ -17,8 +17,9 @@
 #   table3     BigANN 10M concurrency scaling c=1,2,4,8 (BenoDB rows)
 #   table4     Cohere 10M under the Euclidean ground truth; ingest (reused if
 #              present) -> L2 overlay rebuild for SQ8/TQ8/TQ4 -> 13-cell pass
-#   table5     MuSiQue multi-hop evidence retrieval, F32 vs SQ8, five
-#              strategies (the runner builds its table, embeddings, and index)
+#   table5     MuSiQue multi-hop evidence retrieval, F32 vs TQ8 (the engine
+#              default 8-bit quantizer), five strategies (the runner builds
+#              its table, embeddings, and index)
 #   build100m  from-scratch BigANN 100M artifact build for table7/table8
 #              (ingest + cluster index per encoding, ~6 h per arm; guarded,
 #              reuses existing artifacts, not in the default stage list)
@@ -305,10 +306,12 @@ table4() {
 }
 
 # ---------------------------------------------------------------------------
-# Table 5: MuSiQue multi-hop evidence retrieval, F32 vs SQ8, five strategies.
-# The research preset emits vector_only, sql_recursive_join, topological_ppr,
-# two_stage_{minilm,bge} and ppr_rerank_{minilm,bge}; the paper reports the BGE
-# variants. Encoding runs on the first CUDA device when present.
+# Table 5: MuSiQue multi-hop evidence retrieval, F32 vs TQ8, five strategies.
+# TQ8 is the engine default 8-bit quantizer: v0.20.2 gives the 8-bit quantizers
+# a default refine factor of 2, and the automatic table-level cluster index
+# builds TQ8 codes. The research preset emits vector_only, sql_recursive_join,
+# topological_ppr, two_stage_{minilm,bge} and ppr_rerank_{minilm,bge}; the paper
+# reports the BGE variants. Encoding runs on the first CUDA device when present.
 # ---------------------------------------------------------------------------
 table5() {
   say "=== table5: MuSiQue evidence retrieval ==="
@@ -318,7 +321,7 @@ table5() {
   local embed_device=auto
   command -v nvidia-smi >/dev/null 2>&1 && embed_device=cuda
 
-  for mode in f32 sq8; do
+  for mode in f32 tq8; do
     say "table5 mode=$mode preset=research"
     run_scoped "t5-$mode" "$out/graphrag_$mode.log" \
       "$PY" "$B/run_musique_graphrag.py" \
@@ -334,6 +337,7 @@ table5() {
   done
 
   # Entity-centric graph arms (reported as an omitted footnote in the paper).
+  # The auxiliary arms below also run at the engine default TQ8 quantizer.
   say "table5 entity arms"
   run_scoped "t5-entity" "$out/entity_rag.log" \
     "$PY" "$B/run_musique_entity_rag.py" \
@@ -342,7 +346,7 @@ table5() {
       --triplets-json "$B/hippo_openie.json" \
       --sample-manifest "$B/zilliz_manifest.json" \
       --max-questions 1000 --top-k 5 --reranker bge \
-      --mode f32 --hardware d8lds --threads 8 --cache-gb 8 \
+      --mode tq8 --hardware d8lds --threads 8 --cache-gb 8 \
       --embed-device "$embed_device" \
       --out-dir "$out/entity" > "$out/entity_rag.log" 2>&1
   say "entity arms exit=$?"
@@ -357,7 +361,7 @@ table5() {
         --triplets-json "$B/hippo_openie.json" \
         --sample-manifest "$B/zilliz_manifest.json" \
         --max-questions 1000 --top-k 5 --reranker jev \
-        --mode f32 --hardware d8lds --threads 8 --cache-gb 8 \
+        --mode tq8 --hardware d8lds --threads 8 --cache-gb 8 \
         --out-dir "$out/jev" > "$out/parity_jev.log" 2>&1
     say "jev exit=$?"
   else
@@ -374,7 +378,7 @@ table5() {
         --triplets-json "$B/hippo_openie.json" \
         --sample-manifest "$B/zilliz_manifest.json" \
         --max-questions 1000 --top-k 5 --reranker qwen3-both \
-        --mode f32 --hardware d8lds --threads 8 --cache-gb 8 \
+        --mode tq8 --hardware d8lds --threads 8 --cache-gb 8 \
         --out-dir "$out/qwen3" > "$out/parity_qwen3.log" 2>&1
     say "qwen3 exit=$?"
   else

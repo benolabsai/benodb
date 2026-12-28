@@ -48,7 +48,7 @@ These surfaces are covered by CI and are the ones we stand behind:
   pgvector operators, JSON path, graph UDAFs) and the catalog DDL layer
   (`CREATE INDEX`, `ALTER TABLE`, `OPTIMIZE`, `VACUUM`, `ALTER … EXECUTE`).
 - **Python & dbt** — `benodb.Table` / `Session`, `FlightClient`, `SearchClient`
-  (see [`docs/integrations/PYTHON.md`](https://benolabsai.com/docs/integrations/python.html)), plus the [`dbt-benodb`](https://benolabsai.com/docs/integrations/dbt.html) adapter.
+  (see [`docs/integrations/PYTHON.md`](https://www.benolabsai.com/docs/integrations/python.html)), plus the [`dbt-benodb`](https://www.benolabsai.com/docs/integrations/dbt.html) adapter.
 - **Flight SQL** — trusted single-process server-mode surface (see §4).
 - **Untrusted connectors** — MCP server ([`contrib/benodb-mcp`](https://github.com/benolabsai/benodb/tree/main/contrib/benodb-mcp))
   and the OpenSearch/Qdrant-compatible search gateway
@@ -63,7 +63,7 @@ Not part of the supported-core guarantee:
 
 | Surface | Where | Status |
 |---|---|---|
-| Spark connector (`spark-benodb`) | subproject | Experimental / optional native JNI path; see [ADR-007](https://benolabsai.com/docs/guides/adr_007.html) (standard Spark Iceberg reads of BenoDB tables are verified separately via `iceberg-interop.yml`) |
+| Spark connector (`spark-benodb`) | subproject | Experimental / optional native JNI path; see [ADR-007](https://www.benolabsai.com/docs/guides/adr_007.html) (standard Spark Iceberg reads of BenoDB tables are verified separately via `iceberg-interop.yml`) |
 | Trino connector (`trino-benodb`) | subproject | Experimental / optional native JNI path; typed set-returning table functions still open (standard Trino Iceberg reads of BenoDB tables are verified separately via `iceberg-interop.yml`) |
 | Snowflake integration (External Volumes / Open Catalog) | docs / REST | **Untested** against live Snowflake Enterprise accounts; architecture matches Iceberg REST + External Volume specs (`docs/integrations/SNOWFLAKE.md`) |
 | Flink | — | **No bespoke connector.** Integrate via the Iceberg Flink connector + Flight SQL/JDBC |

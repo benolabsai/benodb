@@ -360,6 +360,62 @@ impl InMemoryVectorIndex {
         results
     }
 
+    /// Brute-force search using the shared [`distance`] metric space so results
+    /// merge directly with [`crate::core::index::ClusterIndex`] scores (e.g.
+    /// Euclidean L2 rather than squared L2, Cosine, negative InnerProduct, etc.).
+    pub fn search_with_metric(
+        &self,
+        query: &crate::core::index::VectorValue,
+        k: usize,
+        metric: crate::core::index::VectorMetric,
+        filter: Option<&roaring::RoaringBitmap>,
+    ) -> Vec<(usize, f32)> {
+        if self.count == 0 || k == 0 {
+            return vec![];
+        }
+
+        let query_f32 = match query {
+            crate::core::index::VectorValue::Float32(v) => v,
+            crate::core::index::VectorValue::Float16(v) => v,
+            _ => return vec![],
+        };
+
+        use crate::core::index::{VectorMetric, distance};
+        use rayon::prelude::*;
+        let dim = self.dim;
+
+        let mut results: Vec<(usize, f32)> = self
+            .chunks
+            .par_iter()
+            .flat_map(|chunk| {
+                let rows = chunk.data.len().checked_div(dim).unwrap_or(0);
+                (0..rows).into_par_iter().filter_map(move |local| {
+                    let row = chunk.start_row + local;
+                    if let Some(f) = filter
+                        && !f.contains(row as u32)
+                    {
+                        return None;
+                    }
+                    let start = local * dim;
+                    let vec = &chunk.data[start..start + dim];
+                    let dist = match metric {
+                        VectorMetric::L2 => distance::l2_distance(query_f32, vec),
+                        VectorMetric::Cosine => distance::cosine_distance(query_f32, vec),
+                        VectorMetric::InnerProduct => -distance::dot_product(query_f32, vec),
+                        VectorMetric::L1 => distance::l1_distance(query_f32, vec),
+                        VectorMetric::Hamming => distance::hamming_distance(query_f32, vec),
+                        VectorMetric::Jaccard => distance::jaccard_distance(query_f32, vec),
+                    };
+                    Some((row, dist))
+                })
+            })
+            .collect();
+
+        results.sort_by(|a, b| a.1.total_cmp(&b.1));
+        results.truncate(k);
+        results
+    }
+
     pub fn len(&self) -> usize {
         self.count
     }
@@ -619,5 +675,49 @@ mod tests {
         let results = index.search(&query, 1, None);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1, 0.0); // Exact match
+    }
+
+    #[test]
+    fn test_search_with_metric_matches_cluster_index_space() {
+        use crate::core::index::{VectorMetric, VectorValue};
+        use arrow::array::types::Float32Type;
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let dim = 2usize;
+        let mut index = InMemoryVectorIndex::new(dim);
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+            ),
+            true,
+        )]));
+        // Row 0: [3.0, 0.0], Row 1: [0.0, 4.0]
+        let array = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![Some(vec![Some(3.0), Some(0.0)]), Some(vec![Some(0.0), Some(4.0)])],
+            dim as i32,
+        );
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(array)]).unwrap();
+        index.insert_batch(&batch, "vec", 0).unwrap();
+
+        let query = VectorValue::Float32(vec![0.0, 0.0]);
+        // Euclidean L2 (NOT squared): row 0 = 3.0, row 1 = 4.0.
+        let l2 = index.search_with_metric(&query, 2, VectorMetric::L2, None);
+        assert_eq!(l2[0].0, 0);
+        assert!((l2[0].1 - 3.0).abs() < 1e-5);
+        assert!((l2[1].1 - 4.0).abs() < 1e-5);
+
+        // Cosine: [10.0, 0.0] matches [3.0, 0.0] with distance ~0.0.
+        let q_cos = VectorValue::Float32(vec![10.0, 0.0]);
+        let cos = index.search_with_metric(&q_cos, 1, VectorMetric::Cosine, None);
+        assert_eq!(cos[0].0, 0);
+        assert!(cos[0].1.abs() < 1e-5);
+
+        // InnerProduct: negated dot product so smaller is closer (-40.0 < 0.0).
+        let q_ip = VectorValue::Float32(vec![0.0, 10.0]);
+        let ip = index.search_with_metric(&q_ip, 1, VectorMetric::InnerProduct, None);
+        assert_eq!(ip[0].0, 1);
+        assert!((ip[0].1 - (-40.0)).abs() < 1e-4);
     }
 }

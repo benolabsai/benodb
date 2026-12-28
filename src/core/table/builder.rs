@@ -617,6 +617,7 @@ impl TableBuilder {
                 )),
                 indexed_through_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 defer_indexes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                auto_cluster_index: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             },
 
             catalog_state: crate::core::table::TableCatalogState {
