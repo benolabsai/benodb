@@ -256,6 +256,147 @@ pub fn auto_cluster_count(row_count: u64) -> usize {
     root.clamp(16, DEFAULT_CLUSTER_MAX_COUNT)
 }
 
+/// Search execution scope for [`ClusterIndex`].
+///
+/// - [`ClusterGraphScope::Cluster`] *(default)* — S3-safe 512 MiB sharded
+///   codes-first search.
+/// - [`ClusterGraphScope::Global`] — opt-in disposable global-graph overlay
+///   over flat code positions for local/RAM-resident unfiltered workloads.
+///   Automatically gated on locality and `codes + adjacency <= 0.5 * M`; falls
+///   back cleanly to sharded codes-first whenever ineligible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClusterGraphScope {
+    #[default]
+    Cluster,
+    Global,
+}
+
+/// Magic header for serialized disposable global-graph overlay blobs (`BGGO`).
+pub const GLOBAL_GRAPH_MAGIC: &[u8; 4] = b"BGGO";
+const GLOBAL_GRAPH_VERSION: u32 = 1;
+const GLOBAL_GRAPH_DEGREE: usize = 16;
+
+/// Disposable global CSR graph overlay referencing positions inside the
+/// sharded `cluster-codes` arrays.
+///
+/// Always optional and safe to drop or ignore: the 512 MiB sharded codes-first
+/// layout remains the single source of truth on disk and over object storage.
+#[derive(Debug, Clone)]
+pub struct GlobalGraphOverlay {
+    /// Target max out-degree per node.
+    pub degree: usize,
+    /// Flat CSR row offsets (`len == num_nodes + 1`).
+    pub offsets: Vec<u32>,
+    /// Flat CSR neighbor global node IDs (`len == offsets[num_nodes]`).
+    pub neighbors: Vec<u32>,
+    /// `global_id -> cluster_id`.
+    pub node_cluster: Vec<u32>,
+    /// `global_id -> local_id` within `cluster_id`.
+    pub node_local: Vec<u32>,
+}
+
+impl GlobalGraphOverlay {
+    /// Number of indexed nodes in the overlay.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.node_cluster.len()
+    }
+
+    /// True if the overlay contains no nodes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.node_cluster.is_empty()
+    }
+
+    /// Approximate in-memory / on-disk footprint of the overlay in bytes.
+    pub fn size_bytes(&self) -> u64 {
+        let bytes = self.offsets.len().saturating_mul(4)
+            + self.neighbors.len().saturating_mul(4)
+            + self.node_cluster.len().saturating_mul(4)
+            + self.node_local.len().saturating_mul(4)
+            + 16;
+        bytes as u64
+    }
+
+    /// Serialize the overlay with the `BGGO` v1 header.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let n = self.len() as u32;
+        let e = self.neighbors.len() as u32;
+        let mut out = Vec::with_capacity(self.size_bytes() as usize + 4);
+        out.extend_from_slice(GLOBAL_GRAPH_MAGIC);
+        out.extend_from_slice(&GLOBAL_GRAPH_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.degree as u32).to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&e.to_le_bytes());
+        for &v in &self.offsets {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.neighbors {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.node_cluster {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.node_local {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Deserialize and validate a `BGGO` v1 overlay blob.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 20 || &bytes[0..4] != GLOBAL_GRAPH_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if version != GLOBAL_GRAPH_VERSION {
+            return None;
+        }
+        let degree = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+        let n = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        let e = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+        let expected_u32s = (n + 1).checked_add(e)?.checked_add(n)?.checked_add(n)?;
+        let expected_len = 20usize.checked_add(expected_u32s.checked_mul(4)?)?;
+        if bytes.len() != expected_len {
+            return None;
+        }
+        let mut off = 20usize;
+        let read_vec = |buf: &[u8], pos: &mut usize, count: usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {
+                let val = u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+                v.push(val);
+                *pos += 4;
+            }
+            v
+        };
+        let offsets = read_vec(bytes, &mut off, n + 1);
+        let neighbors = read_vec(bytes, &mut off, e);
+        let node_cluster = read_vec(bytes, &mut off, n);
+        let node_local = read_vec(bytes, &mut off, n);
+        if *offsets.last()? as usize != e {
+            return None;
+        }
+        if neighbors.iter().any(|&nb| nb as usize >= n) {
+            return None;
+        }
+        Some(Self {
+            degree,
+            offsets,
+            neighbors,
+            node_cluster,
+            node_local,
+        })
+    }
+}
+
+/// Estimated adjacency bytes for a global CSR graph with degree `m`.
+#[inline]
+pub fn estimate_global_graph_bytes(row_count: u64, degree: usize) -> u64 {
+    // offsets (4 B) + node_cluster (4 B) + node_local (4 B) + neighbors (m * 4 B)
+    row_count.saturating_mul((degree as u64).saturating_mul(4).saturating_add(12))
+}
+
 /// Default HNSW graph degree.
 pub const DEFAULT_CLUSTER_M: usize = 16;
 
@@ -984,6 +1125,10 @@ pub struct ClusterIndex {
     /// Lazily constructed in-memory centroid routing graph (built only when
     /// `centroids.len() >= CENTROID_GRAPH_MIN_CLUSTERS`).
     centroid_graph: std::sync::OnceLock<Option<CentroidGraph>>,
+    /// Active graph scope (`0 = Cluster`, `1 = Global`). Defaults to `Cluster`.
+    graph_scope: std::sync::atomic::AtomicU8,
+    /// Optional disposable global-graph overlay over `cluster-codes` positions.
+    global_graph: std::sync::OnceLock<Option<GlobalGraphOverlay>>,
     /// Quantizer used for the graph codes, if any.
     pub quantizer: Option<QuantizerImpl>,
     /// `segment_idx -> segment_id`.
@@ -2013,6 +2158,8 @@ impl ClusterIndex {
             metric,
             centroids,
             centroid_graph: std::sync::OnceLock::new(),
+            graph_scope: std::sync::atomic::AtomicU8::new(0),
+            global_graph: std::sync::OnceLock::new(),
             quantizer,
             segment_table,
             manifest_version,
@@ -2827,6 +2974,289 @@ impl ClusterIndex {
         Some(compiled)
     }
 
+    /// Current graph execution scope (default [`ClusterGraphScope::Cluster`]).
+    pub fn graph_scope(&self) -> ClusterGraphScope {
+        if self.graph_scope.load(AtomicOrdering::Relaxed) == 1 {
+            ClusterGraphScope::Global
+        } else {
+            ClusterGraphScope::Cluster
+        }
+    }
+
+    /// Set the opt-in graph execution scope on this [`ClusterIndex`].
+    ///
+    /// Even when set to [`ClusterGraphScope::Global`], queries automatically
+    /// fall back to sharded codes-first whenever the index is remote, exceeds
+    /// `0.5 * effective_memory_bytes()`, or carries a scalar/delete filter.
+    pub fn set_graph_scope(&self, scope: ClusterGraphScope) {
+        let val = match scope {
+            ClusterGraphScope::Cluster => 0,
+            ClusterGraphScope::Global => 1,
+        };
+        self.graph_scope.store(val, AtomicOrdering::Relaxed);
+    }
+
+    /// Whether this index currently satisfies the residency and locality gate
+    /// for a disposable global-graph overlay:
+    /// 1. Local or in-memory shards (never remote S3/GCS/Azure object storage).
+    /// 2. `total_codes_bytes + est_adjacency_bytes <= 0.5 * effective_memory`.
+    pub fn global_graph_eligible(&self) -> bool {
+        let is_local_or_mem =
+            self.local_root.is_some() || self.shards.iter().all(|s| s.file_path.is_none());
+        if !is_local_or_mem {
+            return false;
+        }
+        let budget = crate::core::resources::effective_memory_bytes() / 2;
+        self.global_graph_eligible_within_budget(budget)
+    }
+
+    /// Same eligibility check as [`Self::global_graph_eligible`] against an
+    /// explicit byte budget (useful for deterministic testing).
+    pub fn global_graph_eligible_within_budget(&self, budget_bytes: u64) -> bool {
+        let is_local_or_mem =
+            self.local_root.is_some() || self.shards.iter().all(|s| s.file_path.is_none());
+        if !is_local_or_mem {
+            return false;
+        }
+        let codes_bytes = self.total_codes_bytes();
+        let adj_bytes = estimate_global_graph_bytes(self.record_count.max(0) as u64, GLOBAL_GRAPH_DEGREE);
+        codes_bytes.saturating_add(adj_bytes) <= budget_bytes
+    }
+
+    /// Build and attach the disposable [`GlobalGraphOverlay`] in memory when
+    /// eligible. Returns `Ok(false)` (leaving sharded codes-first active) when
+    /// the index is remote or exceeds `0.5 * effective_memory_bytes()`.
+    pub fn build_global_graph_overlay(&self) -> Result<bool> {
+        if !self.global_graph_eligible() {
+            tracing::info!(
+                column = %self.column,
+                "cluster_index: skipping global graph overlay (remote or exceeds 0.5*M); staying on sharded codes-first"
+            );
+            return Ok(false);
+        }
+        let mut node_cluster: Vec<u32> = Vec::new();
+        let mut node_local: Vec<u32> = Vec::new();
+        let mut cluster_offsets: Vec<(usize, usize, usize)> = Vec::new(); // (cid, start, count)
+        let mut decoded_vecs: Vec<Vec<f32>> = Vec::new();
+
+        for cid in 0..self.centroids.len() {
+            let Some(codes) = self.get_codes(cid) else {
+                continue;
+            };
+            let start = node_cluster.len();
+            let data = codes.data();
+            let stride = codes.code_len;
+            if stride == 0 {
+                continue;
+            }
+            for lid in 0..codes.num_vectors {
+                let raw = &data[lid * stride..(lid + 1) * stride];
+                let vec_f32 = match &self.quantizer {
+                    Some(q) => q.decode(raw),
+                    None if stride == self.dim * 4 => {
+                        let (chunks, _) = raw.as_chunks::<4>();
+                        chunks.iter().map(|&c| f32::from_le_bytes(c)).collect()
+                    }
+                    None => continue,
+                };
+                if vec_f32.len() == self.dim {
+                    node_cluster.push(cid as u32);
+                    node_local.push(lid as u32);
+                    decoded_vecs.push(vec_f32);
+                }
+            }
+            let count = node_cluster.len() - start;
+            if count > 0 {
+                cluster_offsets.push((cid, start, count));
+            }
+        }
+
+        let n = node_cluster.len();
+        if n == 0 {
+            return Ok(false);
+        }
+        let degree = GLOBAL_GRAPH_DEGREE.min(n.saturating_sub(1));
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut neighbors = Vec::with_capacity(n * degree);
+        offsets.push(0);
+
+        // Precompute nearby cluster ranges for cross-cluster navigation bridges.
+        let mut cluster_starts: HashMap<usize, (usize, usize)> = HashMap::with_capacity(cluster_offsets.len());
+        for &(cid, st, cnt) in &cluster_offsets {
+            cluster_starts.insert(cid, (st, cnt));
+        }
+
+        let mut cand: Vec<(u32, f32)> = Vec::with_capacity(64);
+        for gid in 0..n {
+            cand.clear();
+            let cid = node_cluster[gid] as usize;
+            let v = &decoded_vecs[gid];
+            // Intra-cluster candidates + sampled cross-cluster bridges from
+            // the nearest 3 centroids.
+            let near_clusters = self.rank_probes(&self.centroids[cid], 4);
+            for &nb_cid in &near_clusters {
+                if let Some(&(st, cnt)) = cluster_starts.get(&nb_cid) {
+                    let step = if nb_cid == cid {
+                        (cnt / 24).max(1)
+                    } else {
+                        (cnt / 8).max(1)
+                    };
+                    let mut j = (gid * 2654435761usize) % step;
+                    while j < cnt {
+                        let nb_gid = st + j;
+                        if nb_gid != gid {
+                            cand.push((nb_gid as u32, metric_distance(self.metric, v, &decoded_vecs[nb_gid])));
+                        }
+                        j += step;
+                    }
+                }
+            }
+            if cand.len() > degree {
+                cand.select_nth_unstable_by(degree - 1, |a, b| a.1.total_cmp(&b.1));
+                cand.truncate(degree);
+            }
+            cand.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (nb, _) in &cand {
+                neighbors.push(*nb);
+            }
+            offsets.push(neighbors.len() as u32);
+        }
+
+        let overlay = GlobalGraphOverlay {
+            degree,
+            offsets,
+            neighbors,
+            node_cluster,
+            node_local,
+        };
+        let _ = self.global_graph.set(Some(overlay));
+        Ok(true)
+    }
+
+    /// Run a single beam search over the attached [`GlobalGraphOverlay`].
+    fn search_global_graph_overlay(
+        &self,
+        overlay: &GlobalGraphOverlay,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+    ) -> BinaryHeap<TopKCandidate> {
+        use std::cmp::Reverse;
+        let n = overlay.len();
+        let mut out: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
+        if n == 0 || k == 0 {
+            return out;
+        }
+        let prepared = self
+            .quantizer
+            .as_ref()
+            .map(|q| q.prepare_query(query, self.metric));
+
+        // Cache codes slices by cluster_id for fast random-hop scoring.
+        let mut cluster_codes: HashMap<usize, Arc<CachedClusterCodes>> = HashMap::new();
+        let mut f32_scratch: Vec<f32> = Vec::new();
+        let mut score_node = |gid: usize| -> f32 {
+            let cid = overlay.node_cluster[gid] as usize;
+            let lid = overlay.node_local[gid] as usize;
+            let codes = cluster_codes
+                .entry(cid)
+                .or_insert_with(|| self.get_codes(cid).expect("overlay cluster codes resident"));
+            let stride = codes.code_len;
+            let raw = &codes.data()[lid * stride..(lid + 1) * stride];
+            if let Some(ref pq) = prepared {
+                pq.distance(raw)
+            } else if stride == self.dim * 4 {
+                #[cfg(target_endian = "little")]
+                if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(raw) {
+                    return metric_distance(self.metric, query, all_f32);
+                }
+                f32_scratch.resize(self.dim, 0.0);
+                let (chunks, _) = raw.as_chunks::<4>();
+                for (dst, &chunk) in f32_scratch.iter_mut().zip(chunks) {
+                    *dst = f32::from_le_bytes(chunk);
+                }
+                metric_distance(self.metric, query, &f32_scratch)
+            } else {
+                f32::MAX
+            }
+        };
+
+        let beam = ef.max(k).min(n);
+        let mut visited = vec![false; n];
+        #[derive(Clone, Copy)]
+        struct BeamNode(u32, f32);
+        impl PartialEq for BeamNode {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.to_bits() == other.1.to_bits() && self.0 == other.0
+            }
+        }
+        impl Eq for BeamNode {}
+        impl PartialOrd for BeamNode {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for BeamNode {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.1.total_cmp(&other.1).then_with(|| self.0.cmp(&other.0))
+            }
+        }
+
+        let mut frontier: BinaryHeap<Reverse<BeamNode>> = BinaryHeap::with_capacity(beam);
+        let mut best: BinaryHeap<BeamNode> = BinaryHeap::with_capacity(beam + 1);
+        let seeds = 8usize.min(n);
+        let step = (n / seeds).max(1);
+        for s in 0..seeds {
+            let gid = (s * step).min(n - 1);
+            if !visited[gid] {
+                visited[gid] = true;
+                let d = score_node(gid);
+                let node = BeamNode(gid as u32, d);
+                frontier.push(Reverse(node));
+                best.push(node);
+            }
+        }
+
+        while let Some(Reverse(curr)) = frontier.pop() {
+            let worst = best.peek().map_or(f32::INFINITY, |b| b.1);
+            if best.len() >= beam && curr.1 > worst {
+                break;
+            }
+            let start = overlay.offsets[curr.0 as usize] as usize;
+            let end = overlay.offsets[curr.0 as usize + 1] as usize;
+            for &nb in &overlay.neighbors[start..end] {
+                let nb_idx = nb as usize;
+                if visited[nb_idx] {
+                    continue;
+                }
+                visited[nb_idx] = true;
+                let d = score_node(nb_idx);
+                let worst = best.peek().map_or(f32::INFINITY, |b| b.1);
+                if best.len() < beam || d < worst {
+                    let node = BeamNode(nb, d);
+                    frontier.push(Reverse(node));
+                    best.push(node);
+                    if best.len() > beam {
+                        best.pop();
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<BeamNode> = best.into_vec();
+        ranked.sort_unstable();
+        ranked.truncate(k);
+        for node in ranked {
+            let gid = node.0 as usize;
+            out.push(TopKCandidate::new(
+                node.1,
+                overlay.node_cluster[gid] as usize,
+                overlay.node_local[gid] as usize,
+            ));
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn search_with_options(
         &self,
@@ -2843,6 +3273,30 @@ impl ClusterIndex {
         }
         if matches!(row_filter, Some(ClusterRowFilter::Allow(a)) if a.is_empty()) {
             return Ok(Vec::new());
+        }
+
+        // Disposable opt-in global-graph overlay for local/RAM-resident
+        // unfiltered workloads. Falls straight through to sharded codes-first
+        // whenever ineligible, filtered, or not built.
+        if row_filter.is_none()
+            && self.graph_scope() == ClusterGraphScope::Global
+            && matches!(mode, ClusterSearchMode::Auto | ClusterSearchMode::Graph)
+        {
+            if self.global_graph_eligible() {
+                if let Some(Some(overlay)) = self.global_graph.get() {
+                    let ef = ef_search
+                        .unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
+                    let heap = self.search_global_graph_overlay(overlay, query, k, ef);
+                    let mut out = Vec::with_capacity(k);
+                    self.resolve_codes_winners(heap, &mut out);
+                    return Ok(self.finalize_candidates(out, k));
+                }
+            } else {
+                tracing::debug!(
+                    column = %self.column,
+                    "cluster_index: global graph overlay ineligible (remote or exceeds 0.5*M); falling back to sharded codes-first"
+                );
+            }
         }
 
         let probe_ids = self.rank_probes(query, n_probe);
@@ -6925,6 +7379,73 @@ mod tests {
             recall >= 0.75,
             "centroid graph recall@{probes} too low: {recall:.3}"
         );
+    }
+
+    #[test]
+    fn global_graph_overlay_round_trip_gate_and_search() {
+        let dim = 16usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..120u32)
+            .map(|i| {
+                let v = (0..dim)
+                    .map(|d| ((i as usize * 17 + d * 31) % 97) as f32 / 97.0)
+                    .collect();
+                (0u32, i, v)
+            })
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records.clone(),
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            8,
+            0,
+            100,
+        )
+        .unwrap();
+
+        // Gate refuses when budget is too small.
+        assert!(idx.global_graph_eligible());
+        assert!(!idx.global_graph_eligible_within_budget(1024));
+
+        // Build and enable disposable global-graph overlay.
+        assert!(idx.build_global_graph_overlay().unwrap());
+        idx.set_graph_scope(ClusterGraphScope::Global);
+        assert_eq!(idx.graph_scope(), ClusterGraphScope::Global);
+
+        // Serialization round-trip & corrupt-header rejection.
+        let overlay = idx.global_graph.get().unwrap().as_ref().unwrap();
+        let encoded = overlay.to_bytes();
+        let decoded = GlobalGraphOverlay::from_bytes(&encoded).unwrap();
+        assert_eq!(decoded.len(), overlay.len());
+        assert_eq!(decoded.offsets, overlay.offsets);
+        assert_eq!(decoded.neighbors, overlay.neighbors);
+        assert!(GlobalGraphOverlay::from_bytes(b"NOPE").is_none());
+
+        // Exact self-query ranks the queried row first via the overlay.
+        let q = &records[37].2;
+        let hits = idx.search(q, 5, 4, Some(64)).unwrap();
+        assert_eq!(hits.len(), 5);
+        assert_eq!(hits[0].row_id, 37);
+
+        // Filtered queries bypass global-graph overlay cleanly to codes-first.
+        let mut bm = RoaringBitmap::new();
+        bm.insert(12);
+        bm.insert(37);
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm);
+        let allow = ClusterDeleteSet::from_segment_bitmaps(by_seg, 0xCAFE_BABE);
+        let filtered = idx
+            .search_with_mode_and_filter(
+                q,
+                5,
+                4,
+                Some(64),
+                ClusterSearchMode::Auto,
+                Some(&ClusterRowFilter::Allow(allow)),
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].row_id, 37);
     }
 
     #[test]

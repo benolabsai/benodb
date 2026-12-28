@@ -1,7 +1,26 @@
-## [0.21.0] - 2026-12-28 (unreleased)
+## [0.21.0] - 2026-12-29 (unreleased)
 
 ### Added
 
+- **Opt-in disposable global-graph overlay over `cluster-codes`
+  (`src/core/index/cluster_index.rs`)**:
+  - `ClusterGraphScope::{Cluster, Global}` (default `Cluster`) with
+    `ClusterIndex::set_graph_scope()` and `build_global_graph_overlay()`. The
+    mode is selected only by explicit code; there is no environment variable
+    and no automatic activation.
+  - `GlobalGraphOverlay` (`BGGO` v1: degree, CSR offsets, neighbor ids,
+    `node_cluster` / `node_local`) is an in-memory, disposable CSR graph over
+    flat code positions, searched with a single beam search at `ef` and
+    resolved through the existing exact rerank.
+  - Eligibility gate: local or in-memory shards only (never S3/GCS/Azure)
+    and `total_codes_bytes + estimate_global_graph_bytes(rows, m) <= 0.5 * M`
+    against `effective_memory_bytes()`. Filtered or delete-aware queries, and
+    any index that is remote or exceeds the budget, fall back to the standard
+    512 MiB sharded codes-first path. The on-disk layout is unchanged; the
+    overlay is never the source of truth and can be dropped at any time.
+  - Test `global_graph_overlay_round_trip_gate_and_search` covers the budget
+    gate, `BGGO` round-trip and corruption rejection, self-query ranking, and
+    the filtered-query fallback.
 - **Zero-copy `merge_arrow` / `merge_polars` upsert API
   (`src/core/table/merge.rs`, `src/python/table.rs`, `python/benodb/__init__.py`)**:
   - Exposed native Rust `Table::merge_arrow()` and optional `polars` Cargo
