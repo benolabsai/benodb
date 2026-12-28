@@ -114,16 +114,13 @@
   `src/python/table.rs`, `python/benodb/__init__.py`)**:
   Added `Table::set_auto_cluster_index(bool)` / `table.auto_cluster_index` and
   `Table::set_auto_cluster_min_rows(u64)`.
-- **Documentation, benchmarks & articles**:
+- **Documentation & benchmarks**:
   Updated `docs/CONFIGURATION.md` and `docs/RESOURCE_LIMITS.md`, canonicalized
   built docs on `www` (stopped publishing raw sources), added
   `plans/hardware_profile_auto_scaling.md` and `scripts/hardware_matrix.py`,
-  added `lancedb_ivfpq` (`rf=4/25/100`) to
+  and added `lancedb_ivfpq` (`rf=4/25/100`) to
   `benchmarks/competitors/run_competitor.py` with refreshed 1M SIFT artifacts
-  in `benchmarks/competitors/results/embedded_compare_v021/`, and added
-  `notebooks/2026-12-28_benodb_vs_infino_vs_lancedb.ipynb` and
-  `notebooks/2026-12-28_dbt_iceberg_vector_search.ipynb` with their
-  `blog/articles/2026-12-28_*.md` renders.
+  in `benchmarks/competitors/results/embedded_compare_v021/`.
 - **Test coverage**:
   Added tests for S3 client caching, `merge_arrow` / `merge_polars`,
   AVX2/NEON/`dotprod` batched kernels & FastScan, and updated
