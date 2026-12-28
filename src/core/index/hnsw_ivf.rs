@@ -2613,6 +2613,15 @@ impl HnswIvfIndex {
         self.dim
     }
 
+    /// Number of IVF cluster graphs (lists) in this index.
+    ///
+    /// Used by the hardware-profile probe derivation
+    /// (`core::resources::derived_probes_for_index`) to size the per-query
+    /// fan-out from the index it is about to search.
+    pub fn n_lists(&self) -> usize {
+        self.centroids.len().max(self._n_lists)
+    }
+
     /// Set the candidate oversampling factor used before exact InnerProduct
     /// rescoring. Values below `1` are clamped to `1`.
     pub fn with_rescore_oversample(mut self, factor: usize) -> Self {
@@ -2769,7 +2778,8 @@ impl HnswIvfIndex {
         let t_fine_start = std::time::Instant::now();
 
         // Step 2: Search HNSW graphs in selected clusters in parallel (fine search)
-        let ef = ef_search.unwrap_or(if filter.is_some() { 100 } else { 40 });
+        let ef = ef_search
+            .unwrap_or_else(|| crate::core::resources::default_ef_search(k, filter.is_some()));
         let base_cluster_k = (k * 4).max(ef.min(k * 8));
         // For InnerProduct the graph ranks by its own safe, non-negative distance
         // (cosine for the `Dot` variants). Widen the candidate pool so the exact

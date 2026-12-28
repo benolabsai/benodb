@@ -102,6 +102,26 @@ pub struct SnapshotInfo {
     pub parent_version: Option<u64>,
 }
 
+/// Resolved hardware profile and derived planning knobs.
+///
+/// Reported by `Table::stats()` so a result artifact states the machine class
+/// its defaults were derived on (plans/hardware_profile_auto_scaling.md R7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareStats {
+    /// Effective memory budget (cgroup-aware), bytes.
+    pub memory_bytes: u64,
+    /// Logical CPUs visible to the process (cgroup `cpu.max` aware).
+    pub cpus: usize,
+    /// Streaming memory bandwidth used for planning, GB/s.
+    pub memory_stream_gbs: f32,
+    /// PCIe generation of the local NVMe (3/4/5), or 0 when unknown/absent.
+    pub storage_gen: u8,
+    /// Resolved `BDB_CACHE_GB` (memory-derived unless overridden).
+    pub cache_gb: u64,
+    /// Per-query latency budget used to derive `n_probe`, milliseconds.
+    pub search_p50_budget_ms: f32,
+}
+
 /// Observability summary from [`Table::stats_async`] — issue #169.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableStats {
@@ -124,6 +144,8 @@ pub struct TableStats {
     /// Hint: more than one data file and the average file is below the
     /// compaction minimum size (`CompactionOptions::min_file_size_bytes`).
     pub needs_compaction: bool,
+    /// Hardware profile the retrieval defaults were derived from.
+    pub hardware: HardwareStats,
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,6 +1146,17 @@ impl Table {
             current_snapshot,
             snapshot_count,
             needs_compaction,
+            hardware: {
+                let profile = crate::core::resources::HardwareProfile::global();
+                HardwareStats {
+                    memory_bytes: profile.memory_bytes,
+                    cpus: profile.cpus,
+                    memory_stream_gbs: profile.memory_stream_gbs,
+                    storage_gen: profile.storage_gen,
+                    cache_gb: crate::core::resources::cache_gb_from_env(),
+                    search_p50_budget_ms: crate::core::resources::search_p50_budget_ms(),
+                }
+            },
         })
     }
 

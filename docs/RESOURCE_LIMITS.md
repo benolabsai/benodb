@@ -45,7 +45,7 @@ flowchart TD
     G -- "yes" --> PARK["writer parks<br/>tokio::Notify + 250 ms poll"]
     PARK -. "memory_reclaimed" .-> G
 
-    BUF -- "flush<br/>(BDB_CACHE_GB, default 1 GB)" --> SEG["segment write<br/>data parquet + stats"]
+    BUF -- "flush<br/>(BDB_CACHE_GB, default M/8 GiB)" --> SEG["segment write<br/>data parquet + stats"]
     SEG -- "spawn one build per segment" --> GATE["index-build gate<br/>clamp(M / 8 GiB, 1, nproc)<br/>(BDB_INDEX_BUILD_CONCURRENCY)"]
     GATE -- "permit (bounded concurrency)" --> BUILD["build HNSW / TQ4·TQ8 / BM25 / CSR"]
     BUILD -- "release permit" --> NOTIFY["notify(memory_reclaimed)"]
@@ -178,6 +178,25 @@ runtime's worker count:
 | `BDB_MANIFEST_MAX_FILES_BEFORE_CONSOLIDATION` | `32` | Append-only manifest files accumulated before a full-rewrite consolidation. Bounds read cost while amortizing small appends. |
 | `BDB_VACUUM_MIN_FILE_AGE_SECS` | `60` | Grace period before vacuum may delete an unreferenced file; closes the GC-vs-writer race. `0` disables the grace period. |
 | `BDB_NVRTC_PATH` | auto-discovered | Explicit path (file or directory) to the CUDA NVRTC library for GPU index builds. |
+
+## Retrieval-plane defaults (hardware profile)
+
+The search path follows the same rule as the limits above: its defaults come from
+`M` and from the machine, not from constants. See
+[`docs/CONFIGURATION.md`](CONFIGURATION.md#hardware-profile-and-derived-retrieval-defaults)
+for the full description.
+
+| Knob | Default | Effect |
+| --- | --- | --- |
+| segment IVF-HNSW probe count (`n_probe`) | `round(budget_ms * eff_bw / bytes_per_probe)` clamped to 2..32, multiple of 8 | Cluster graphs probed per query; `probes` in `vector_filter` overrides. 16 at 1M x 128-D on DDR4-3200. |
+| `ef_search` (when unset) | `clamp(4 * k, 32, 128)`; floor 100 with a filter | Search beam width. |
+| auto cluster-artifact quantizer | `tq8`, or `tq4` when `rows * (dim + 16) > 0.9 * M` | `BDB_AUTO_CLUSTER_ALGORITHM` overrides. |
+| `BDB_SEARCH_P50_BUDGET_MS` | `5.0` | Per-query latency budget the probe count is derived from. |
+| `BDB_MEMORY_STREAM_GBS` / `BDB_HARDWARE_PROFILE` | probe, then cached | Override the measured streaming bandwidth (GB/s, or a named class). |
+| `BDB_BANDWIDTH_PROBE` | unset (fresh cache, else baseline) | `1` measures bandwidth and rewrites the cache; `0` skips the cache too. |
+
+`table.stats()["hardware"]` reports the resolved profile (`memory_bytes`, `cpus`,
+`memory_stream_gbs`, `storage_gen`, `cache_gb`, `search_p50_budget_ms`).
 
 ## Memory-mapped sidecars and the page cache
 

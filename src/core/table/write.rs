@@ -933,17 +933,47 @@ impl Table {
     /// `BDB_AUTO_CLUSTER_MIN_ROWS` overrides the 250,000-row default.
     /// Quantizer for the auto-built cluster artifact: `BDB_AUTO_CLUSTER_ALGORITHM`
     /// (`tq8` default, `sq8`, `tq4`).
-    fn auto_cluster_algorithm() -> crate::core::manifest::IndexAlgorithm {
+    /// Quantizer for the auto-built cluster artifact. `BDB_AUTO_CLUSTER_ALGORITHM`
+    /// wins when set; otherwise the widest 8-bit code that keeps the codes-only
+    /// artifact inside `0.9 x effective_memory_bytes()` is chosen (R5 in
+    /// plans/hardware_profile_auto_scaling.md): `tq8` when it fits, else `tq4`.
+    /// `f32` is never auto-selected here - the artifact exists to be small.
+    fn auto_cluster_algorithm_for(rows: u64, dim: usize) -> crate::core::manifest::IndexAlgorithm {
         use crate::core::manifest::IndexAlgorithm;
         match std::env::var("BDB_AUTO_CLUSTER_ALGORITHM")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
         {
-            "sq8" | "sq" => IndexAlgorithm::hnsw_sq8(),
-            "tq4" => IndexAlgorithm::hnsw_tq4(),
-            _ => IndexAlgorithm::hnsw_tq8(),
+            Some("sq8") | Some("sq") => return IndexAlgorithm::hnsw_sq8(),
+            Some("tq4") => return IndexAlgorithm::hnsw_tq4(),
+            Some("tq8") => return IndexAlgorithm::hnsw_tq8(),
+            _ => {}
+        }
+        let memory_bytes = crate::core::resources::effective_memory_bytes();
+        let dim = dim.max(1) as u64;
+        let tq8_bytes = rows.saturating_mul(dim + 16);
+        let limit = (memory_bytes as f64 * 0.9) as u64;
+        if tq8_bytes <= limit {
+            IndexAlgorithm::hnsw_tq8()
+        } else {
+            tracing::info!(
+                rows,
+                dim,
+                tq8_bytes,
+                limit,
+                "auto cluster index: tq8 artifact exceeds 0.9 x memory; choosing tq4"
+            );
+            IndexAlgorithm::hnsw_tq4()
+        }
+    }
+
+    /// Dimension of a vector column (`FixedSizeList` size), or 0 when the type
+    /// does not carry a fixed width.
+    fn vector_dim_of(dt: &arrow::datatypes::DataType) -> usize {
+        match dt {
+            arrow::datatypes::DataType::FixedSizeList(_, n) => *n as usize,
+            _ => 0,
         }
     }
 
@@ -977,9 +1007,17 @@ impl Table {
             {
                 continue;
             }
+            let dim = schema
+                .field_with_name(&column)
+                .ok()
+                .map(|f| Self::vector_dim_of(f.data_type()))
+                .unwrap_or(0);
+            let algorithm = Self::auto_cluster_algorithm_for(total_rows, dim);
             tracing::info!(
                 column = %column,
                 rows = total_rows,
+                dim,
+                algorithm = %algorithm,
                 "auto cluster index: building table-level artifact (codes-only, auto k)"
             );
             self.rebuild_cluster_index_with_options(
@@ -988,7 +1026,7 @@ impl Table {
                 0, // codes-only (no per-cluster HNSW graph)
                 200,
                 None,
-                Some(Self::auto_cluster_algorithm()),
+                Some(algorithm),
                 false, // keep the table's configured metric
             )
             .await?;

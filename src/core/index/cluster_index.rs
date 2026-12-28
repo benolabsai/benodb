@@ -2485,7 +2485,7 @@ impl ClusterIndex {
             .as_ref()
             .map(|q| q.prepare_query(query, self.metric));
         let fallback_query = VectorValue::Float32(query.to_vec());
-        let ef = ef_search.unwrap_or(40);
+        let ef = ef_search.unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
         let cluster_k = (k * 4).max(ef.min(k * 8));
         let prefer_codes = !matches!(mode, ClusterSearchMode::Graph);
 
@@ -2590,7 +2590,7 @@ impl ClusterIndex {
             .as_ref()
             .map(|q| q.prepare_query(query, self.metric));
         let fallback_query = VectorValue::Float32(query.to_vec());
-        let ef = ef_search.unwrap_or(40);
+        let ef = ef_search.unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
         let cluster_k = (k * 4).max(ef.min(k * 8));
         let prefer_codes = !matches!(mode, ClusterSearchMode::Graph);
 
