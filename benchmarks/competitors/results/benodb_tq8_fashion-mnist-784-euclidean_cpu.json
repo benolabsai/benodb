@@ -18,15 +18,15 @@
   },
   "queries": 500,
   "k": 10,
-  "build_s": 1.465,
+  "build_s": 1.512,
   "index_mb": 85.07,
   "recall_at_k": 0.9852,
-  "qps": 1385.7,
-  "p50_ms": 0.722,
-  "p99_ms": 0.843,
-  "pure_index_qps": 1871.7,
-  "pure_p50_ms": 0.526,
-  "pure_p99_ms": 0.65,
+  "qps": 1521.7,
+  "p50_ms": 0.649,
+  "p99_ms": 0.833,
+  "pure_index_qps": 2045.5,
+  "pure_p50_ms": 0.481,
+  "pure_p99_ms": 0.628,
   "work_per_query": {
     "graph_nodes_visited": 9363.22,
     "graph_distance_evals": 24636.44
@@ -42,8 +42,8 @@
   },
   "repeats": 3,
   "pure_index_qps_runs": [
-    1871.7,
-    1818.9,
-    1885.1
+    2045.5,
+    2090.0,
+    1926.5
   ]
 }

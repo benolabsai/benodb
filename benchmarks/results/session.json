@@ -688,6 +688,27 @@
           "measured_at": "2026-12-29T03:22:05Z",
           "random_gather_ns_per_access": 7.1916,
           "triad_gbs": 13.556
+        },
+        {
+          "available": true,
+          "matmul_gflops": 168.8677,
+          "measured_at": "2026-12-29T15:30:09Z",
+          "random_gather_ns_per_access": 7.9557,
+          "triad_gbs": 12.1866
+        },
+        {
+          "available": true,
+          "matmul_gflops": 152.224,
+          "measured_at": "2026-12-29T15:30:10Z",
+          "random_gather_ns_per_access": 10.0806,
+          "triad_gbs": 12.5803
+        },
+        {
+          "available": true,
+          "matmul_gflops": 179.0774,
+          "measured_at": "2026-12-29T15:30:10Z",
+          "random_gather_ns_per_access": 7.9764,
+          "triad_gbs": 14.9091
         }
       ],
       "fingerprint": {

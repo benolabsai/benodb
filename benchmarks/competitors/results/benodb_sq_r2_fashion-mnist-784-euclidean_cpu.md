@@ -15,13 +15,13 @@
 | Cores | 8 |
 | RAM (GB) | 16.0 |
 | recall@10 | 0.9976 |
-| QPS | 737.9 |
-| Build time | 4.0s |
+| QPS | 853.8 |
+| Build time | 3.7s |
 | Index size | 85.1 MB |
-| p50 latency | 1.33 ms |
-| p99 latency | 1.78 ms |
-| Pure Index QPS | 1642.1 |
-| Pure Index p50 latency | 0.60 ms |
-| Pure Index p99 latency | 0.82 ms |
+| p50 latency | 1.16 ms |
+| p99 latency | 1.38 ms |
+| Pure Index QPS | 1902.3 |
+| Pure Index p50 latency | 0.52 ms |
+| Pure Index p99 latency | 0.62 ms |
 | graph_nodes_visited / query | 9441.19 |
 | graph_distance_evals / query | 24650.0 |

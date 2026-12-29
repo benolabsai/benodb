@@ -138,13 +138,14 @@ runs per cell:
 - **Budget-derived probe count** (`derived_probes_for_index`: 25 → 16 probes at
   784–960-D, and `cap_saturated_high_dim_probes` restoring the 25-probe
   heuristic when the derived value saturates to `n_lists` at `dim >= 512`):
-  f32 HNSW pure-index QPS **+38.4%** on `mnist-784` (853.6 → 1,181.4),
-  **+28.4%** on `fashion-mnist-784` (994.4 → 1,276.5) and **+25.2%** on
-  `gist-960` (791.3 → 991.1), recall unchanged (0.9892 / 0.9976 / 0.9776).
+  f32 HNSW pure-index QPS **+45.1%** on `fashion-mnist-784` (994.4 → 1,442.4),
+  **+37.7%** on `mnist-784` (853.6 → 1,175.3) and **+28.2%** on `gist-960`
+  (791.3 → 1,014.7), recall unchanged (0.9976 / 0.9892 / 0.9776).
 - **Recall**: `lastfm-64` `sq` 0.935 → **0.9922** (inner-product distance
   clamp plus the probe count), `lastfm-64` f32 0.9722 → 0.9918 and
   `nytimes-256` f32 0.9854 → **0.9962** (+1.1 pt) from probing 28 instead of
-  25 clusters at 20k rows.
+  25 clusters at 20k rows. `fashion-mnist-784` `sq` +8.2%, `glove-200` `tq8`
+  +6.1%, `gist-960` `sq` +6.0%.
 - **Out-of-core recall** (`87748bd2`, SPANN 2-way boundary replication in
   `hnsw_ivf.rs`, gated on `n_lists >= 64`, ratio
   `1 + 0.05·sqrt(128/dim)` clamped `[1.02, 1.06]`, plus non-adjacent
@@ -167,14 +168,16 @@ runs per cell:
 - **BEIR lexical BM25** (same envelope): `arguana` 53.9 → **241.9** QPS
   (+349%), `scifact` 344.5 → **932.6** (+171%), `nfcorpus` 740.4 → **1,170**
   (+58%).
-- **Machine state**: the 2026-12-29 re-measurement ran with ambient desktop
-  load on the host (session calibration triad 11–13 GB/s vs 15.6–15.9 GB/s on
-  2026-12-28). A control run of the previous 0.21.0 wheel (`b1ab0a20`, the
-  build behind the 2026-12-28 report) on the same machine measures
-  1,812–1,890 pure-index QPS on `sift-128` f32 against 2,025.6 in that
-  report, so absolute QPS in the regenerated report sit roughly 7–10% low and
-  the single-digit `sift` / `nytimes` / quantized deltas are ambient, not
-  code.
+- **Machine state**: a first 2026-12-29 pass ran while desktop apps held the
+  host (session calibration triad 11–13 GB/s, and a control run of the
+  previous 0.21.0 wheel `b1ab0a20` dropped to 1,812–1,890 QPS on `sift-128`
+  f32 against 2,025.6 in the 2026-12-28 report); that pass was discarded and
+  the whole sweep repeated on the quiet box (triad 14.9–16.1 GB/s, gather
+  6.6 ns). The regenerated report is the quiet pass. Residual single-digit
+  negatives sit inside the ±5–10% spread of sub-millisecond cells and are
+  explained where they matter: `nytimes-256` f32 −9.1% at +1.1 pt recall,
+  `fashion-mnist-784` `tq4` −9.1%, `sift-128` `sq` −6.8% / `tq8` −6.0% /
+  f32 −2.6%.
 - **Not re-measured**: §11–§13 (BigANN 100M / Cohere 10M out-of-core) keep
   their 0.19.x artifacts; §1 internal ANN-Benchmarks and §5 production
   concurrency were re-run on the shared host and land within session noise

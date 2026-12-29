@@ -13,13 +13,13 @@
 | ef_search | 200 |
 | refine_factor | 1 |
 | recall@10 | 0.9866 |
-| QPS | 1201.9 |
-| Build time | 1.4s |
+| QPS | 1235.0 |
+| Build time | 1.3s |
 | Index size | 32.1 MB |
-| p50 latency | 0.81 ms |
-| p99 latency | 1.19 ms |
-| Pure Index QPS | 1468.6 |
-| Pure Index p50 latency | 0.65 ms |
-| Pure Index p99 latency | 1.00 ms |
+| p50 latency | 0.80 ms |
+| p99 latency | 0.99 ms |
+| Pure Index QPS | 1547.0 |
+| Pure Index p50 latency | 0.64 ms |
+| Pure Index p99 latency | 0.81 ms |
 | graph_nodes_visited / query | 11258.24 |
 | graph_distance_evals / query | 40888.19 |
