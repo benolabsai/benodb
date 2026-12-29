@@ -175,6 +175,18 @@ fn default_probes(n_lists: usize) -> usize {
 /// Only centroids and rows belonging to `allowed_seg_ids` are counted so
 /// partition- or stats-pruned queries stay accurate. Filtered queries apply the
 /// same `max(20).min(n_lists)` floor as `scan/mod.rs`.
+fn router_allowed_list_count(
+    router: &crate::core::index::vector_router::TableVectorRouter,
+    allowed_seg_ids: &HashSet<String>,
+) -> usize {
+    router
+        .segment_indices
+        .iter()
+        .filter(|(seg, _)| allowed_seg_ids.contains(seg))
+        .map(|(_, indices)| indices.len())
+        .sum()
+}
+
 fn derived_router_probes(
     entries: &[ManifestEntry],
     column: &str,
@@ -182,12 +194,7 @@ fn derived_router_probes(
     allowed_seg_ids: &HashSet<String>,
     filtered: bool,
 ) -> usize {
-    let n_lists: usize = router
-        .segment_indices
-        .iter()
-        .filter(|(seg, _)| allowed_seg_ids.contains(seg))
-        .map(|(_, indices)| indices.len())
-        .sum();
+    let n_lists = router_allowed_list_count(router, allowed_seg_ids);
     if n_lists == 0 {
         return 0;
     }
@@ -1362,7 +1369,26 @@ impl Table {
                     }
                     let plan = match &vp.query {
                         crate::core::index::VectorValue::Float32(q_f32) => {
-                            Some(router.route_allowed(q_f32, probes, Some(&allowed_seg_ids)))
+                            if vp.probes.is_some() {
+                                Some(router.route_allowed(q_f32, probes, Some(&allowed_seg_ids)))
+                            } else {
+                                let n_lists = router_allowed_list_count(&router, &allowed_seg_ids);
+                                let min_probes =
+                                    crate::core::resources::adaptive_min_probes(probes, n_lists);
+                                let max_probes = crate::core::resources::adaptive_max_probes(
+                                    n_lists, min_probes,
+                                );
+                                let factor = crate::core::resources::adaptive_probe_factor_for_dim(
+                                    router.dim,
+                                );
+                                Some(router.route_allowed_adaptive(
+                                    q_f32,
+                                    min_probes,
+                                    max_probes,
+                                    factor,
+                                    Some(&allowed_seg_ids),
+                                ))
+                            }
                         }
                         _ => None,
                     };
@@ -3032,7 +3058,22 @@ impl Table {
             if probes > 0
                 && let crate::core::index::VectorValue::Float32(q_f32) = &params.query
             {
-                let plan = router.route_allowed(q_f32, probes, Some(&allowed_seg_ids));
+                let plan = if params.probes.is_some() {
+                    router.route_allowed(q_f32, probes, Some(&allowed_seg_ids))
+                } else {
+                    let n_lists = router_allowed_list_count(&router, &allowed_seg_ids);
+                    let min_probes = crate::core::resources::adaptive_min_probes(probes, n_lists);
+                    let max_probes =
+                        crate::core::resources::adaptive_max_probes(n_lists, min_probes);
+                    let factor = crate::core::resources::adaptive_probe_factor_for_dim(router.dim);
+                    router.route_allowed_adaptive(
+                        q_f32,
+                        min_probes,
+                        max_probes,
+                        factor,
+                        Some(&allowed_seg_ids),
+                    )
+                };
                 if !plan.candidate_segments.is_empty() {
                     let routed: HashSet<String> = router
                         .segment_indices

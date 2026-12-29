@@ -288,6 +288,25 @@ impl TableVectorRouter {
         )
     }
 
+    /// Route a query vector constrained to `allowed_segments` with SPANN-style
+    /// adaptive cluster expansion between `min_probes` and `max_probes`.
+    pub fn route_allowed_adaptive(
+        &self,
+        query_f32: &[f32],
+        min_probes: usize,
+        max_probes: usize,
+        factor: f32,
+        allowed_segments: Option<&HashSet<String>>,
+    ) -> VectorRoutingPlan {
+        self.route_with_policy_allowed_inner(
+            query_f32,
+            min_probes,
+            Some((max_probes, factor)),
+            RoutingPolicy::default(),
+            allowed_segments,
+        )
+    }
+
     /// Route a query vector to candidate segments and their local cluster IDs using a specific policy.
     ///
     /// One pass over the centroid matrix with a bounded top-k heap per segment.
@@ -310,6 +329,17 @@ impl TableVectorRouter {
         policy: RoutingPolicy,
         allowed_segments: Option<&HashSet<String>>,
     ) -> VectorRoutingPlan {
+        self.route_with_policy_allowed_inner(query_f32, probes, None, policy, allowed_segments)
+    }
+
+    fn route_with_policy_allowed_inner(
+        &self,
+        query_f32: &[f32],
+        probes: usize,
+        adaptive_expansion: Option<(usize, f32)>,
+        policy: RoutingPolicy,
+        allowed_segments: Option<&HashSet<String>>,
+    ) -> VectorRoutingPlan {
         if self.is_empty()
             || query_f32.len() != self.dim
             || allowed_segments.is_some_and(HashSet::is_empty)
@@ -328,7 +358,8 @@ impl TableVectorRouter {
         let metric = self.metric;
         let dim = self.dim;
         let matrix = &self.centroid_matrix;
-        let k = probes.max(1);
+        let min_k = probes.max(1);
+        let heap_k = adaptive_expansion.map_or(min_k, |(max_p, _)| max_p.max(min_k));
 
         let mut global_min = f32::MAX;
         let mut candidate_segments = HashSet::new();
@@ -336,7 +367,7 @@ impl TableVectorRouter {
 
         match policy {
             RoutingPolicy::GlobalPruning => {
-                let mut heap = BinaryHeap::with_capacity(k + 1);
+                let mut heap = BinaryHeap::with_capacity(heap_k + 1);
                 for i in 0..self.targets.len() {
                     if !is_allowed(&self.targets[i].0) {
                         continue;
@@ -346,15 +377,25 @@ impl TableVectorRouter {
                     if dist < global_min {
                         global_min = dist;
                     }
-                    push_bounded(&mut heap, k, Candidate { dist, idx: i });
+                    push_bounded(&mut heap, heap_k, Candidate { dist, idx: i });
                 }
+
+                let sorted = heap.into_sorted_vec();
+                let keep = if let Some((max_p, exp_factor)) = adaptive_expansion {
+                    let dists: Vec<f32> = sorted.iter().map(|c| c.dist).collect();
+                    crate::core::resources::select_adaptive_probes_against(
+                        &dists, global_min, min_k, max_p, exp_factor,
+                    )
+                } else {
+                    sorted.len()
+                };
 
                 // Group by borrowed segment id first, then allocate one String
                 // per unique segment instead of two per candidate. The heap
                 // holds unique centroid indices, so cluster ids cannot repeat
                 // within a segment and the old `contains` guard was dead code.
                 let mut by_segment: HashMap<&str, Vec<usize>> = HashMap::new();
-                for cand in heap.into_sorted_vec() {
+                for cand in sorted.into_iter().take(keep) {
                     let (ref seg_id, cluster_id) = self.targets[cand.idx];
                     by_segment
                         .entry(seg_id.as_str())
@@ -372,18 +413,27 @@ impl TableVectorRouter {
                     if !is_allowed(seg_id) {
                         continue;
                     }
-                    let mut heap = BinaryHeap::with_capacity(k + 1);
+                    let mut heap = BinaryHeap::with_capacity(heap_k + 1);
                     for &i in indices {
                         let c = &matrix[i * dim..(i + 1) * dim];
                         let dist = distance_for(metric, query_f32, c);
                         if dist < global_min {
                             global_min = dist;
                         }
-                        push_bounded(&mut heap, k, Candidate { dist, idx: i });
+                        push_bounded(&mut heap, heap_k, Candidate { dist, idx: i });
                     }
-                    let targeted: Vec<usize> = heap
-                        .into_sorted_vec()
+                    let sorted = heap.into_sorted_vec();
+                    let keep = if let Some((max_p, exp_factor)) = adaptive_expansion {
+                        let dists: Vec<f32> = sorted.iter().map(|c| c.dist).collect();
+                        crate::core::resources::select_adaptive_probes(
+                            &dists, min_k, max_p, exp_factor,
+                        )
+                    } else {
+                        sorted.len()
+                    };
+                    let targeted: Vec<usize> = sorted
                         .into_iter()
+                        .take(keep)
                         .map(|c| self.targets[c.idx].1)
                         .collect();
                     candidate_segments.insert(seg_id.clone());
@@ -397,14 +447,14 @@ impl TableVectorRouter {
                 // `partitioned_min`, because 1-centroid segments have no spatial
                 // partitioning and must not pull the pruning threshold below an
                 // actual multi-centroid segment's nearest cluster center.
-                let mut per_segment: Vec<(&String, f32, Vec<usize>, &[usize])> =
+                let mut per_segment: Vec<(&String, f32, Vec<Candidate>, &[usize])> =
                     Vec::with_capacity(self.segment_indices.len());
                 let mut partitioned_min = f32::MAX;
                 for (seg_id, indices) in &self.segment_indices {
                     if !is_allowed(seg_id) {
                         continue;
                     }
-                    let mut heap = BinaryHeap::with_capacity(k + 1);
+                    let mut heap = BinaryHeap::with_capacity(heap_k + 1);
                     let mut seg_best = f32::MAX;
                     for &i in indices {
                         let c = &matrix[i * dim..(i + 1) * dim];
@@ -418,14 +468,14 @@ impl TableVectorRouter {
                         if indices.len() >= 2 && dist < partitioned_min {
                             partitioned_min = dist;
                         }
-                        push_bounded(&mut heap, k, Candidate { dist, idx: i });
+                        push_bounded(&mut heap, heap_k, Candidate { dist, idx: i });
                     }
-                    let targeted: Vec<usize> = heap
-                        .into_sorted_vec()
-                        .into_iter()
-                        .map(|c| self.targets[c.idx].1)
-                        .collect();
-                    per_segment.push((seg_id, seg_best, targeted, indices.as_slice()));
+                    per_segment.push((
+                        seg_id,
+                        seg_best,
+                        heap.into_sorted_vec(),
+                        indices.as_slice(),
+                    ));
                 }
 
                 if per_segment.is_empty() {
@@ -443,13 +493,7 @@ impl TableVectorRouter {
                 };
 
                 // Threshold calculation handling zero / negative inner-product metrics
-                let threshold = if base_min.abs() < 1e-6 {
-                    1e-4
-                } else if base_min < 0.0 {
-                    base_min * (2.0 - factor)
-                } else {
-                    base_min * factor
-                };
+                let threshold = crate::core::resources::adaptive_probe_threshold(base_min, factor);
 
                 // Rank once by best distance; both the threshold filter and the
                 // cap below read from it.
@@ -464,8 +508,23 @@ impl TableVectorRouter {
                 // The cap prunes in that regime, but at a recall cost that has to
                 // be measured deliberately rather than inherited by accident —
                 // see `adaptive_segment_cap_enabled`.
-                let max_segments = routing_max_segments(k, per_segment.len());
-                for (seg_id, seg_best, targeted, indices) in per_segment.iter() {
+                let max_segments = routing_max_segments(min_k, per_segment.len());
+                let select_clusters = |sorted: &[Candidate]| -> Vec<usize> {
+                    let keep = if let Some((max_p, exp_factor)) = adaptive_expansion {
+                        let dists: Vec<f32> = sorted.iter().map(|c| c.dist).collect();
+                        crate::core::resources::select_adaptive_probes_against(
+                            &dists, base_min, min_k, max_p, exp_factor,
+                        )
+                    } else {
+                        sorted.len()
+                    };
+                    sorted
+                        .iter()
+                        .take(keep)
+                        .map(|c| self.targets[c.idx].1)
+                        .collect()
+                };
+                for (seg_id, seg_best, sorted, indices) in per_segment.iter() {
                     if candidate_segments.len() >= max_segments {
                         break;
                     }
@@ -486,16 +545,16 @@ impl TableVectorRouter {
                                 <= threshold);
                     if admit {
                         candidate_segments.insert((*seg_id).clone());
-                        segment_clusters.insert((*seg_id).clone(), targeted.clone());
+                        segment_clusters.insert((*seg_id).clone(), select_clusters(sorted));
                     }
                 }
 
                 // Safety fallback: if the threshold was overly aggressive, admit
                 // the closest segments by rank.
                 if candidate_segments.is_empty() {
-                    for (seg_id, _, targeted, _) in per_segment.iter().take(max_segments) {
+                    for (seg_id, _, sorted, _) in per_segment.iter().take(max_segments) {
                         candidate_segments.insert((*seg_id).clone());
-                        segment_clusters.insert((*seg_id).clone(), targeted.clone());
+                        segment_clusters.insert((*seg_id).clone(), select_clusters(sorted));
                     }
                 }
             }
@@ -863,5 +922,34 @@ mod tests {
         let empty_allowed = HashSet::new();
         let empty_plan = router.route_allowed(&query, 2, Some(&empty_allowed));
         assert!(empty_plan.candidate_segments.is_empty());
+    }
+
+    #[test]
+    fn test_route_allowed_adaptive_expands_ambiguous_queries() {
+        let dim = 2;
+        let query = vec![0.0, 0.0];
+        let mut records = Vec::new();
+        // 5 centroids within 1.35 * 1.0 = 1.35, plus 1 far centroid at 3.0.
+        for (cid, d) in [1.0, 1.05, 1.15, 1.25, 1.30, 3.0].into_iter().enumerate() {
+            records.push(CentroidRecord {
+                segment_id: "seg0".to_string(),
+                cluster_id: cid,
+                centroid: vec![d, 0.0],
+            });
+        }
+        let router = TableVectorRouter::new(dim, VectorMetric::L2, records);
+
+        // Fixed route keeps exactly min_probes (2).
+        let fixed = router.route_allowed(&query, 2, None);
+        assert_eq!(fixed.segment_clusters["seg0"].len(), 2);
+
+        // Adaptive route expands to all 5 centroids within 1.35x, excluding d=3.0.
+        let adaptive = router.route_allowed_adaptive(&query, 2, 6, 1.35, None);
+        assert_eq!(adaptive.segment_clusters["seg0"].len(), 5);
+        assert!(!adaptive.segment_clusters["seg0"].contains(&5));
+
+        // Respects max_probes cap (4).
+        let capped = router.route_allowed_adaptive(&query, 2, 4, 1.35, None);
+        assert_eq!(capped.segment_clusters["seg0"].len(), 4);
     }
 }

@@ -696,7 +696,8 @@ fn rescore_inner_product(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    scored.dedup_by_key(|x| x.0);
+    let mut seen = std::collections::HashSet::with_capacity(k.saturating_mul(2));
+    scored.retain(|x| seen.insert(x.0));
     scored.truncate(k);
     scored
 }
@@ -713,6 +714,66 @@ fn cpu_assignments(
     (0..vectors.len() / dim)
         .into_par_iter()
         .map(|i| find_closest_centroid(&vectors[i * dim..(i + 1) * dim], centroids, metric) as u32)
+        .collect()
+}
+
+/// Compute primary centroid and optional SPANN-style secondary boundary centroid
+/// in a single pass. Replicates into the second-closest cluster whenever
+/// `d2 <= threshold(d1, ratio)` (using squared threshold `ratio^2` for L2 to
+/// avoid a square root).
+fn cpu_assignments_with_boundary(
+    vectors: &[f32],
+    centroids: &[Vec<f32>],
+    dim: usize,
+    metric: VectorMetric,
+    ratio: f32,
+) -> Vec<(u32, Option<u32>)> {
+    let ratio_sq = ratio * ratio;
+    (0..vectors.len() / dim)
+        .into_par_iter()
+        .map(|i| {
+            let v = &vectors[i * dim..(i + 1) * dim];
+            let mut best_dist = f32::MAX;
+            let mut best_c = 0usize;
+            let mut second_dist = f32::MAX;
+            let mut second_c = 0usize;
+            for (c_idx, c) in centroids.iter().enumerate() {
+                let d = match metric {
+                    VectorMetric::L2 => crate::core::index::distance::l2_distance_squared(v, c),
+                    VectorMetric::Cosine => crate::core::index::distance::cosine_distance(v, c),
+                    VectorMetric::InnerProduct => -crate::core::index::distance::dot_product(v, c),
+                    VectorMetric::L1 => crate::core::index::distance::l1_distance(v, c),
+                    VectorMetric::Hamming => crate::core::index::distance::hamming_distance(v, c),
+                    VectorMetric::Jaccard => crate::core::index::distance::jaccard_distance(v, c),
+                };
+                if d < best_dist {
+                    second_dist = best_dist;
+                    second_c = best_c;
+                    best_dist = d;
+                    best_c = c_idx;
+                } else if d < second_dist {
+                    second_dist = d;
+                    second_c = c_idx;
+                }
+            }
+            let secondary = if centroids.len() >= 2 && second_dist.is_finite() {
+                let within = if metric == VectorMetric::L2 {
+                    if best_dist.abs() < 1e-6 {
+                        second_dist <= 1e-8
+                    } else {
+                        second_dist <= best_dist * ratio_sq
+                    }
+                } else {
+                    let threshold =
+                        crate::core::resources::adaptive_probe_threshold(best_dist, ratio);
+                    second_dist <= threshold
+                };
+                within.then_some(second_c as u32)
+            } else {
+                None
+            };
+            (best_c as u32, secondary)
+        })
         .collect()
 }
 
@@ -1339,10 +1400,13 @@ impl HnswIvfIndex {
 
         let centroids_flat: Vec<f32> = centroids.iter().flatten().copied().collect();
         let use_gpu_assign = matches!(metric, VectorMetric::L2);
+        let boundary_ratio = (centroids.len() >= crate::core::resources::SPANN_BOUNDARY_MIN_LISTS)
+            .then(|| crate::core::resources::spann_boundary_ratio_for_dim(dim));
         const ASSIGN_BATCH: usize = 65536;
         let mut ids: Vec<u32> = Vec::with_capacity(ASSIGN_BATCH);
         let mut vecs: Vec<f32> = Vec::with_capacity(ASSIGN_BATCH * dim);
         let mut progress = 0usize;
+        let mut replicated_total = 0usize;
 
         loop {
             ids.clear();
@@ -1366,27 +1430,62 @@ impl HnswIvfIndex {
                 break;
             }
 
-            let assignments: Vec<u32> = match use_gpu_assign {
-                true => {
-                    crate::core::index::gpu::compute_kmeans_assignment(&vecs, &centroids_flat, dim)
-                        .unwrap_or_else(|_| cpu_assignments(&vecs, &centroids, dim, metric))
+            if let Some(ratio) = boundary_ratio {
+                let pairs = cpu_assignments_with_boundary(&vecs, &centroids, dim, metric, ratio);
+                for (k, (c1, c2_opt)) in pairs.into_iter().enumerate() {
+                    let vec_bytes: &[u8] = bytemuck::cast_slice(&vecs[k * dim..(k + 1) * dim]);
+                    let id_bytes = ids[k].to_le_bytes();
+                    if let Some((_, f)) = cluster_files.get_mut(&(c1 as usize)) {
+                        f.write_all(&id_bytes)?;
+                        f.write_all(vec_bytes)?;
+                    }
+                    if let Some(c2) = c2_opt
+                        && let Some((_, f)) = cluster_files.get_mut(&(c2 as usize))
+                    {
+                        f.write_all(&id_bytes)?;
+                        f.write_all(vec_bytes)?;
+                        replicated_total += 1;
+                    }
                 }
-                false => cpu_assignments(&vecs, &centroids, dim, metric),
-            };
+            } else {
+                let assignments: Vec<u32> = match use_gpu_assign {
+                    true => crate::core::index::gpu::compute_kmeans_assignment(
+                        &vecs,
+                        &centroids_flat,
+                        dim,
+                    )
+                    .unwrap_or_else(|_| cpu_assignments(&vecs, &centroids, dim, metric)),
+                    false => cpu_assignments(&vecs, &centroids, dim, metric),
+                };
 
-            for (k, &c) in assignments.iter().enumerate() {
-                if let Some((_, f)) = cluster_files.get_mut(&(c as usize)) {
-                    f.write_all(&ids[k].to_le_bytes())?;
-                    f.write_all(bytemuck::cast_slice(&vecs[k * dim..(k + 1) * dim]))?;
+                for (k, &c) in assignments.iter().enumerate() {
+                    if let Some((_, f)) = cluster_files.get_mut(&(c as usize)) {
+                        f.write_all(&ids[k].to_le_bytes())?;
+                        f.write_all(bytemuck::cast_slice(&vecs[k * dim..(k + 1) * dim]))?;
+                    }
                 }
             }
             progress += ids.len();
             if progress / 100_000 != (progress - ids.len()) / 100_000 {
-                tracing::info!("Bucketed {}/{} vectors...", progress, n_vectors);
+                tracing::info!(
+                    "Bucketed {}/{} vectors (replicated={})...",
+                    progress,
+                    n_vectors,
+                    replicated_total
+                );
             }
             if eof {
                 break;
             }
+        }
+        if replicated_total > 0 {
+            tracing::info!(
+                "SPANN 2-way boundary replication added {} entries ({:.1}%) across {} clusters (ratio={:.3})",
+                replicated_total,
+                100.0 * replicated_total as f64 / progress.max(1) as f64,
+                centroids.len(),
+                boundary_ratio.unwrap_or(1.0)
+            );
         }
 
         // Pass 3: Build HNSW graphs per bucket in parallel, streaming each directly to disk!
@@ -1583,10 +1682,13 @@ impl HnswIvfIndex {
         // the GPU helper implements L2 assignment only.
         let centroids_flat: Vec<f32> = centroids.iter().flatten().copied().collect();
         let use_gpu_assign = matches!(metric, VectorMetric::L2);
+        let boundary_ratio = (centroids.len() >= crate::core::resources::SPANN_BOUNDARY_MIN_LISTS)
+            .then(|| crate::core::resources::spann_boundary_ratio_for_dim(dim));
         const ASSIGN_BATCH: usize = 65536;
         let mut ids: Vec<u32> = Vec::with_capacity(ASSIGN_BATCH);
         let mut vecs: Vec<f32> = Vec::with_capacity(ASSIGN_BATCH * dim);
         let mut progress = 0usize;
+        let mut replicated_total = 0usize;
 
         loop {
             ids.clear();
@@ -1610,27 +1712,62 @@ impl HnswIvfIndex {
                 break;
             }
 
-            let assignments: Vec<u32> = match use_gpu_assign {
-                true => {
-                    crate::core::index::gpu::compute_kmeans_assignment(&vecs, &centroids_flat, dim)
-                        .unwrap_or_else(|_| cpu_assignments(&vecs, &centroids, dim, metric))
+            if let Some(ratio) = boundary_ratio {
+                let pairs = cpu_assignments_with_boundary(&vecs, &centroids, dim, metric, ratio);
+                for (k, (c1, c2_opt)) in pairs.into_iter().enumerate() {
+                    let vec_bytes: &[u8] = bytemuck::cast_slice(&vecs[k * dim..(k + 1) * dim]);
+                    let id_bytes = ids[k].to_le_bytes();
+                    if let Some((_, f)) = cluster_files.get_mut(&(c1 as usize)) {
+                        f.write_all(&id_bytes)?;
+                        f.write_all(vec_bytes)?;
+                    }
+                    if let Some(c2) = c2_opt
+                        && let Some((_, f)) = cluster_files.get_mut(&(c2 as usize))
+                    {
+                        f.write_all(&id_bytes)?;
+                        f.write_all(vec_bytes)?;
+                        replicated_total += 1;
+                    }
                 }
-                false => cpu_assignments(&vecs, &centroids, dim, metric),
-            };
+            } else {
+                let assignments: Vec<u32> = match use_gpu_assign {
+                    true => crate::core::index::gpu::compute_kmeans_assignment(
+                        &vecs,
+                        &centroids_flat,
+                        dim,
+                    )
+                    .unwrap_or_else(|_| cpu_assignments(&vecs, &centroids, dim, metric)),
+                    false => cpu_assignments(&vecs, &centroids, dim, metric),
+                };
 
-            for (k, &c) in assignments.iter().enumerate() {
-                if let Some((_, f)) = cluster_files.get_mut(&(c as usize)) {
-                    f.write_all(&ids[k].to_le_bytes())?;
-                    f.write_all(bytemuck::cast_slice(&vecs[k * dim..(k + 1) * dim]))?;
+                for (k, &c) in assignments.iter().enumerate() {
+                    if let Some((_, f)) = cluster_files.get_mut(&(c as usize)) {
+                        f.write_all(&ids[k].to_le_bytes())?;
+                        f.write_all(bytemuck::cast_slice(&vecs[k * dim..(k + 1) * dim]))?;
+                    }
                 }
             }
             progress += ids.len();
             if progress / 100_000 != (progress - ids.len()) / 100_000 {
-                tracing::info!("Bucketed {}/{} vectors...", progress, n_vectors);
+                tracing::info!(
+                    "Bucketed {}/{} vectors (replicated={})...",
+                    progress,
+                    n_vectors,
+                    replicated_total
+                );
             }
             if eof {
                 break;
             }
+        }
+        if replicated_total > 0 {
+            tracing::info!(
+                "SPANN 2-way boundary replication added {} entries ({:.1}%) across {} clusters (ratio={:.3})",
+                replicated_total,
+                100.0 * replicated_total as f64 / progress.max(1) as f64,
+                centroids.len(),
+                boundary_ratio.unwrap_or(1.0)
+            );
         }
 
         // Pass 3: Build HNSW graphs per bucket — in parallel.
@@ -2661,9 +2798,8 @@ impl HnswIvfIndex {
         )
     }
 
-    /// Find the `n_probe` nearest cluster IDs for `query_f32` using only the
-    /// in-memory centroids matrix (coarse search).
-    pub fn coarse_search_clusters(&self, query_f32: &[f32], n_probe: usize) -> Vec<usize> {
+    /// Compute ascending `(cluster_id, distance)` pairs across all centroids.
+    fn coarse_search_distances(&self, query_f32: &[f32]) -> Vec<(usize, f32)> {
         let all_centroids_flat: Vec<f32> = self.centroids.iter().flatten().cloned().collect();
 
         let distances = crate::core::index::gpu::compute_distance(
@@ -2706,7 +2842,13 @@ impl HnswIvfIndex {
         let mut cluster_distances: Vec<(usize, f32)> = distances.into_iter().enumerate().collect();
         cluster_distances
             .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        cluster_distances
+    }
 
+    /// Find the `n_probe` nearest cluster IDs for `query_f32` using only the
+    /// in-memory centroids matrix (coarse search).
+    pub fn coarse_search_clusters(&self, query_f32: &[f32], n_probe: usize) -> Vec<usize> {
+        let cluster_distances = self.coarse_search_distances(query_f32);
         let total_clusters = self.centroids.len();
         let effective_n_probe = n_probe.clamp(1, total_clusters);
 
@@ -2718,6 +2860,76 @@ impl HnswIvfIndex {
         tracing::debug!("Sorted cluster distances: {:?}", cluster_distances);
         tracing::debug!("Clusters to search: {:?}", clusters_to_search);
         clusters_to_search
+    }
+
+    /// Find candidate cluster IDs using SPANN-style adaptive distance-ratio
+    /// stopping between `min_probes` and `max_probes`.
+    pub fn coarse_search_clusters_adaptive(
+        &self,
+        query_f32: &[f32],
+        min_probes: usize,
+        max_probes: usize,
+        factor: f32,
+    ) -> Vec<usize> {
+        let cluster_distances = self.coarse_search_distances(query_f32);
+        let sorted_dists: Vec<f32> = cluster_distances.iter().map(|(_, d)| *d).collect();
+        let take = crate::core::resources::select_adaptive_probes(
+            &sorted_dists,
+            min_probes,
+            max_probes,
+            factor,
+        );
+        let clusters_to_search: Vec<usize> = cluster_distances
+            .iter()
+            .take(take)
+            .map(|(i, _)| *i)
+            .collect();
+        tracing::debug!(
+            "Adaptive clusters to search: {} (min={}, max={}, factor={})",
+            clusters_to_search.len(),
+            min_probes,
+            max_probes,
+            factor
+        );
+        clusters_to_search
+    }
+
+    /// Search for k nearest neighbors with SPANN-style adaptive probe expansion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_adaptive(
+        &self,
+        query: &VectorValue,
+        k: usize,
+        min_probes: usize,
+        max_probes: usize,
+        factor: f32,
+        filter: Option<&roaring::RoaringBitmap>,
+        ef_search: Option<usize>,
+    ) -> Result<Vec<(usize, f32)>> {
+        let t_start = std::time::Instant::now();
+        let query_f32 = match query {
+            VectorValue::Float32(v) => v,
+            VectorValue::Float16(v) => v,
+            VectorValue::Binary(_) => return Ok(vec![]),
+            VectorValue::Sparse(_) => return Ok(vec![]),
+            VectorValue::Keyword(_) => return Ok(vec![]),
+        };
+        let prepared_query = self
+            .quantizer
+            .as_ref()
+            .map(|q| q.prepare_query(query_f32, self.metric));
+        let clusters_to_search =
+            self.coarse_search_clusters_adaptive(query_f32, min_probes, max_probes, factor);
+        self.search_clusters_internal(
+            query_f32,
+            query,
+            prepared_query.as_ref(),
+            &clusters_to_search,
+            k,
+            filter,
+            ef_search,
+            t_start,
+        )
     }
 
     /// Search for k nearest neighbors
@@ -2863,7 +3075,8 @@ impl HnswIvfIndex {
                     other => other,
                 }
             });
-            merged.dedup_by_key(|x| x.0); // Remove duplicates
+            let mut seen = std::collections::HashSet::with_capacity(k.saturating_mul(2));
+            merged.retain(|x| seen.insert(x.0));
             merged.truncate(k);
             merged
         };
@@ -4172,5 +4385,43 @@ mod tests {
             .is_err(),
             "a non-Parquet cluster blob must be rejected, not panic"
         );
+    }
+
+    #[test]
+    fn cpu_assignments_with_boundary_replicates_close_boundary_vectors() {
+        let centroids = vec![vec![0.0f32, 0.0], vec![10.0, 0.0]];
+        // Vector 0 sits deep in cluster 0 (no replica).
+        // Vector 1 sits near the midpoint (replicates into cluster 1).
+        let flat = vec![1.0f32, 0.0, 4.9, 0.0];
+        let pairs = cpu_assignments_with_boundary(&flat, &centroids, 2, VectorMetric::L2, 1.05);
+        assert_eq!(pairs, vec![(0, None), (0, Some(1))]);
+
+        // Single centroid never produces a secondary replica.
+        let one = vec![vec![0.0f32, 0.0]];
+        let pairs_one = cpu_assignments_with_boundary(&flat, &one, 2, VectorMetric::L2, 1.05);
+        assert_eq!(pairs_one, vec![(0, None), (0, None)]);
+
+        // Cosine boundary check (normalized vectors near 45 deg bisector).
+        let c_cos = vec![vec![1.0f32, 0.0], vec![0.0, 1.0]];
+        let cos_vecs = vec![1.0f32, 0.05, 0.71, 0.70];
+        let pairs_cos =
+            cpu_assignments_with_boundary(&cos_vecs, &c_cos, 2, VectorMetric::Cosine, 1.05);
+        assert_eq!(pairs_cos[0].1, None);
+        assert_eq!(pairs_cos[1], (0, Some(1)));
+    }
+
+    #[test]
+    fn rescore_inner_product_dedups_non_adjacent_replicas() {
+        let query = [1.0f32, 0.0];
+        // Row 10 appears twice with different fallback distances, separated by row 11.
+        let candidates = vec![
+            (10usize, 0.1f32, None),
+            (11usize, 0.2f32, None),
+            (10usize, 0.3f32, None),
+            (12usize, 0.4f32, None),
+        ];
+        let out = rescore_inner_product(&query, candidates, 3);
+        let ids: Vec<usize> = out.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, vec![10, 11, 12]);
     }
 }

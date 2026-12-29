@@ -2983,6 +2983,7 @@ impl HybridReader {
         // (`32 / 16 / 20 / 10`) ignored the index shape and the machine: at 1M
         // rows it probed 32 cluster graphs, 3.3x the cost of the measured
         // optimum for 0.45 recall points.
+        let explicit_probes = probes.is_some();
         let n_probe = probes.unwrap_or_else(|| {
             let rows = self.config.record_count.unwrap_or(0).max(0) as usize;
             let derived = crate::core::resources::derived_probes_for_index(
@@ -3000,13 +3001,22 @@ impl HybridReader {
                 derived
             }
         });
+        let (n_probe, adaptive_max) = if explicit_probes {
+            (n_probe, None)
+        } else {
+            let min_p = crate::core::resources::adaptive_min_probes(n_probe, hnsw_ivf.n_lists());
+            let max_p = crate::core::resources::adaptive_max_probes(hnsw_ivf.n_lists(), min_p);
+            (min_p, Some(max_p))
+        };
         tracing::debug!(
-            "search_hnsw_ivf allowed_bitmap_is_some={}, n_probe={}, n_lists={}",
+            "search_hnsw_ivf allowed_bitmap_is_some={}, n_probe={}, adaptive_max={:?}, n_lists={}",
             allowed_bitmap.is_some(),
             n_probe,
+            adaptive_max,
             hnsw_ivf.n_lists()
         );
 
+        let adaptive_factor = crate::core::resources::adaptive_probe_factor_for_dim(hnsw_ivf.dim());
         let target_clusters_owned = target_clusters.map(|tc| tc.to_vec());
         if hnsw_ivf.is_remote_lazy() {
             let ids_to_hydrate: Vec<usize> = if let Some(ref tc) = target_clusters_owned {
@@ -3015,7 +3025,16 @@ impl HybridReader {
                 match &query {
                     crate::core::index::VectorValue::Float32(v)
                     | crate::core::index::VectorValue::Float16(v) => {
-                        hnsw_ivf.coarse_search_clusters(v, n_probe)
+                        if let Some(max_p) = adaptive_max {
+                            hnsw_ivf.coarse_search_clusters_adaptive(
+                                v,
+                                n_probe,
+                                max_p,
+                                adaptive_factor,
+                            )
+                        } else {
+                            hnsw_ivf.coarse_search_clusters(v, n_probe)
+                        }
                     }
                     _ => Vec::new(),
                 }
@@ -3028,6 +3047,16 @@ impl HybridReader {
                     &query_clone,
                     k,
                     tc,
+                    allowed_bm_clone.as_ref(),
+                    ef_search,
+                )
+            } else if let Some(max_p) = adaptive_max {
+                hnsw_ivf_clone.search_adaptive(
+                    &query_clone,
+                    k,
+                    n_probe,
+                    max_p,
+                    adaptive_factor,
                     allowed_bm_clone.as_ref(),
                     ef_search,
                 )

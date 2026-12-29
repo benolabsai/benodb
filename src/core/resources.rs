@@ -995,14 +995,197 @@ pub fn derived_probes_for_index(
     // (10 x 32 graphs per query), which is exactly the cost this rule exists to
     // remove.
     let budget_ms = search_p50_budget_ms() / segments_in_query.max(1) as f32;
-    derive_n_probe(
+    let derived = derive_n_probe(
         n_lists,
         rows,
         vector_bytes_for_algorithm(algorithm, dim),
         profile.memory_stream_gbs,
         budget_ms,
         cache_bytes,
-    )
+    );
+    cap_saturated_high_dim_probes(derived, n_lists, dim)
+}
+
+/// Minimum dimensionality at which a saturated probe budget is capped back at
+/// the pre-0.21 heuristic (see [`cap_saturated_high_dim_probes`]).
+pub const SATURATED_PROBES_MIN_DIM: usize = 512;
+
+/// The pre-0.21 probe heuristic: `int(sqrt(n_lists)) * 5`, floor 16, capped at
+/// `n_lists`.
+pub fn heuristic_n_probe(n_lists: usize) -> usize {
+    if n_lists == 0 {
+        return 16;
+    }
+    (((n_lists as f64).sqrt() as usize) * 5)
+        .max(16)
+        .min(n_lists)
+}
+
+/// Cap a saturated probe budget back at the sqrt heuristic on wide vectors.
+///
+/// On small tables the latency budget is not binding, so `derive_n_probe`
+/// saturates its 32-probe cap and then `min(n_lists)` — "probe every cluster".
+/// At 20k rows (`n_lists = 28`) the quantized arms of the 784/960-D
+/// ANN-Benchmarks sets got 28 probes against the heuristic's 25: +5.6% graph
+/// visits (10,614 -> 11,212 per query) for **no** recall change (mnist-784
+/// `tq4` 0.9002 and fashion-mnist-784 `tq4` 0.8902 in both 0.19.1 and 0.21.0,
+/// recall is beam-limited there), which cost 5-7% QPS in the container A/B.
+///
+/// The gate is deliberately narrow: only `dim >= 512` and only when the derived
+/// value saturated to `n_lists`. The 64-256-D sets (sift, nytimes, glove,
+/// lastfm) keep their extra probes, where they do buy recall (+1.1 to +2.0 pt),
+/// and the 16-probe f32 wins at 784/960-D are untouched because they never
+/// saturate.
+pub fn cap_saturated_high_dim_probes(probes: usize, n_lists: usize, dim: usize) -> usize {
+    if dim >= SATURATED_PROBES_MIN_DIM && probes >= n_lists {
+        probes.min(heuristic_n_probe(n_lists))
+    } else {
+        probes
+    }
+}
+
+/// Default SPANN-style centroid distance-ratio factor for adaptive multi-probe.
+///
+/// Matches `RoutingPolicy::Adaptive::default()` in `vector_router.rs`. On
+/// 40k-sample sweeps (n_lists=200..217, min=16, max=70), `1.35` keeps median
+/// probes near 20 on SIFT-128 (2% hitting max) while expanding 20% of ambiguous
+/// GloVe-100-angular queries to the ceiling.
+pub const ADAPTIVE_PROBE_FACTOR: f32 = 1.35;
+
+/// Reference dimensionality at which [`ADAPTIVE_PROBE_FACTOR`] applies
+/// unscaled (calibrated on 1M `sift-128-euclidean`).
+pub const ADAPTIVE_PROBE_REF_DIM: f32 = 128.0;
+
+/// Scale the centroid distance-ratio threshold by concentration of measure.
+///
+/// Relative distance spread shrinks roughly as `1 / sqrt(dim)`: on 960-D
+/// `gist-960-euclidean`, an unscaled `1.35` expanded 38.5% of queries to the
+/// ceiling (cutting `f32` pure QPS from 153 to 39), whereas `1.128` keeps `p50`
+/// near 16 and `p90` near 19. On 100-D `glove-100-angular`, it widens to
+/// `1.396` to recover recall on the flatter angular tail.
+///
+/// Clamped to `[1.10, 1.50]`.
+pub fn adaptive_probe_factor_for_dim(dim: usize) -> f32 {
+    if dim == 0 {
+        return ADAPTIVE_PROBE_FACTOR;
+    }
+    let scale = (ADAPTIVE_PROBE_REF_DIM / dim as f32).sqrt();
+    (1.0 + (ADAPTIVE_PROBE_FACTOR - 1.0) * scale).clamp(1.10, 1.50)
+}
+
+/// Upper bound on adaptive probe expansion so very large tables
+/// (`n_lists = 65_536`) do not fan out to thousands of clusters per query.
+pub const ADAPTIVE_MAX_PROBES_CAP: usize = 128;
+
+/// Minimum cluster count before enabling SPANN-style 2-way boundary vector
+/// replication. Below this threshold (e.g. 20k-row tables with `n_lists <= 28`)
+/// queries already cover nearly every cluster, so duplicating entries adds
+/// build/storage cost without recall upside.
+pub const SPANN_BOUNDARY_MIN_LISTS: usize = 64;
+
+/// Concentration-scaled `d2 / d1` ratio for SPANN 2-way boundary replication.
+///
+/// Mirrors [`adaptive_probe_factor_for_dim`]: `1.0 + 0.05 * sqrt(128 / dim)`,
+/// clamped to `[1.02, 1.06]`. Measured extra entries on 25k samples:
+/// `glove-100` (`1.057`) ~24%, `sift-128` (`1.050`) ~38%, `gist-960` (`1.020`) ~25%.
+pub fn spann_boundary_ratio_for_dim(dim: usize) -> f32 {
+    if dim == 0 {
+        return 1.05;
+    }
+    let scale = (ADAPTIVE_PROBE_REF_DIM / dim as f32).sqrt();
+    (1.0 + 0.05 * scale).clamp(1.02, 1.06)
+}
+
+/// Floor applied to adaptive `min_probes` so wide `f32` indexes (e.g. 1M
+/// `gist-960-euclidean`, where `vector_bytes=3840` drops `derive_n_probe` to 8)
+/// do not starve below quantized arms (`16`). Does not alter `derive_n_probe`
+/// itself or exceed `n_lists`.
+pub fn adaptive_min_probes(derived: usize, n_lists: usize) -> usize {
+    if n_lists == 0 {
+        return derived.max(1);
+    }
+    derived.max(16).min(n_lists)
+}
+
+/// Precision-independent upper bound for adaptive probe expansion.
+///
+/// Scales with `sqrt(n_lists) * 5` (via [`heuristic_n_probe`]) capped at
+/// [`ADAPTIVE_MAX_PROBES_CAP`], and never drops below `min_probes` (or exceeds
+/// `n_lists`). Because it does not depend on `vector_bytes`, exact `f32`
+/// indexes get the same recall ceiling as quantized `tq8`/`sq8`/`tq4` indexes.
+pub fn adaptive_max_probes(n_lists: usize, min_probes: usize) -> usize {
+    if n_lists == 0 {
+        return min_probes.max(1);
+    }
+    heuristic_n_probe(n_lists)
+        .min(ADAPTIVE_MAX_PROBES_CAP)
+        .max(min_probes)
+        .min(n_lists)
+        .max(1)
+}
+
+/// Distance threshold corresponding to `d_min` and multiplicative `factor`.
+///
+/// Handles near-zero distances (fixed `1e-4` floor) and negative inner-product
+/// distances (where a looser threshold is less negative: `d_min * (2 - factor)`).
+#[inline]
+pub fn adaptive_probe_threshold(d_min: f32, factor: f32) -> f32 {
+    if !d_min.is_finite() {
+        f32::NEG_INFINITY
+    } else if d_min.abs() < 1e-6 {
+        1e-4
+    } else if d_min < 0.0 {
+        d_min * (2.0 - factor)
+    } else {
+        d_min * factor
+    }
+}
+
+/// Choose how many leading clusters from `sorted_dists` (ascending) to probe.
+///
+/// Starts at `min_probes` and expands while `d <= adaptive_probe_threshold(base_min, factor)`,
+/// up to `max_probes`. Easy, well-clustered queries stop at `min_probes`;
+/// boundary queries on overlapping/angular distributions expand automatically.
+pub fn select_adaptive_probes_against(
+    sorted_dists: &[f32],
+    base_min: f32,
+    min_probes: usize,
+    max_probes: usize,
+    factor: f32,
+) -> usize {
+    let len = sorted_dists.len();
+    if len == 0 {
+        return 0;
+    }
+    let lo = min_probes.max(1).min(len);
+    let hi = max_probes.max(lo).min(len);
+    if lo >= hi || !base_min.is_finite() || factor <= 1.0 {
+        return lo;
+    }
+    let threshold = adaptive_probe_threshold(base_min, factor);
+    let mut count = lo;
+    for &d in &sorted_dists[lo..hi] {
+        if d.is_finite() && d <= threshold {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
+/// Convenience wrapper over [`select_adaptive_probes_against`] using
+/// `sorted_dists[0]` as `base_min`.
+pub fn select_adaptive_probes(
+    sorted_dists: &[f32],
+    min_probes: usize,
+    max_probes: usize,
+    factor: f32,
+) -> usize {
+    let Some(&d_min) = sorted_dists.first() else {
+        return 0;
+    };
+    select_adaptive_probes_against(sorted_dists, d_min, min_probes, max_probes, factor)
 }
 
 #[cfg(test)]
@@ -1195,6 +1378,81 @@ mod tests {
             derive_n_probe(0, 1_000_000, 512, STREAM_BASELINE_GBS, 5.0, 2 * GIB),
             16
         );
+    }
+
+    #[test]
+    fn saturated_probes_are_capped_only_on_wide_vectors() {
+        // 20k rows -> 28 lists; quantized arms saturate to 28 probes there.
+        // 784/960-D rows are capped back at the sqrt heuristic (25), where the
+        // extra clusters cost 5.6% graph visits and bought no recall.
+        assert_eq!(cap_saturated_high_dim_probes(28, 28, 784), 25);
+        assert_eq!(cap_saturated_high_dim_probes(28, 28, 960), 25);
+        assert_eq!(cap_saturated_high_dim_probes(28, 28, 512), 25);
+        // Low-dimensional sets keep their extra probes: they buy recall there.
+        assert_eq!(cap_saturated_high_dim_probes(28, 28, 256), 28);
+        assert_eq!(cap_saturated_high_dim_probes(28, 28, 128), 28);
+        // A non-saturated derived value is untouched at any dimension
+        // (the 1M f32 optimum is 16 probes).
+        assert_eq!(cap_saturated_high_dim_probes(16, 200, 784), 16);
+        assert_eq!(heuristic_n_probe(28), 25);
+        assert_eq!(heuristic_n_probe(0), 16);
+    }
+
+    #[test]
+    fn adaptive_max_probes_scales_with_lists_and_ignores_precision() {
+        assert_eq!(adaptive_max_probes(28, 25), 25);
+        assert_eq!(adaptive_max_probes(28, 28), 28);
+        assert_eq!(adaptive_max_probes(200, 16), 70);
+        assert_eq!(adaptive_max_probes(217, 24), 70);
+        assert_eq!(adaptive_max_probes(217, 32), 70);
+        assert_eq!(adaptive_max_probes(512, 16), 110);
+        assert_eq!(adaptive_max_probes(1_024, 16), ADAPTIVE_MAX_PROBES_CAP);
+        assert_eq!(adaptive_max_probes(65_536, 16), ADAPTIVE_MAX_PROBES_CAP);
+        assert_eq!(adaptive_max_probes(0, 16), 16);
+    }
+
+    #[test]
+    fn select_adaptive_probes_expands_only_within_ratio() {
+        assert_eq!(select_adaptive_probes(&[], 16, 70, 1.35), 0);
+
+        // Well-clustered query: stops right at min_probes.
+        let tight = [1.0, 1.05, 1.5, 1.8, 2.1];
+        assert_eq!(select_adaptive_probes(&tight, 2, 5, 1.35), 2);
+
+        // Ambiguous query: expands past min_probes while <= 1.35 * d_min.
+        let flat = [1.0, 1.05, 1.15, 1.30, 1.34, 1.40];
+        assert_eq!(select_adaptive_probes(&flat, 2, 6, 1.35), 5);
+        // Respects max_probes cap.
+        assert_eq!(select_adaptive_probes(&flat, 2, 4, 1.35), 4);
+
+        // Negative inner-product distances: threshold is d_min * (2 - factor).
+        let neg_ip = [-1.0, -0.9, -0.8, -0.7, -0.6];
+        assert_eq!(select_adaptive_probes(&neg_ip, 2, 5, 1.35), 4);
+
+        // Zero minimum distance uses 1e-4 absolute floor.
+        let zeros = [0.0, 1e-5, 5e-5, 2e-4];
+        assert_eq!(select_adaptive_probes(&zeros, 1, 4, 1.35), 3);
+
+        // Secondary segment against a tighter global base_min does not over-expand.
+        let sec = [1.2, 1.3, 1.4, 1.5];
+        assert_eq!(select_adaptive_probes_against(&sec, 1.0, 2, 4, 1.35), 2);
+    }
+
+    #[test]
+    fn adaptive_probe_factor_scales_with_dim() {
+        assert!((adaptive_probe_factor_for_dim(128) - 1.35).abs() < 1e-4);
+        assert!(adaptive_probe_factor_for_dim(100) > 1.35);
+        assert!(adaptive_probe_factor_for_dim(960) < 1.15);
+        assert!(adaptive_probe_factor_for_dim(960) >= 1.10);
+        assert_eq!(adaptive_probe_factor_for_dim(10_000), 1.10);
+        assert_eq!(adaptive_probe_factor_for_dim(8), 1.50);
+        assert_eq!(adaptive_probe_factor_for_dim(0), ADAPTIVE_PROBE_FACTOR);
+        assert_eq!(adaptive_min_probes(8, 200), 16);
+        assert_eq!(adaptive_min_probes(24, 217), 24);
+        assert_eq!(adaptive_min_probes(8, 10), 10);
+        assert!((spann_boundary_ratio_for_dim(128) - 1.05).abs() < 1e-4);
+        assert!(spann_boundary_ratio_for_dim(100) > 1.05);
+        assert_eq!(spann_boundary_ratio_for_dim(960), 1.02);
     }
 
     #[test]
