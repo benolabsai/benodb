@@ -78,14 +78,14 @@ runtimes (kernel and precision differences).
 - Every write goes through the engine's own Arrow ingest path — schema
   validation, dimension checks, WAL durability — regardless of which runtime
   produced the tensors.
-- `table.set_property("benodb.embedding.model", ...)` (and optionally
-  `benodb.embedding.dim`; derived automatically for known models) records
-  embedding provenance in the Iceberg table metadata so other engines (Spark,
-  Trino, PyIceberg) see which model and dimension produced the vectors.
-  Once a table holds data, changing or removing a declared model is rejected.
-  `table.define_embedding(column, model=...)` is separate: it configures an
-  in-memory Python helper for auto-vectorization during subsequent `write()`
-  calls and does not persist table properties.
+- `table.set_embedding_provenance(model, dim=None, provider=None, endpoint=None, query_prefix=None)`
+  (delegating to `set_properties()` for `benodb.embedding.*`; `dim` is derived
+  automatically for known models when omitted) records embedding provenance in
+  the Iceberg table metadata so other engines (Spark, Trino, PyIceberg) see
+  which model and dimension produced the vectors. Once a table holds data,
+  changing or removing a declared model is rejected. `table.define_embedding(column, model=...)`
+  is separate: it configures an in-memory Python helper for auto-vectorization
+  during subsequent `write()` calls and does not persist table properties.
 
 ### 2. DLPack — zero-copy CPU tensor bridge (Python PyTorch)
 

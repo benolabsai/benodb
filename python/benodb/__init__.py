@@ -3472,6 +3472,59 @@ class Table:
             "vector_column": vector_column or f"{column}_vector"
         }
 
+    def set_embedding_provenance(
+        self,
+        model: str,
+        dim: Optional[int] = None,
+        provider: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        query_prefix: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Persist table-level ``benodb.embedding.*`` provenance metadata (#186).
+
+        Delegates to ``set_properties()`` so the engine automatically derives
+        ``benodb.embedding.dim`` for known models (when ``dim`` is omitted) and
+        locks the declared model once the table contains data.
+
+        Unlike ``define_embedding()``, which only configures in-memory Python
+        auto-vectorization during ``write()``, this commits Iceberg table
+        properties immediately so Spark, Trino, and PyIceberg see which
+        embedding space produced the vectors.
+
+        Args:
+            model: Non-empty model identifier (e.g. ``"BAAI/bge-small-en-v1.5"``).
+            dim: Optional positive integer vector dimension (overrides curated
+                model-map lookup; required for custom or MRL-truncated models).
+            provider: Optional embedding provider name (e.g. ``"local"``, ``"openai"``).
+            endpoint: Optional embedding endpoint URL.
+            query_prefix: Optional query instruction prefix (empty string ``""``
+                is preserved to explicitly disable a default prefix).
+
+        Returns:
+            The ``benodb.embedding.*`` property dict committed to the table.
+        """
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
+        props: Dict[str, str] = {"benodb.embedding.model": model.strip()}
+        if dim is not None:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                raise ValueError("dim must be a positive integer")
+            props["benodb.embedding.dim"] = str(dim)
+        if provider is not None:
+            if not isinstance(provider, str) or not provider.strip():
+                raise ValueError("provider must be a non-empty string")
+            props["benodb.embedding.provider"] = provider.strip()
+        if endpoint is not None:
+            if not isinstance(endpoint, str) or not endpoint.strip():
+                raise ValueError("endpoint must be a non-empty string")
+            props["benodb.embedding.endpoint"] = endpoint.strip()
+        if query_prefix is not None:
+            if not isinstance(query_prefix, str):
+                raise ValueError("query_prefix must be a string")
+            props["benodb.embedding.query_prefix"] = query_prefix
+        self.set_properties(props)
+        return props
+
     def write(self, data: Any, device: Optional[Any] = None, mode: str = "append"):
         """
         Write data to the table, automatically generating embeddings for configured columns.
