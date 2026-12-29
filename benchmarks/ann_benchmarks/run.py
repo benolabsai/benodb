@@ -187,6 +187,12 @@ def main() -> None:
     ap.add_argument("--ef-construction", type=int, default=200, help="HNSW ef_construction (quality)")
     ap.add_argument("--ef-search", type=int, default=200, help="HNSW ef_search (query beam width)")
     ap.add_argument(
+        "--probes",
+        type=int,
+        default=0,
+        help="pin the IVF probe count (0 = let the engine derive it)",
+    )
+    ap.add_argument(
         "--refine-factor",
         type=int,
         default=1,
@@ -338,6 +344,7 @@ def main() -> None:
             # implicit default (such as hnsw_tq4, whose default when omitted is 4)
             # otherwise silently apply Stage 2 rescoring on the unrefined pass.
             "refine_factor": rf,
+            **({"probes": int(args.probes)} if int(args.probes) > 0 else {}),
         }
 
     def _index_query(i: int) -> None:
