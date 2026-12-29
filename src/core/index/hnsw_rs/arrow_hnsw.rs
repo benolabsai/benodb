@@ -578,36 +578,40 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
                 }
             }
 
-            let mut unvisited: Vec<usize> = Vec::with_capacity(64);
-            while let Some(c) = candidate_points.pop() {
-                work.nodes += 1;
-                if return_points.len() >= ef && -(c.dist) > worst_dist {
-                    break;
-                }
+            // Hoist uniform vector buffer metadata out of the hot loop to avoid
+            // repeated Arrow array indirections and branch checks per neighbor.
+            let vec_stride = self.vec_stride;
+            let vec_base = self.vec_base_offset;
+            let vec_data: &[u8] = if vec_stride != 0 {
+                self.vector_array.value_data()
+            } else {
+                &[]
+            };
+            let is_layer0 = layer == 0;
+            let layer0_ranges = &self.layer0_ranges;
+            let flat_values = self.neighbors_flat.values();
 
-                unvisited.clear();
-                self.with_neighbors(c.idx as usize, layer, |neighbors| {
-                    for &e_idx in neighbors {
-                        let idx = e_idx as usize;
-                        if idx < num_nodes && visited.insert(idx) {
-                            unvisited.push(idx);
-                        }
-                    }
-                });
-
-                // Look-ahead-2 software prefetch matching Lance's HNSW loop.
-                if let Some(&p0) = unvisited.first() {
-                    prefetch_bytes(self.vector_bytes(p0));
+            // Helper: slice one neighbor's raw code bytes using hoisted state.
+            let raw_bytes = |idx: usize| -> &[u8] {
+                if vec_stride != 0 {
+                    let start = vec_base + idx * vec_stride;
+                    &vec_data[start..start + vec_stride]
+                } else {
+                    self.vector_array.value(idx)
                 }
-                if let Some(&p1) = unvisited.get(1) {
-                    prefetch_bytes(self.vector_bytes(p1));
-                }
+            };
 
-                for (pos, &e_idx) in unvisited.iter().enumerate() {
-                    if let Some(&pf) = unvisited.get(pos + 2) {
-                        prefetch_bytes(self.vector_bytes(pf));
-                    }
-                    let v_slice = self.get_vector_slice(e_idx, &mut scratch);
+            // Evaluate one unvisited neighbor using already-sliced raw bytes.
+            macro_rules! eval_neighbor {
+                ($e_idx:expr, $bytes:expr) => {{
+                    let e_idx = $e_idx;
+                    let bytes = $bytes;
+                    let v_slice = if let Some(s) = T::slice_from_bytes(bytes) {
+                        s
+                    } else {
+                        scratch = T::from_bytes(bytes);
+                        scratch.as_slice()
+                    };
                     let e_dist = score_fn(v_slice);
                     work.evals += 1;
 
@@ -640,6 +644,51 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
                             }
                         }
                     }
+                }};
+            }
+
+            while let Some(c) = candidate_points.pop() {
+                work.nodes += 1;
+                if return_points.len() >= ef && -(c.dist) > worst_dist {
+                    break;
+                }
+
+                let c_idx = c.idx as usize;
+                let neighbors: &[u32] = if is_layer0 {
+                    if let Some(&(start, end)) = layer0_ranges.get(c_idx) {
+                        &flat_values[start as usize..end as usize]
+                    } else {
+                        &[]
+                    }
+                } else {
+                    let l1_start = self.l0_offsets[c_idx] as usize;
+                    let l1_end = self.l0_offsets[c_idx + 1] as usize;
+                    if layer < l1_end - l1_start {
+                        let l1_idx = l1_start + layer;
+                        let u_start = self.l1_offsets[l1_idx] as usize;
+                        let u_end = self.l1_offsets[l1_idx + 1] as usize;
+                        &flat_values[u_start..u_end]
+                    } else {
+                        &[]
+                    }
+                };
+
+                // Single-pass look-ahead-1 software prefetch: zero heap
+                // allocation, zero secondary `unvisited` buffer, and one byte
+                // slice lookup per unvisited neighbor.
+                let mut pending: Option<(usize, &[u8])> = None;
+                for &e_idx in neighbors {
+                    let idx = e_idx as usize;
+                    if idx < num_nodes && visited.insert(idx) {
+                        let next_bytes = raw_bytes(idx);
+                        prefetch_bytes(next_bytes);
+                        if let Some((prev_idx, prev_bytes)) = pending.replace((idx, next_bytes)) {
+                            eval_neighbor!(prev_idx, prev_bytes);
+                        }
+                    }
+                }
+                if let Some((last_idx, last_bytes)) = pending {
+                    eval_neighbor!(last_idx, last_bytes);
                 }
             }
         });
