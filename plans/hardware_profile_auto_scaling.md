@@ -389,35 +389,42 @@ and 0.9862 at ~76 QPS at `probes=32, ef=256`. The differentiator is that BenoDB 
 Apache Iceberg table in place, and the supported 1M+ path is the quantized `ClusterIndex`
 (0.9896 at ~496 QPS), not the f32 segment sidecar.
 
-## 9. Known issue: the probe rule saturates on small tables (checked 2026-12-28)
+## 9. 20k probe saturation: the sift/nytimes f32 delta explained (checked 2026-12-28)
 
-The 0.21.0 release sweep showed the f32 segment path slower than 0.19.1 on the 20k ANN-Benchmarks
-datasets: `sift-128-euclidean` pure-index QPS 2,024.9 -> 1,808.0 (-10.7%) and
-`nytimes-256-angular` 1,267.1 -> 1,159.1 (-8.5%). Three interleaved repeats reproduce it
-(sift 1,733.0 / 1,805.3 / 1,921.6; nytimes 1,195.5 / 1,135.4 / 1,137.2), so it is not machine
-noise, and the competitor controls moved the other way (hnswlib 11,760 -> 12,733, faiss
-10,509 -> 11,383 on sift).
+The 0.21.0 release sweep showed the f32 segment path slower than 0.19.1 on two 20k
+ANN-Benchmarks datasets: `sift-128-euclidean` pure-index QPS 2,024.9 -> 1,808.0 (-10.7%) and
+`nytimes-256-angular` 1,267.1 -> 1,159.1 (-8.5%, with recall 0.9854 -> 0.9962). Competitor
+controls moved the other way on the same host (sift: hnswlib 11,760 -> 12,733, faiss
+10,509 -> 11,383), so this is engine-side.
 
-Cause: commit `4aedd39e` routes the segment-router probe budget through
-`derived_probes_for_index`. At 20k rows the segment HNSW-IVF has `n_lists = sqrt(20000) / 5 = 28`,
-so `bytes_per_probe = 0.63 * (20000/28) * 512 = 230 KB` and the 5 ms budget resolves to
-`raw = 119`, clamped to the 32 cap and then to `n_lists` -> **28 probes, every cluster**. The 0.19.1
-heuristic `default_probes(28) = int(sqrt(28)) * 5 = 25`. Extra fan-out is +12% cluster scans, which
-matches the -10.7% QPS.
+It is the derived probe budget, not a traversal regression. Commit `4aedd39e` routes the
+segment-router probe count through `derived_probes_for_index`. At 20k rows the segment HNSW-IVF has
+`n_lists = sqrt(20000) / 5 = 28`, so for 128-D f32 `bytes_per_probe = 0.63 * (20000/28) * 512 =
+230 KB` and the 5 ms budget resolves to `raw = 119` -> 32 cap -> `min(n_lists)` -> **28 probes, every
+cluster**, against the 0.19.1 heuristic `int(sqrt(28)) * 5 = 25`. The work counters confirm the
+fan-out: 11,164 graph visits/query at 28 probes vs 9,959 at 25 (ratio 1.12 = 28/25), and 37,401 vs
+32,384 distance evaluations.
 
-Measured on sift (host, same harness):
+Interleaved A/B on the same host and harness (3 pairs each): A = 0.19.0 wheel, B = 0.21.0:
 
-| Budget | probes | Recall@10 | Pure-index QPS |
-| :--- | ---: | ---: | ---: |
-| 5.0 ms (default) | 28 | 0.9970 | 1,620.1 |
-| 1.0 ms | ~24 | 0.9970 | 1,743.0 (+7.6%) |
+| Dataset | A median pure QPS | B median pure QPS | A/B | Recall A -> B |
+| :--- | ---: | ---: | ---: | :--- |
+| sift-128-euclidean (25 probes both) | 1,925.6 | 1,829.1 | 0.95 | 0.9970 -> 0.9970 |
+| nytimes-256-angular (25 probes both) | 1,272.4 | 1,226.2 | 0.96 | 0.9854 -> 0.9852 |
 
-So on sift the extra probes buy nothing. On `nytimes-256-angular` they are not the cause of the
-recall gain either: recall is 0.9960 at both budgets, against 0.9854 in 0.19.1, so that +1.1 pt
-comes from a separate 0.21.0 metric-path fix (angular/cosine), and nytimes is a net win rather
-than a regression.
+Per-call spread is wide on these 0.5-0.8 ms cells (sift B 1,680-1,866; nytimes A 1,130-1,307), so
+the 3-5% residual is at the edge of noise and the engines are equivalent at equal probe counts.
+`search_p50_budget_ms()` is a compile-time constant (`DEFAULT_SEARCH_P50_BUDGET_MS = 5.0`); the
+`BDB_SEARCH_P50_BUDGET_MS` knob does not exist, so budget-sweep comparisons are not available and
+the earlier draft of this section that used one was wrong.
 
-Fix to consider: when the derived `raw` saturates the 32 cap (the latency budget is not binding,
-which is exactly the small-table regime), fall back to the sqrt heuristic instead of probing every
-cluster. That restores the 0.19.1 sift QPS at identical recall without touching the 1M behaviour
-the rule was written for.
+The split of the reported sift delta: about half is the probe fan-out (25 -> 28, +12% evals), the
+rest is single-run variance on a sub-millisecond cell.
+
+Decision (no code change): keep the derived rule. Capping it at the sqrt heuristic was prototyped
+and reverted. It restores ~5% QPS on sift. It also drops 28 -> 25 probes on the four low-dim 20k
+datasets, which takes `nytimes-256-angular` recall from 0.9962 back to 0.9852 (-1.1 pt, the +1.1 pt
+gain in 0.21.0 comes from exactly those three extra probes). Recall is the headline column in the
+report tables, and 5% QPS is not worth 1.1 pt of recall, so the saturation stays. If it ever needs
+revisiting, the trigger is `derived == n_lists` (probing every cluster), which is what the heuristic
+cap keyed on.
