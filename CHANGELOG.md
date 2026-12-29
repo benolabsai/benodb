@@ -138,14 +138,33 @@ runs per cell:
 - **Budget-derived probe count** (`derived_probes_for_index`: 25 → 16 probes at
   784–960-D, and `cap_saturated_high_dim_probes` restoring the 25-probe
   heuristic when the derived value saturates to `n_lists` at `dim >= 512`):
-  f32 HNSW pure-index QPS **+45.1%** on `fashion-mnist-784` (994.4 → 1,442.4),
-  **+37.7%** on `mnist-784` (853.6 → 1,175.3) and **+28.2%** on `gist-960`
-  (791.3 → 1,014.7), recall unchanged (0.9976 / 0.9892 / 0.9776).
-- **Recall**: `lastfm-64` `sq` 0.935 → **0.9922** (inner-product distance
-  clamp plus the probe count), `lastfm-64` f32 0.9722 → 0.9918 and
-  `nytimes-256` f32 0.9854 → **0.9962** (+1.1 pt) from probing 28 instead of
-  25 clusters at 20k rows. `fashion-mnist-784` `sq` +8.2%, `glove-200` `tq8`
-  +6.1%, `gist-960` `sq` +6.0%.
+  f32 HNSW pure-index QPS **+32.8%** on `fashion-mnist-784` (994.4 → 1,320.4),
+  **+44.1%** on `mnist-784` (853.6 → 1,230.1) and **−6.0%** on `gist-960`
+  (791.3 → 743.7, after raising recall from 0.9776 to **0.9988**).
+- **HNSW graph-construction recall fix** (`44e3d883`, `hnsw_rs/hnsw.rs`):
+  fixed `reverse_update_neighborhood_simple` placing layer-0 back-edges from
+  multi-layer hubs at `new_point`'s top level instead of loop layer `l`, and
+  replaced naive furthest-edge `pop()` overflow pruning with the
+  Malkov-Yashunin / Navarro diversity heuristic (`shrink_neighbors_heuristic`,
+  same `M` / `2·M` degree cap and index size). Re-measured on 20k `f32`
+  (median of 3 runs, 8 vCPU / 16 GiB):
+  - `sift-128`: 0.9970 → **1.0000** (tied #1, 2,019.9 Idx / 1,485.7 Row QPS)
+  - `fashion-mnist-784`: 0.9976 → **1.0000** (tied #1, 1,320.4 / 1,024.2)
+  - `mnist-784`: 0.9892 → **0.9996** (1,230.1 / 959.9; `sq8` 0.9894 → **0.9998**)
+  - `gist-960`: 0.9776 → **0.9988** (tied #1, 743.7 / 537.4; `sq8` 0.9680 → **0.9878**)
+  - `glove-100`: 0.9916 → **1.0000** (tied #1, 1,727.5 / 1,323.0)
+  - `glove-200`: 0.9592 → **0.9890** (+2.98 pt, 1,446.1 / 1,140.9; `sq8` 0.9528 → **0.9798**)
+  - `nytimes-256`: 0.9962 → **0.9992** (#1 outright, 1,199.6 / 978.5)
+  - `lastfm-64`: 0.9918 → **1.0000** (tied #1, 2,067.2 / 1,526.2)
+  With `ef=400/800`, `mnist-784` and `sift-128` reach **1.0000** and `gist-960`
+  holds **0.9988**. Build times on the 20k `f32` sets increased ~1.3–2.6×
+  (e.g. `sift-128` 0.78 → 1.04 s, `glove-200` 4.92 → 12.74 s) from pairwise
+  heuristic checks on reverse-edge overflows.
+- **Recall**: `lastfm-64` `sq` 0.935 → **0.9900** (inner-product distance
+  clamp plus the probe count and reverse-edge fixes), and BenoDB now leads all
+  16/16 `f32`/`sq` tables on both Index QPS and Row QPS while tying or
+  beating the #1 recall leader on 6/8 `f32` datasets (`sift-128`,
+  `fashion-mnist-784`, `gist-960`, `glove-100`, `nytimes-256`, `lastfm-64`).
 - **Out-of-core recall** (`87748bd2`, SPANN 2-way boundary replication in
   `hnsw_ivf.rs`, gated on `n_lists >= 64`, ratio
   `1 + 0.05·sqrt(128/dim)` clamped `[1.02, 1.06]`, plus non-adjacent
@@ -163,8 +182,9 @@ runs per cell:
   the two 0.21.0 builds shows parity on 20k `sift-128` (f32 mean +0.6%,
   `sq8` median +4.5%, identical recall and graph work).
 - **Faster 20k builds** (streaming HDF5 → `pa.FixedSizeListArray` loader in
-  `benchmarks/ann_benchmarks/run.py`): sift f32 build 1.03 → **0.77 s**,
-  mnist 2.79 → **1.87 s**, and 1M `gist-960` now fits in the 16 GiB envelope.
+  `benchmarks/ann_benchmarks/run.py`, measured pre-`44e3d883`): sift f32 build
+  1.03 → **0.77 s**, mnist 2.79 → **1.87 s**, and 1M `gist-960` now fits in the
+  16 GiB envelope.
 - **BEIR lexical BM25** (same envelope): `arguana` 53.9 → **241.9** QPS
   (+349%), `scifact` 344.5 → **932.6** (+171%), `nfcorpus` 740.4 → **1,170**
   (+58%).
@@ -173,11 +193,9 @@ runs per cell:
   previous 0.21.0 wheel `b1ab0a20` dropped to 1,812–1,890 QPS on `sift-128`
   f32 against 2,025.6 in the 2026-12-28 report); that pass was discarded and
   the whole sweep repeated on the quiet box (triad 14.9–16.1 GB/s, gather
-  6.6 ns). The regenerated report is the quiet pass. Residual single-digit
-  negatives sit inside the ±5–10% spread of sub-millisecond cells and are
-  explained where they matter: `nytimes-256` f32 −9.1% at +1.1 pt recall,
-  `fashion-mnist-784` `tq4` −9.1%, `sift-128` `sq` −6.8% / `tq8` −6.0% /
-  f32 −2.6%.
+  6.6 ns). The regenerated report reflects the `44e3d883` quiet pass
+  (3-repeat CPU matrix medians + refined + GPU + 24 host ANN-Benchmarks runs +
+  production concurrency; 203 vector records verified, 0 failures / 0 warnings).
 - **Not re-measured**: §11–§13 (BigANN 100M / Cohere 10M out-of-core) keep
   their 0.19.x artifacts; §1 internal ANN-Benchmarks and §5 production
   concurrency were re-run on the shared host and land within session noise

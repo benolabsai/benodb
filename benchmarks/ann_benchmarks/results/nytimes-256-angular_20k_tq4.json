@@ -1,5 +1,5 @@
 {
-  "engine": "benodb",
+  "engine": "benodb_tq4",
   "index_type": "hnsw_tq4",
   "dataset": "nytimes-256-angular",
   "workload": "vector_ann",
@@ -18,18 +18,18 @@
   },
   "queries": 500,
   "k": 10,
-  "build_s": 1.592,
+  "build_s": 3.271,
   "index_mb": 29.62,
-  "recall_at_k": 0.9112,
-  "qps": 1190.3,
-  "p50_ms": 0.827,
-  "p99_ms": 1.083,
-  "pure_index_qps": 1456.9,
-  "pure_p50_ms": 0.673,
-  "pure_p99_ms": 0.909,
+  "recall_at_k": 0.9132,
+  "qps": 1176.0,
+  "p50_ms": 0.84,
+  "p99_ms": 1.055,
+  "pure_index_qps": 1438.7,
+  "pure_p50_ms": 0.69,
+  "pure_p99_ms": 0.869,
   "work_per_query": {
-    "graph_nodes_visited": 11258.11,
-    "graph_distance_evals": 40902.4
+    "graph_nodes_visited": 11257.36,
+    "graph_distance_evals": 41791.72
   },
   "env": {
     "cpu_model": "AMD Ryzen 9 5900XT 16-Core Processor",

@@ -18,18 +18,18 @@
   },
   "queries": 500,
   "k": 10,
-  "build_s": 5.034,
+  "build_s": 13.644,
   "index_mb": 24.57,
-  "recall_at_k": 0.8642,
-  "qps": 1378.7,
-  "p50_ms": 0.721,
-  "p99_ms": 0.866,
-  "pure_index_qps": 1802.9,
-  "pure_p50_ms": 0.55,
-  "pure_p99_ms": 0.694,
+  "recall_at_k": 0.8798,
+  "qps": 1301.5,
+  "p50_ms": 0.768,
+  "p99_ms": 0.903,
+  "pure_index_qps": 1683.8,
+  "pure_p50_ms": 0.594,
+  "pure_p99_ms": 0.707,
   "work_per_query": {
-    "graph_nodes_visited": 6190.55,
-    "graph_distance_evals": 22435.9
+    "graph_nodes_visited": 6191.56,
+    "graph_distance_evals": 25190.78
   },
   "env": {
     "cpu_model": "AMD Ryzen 9 5900XT 16-Core Processor",
@@ -39,11 +39,5 @@
     "python": "3.12.16",
     "containerized": true,
     "gpus": []
-  },
-  "repeats": 3,
-  "pure_index_qps_runs": [
-    1802.9,
-    1812.0,
-    1801.6
-  ]
+  }
 }

@@ -1,5 +1,5 @@
 {
-  "engine": "benodb",
+  "engine": "benodb_tq4",
   "index_type": "hnsw_tq4",
   "dataset": "glove-200-angular",
   "workload": "vector_ann",
@@ -18,18 +18,18 @@
   },
   "queries": 500,
   "k": 10,
-  "build_s": 5.551,
+  "build_s": 14.209,
   "index_mb": 24.57,
-  "recall_at_k": 0.8642,
-  "qps": 1011.2,
-  "p50_ms": 0.927,
-  "p99_ms": 2.227,
-  "pure_index_qps": 1198.1,
-  "pure_p50_ms": 0.763,
-  "pure_p99_ms": 2.143,
+  "recall_at_k": 0.8798,
+  "qps": 1074.4,
+  "p50_ms": 0.908,
+  "p99_ms": 1.219,
+  "pure_index_qps": 1261.8,
+  "pure_p50_ms": 0.753,
+  "pure_p99_ms": 1.611,
   "work_per_query": {
-    "graph_nodes_visited": 6190.55,
-    "graph_distance_evals": 22435.9
+    "graph_nodes_visited": 6191.56,
+    "graph_distance_evals": 25190.78
   },
   "env": {
     "cpu_model": "AMD Ryzen 9 5900XT 16-Core Processor",
