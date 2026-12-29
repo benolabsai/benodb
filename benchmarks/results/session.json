@@ -91,13 +91,13 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 279.719,
-        "measured_at": "2026-12-28T16:58:10Z",
-        "random_gather_ns_per_access": 6.3953,
-        "triad_gbs": 15.6351
+        "matmul_gflops": 167.4061,
+        "measured_at": "2026-12-29T03:22:05Z",
+        "random_gather_ns_per_access": 7.1916,
+        "triad_gbs": 13.556
       },
-      "captured_at": "2026-12-28T16:58:10Z",
-      "note": "v0.21.0 release sweep 2026-12-28",
+      "captured_at": "2026-12-29T03:22:05Z",
+      "note": "v0.21.0 sweep + arrow_hnsw fix, 3-repeat medians",
       "session": "2c5e4a5f9ffc"
     },
     "sql": {
@@ -168,13 +168,13 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 182.1326,
-        "measured_at": "2026-12-28T16:58:12Z",
-        "random_gather_ns_per_access": 6.8349,
-        "triad_gbs": 15.3026
+        "matmul_gflops": 39.053,
+        "measured_at": "2026-12-29T03:22:04Z",
+        "random_gather_ns_per_access": 7.146,
+        "triad_gbs": 13.9601
       },
-      "captured_at": "2026-12-28T16:58:12Z",
-      "note": "v0.21.0 release sweep 2026-12-28",
+      "captured_at": "2026-12-29T03:22:04Z",
+      "note": "v0.21.0 sweep + arrow_hnsw fix, 3-repeat medians",
       "session": "2c5e4a5f9ffc"
     },
     "vector_matrix": {
@@ -350,13 +350,13 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 280.9736,
-        "measured_at": "2026-12-28T16:58:13Z",
-        "random_gather_ns_per_access": 6.215,
-        "triad_gbs": 15.7483
+        "matmul_gflops": 164.027,
+        "measured_at": "2026-12-29T03:22:02Z",
+        "random_gather_ns_per_access": 7.5402,
+        "triad_gbs": 13.4365
       },
-      "captured_at": "2026-12-28T16:58:13Z",
-      "note": "v0.21.0 release sweep 2026-12-28",
+      "captured_at": "2026-12-29T03:22:02Z",
+      "note": "v0.21.0 sweep + arrow_hnsw fix, 3-repeat medians",
       "session": "2c5e4a5f9ffc"
     },
     "vector_row": {
@@ -557,13 +557,13 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 79.5673,
-        "measured_at": "2026-12-28T16:58:13Z",
-        "random_gather_ns_per_access": 6.4118,
-        "triad_gbs": 12.8333
+        "matmul_gflops": 79.1133,
+        "measured_at": "2026-12-29T03:22:03Z",
+        "random_gather_ns_per_access": 8.9153,
+        "triad_gbs": 15.9657
       },
-      "captured_at": "2026-12-28T16:58:13Z",
-      "note": "v0.21.0 release sweep 2026-12-28",
+      "captured_at": "2026-12-29T03:22:03Z",
+      "note": "v0.21.0 sweep + arrow_hnsw fix, 3-repeat medians",
       "session": "2c5e4a5f9ffc"
     }
   },
@@ -632,6 +632,62 @@
           "measured_at": "2026-12-28T16:58:13Z",
           "random_gather_ns_per_access": 6.4118,
           "triad_gbs": 12.8333
+        },
+        {
+          "available": true,
+          "matmul_gflops": 178.3444,
+          "measured_at": "2026-12-29T02:59:50Z",
+          "random_gather_ns_per_access": 8.2011,
+          "triad_gbs": 13.3471
+        },
+        {
+          "available": true,
+          "matmul_gflops": 285.2033,
+          "measured_at": "2026-12-29T02:59:50Z",
+          "random_gather_ns_per_access": 6.854,
+          "triad_gbs": 14.9164
+        },
+        {
+          "available": true,
+          "matmul_gflops": 237.2474,
+          "measured_at": "2026-12-29T02:59:51Z",
+          "random_gather_ns_per_access": 6.3827,
+          "triad_gbs": 14.7228
+        },
+        {
+          "available": true,
+          "matmul_gflops": 229.2366,
+          "measured_at": "2026-12-29T02:59:52Z",
+          "random_gather_ns_per_access": 6.5231,
+          "triad_gbs": 15.0928
+        },
+        {
+          "available": true,
+          "matmul_gflops": 164.027,
+          "measured_at": "2026-12-29T03:22:02Z",
+          "random_gather_ns_per_access": 7.5402,
+          "triad_gbs": 13.4365
+        },
+        {
+          "available": true,
+          "matmul_gflops": 79.1133,
+          "measured_at": "2026-12-29T03:22:03Z",
+          "random_gather_ns_per_access": 8.9153,
+          "triad_gbs": 15.9657
+        },
+        {
+          "available": true,
+          "matmul_gflops": 39.053,
+          "measured_at": "2026-12-29T03:22:04Z",
+          "random_gather_ns_per_access": 7.146,
+          "triad_gbs": 13.9601
+        },
+        {
+          "available": true,
+          "matmul_gflops": 167.4061,
+          "measured_at": "2026-12-29T03:22:05Z",
+          "random_gather_ns_per_access": 7.1916,
+          "triad_gbs": 13.556
         }
       ],
       "fingerprint": {
@@ -656,7 +712,7 @@
         "python": "3.14.4"
       },
       "first_seen": "2026-12-28T16:55:27Z",
-      "last_seen": "2026-12-28T16:58:13Z",
+      "last_seen": "2026-12-29T03:22:05Z",
       "sections": [
         "beir",
         "filters",

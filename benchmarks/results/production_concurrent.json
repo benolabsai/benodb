@@ -6,68 +6,68 @@
     {
       "concurrency": 1,
       "total_queries": 1000,
-      "duration_s": 1.498,
-      "qps": 667.6,
-      "p50_ms": 1.45,
-      "p90_ms": 1.58,
-      "p99_ms": 1.89,
+      "duration_s": 1.501,
+      "qps": 666.0,
+      "p50_ms": 1.44,
+      "p90_ms": 1.63,
+      "p99_ms": 1.94,
       "mean_ms": 1.48,
       "speedup": 1.0
     },
     {
       "concurrency": 2,
       "total_queries": 1000,
-      "duration_s": 0.873,
-      "qps": 1145.5,
-      "p50_ms": 1.61,
-      "p90_ms": 2.03,
-      "p99_ms": 3.47,
-      "mean_ms": 1.72,
-      "speedup": 1.72
+      "duration_s": 0.912,
+      "qps": 1096.0,
+      "p50_ms": 1.74,
+      "p90_ms": 2.11,
+      "p99_ms": 2.73,
+      "mean_ms": 1.8,
+      "speedup": 1.65
     },
     {
       "concurrency": 4,
       "total_queries": 1000,
-      "duration_s": 0.62,
-      "qps": 1613.4,
-      "p50_ms": 2.4,
-      "p90_ms": 2.87,
-      "p99_ms": 3.51,
-      "mean_ms": 2.43,
-      "speedup": 2.42
+      "duration_s": 0.635,
+      "qps": 1574.2,
+      "p50_ms": 2.44,
+      "p90_ms": 2.95,
+      "p99_ms": 3.8,
+      "mean_ms": 2.49,
+      "speedup": 2.36
     },
     {
       "concurrency": 8,
       "total_queries": 1000,
-      "duration_s": 0.673,
-      "qps": 1486.7,
-      "p50_ms": 5.14,
-      "p90_ms": 6.73,
-      "p99_ms": 8.5,
-      "mean_ms": 5.23,
-      "speedup": 2.23
+      "duration_s": 0.738,
+      "qps": 1355.3,
+      "p50_ms": 5.67,
+      "p90_ms": 7.59,
+      "p99_ms": 9.26,
+      "mean_ms": 5.78,
+      "speedup": 2.03
     },
     {
       "concurrency": 16,
       "total_queries": 992,
-      "duration_s": 0.705,
-      "qps": 1407.7,
-      "p50_ms": 10.52,
-      "p90_ms": 14.64,
-      "p99_ms": 18.03,
-      "mean_ms": 10.71,
-      "speedup": 2.11
+      "duration_s": 0.754,
+      "qps": 1315.3,
+      "p50_ms": 8.99,
+      "p90_ms": 14.07,
+      "p99_ms": 18.24,
+      "mean_ms": 9.44,
+      "speedup": 1.97
     },
     {
       "concurrency": 32,
       "total_queries": 992,
-      "duration_s": 0.749,
-      "qps": 1325.0,
-      "p50_ms": 8.43,
-      "p90_ms": 23.7,
-      "p99_ms": 36.35,
-      "mean_ms": 11.24,
-      "speedup": 1.98
+      "duration_s": 0.778,
+      "qps": 1274.5,
+      "p50_ms": 8.5,
+      "p90_ms": 24.81,
+      "p99_ms": 38.26,
+      "mean_ms": 11.76,
+      "speedup": 1.91
     }
   ]
 }

@@ -127,6 +127,36 @@
   `tests/test_auto_cluster_index.rs` to opt in via
   `set_auto_cluster_index(true)` and `set_auto_cluster_min_rows(100)`.
 
+### Performance (release sweep, 0.21.0 vs 0.19.1)
+
+`benchmarks/results/BENCHMARK_REPORT.md` re-measured on 0.21.0 (session
+`2c5e4a5f9ffc`) with `benchmarks/results/BENCHMARK_DELTA_v0.19.1_to_v0.21.0.{md,json}`
+(2,055 matched metrics). The 20k ANN-Benchmarks competitor matrix runs in the
+8 vCPU / 16 GiB container envelope, and BenoDB rows are the median of three
+runs per cell:
+
+- **Budget-derived probe count** (`derived_probes_for_index`: 25 → 16 probes at
+  784–960-D): f32 HNSW pure-index QPS **+45.5%** on `mnist-784`
+  (853.6 → 1,241.6), **+37.0%** on `fashion-mnist-784` (994.4 → 1,362.8) and
+  **+30.9%** on `gist-960` (791.3 → 1,035.8), recall unchanged
+  (0.9892 / 0.9976 / 0.9776).
+- **Recall**: `lastfm-64` `sq` 0.9128 → **0.9832** (+7.0 pt, inner-product
+  distance clamp fix), `lastfm-64` f32 0.9722 → 0.9918 (+2.0 pt) and
+  `nytimes-256` f32 0.9854 → 0.9962 (+1.1 pt) from probing 28 instead of 25
+  clusters at 20k rows. `glove-200` `tq8` +6.4% and `gist-960` `sq` +11.0% QPS.
+- **Graph traversal** (`b1ab0a20`, single-pass zero-alloc look-ahead loop in
+  `search_layer_with_scorer`): the quantized-graph cost found by the
+  pre-release A/B is gone — sift f32 1,808 → **2,026** QPS (0.19.1: 2,024.9),
+  sift `tq4` 1,783 → **1,932** (+3.4% vs 0.19.1) and sift `sq`
+  2,023 → **2,220**.
+- **BEIR lexical BM25** (same envelope): `arguana` 53.9 → **241.9** QPS
+  (+349%), `scifact` 344.5 → **932.6** (+171%), `nfcorpus` 740.4 → **1,170**
+  (+58%).
+- **Not re-measured**: §11–§13 (BigANN 100M / Cohere 10M out-of-core) keep
+  their 0.19.x artifacts; §1 internal ANN-Benchmarks and §5 production
+  concurrency were re-run on the shared host and land within session noise
+  (−2…−10%), so no gain is claimed there.
+
 ### Changed
 
 - **Simplified `BDB_*` environment variable surface (`75 → 27` runtime vars,
