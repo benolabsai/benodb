@@ -298,10 +298,11 @@ impl TableVectorRouter {
         factor: f32,
         allowed_segments: Option<&HashSet<String>>,
     ) -> VectorRoutingPlan {
+        let expansion = (max_probes > min_probes).then_some((max_probes, factor));
         self.route_with_policy_allowed_inner(
             query_f32,
             min_probes,
-            Some((max_probes, factor)),
+            expansion,
             RoutingPolicy::default(),
             allowed_segments,
         )
@@ -382,9 +383,13 @@ impl TableVectorRouter {
 
                 let sorted = heap.into_sorted_vec();
                 let keep = if let Some((max_p, exp_factor)) = adaptive_expansion {
-                    let dists: Vec<f32> = sorted.iter().map(|c| c.dist).collect();
-                    crate::core::resources::select_adaptive_probes_against(
-                        &dists, global_min, min_k, max_p, exp_factor,
+                    crate::core::resources::select_adaptive_probes_iter(
+                        sorted.iter().map(|c| c.dist),
+                        sorted.len(),
+                        global_min,
+                        min_k,
+                        max_p,
+                        exp_factor,
                     )
                 } else {
                     sorted.len()
@@ -424,9 +429,14 @@ impl TableVectorRouter {
                     }
                     let sorted = heap.into_sorted_vec();
                     let keep = if let Some((max_p, exp_factor)) = adaptive_expansion {
-                        let dists: Vec<f32> = sorted.iter().map(|c| c.dist).collect();
-                        crate::core::resources::select_adaptive_probes(
-                            &dists, min_k, max_p, exp_factor,
+                        let d_min = sorted.first().map_or(f32::MAX, |c| c.dist);
+                        crate::core::resources::select_adaptive_probes_iter(
+                            sorted.iter().map(|c| c.dist),
+                            sorted.len(),
+                            d_min,
+                            min_k,
+                            max_p,
+                            exp_factor,
                         )
                     } else {
                         sorted.len()
@@ -511,9 +521,13 @@ impl TableVectorRouter {
                 let max_segments = routing_max_segments(min_k, per_segment.len());
                 let select_clusters = |sorted: &[Candidate]| -> Vec<usize> {
                     let keep = if let Some((max_p, exp_factor)) = adaptive_expansion {
-                        let dists: Vec<f32> = sorted.iter().map(|c| c.dist).collect();
-                        crate::core::resources::select_adaptive_probes_against(
-                            &dists, base_min, min_k, max_p, exp_factor,
+                        crate::core::resources::select_adaptive_probes_iter(
+                            sorted.iter().map(|c| c.dist),
+                            sorted.len(),
+                            base_min,
+                            min_k,
+                            max_p,
+                            exp_factor,
                         )
                     } else {
                         sorted.len()

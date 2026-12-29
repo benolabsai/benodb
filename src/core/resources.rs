@@ -1153,7 +1153,26 @@ pub fn select_adaptive_probes_against(
     max_probes: usize,
     factor: f32,
 ) -> usize {
-    let len = sorted_dists.len();
+    select_adaptive_probes_iter(
+        sorted_dists.iter().copied(),
+        sorted_dists.len(),
+        base_min,
+        min_probes,
+        max_probes,
+        factor,
+    )
+}
+
+/// Zero-allocation variant of [`select_adaptive_probes_against`] over an
+/// ascending iterator of centroid distances.
+pub fn select_adaptive_probes_iter<I: Iterator<Item = f32>>(
+    sorted_dists: I,
+    len: usize,
+    base_min: f32,
+    min_probes: usize,
+    max_probes: usize,
+    factor: f32,
+) -> usize {
     if len == 0 {
         return 0;
     }
@@ -1164,7 +1183,7 @@ pub fn select_adaptive_probes_against(
     }
     let threshold = adaptive_probe_threshold(base_min, factor);
     let mut count = lo;
-    for &d in &sorted_dists[lo..hi] {
+    for d in sorted_dists.skip(lo).take(hi - lo) {
         if d.is_finite() && d <= threshold {
             count += 1;
         } else {

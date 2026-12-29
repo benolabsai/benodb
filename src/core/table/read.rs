@@ -1378,16 +1378,25 @@ impl Table {
                                 let max_probes = crate::core::resources::adaptive_max_probes(
                                     n_lists, min_probes,
                                 );
-                                let factor = crate::core::resources::adaptive_probe_factor_for_dim(
-                                    router.dim,
-                                );
-                                Some(router.route_allowed_adaptive(
-                                    q_f32,
-                                    min_probes,
-                                    max_probes,
-                                    factor,
-                                    Some(&allowed_seg_ids),
-                                ))
+                                if max_probes <= min_probes {
+                                    Some(router.route_allowed(
+                                        q_f32,
+                                        min_probes,
+                                        Some(&allowed_seg_ids),
+                                    ))
+                                } else {
+                                    let factor =
+                                        crate::core::resources::adaptive_probe_factor_for_dim(
+                                            router.dim,
+                                        );
+                                    Some(router.route_allowed_adaptive(
+                                        q_f32,
+                                        min_probes,
+                                        max_probes,
+                                        factor,
+                                        Some(&allowed_seg_ids),
+                                    ))
+                                }
                             }
                         }
                         _ => None,
@@ -3065,14 +3074,19 @@ impl Table {
                     let min_probes = crate::core::resources::adaptive_min_probes(probes, n_lists);
                     let max_probes =
                         crate::core::resources::adaptive_max_probes(n_lists, min_probes);
-                    let factor = crate::core::resources::adaptive_probe_factor_for_dim(router.dim);
-                    router.route_allowed_adaptive(
-                        q_f32,
-                        min_probes,
-                        max_probes,
-                        factor,
-                        Some(&allowed_seg_ids),
-                    )
+                    if max_probes <= min_probes {
+                        router.route_allowed(q_f32, min_probes, Some(&allowed_seg_ids))
+                    } else {
+                        let factor =
+                            crate::core::resources::adaptive_probe_factor_for_dim(router.dim);
+                        router.route_allowed_adaptive(
+                            q_f32,
+                            min_probes,
+                            max_probes,
+                            factor,
+                            Some(&allowed_seg_ids),
+                        )
+                    }
                 };
                 if !plan.candidate_segments.is_empty() {
                     let routed: HashSet<String> = router

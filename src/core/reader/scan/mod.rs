@@ -3006,7 +3006,7 @@ impl HybridReader {
         } else {
             let min_p = crate::core::resources::adaptive_min_probes(n_probe, hnsw_ivf.n_lists());
             let max_p = crate::core::resources::adaptive_max_probes(hnsw_ivf.n_lists(), min_p);
-            (min_p, Some(max_p))
+            (min_p, (max_p > min_p).then_some(max_p))
         };
         tracing::debug!(
             "search_hnsw_ivf allowed_bitmap_is_some={}, n_probe={}, adaptive_max={:?}, n_lists={}",

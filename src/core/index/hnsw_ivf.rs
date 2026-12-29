@@ -676,6 +676,38 @@ pub struct HnswIvfIndex {
 /// is recomputed as `-dot(query, vector)`; otherwise the approximate distance
 /// from the graph is kept. The result is sorted ascending (most similar first),
 /// de-duplicated by row id, and truncated to `k`.
+/// Keep the first `k` distinct `row_id` entries from an already distance-sorted
+/// slice. Avoids hashing and heap growth for the common `k <= 64` regime, and
+/// stops immediately once `k` unique winners are collected (instead of hashing
+/// thousands of tail candidates before truncating).
+fn take_top_k_unique(sorted: Vec<(usize, f32)>, k: usize) -> Vec<(usize, f32)> {
+    if k == 0 || sorted.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, f32)> = Vec::with_capacity(k.min(sorted.len()));
+    if k <= 64 {
+        for item in sorted {
+            if !out.iter().any(|existing| existing.0 == item.0) {
+                out.push(item);
+                if out.len() == k {
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut seen = std::collections::HashSet::with_capacity(k);
+        for item in sorted {
+            if seen.insert(item.0) {
+                out.push(item);
+                if out.len() == k {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn rescore_inner_product(
     query: &[f32],
     candidates: Vec<(usize, f32, Option<Vec<f32>>)>,
@@ -696,10 +728,7 @@ fn rescore_inner_product(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    let mut seen = std::collections::HashSet::with_capacity(k.saturating_mul(2));
-    scored.retain(|x| seen.insert(x.0));
-    scored.truncate(k);
-    scored
+    take_top_k_unique(scored, k)
 }
 
 /// CPU fallback for batched k-means assignment (flat `vectors` buffer, same
@@ -2872,13 +2901,19 @@ impl HnswIvfIndex {
         factor: f32,
     ) -> Vec<usize> {
         let cluster_distances = self.coarse_search_distances(query_f32);
-        let sorted_dists: Vec<f32> = cluster_distances.iter().map(|(_, d)| *d).collect();
-        let take = crate::core::resources::select_adaptive_probes(
-            &sorted_dists,
-            min_probes,
-            max_probes,
-            factor,
-        );
+        let take = if max_probes <= min_probes || cluster_distances.len() <= min_probes {
+            min_probes.max(1).min(cluster_distances.len())
+        } else {
+            let base_min = cluster_distances[0].1;
+            crate::core::resources::select_adaptive_probes_iter(
+                cluster_distances.iter().map(|(_, d)| *d),
+                cluster_distances.len(),
+                base_min,
+                min_probes,
+                max_probes,
+                factor,
+            )
+        };
         let clusters_to_search: Vec<usize> = cluster_distances
             .iter()
             .take(take)
@@ -3075,10 +3110,7 @@ impl HnswIvfIndex {
                     other => other,
                 }
             });
-            let mut seen = std::collections::HashSet::with_capacity(k.saturating_mul(2));
-            merged.retain(|x| seen.insert(x.0));
-            merged.truncate(k);
-            merged
+            take_top_k_unique(merged, k)
         };
         tracing::debug!("Candidates after dedup: len={}", candidates.len());
         #[cfg(feature = "trace-search")]
