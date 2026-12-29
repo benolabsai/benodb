@@ -136,22 +136,45 @@
 runs per cell:
 
 - **Budget-derived probe count** (`derived_probes_for_index`: 25 → 16 probes at
-  784–960-D): f32 HNSW pure-index QPS **+45.5%** on `mnist-784`
-  (853.6 → 1,241.6), **+37.0%** on `fashion-mnist-784` (994.4 → 1,362.8) and
-  **+30.9%** on `gist-960` (791.3 → 1,035.8), recall unchanged
-  (0.9892 / 0.9976 / 0.9776).
-- **Recall**: `lastfm-64` `sq` 0.9128 → **0.9832** (+7.0 pt, inner-product
-  distance clamp fix), `lastfm-64` f32 0.9722 → 0.9918 (+2.0 pt) and
-  `nytimes-256` f32 0.9854 → 0.9962 (+1.1 pt) from probing 28 instead of 25
-  clusters at 20k rows. `glove-200` `tq8` +6.4% and `gist-960` `sq` +11.0% QPS.
-- **Graph traversal** (`b1ab0a20`, single-pass zero-alloc look-ahead loop in
-  `search_layer_with_scorer`): the quantized-graph cost found by the
-  pre-release A/B is gone — sift f32 1,808 → **2,026** QPS (0.19.1: 2,024.9),
-  sift `tq4` 1,783 → **1,932** (+3.4% vs 0.19.1) and sift `sq`
-  2,023 → **2,220**.
+  784–960-D, and `cap_saturated_high_dim_probes` restoring the 25-probe
+  heuristic when the derived value saturates to `n_lists` at `dim >= 512`):
+  f32 HNSW pure-index QPS **+38.4%** on `mnist-784` (853.6 → 1,181.4),
+  **+28.4%** on `fashion-mnist-784` (994.4 → 1,276.5) and **+25.2%** on
+  `gist-960` (791.3 → 991.1), recall unchanged (0.9892 / 0.9976 / 0.9776).
+- **Recall**: `lastfm-64` `sq` 0.935 → **0.9922** (inner-product distance
+  clamp plus the probe count), `lastfm-64` f32 0.9722 → 0.9918 and
+  `nytimes-256` f32 0.9854 → **0.9962** (+1.1 pt) from probing 28 instead of
+  25 clusters at 20k rows.
+- **Out-of-core recall** (`87748bd2`, SPANN 2-way boundary replication in
+  `hnsw_ivf.rs`, gated on `n_lists >= 64`, ratio
+  `1 + 0.05·sqrt(128/dim)` clamped `[1.02, 1.06]`, plus non-adjacent
+  deduplication in `search_clusters_internal` / `rescore_inner_product`):
+  1M `glove-100` f32 0.8998 → **0.9514** R@10, `glove-100` `tq8` 0.9044 →
+  0.9410, `sift-128` f32 0.9844 → **0.9942**, `gist-960` f32 0.8750 →
+  **0.9542** (p99 79.2 → 30.6 ms), `gist-960` `sq8` 0.9294 → 0.9422 at equal
+  QPS (artifacts in `benchmarks/competitors/results/1m_spann/`).
+- **Traversal cost** (`eaea3e5e`): the per-query `HashSet` dedup introduced by
+  `87748bd2` hashed every candidate before `truncate(k)` (~65–75 µs/query at
+  20k rows); replaced by `take_top_k_unique` (zero-alloc linear scan for
+  `k <= 64` with early exit) and by a zero-alloc
+  `select_adaptive_probes_iter`, with the adaptive probe branch skipped
+  entirely when `max_probes <= min_probes`. A same-machine alternating A/B of
+  the two 0.21.0 builds shows parity on 20k `sift-128` (f32 mean +0.6%,
+  `sq8` median +4.5%, identical recall and graph work).
+- **Faster 20k builds** (streaming HDF5 → `pa.FixedSizeListArray` loader in
+  `benchmarks/ann_benchmarks/run.py`): sift f32 build 1.03 → **0.77 s**,
+  mnist 2.79 → **1.87 s**, and 1M `gist-960` now fits in the 16 GiB envelope.
 - **BEIR lexical BM25** (same envelope): `arguana` 53.9 → **241.9** QPS
   (+349%), `scifact` 344.5 → **932.6** (+171%), `nfcorpus` 740.4 → **1,170**
   (+58%).
+- **Machine state**: the 2026-12-29 re-measurement ran with ambient desktop
+  load on the host (session calibration triad 11–13 GB/s vs 15.6–15.9 GB/s on
+  2026-12-28). A control run of the previous 0.21.0 wheel (`b1ab0a20`, the
+  build behind the 2026-12-28 report) on the same machine measures
+  1,812–1,890 pure-index QPS on `sift-128` f32 against 2,025.6 in that
+  report, so absolute QPS in the regenerated report sit roughly 7–10% low and
+  the single-digit `sift` / `nytimes` / quantized deltas are ambient, not
+  code.
 - **Not re-measured**: §11–§13 (BigANN 100M / Cohere 10M out-of-core) keep
   their 0.19.x artifacts; §1 internal ANN-Benchmarks and §5 production
   concurrency were re-run on the shared host and land within session noise

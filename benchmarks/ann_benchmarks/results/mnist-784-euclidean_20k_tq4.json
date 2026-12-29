@@ -18,18 +18,18 @@
   },
   "queries": 500,
   "k": 10,
-  "build_s": 3.161,
-  "index_mb": 140.09,
+  "build_s": 2.331,
+  "index_mb": 77.24,
   "recall_at_k": 0.9002,
-  "qps": 785.9,
-  "p50_ms": 1.251,
-  "p99_ms": 1.619,
-  "pure_index_qps": 1167.1,
-  "pure_p50_ms": 0.838,
-  "pure_p99_ms": 1.166,
+  "qps": 927.2,
+  "p50_ms": 1.055,
+  "p99_ms": 1.503,
+  "pure_index_qps": 1106.8,
+  "pure_p50_ms": 0.877,
+  "pure_p99_ms": 1.283,
   "work_per_query": {
-    "graph_nodes_visited": 11211.97,
-    "graph_distance_evals": 31953.57
+    "graph_nodes_visited": 10016.42,
+    "graph_distance_evals": 28842.73
   },
   "env": {
     "cpu_model": "AMD Ryzen 9 5900XT 16-Core Processor",

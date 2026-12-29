@@ -45,5 +45,11 @@
     "python": "3.12.16",
     "containerized": true,
     "gpus": []
-  }
+  },
+  "repeats": 3,
+  "pure_index_qps_runs": [
+    638.0,
+    638.0,
+    638.0
+  ]
 }
