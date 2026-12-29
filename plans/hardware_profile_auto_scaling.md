@@ -388,3 +388,36 @@ graph reaches 0.9866 at 758 QPS; BenoDB's IVF-HNSW reaches 0.9862 at 81 QPS with
 and 0.9862 at ~76 QPS at `probes=32, ef=256`. The differentiator is that BenoDB indexes an
 Apache Iceberg table in place, and the supported 1M+ path is the quantized `ClusterIndex`
 (0.9896 at ~496 QPS), not the f32 segment sidecar.
+
+## 9. Known issue: the probe rule saturates on small tables (checked 2026-12-28)
+
+The 0.21.0 release sweep showed the f32 segment path slower than 0.19.1 on the 20k ANN-Benchmarks
+datasets: `sift-128-euclidean` pure-index QPS 2,024.9 -> 1,808.0 (-10.7%) and
+`nytimes-256-angular` 1,267.1 -> 1,159.1 (-8.5%). Three interleaved repeats reproduce it
+(sift 1,733.0 / 1,805.3 / 1,921.6; nytimes 1,195.5 / 1,135.4 / 1,137.2), so it is not machine
+noise, and the competitor controls moved the other way (hnswlib 11,760 -> 12,733, faiss
+10,509 -> 11,383 on sift).
+
+Cause: commit `4aedd39e` routes the segment-router probe budget through
+`derived_probes_for_index`. At 20k rows the segment HNSW-IVF has `n_lists = sqrt(20000) / 5 = 28`,
+so `bytes_per_probe = 0.63 * (20000/28) * 512 = 230 KB` and the 5 ms budget resolves to
+`raw = 119`, clamped to the 32 cap and then to `n_lists` -> **28 probes, every cluster**. The 0.19.1
+heuristic `default_probes(28) = int(sqrt(28)) * 5 = 25`. Extra fan-out is +12% cluster scans, which
+matches the -10.7% QPS.
+
+Measured on sift (host, same harness):
+
+| Budget | probes | Recall@10 | Pure-index QPS |
+| :--- | ---: | ---: | ---: |
+| 5.0 ms (default) | 28 | 0.9970 | 1,620.1 |
+| 1.0 ms | ~24 | 0.9970 | 1,743.0 (+7.6%) |
+
+So on sift the extra probes buy nothing. On `nytimes-256-angular` they are not the cause of the
+recall gain either: recall is 0.9960 at both budgets, against 0.9854 in 0.19.1, so that +1.1 pt
+comes from a separate 0.21.0 metric-path fix (angular/cosine), and nytimes is a net win rather
+than a regression.
+
+Fix to consider: when the derived `raw` saturates the 32 cap (the latency budget is not binding,
+which is exactly the small-table regime), fall back to the sqrt heuristic instead of probing every
+cluster. That restores the 0.19.1 sift QPS at identical recall without touching the 1M behaviour
+the rule was written for.
