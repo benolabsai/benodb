@@ -1,6 +1,6 @@
 #!/bin/bash
-# Measure one 100M index directory across the memory limits (streaming is
-# always enabled as of v0.21.0).
+# Measure one 100M index directory across the memory limits (for demand-paged
+# vs streaming ablation, pass STREAMING=0 RESIDENCY_PROBE=1).
 #
 # The index lives in its own directory per encoding, so a TQ4 arm and an SQ8 arm
 # can sit side by side and neither rebuild disturbs the other:
@@ -40,8 +40,9 @@ fi
 say "artifacts: $(find "$DB_DIR" -name '*.puffin' | wc -l), segments: $(find "$DB_DIR" -name '*.parquet' | wc -l)"
 
 for mem in $MEM_LIST; do
-  say "--- $LABEL mem=$mem probes=$PROBES ---"
+  say "--- $LABEL mem=$mem streaming=${STREAMING:-1} probes=$PROBES ---"
   MEM="$mem" SKIP_REBUILD=1 PROBES="$PROBES" WARMUP="$WARMUP" NQ="$NQ" THREADS="$THREADS" \
+    STREAMING="${STREAMING:-1}" RESIDENCY_PROBE="${RESIDENCY_PROBE:-0}" \
     "$B/step1_thrash.sh" 2>&1 \
     | grep -E '"qps"|"p50_ms"|"p99_ms"|"bytes_per_query"|"rchar_per_query"|"syscalls_per_query"|"stream_reads"|"stream_bytes"|"stream_resident_skips"|"cluster_span_resident_bytes"|"cluster_span_fault_bytes"|"warmup_queries"|"threads"'
 done

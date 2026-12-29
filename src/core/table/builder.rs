@@ -616,6 +616,12 @@ impl TableBuilder {
                 auto_cluster_min_rows: Arc::new(std::sync::atomic::AtomicU64::new(
                     crate::core::config::DEFAULT_AUTO_CLUSTER_MIN_ROWS,
                 )),
+                parquet_page_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                parquet_row_group_rows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                cluster_cache_kib: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                cluster_search_options: Arc::new(std::sync::atomic::AtomicU8::new(
+                    crate::core::index::cluster_index::ClusterSearchOptions::default().to_bits(),
+                )),
             },
 
             catalog_state: crate::core::table::TableCatalogState {

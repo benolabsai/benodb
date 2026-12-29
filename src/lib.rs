@@ -293,6 +293,10 @@ pub struct SegmentConfig {
     pub default_device: Option<String>,
     pub column_algorithms:
         std::collections::HashMap<String, Vec<crate::core::manifest::IndexAlgorithm>>,
+    /// Optional Parquet data page size override (bytes; values `< 1024` ignored).
+    pub parquet_page_bytes: Option<usize>,
+    /// Optional Parquet max row-group row count override (`0` ignored).
+    pub parquet_row_group_rows: Option<usize>,
 }
 
 impl SegmentConfig {
@@ -314,7 +318,19 @@ impl SegmentConfig {
             column_devices: std::collections::HashMap::new(),
             default_device: None,
             column_algorithms: std::collections::HashMap::new(),
+            parquet_page_bytes: None,
+            parquet_row_group_rows: None,
         }
+    }
+
+    pub fn with_parquet_page_bytes(mut self, bytes: Option<usize>) -> Self {
+        self.parquet_page_bytes = bytes;
+        self
+    }
+
+    pub fn with_parquet_row_group_rows(mut self, rows: Option<usize>) -> Self {
+        self.parquet_row_group_rows = rows;
+        self
     }
 
     pub fn with_parquet_path(mut self, path: String) -> Self {

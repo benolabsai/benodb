@@ -887,7 +887,9 @@ impl Table {
                 .with_columns_to_index(index_cols.to_vec())
                 .with_default_device(default_device.map(|s| s.to_string()))
                 .with_partition_values(partition_values)
-                .with_parquet_path(parquet_path_rel);
+                .with_parquet_path(parquet_path_rel)
+                .with_parquet_page_bytes(self.get_parquet_page_bytes())
+                .with_parquet_row_group_rows(self.get_parquet_row_group_rows());
             let mut writer = HybridSegmentWriter::new(config)
                 .with_index_configs(index_configs.clone())
                 .with_global_centroids(global_centroids.clone());

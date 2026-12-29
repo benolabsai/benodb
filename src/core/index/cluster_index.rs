@@ -556,6 +556,65 @@ pub enum ClusterSearchMode {
     Graph,
 }
 
+/// Per-table / per-query execution knobs for [`ClusterIndex`] (replaces the
+/// removed `BDB_CLUSTER_*` / `BDB_INDEX_RESIDENCY_PROBE` ablation env vars
+/// without expanding the runtime environment surface).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterSearchOptions {
+    pub mode: ClusterSearchMode,
+    /// Issue `posix_fadvise` / `F_RDADVISE` ahead of probed batches and winners.
+    pub prefetch: bool,
+    /// Hydrate `node_meta` only for clusters contributing to the top-`k`.
+    pub selective_meta: bool,
+    /// Coalesce missing mapped spans into sequential `pread` calls instead of
+    /// letting them arrive as 4-KiB demand faults.
+    pub streaming: bool,
+    /// Probe span residency via `mincore` even when `streaming` is disabled.
+    pub residency_probe: bool,
+}
+
+impl Default for ClusterSearchOptions {
+    fn default() -> Self {
+        Self {
+            mode: ClusterSearchMode::Auto,
+            prefetch: true,
+            selective_meta: true,
+            streaming: true,
+            residency_probe: false,
+        }
+    }
+}
+
+impl ClusterSearchOptions {
+    pub const fn to_bits(self) -> u8 {
+        let mode_bits = match self.mode {
+            ClusterSearchMode::Auto => 0u8,
+            ClusterSearchMode::Codes => 1u8,
+            ClusterSearchMode::Graph => 2u8,
+        };
+        mode_bits
+            | ((self.prefetch as u8) << 2)
+            | ((self.selective_meta as u8) << 3)
+            | ((self.streaming as u8) << 4)
+            | ((self.residency_probe as u8) << 5)
+    }
+
+    pub const fn from_bits(bits: u8) -> Self {
+        let mode = match bits & 0b11 {
+            1 => ClusterSearchMode::Codes,
+            2 => ClusterSearchMode::Graph,
+            _ => ClusterSearchMode::Auto,
+        };
+        Self {
+            mode,
+            prefetch: (bits & (1 << 2)) != 0,
+            selective_meta: (bits & (1 << 3)) != 0,
+            streaming: (bits & (1 << 4)) != 0,
+            residency_probe: (bits & (1 << 5)) != 0,
+        }
+    }
+}
+
 /// Byte slices of one cluster's blobs inside a Puffin container.
 #[derive(Debug, Clone, Copy)]
 pub struct ClusterSlices {
@@ -2111,6 +2170,7 @@ impl ClusterIndex {
     }
 
     /// Assemble an index from sequential shards.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_shards(
         shards: Vec<ClusterShard>,
         column: String,
@@ -2121,6 +2181,35 @@ impl ClusterIndex {
         segment_table: Vec<String>,
         manifest_version: u64,
         record_count: i64,
+    ) -> Result<Self> {
+        Self::from_shards_with_cache_kib(
+            shards,
+            column,
+            dim,
+            metric,
+            centroids,
+            quantizer,
+            segment_table,
+            manifest_version,
+            record_count,
+            None,
+        )
+    }
+
+    /// Assemble an index from sequential shards with an optional explicit Moka
+    /// cache capacity override in KiB (`None` uses `BDB_CACHE_GB / 4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_shards_with_cache_kib(
+        shards: Vec<ClusterShard>,
+        column: String,
+        dim: usize,
+        metric: VectorMetric,
+        centroids: Vec<Vec<f32>>,
+        quantizer: Option<QuantizerImpl>,
+        segment_table: Vec<String>,
+        manifest_version: u64,
+        record_count: i64,
+        cache_capacity_kib: Option<u64>,
     ) -> Result<Self> {
         let mut cluster_to_shard = HashMap::new();
         for (s_idx, shard) in shards.iter().enumerate() {
@@ -2176,7 +2265,11 @@ impl ClusterIndex {
                 .weigher(|_key: &ClusterCacheKey, value: &CachedClusterEntry| {
                     cache_entry_kib(value)
                 })
-                .max_capacity(cluster_cache_budget_kib())
+                .max_capacity(
+                    cache_capacity_kib
+                        .filter(|&k| k > 0)
+                        .unwrap_or_else(cluster_cache_budget_kib),
+                )
                 .build(),
             remote_slices: std::sync::Mutex::new(resolved),
             inflight_footers: SingleFlight::default(),
@@ -2207,6 +2300,7 @@ impl ClusterIndex {
         shard_paths: &[String],
         column: &str,
         manifest_version: u64,
+        cache_capacity_kib: Option<u64>,
     ) -> Result<Self> {
         let first = shard_paths
             .first()
@@ -2281,7 +2375,7 @@ impl ClusterIndex {
         }
 
         let dim = centroids.first().map(|c| c.len()).unwrap_or(0);
-        Self::from_shards(
+        Self::from_shards_with_cache_kib(
             shards,
             column.to_string(),
             dim,
@@ -2291,6 +2385,7 @@ impl ClusterIndex {
             segment_table,
             manifest_version,
             0,
+            cache_capacity_kib,
         )
     }
 
@@ -2336,6 +2431,18 @@ impl ClusterIndex {
         column: &str,
         manifest_version: u64,
     ) -> Result<Self> {
+        Self::load_with_cache_kib(store, path, column, manifest_version, None).await
+    }
+
+    /// Load an artifact (or sequential shard set) with an optional explicit Moka
+    /// cache capacity override in KiB (`None` uses `BDB_CACHE_GB / 4`).
+    pub async fn load_with_cache_kib(
+        store: Arc<dyn ObjectStore>,
+        path: &str,
+        column: &str,
+        manifest_version: u64,
+        cache_capacity_kib: Option<u64>,
+    ) -> Result<Self> {
         let object_path = object_store::path::Path::from(path);
         let container = store
             .get(&object_path)
@@ -2359,7 +2466,14 @@ impl ClusterIndex {
                 Ok(shard_paths_from_descriptor(&shard_meta_bytes))
             })?;
             if let Some(shard_paths) = shard_paths.filter(|paths| paths.len() > 1) {
-                return Self::load_sharded(store, &shard_paths, column, manifest_version).await;
+                return Self::load_sharded_with_cache_kib(
+                    store,
+                    &shard_paths,
+                    column,
+                    manifest_version,
+                    cache_capacity_kib,
+                )
+                .await;
             }
         }
 
@@ -2373,7 +2487,7 @@ impl ClusterIndex {
             let segment_table = read_segments_blob(&container)?;
             let dim = centroids.first().map(|c| c.len()).unwrap_or(0);
             let record_count = 0;
-            Self::from_container(
+            let mut index = Self::from_container(
                 container,
                 column.to_string(),
                 dim,
@@ -2383,7 +2497,16 @@ impl ClusterIndex {
                 segment_table,
                 manifest_version,
                 record_count,
-            )
+            )?;
+            if let Some(kib) = cache_capacity_kib.filter(|&k| k > 0) {
+                index.cache = moka::sync::Cache::builder()
+                    .weigher(|_key: &ClusterCacheKey, value: &CachedClusterEntry| {
+                        cache_entry_kib(value)
+                    })
+                    .max_capacity(kib)
+                    .build();
+            }
+            Ok(index)
         }));
 
         match decoded {
@@ -2402,6 +2525,18 @@ impl ClusterIndex {
         column: &str,
         manifest_version: u64,
     ) -> Result<Self> {
+        Self::load_sharded_with_cache_kib(store, shard_paths, column, manifest_version, None).await
+    }
+
+    /// Load a sequential multi-shard index with an optional explicit Moka cache
+    /// capacity override in KiB (`None` uses `BDB_CACHE_GB / 4`).
+    pub async fn load_sharded_with_cache_kib(
+        store: Arc<dyn ObjectStore>,
+        shard_paths: &[String],
+        column: &str,
+        manifest_version: u64,
+        cache_capacity_kib: Option<u64>,
+    ) -> Result<Self> {
         if shard_paths.is_empty() {
             anyhow::bail!("load_sharded requires at least one shard path");
         }
@@ -2412,7 +2547,14 @@ impl ClusterIndex {
         // from their footers instead and let `hydrate_for_query` range-read the
         // clusters a query actually probes.
         if crate::core::cache::local_store_root(store.as_ref()).is_none() {
-            return Self::load_sharded_remote(store, shard_paths, column, manifest_version).await;
+            return Self::load_sharded_remote(
+                store,
+                shard_paths,
+                column,
+                manifest_version,
+                cache_capacity_kib,
+            )
+            .await;
         }
 
         // Shard 0 always contains the global centroids and segment table.
@@ -2462,7 +2604,7 @@ impl ClusterIndex {
         }
 
         let local_root = crate::core::cache::local_store_root(store.as_ref());
-        let mut index = Self::from_shards(
+        let mut index = Self::from_shards_with_cache_kib(
             shards,
             column.to_string(),
             dim,
@@ -2472,6 +2614,7 @@ impl ClusterIndex {
             segment_table,
             manifest_version,
             0,
+            cache_capacity_kib,
         )?;
         index.local_root = local_root;
         Ok(index)
@@ -3257,6 +3400,26 @@ impl ClusterIndex {
         out
     }
 
+    /// Search synchronously with explicit [`ClusterSearchOptions`] and optional
+    /// [`ClusterRowFilter`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_search_options(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        opts: ClusterSearchOptions,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        let active_filter = match row_filter {
+            Some(ClusterRowFilter::Exclude(d)) if d.is_empty() => None,
+            Some(ClusterRowFilter::Allow(a)) if a.is_empty() => return Ok(Vec::new()),
+            other => other,
+        };
+        self.search_with_full_options(query, k, n_probe, ef_search, opts, active_filter)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn search_with_options(
         &self,
@@ -3268,6 +3431,26 @@ impl ClusterIndex {
         selective_meta: bool,
         row_filter: Option<&ClusterRowFilter>,
     ) -> Result<Vec<ScoredResult>> {
+        let opts = ClusterSearchOptions {
+            mode,
+            selective_meta,
+            ..Default::default()
+        };
+        self.search_with_full_options(query, k, n_probe, ef_search, opts, row_filter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_full_options(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        opts: ClusterSearchOptions,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        let mode = opts.mode;
+        let selective_meta = opts.selective_meta;
         if k == 0 || self.centroids.is_empty() || query.len() != self.dim {
             return Ok(Vec::new());
         }
@@ -3326,7 +3509,7 @@ impl ClusterIndex {
                 Vec::with_capacity(wave_ids.len());
             if let (Some(filter), Some(mask)) = (row_filter, row_mask.as_deref()) {
                 let uncompiled = self.missing_mask_clusters(mask, wave_ids);
-                if !uncompiled.is_empty() {
+                if !uncompiled.is_empty() && opts.prefetch {
                     self.prefetch_node_meta(&uncompiled);
                 }
                 for &cluster_id in wave_ids {
@@ -3353,12 +3536,16 @@ impl ClusterIndex {
             let prefetch_ids = |slice: &[(usize, Option<Arc<RoaringBitmap>>)]| -> Vec<usize> {
                 slice.iter().map(|(cid, _)| *cid).collect()
             };
-            if let Some(first_batch) = batches.first() {
+            if opts.prefetch
+                && let Some(first_batch) = batches.first()
+            {
                 self.prefetch_batch(&prefetch_ids(first_batch), prefer_codes);
             }
 
             for (batch_idx, batch) in batches.iter().enumerate() {
-                if let Some(next_batch) = batches.get(batch_idx + 1) {
+                if opts.prefetch
+                    && let Some(next_batch) = batches.get(batch_idx + 1)
+                {
                     self.prefetch_batch(&prefetch_ids(next_batch), prefer_codes);
                 }
                 for (cluster_id, bm) in *batch {
@@ -3371,7 +3558,7 @@ impl ClusterIndex {
                         }
                         _ => ClusterLocalMask::None,
                     };
-                    if !self.score_probed_cluster(
+                    if !self.score_probed_cluster_with_options(
                         *cluster_id,
                         query,
                         prepared_query.as_ref(),
@@ -3380,6 +3567,8 @@ impl ClusterIndex {
                         cluster_k,
                         ef,
                         prefer_codes,
+                        opts.streaming,
+                        opts.residency_probe,
                         row_filter,
                         local_mask,
                         codes_heap,
@@ -3393,7 +3582,7 @@ impl ClusterIndex {
                         && row_filter.is_none()
                         && !self.cache.contains_key(&ClusterCacheKey::Graph(*cluster_id))
                     {
-                        let _ = self.get_node_meta(*cluster_id);
+                        let _ = self.get_node_meta_with_options(*cluster_id, opts.streaming);
                     }
                 }
             }
@@ -3441,9 +3630,15 @@ impl ClusterIndex {
         // Phase 3 (selective metadata resolution): only load `node_meta` for the
         // small set of clusters that actually produced a top-k candidate.
         if !codes_heap.is_empty() {
-            let winning_clusters = unique_winning_clusters(&codes_heap);
-            self.prefetch_node_meta(&winning_clusters);
-            self.resolve_codes_winners(codes_heap, &mut graph_candidates);
+            if opts.prefetch {
+                let winning_clusters = unique_winning_clusters(&codes_heap);
+                self.prefetch_node_meta(&winning_clusters);
+            }
+            self.resolve_codes_winners_with_options(
+                codes_heap,
+                &mut graph_candidates,
+                opts.streaming,
+            );
         }
 
         Ok(self.finalize_candidates(graph_candidates, k))
@@ -3557,6 +3752,35 @@ impl ClusterIndex {
         mode: ClusterSearchMode,
         row_filter: Option<&ClusterRowFilter>,
     ) -> Result<Vec<ScoredResult>> {
+        self.search_async_with_search_options(
+            store,
+            query,
+            k,
+            n_probe,
+            ef_search,
+            ClusterSearchOptions {
+                mode,
+                ..Default::default()
+            },
+            row_filter,
+        )
+        .await
+    }
+
+    /// Async search with explicit [`ClusterSearchOptions`] and optional
+    /// [`ClusterRowFilter`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_async_with_search_options(
+        self: &Arc<Self>,
+        store: &std::sync::Arc<dyn object_store::ObjectStore>,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        opts: ClusterSearchOptions,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        let mode = opts.mode;
         let active_filter = match row_filter {
             Some(ClusterRowFilter::Exclude(d)) if d.is_empty() => None,
             Some(ClusterRowFilter::Allow(a)) if a.is_empty() => return Ok(Vec::new()),
@@ -3567,12 +3791,12 @@ impl ClusterIndex {
         }
 
         if self.local_root.is_some() {
-            return self.search_with_mode_and_filter(
+            return self.search_with_search_options(
                 query,
                 k,
                 n_probe,
                 ef_search,
-                mode,
+                opts,
                 active_filter,
             );
         }
@@ -3744,7 +3968,47 @@ impl ClusterIndex {
         graph_candidates: &mut Vec<ScoredResult>,
         f32_scratch: &mut Vec<f32>,
     ) -> bool {
-        if prefer_codes && let Some(codes) = self.get_codes(cluster_id) {
+        self.score_probed_cluster_with_options(
+            cluster_id,
+            query,
+            prepared_query,
+            fallback_query,
+            k,
+            cluster_k,
+            ef,
+            prefer_codes,
+            true,
+            false,
+            row_filter,
+            local_mask,
+            codes_heap,
+            graph_candidates,
+            f32_scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_probed_cluster_with_options(
+        &self,
+        cluster_id: usize,
+        query: &[f32],
+        prepared_query: Option<&PreparedQuantizedQuery<'_>>,
+        fallback_query: &VectorValue,
+        k: usize,
+        cluster_k: usize,
+        ef: usize,
+        prefer_codes: bool,
+        streaming: bool,
+        residency_probe: bool,
+        row_filter: Option<&ClusterRowFilter>,
+        local_mask: ClusterLocalMask<'_>,
+        codes_heap: &mut BinaryHeap<TopKCandidate>,
+        graph_candidates: &mut Vec<ScoredResult>,
+        f32_scratch: &mut Vec<f32>,
+    ) -> bool {
+        if prefer_codes
+            && let Some(codes) = self.get_codes_with_options(cluster_id, streaming, residency_probe)
+        {
             let effective_mask = match local_mask {
                 ClusterLocalMask::Exclude(bm) if bm.len() as usize >= codes.num_vectors => {
                     return true;
@@ -4245,6 +4509,15 @@ impl ClusterIndex {
     /// Resolve top-`k` codes-only candidates to `(segment_id, row_id)` using
     /// per-cluster `node_meta` loaded only for the winning clusters.
     fn resolve_codes_winners(&self, heap: BinaryHeap<TopKCandidate>, out: &mut Vec<ScoredResult>) {
+        self.resolve_codes_winners_with_options(heap, out, true);
+    }
+
+    fn resolve_codes_winners_with_options(
+        &self,
+        heap: BinaryHeap<TopKCandidate>,
+        out: &mut Vec<ScoredResult>,
+        streaming: bool,
+    ) {
         let mut by_cluster: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
         for cand in heap {
             by_cluster
@@ -4253,7 +4526,7 @@ impl ClusterIndex {
                 .push((cand.local_id as usize, cand.dist));
         }
         for (cluster_id, items) in by_cluster {
-            let Some(node_meta) = self.get_node_meta(cluster_id) else {
+            let Some(node_meta) = self.get_node_meta_with_options(cluster_id, streaming) else {
                 continue;
             };
             for (local_id, dist) in items {
@@ -5094,20 +5367,25 @@ impl ClusterIndex {
         shard_idx: usize,
         file_off: usize,
         record_residency: bool,
+        streaming: bool,
+        residency_probe: bool,
     ) {
         #[cfg(unix)]
         {
-            if self.local_root.is_none() {
+            if self.local_root.is_none() || (!streaming && !residency_probe) {
                 return;
             }
-            let Some(residency) = probe_span_residency(slice, file_off, true) else {
+            let Some(residency) = probe_span_residency(slice, file_off, streaming) else {
                 return;
             };
-            if record_residency {
+            if record_residency && (residency_probe || streaming) {
                 stats::CLUSTER_SPAN_RESIDENT_BYTES
                     .fetch_add(residency.resident_bytes, AtomicOrdering::Relaxed);
                 stats::CLUSTER_SPAN_FAULT_BYTES
                     .fetch_add(residency.fault_bytes, AtomicOrdering::Relaxed);
+            }
+            if !streaming {
+                return;
             }
             if residency.missing_runs.is_empty() {
                 stats::CLUSTER_STREAM_RESIDENT_SKIPS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -5136,7 +5414,14 @@ impl ClusterIndex {
             }
         }
         #[cfg(not(unix))]
-        let _ = (slice, shard_idx, file_off, record_residency);
+        let _ = (
+            slice,
+            shard_idx,
+            file_off,
+            record_residency,
+            streaming,
+            residency_probe,
+        );
     }
 
     /// Warm missing pages of a local mapped slice (used for `node_meta` misses)
@@ -5164,6 +5449,15 @@ impl ClusterIndex {
     /// Load a cluster's flat codes blob from cache or its local mapped shard,
     /// coalescing concurrent local misses via `moka::sync::Cache::optionally_get_with`.
     fn get_codes(&self, cluster_id: usize) -> Option<Arc<CachedClusterCodes>> {
+        self.get_codes_with_options(cluster_id, true, false)
+    }
+
+    fn get_codes_with_options(
+        &self,
+        cluster_id: usize,
+        streaming: bool,
+        residency_probe: bool,
+    ) -> Option<Arc<CachedClusterCodes>> {
         let key = ClusterCacheKey::Codes(cluster_id);
         // Count this lookup too, not only the object-store hydration path.
         // Without it a local mmap table reports zero fills and zero hits while
@@ -5180,7 +5474,7 @@ impl ClusterIndex {
             let slices = shard.cluster_slices.get(&cluster_id)?;
             let (off, len) = slices.codes?;
             let codes_bytes = shard.container.slice(off..off + len);
-            self.ensure_codes_resident(&codes_bytes, shard_idx, off, true);
+            self.ensure_codes_resident(&codes_bytes, shard_idx, off, true, streaming, residency_probe);
             match parse_codes_blob(codes_bytes) {
                 Ok(mut parsed) => {
                     if self.local_root.is_some() {
@@ -5199,7 +5493,7 @@ impl ClusterIndex {
             if let CachedClusterEntry::Codes(ref c) = entry
                 && let Some((shard_idx, off)) = c.file_origin
             {
-                self.ensure_codes_resident(&c.bytes, shard_idx, off, false);
+                self.ensure_codes_resident(&c.bytes, shard_idx, off, false, streaming, residency_probe);
             }
         } else {
             stats::CLUSTER_CODES_FILLS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -5213,6 +5507,14 @@ impl ClusterIndex {
     /// Load a cluster's node metadata from cache or its local mapped shard,
     /// coalescing concurrent misses.
     fn get_node_meta(&self, cluster_id: usize) -> Option<Arc<CachedNodeMeta>> {
+        self.get_node_meta_with_options(cluster_id, true)
+    }
+
+    fn get_node_meta_with_options(
+        &self,
+        cluster_id: usize,
+        streaming: bool,
+    ) -> Option<Arc<CachedNodeMeta>> {
         let key = ClusterCacheKey::NodeMeta(cluster_id);
         let entry = self.cache.optionally_get_with(key, || {
             let shard_idx = *self.cluster_to_shard.get(&cluster_id)?;
@@ -5224,7 +5526,9 @@ impl ClusterIndex {
             let meta_bytes = shard
                 .container
                 .slice(slices.node_meta.0..slices.node_meta.0 + slices.node_meta.1);
-            self.warm_local_slice(&meta_bytes, shard_idx, slices.node_meta.0);
+            if streaming {
+                self.warm_local_slice(&meta_bytes, shard_idx, slices.node_meta.0);
+            }
             let raw_len = meta_bytes.len();
             match node_meta_from_parquet(meta_bytes) {
                 Ok(entries) => {

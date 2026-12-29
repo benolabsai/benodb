@@ -4287,6 +4287,46 @@ class Table:
     def auto_cluster_index(self, value):
         self._inner.set_auto_cluster_index(bool(value))
 
+    def set_parquet_layout(self, page_bytes: Optional[int] = None, row_group_rows: Optional[int] = None):
+        """Override Parquet data page size (bytes) and/or max row-group row count
+        for subsequent writes. Pass ``None`` to reset to engine defaults
+        (32 KiB pages, 1,048,576 rows per row group).
+        """
+        self._inner.set_parquet_layout(page_bytes, row_group_rows)
+
+    def set_cluster_cache_kib(self, kib: Optional[int] = None):
+        """Override the ClusterIndex Moka cache capacity in KiB (``None`` or
+        ``0`` restores ``BDB_CACHE_GB / 4``). Drops cached index handles so the
+        next query reloads with the new capacity.
+        """
+        self._inner.set_cluster_cache_kib(kib)
+
+    def set_cluster_search_options(
+        self,
+        mode: Optional[str] = None,
+        prefetch: Optional[bool] = None,
+        selective_meta: Optional[bool] = None,
+        streaming: Optional[bool] = None,
+        residency_probe: Optional[bool] = None,
+    ):
+        """Configure per-table ClusterIndex search/ablation knobs.
+
+        Replaces the removed ``BDB_CLUSTER_*`` and ``BDB_INDEX_RESIDENCY_PROBE``
+        env vars without expanding runtime environment variables. Omitted
+        (``None``) fields keep their current value.
+        """
+        self._inner.set_cluster_search_options(
+            mode=mode,
+            prefetch=prefetch,
+            selective_meta=selective_meta,
+            streaming=streaming,
+            residency_probe=residency_probe,
+        )
+
+    def get_cluster_search_options(self) -> dict:
+        """Return the active ClusterIndex search/ablation options for this table."""
+        return self._inner.get_cluster_search_options()
+
     def build_deferred_indexes(self):
         """Build indexes skipped while ``defer_indexes`` was set (idempotent)."""
         return self._inner.build_deferred_indexes()

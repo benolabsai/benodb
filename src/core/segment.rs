@@ -905,12 +905,12 @@ impl HybridSegmentWriter {
             // group changes how much a single candidate costs when the reader
             // cannot skip. The default matches arrow-rs, so an unset
             // environment produces byte identical output to before.
-            .set_max_row_group_row_count(Some(row_group_rows()))
+            .set_max_row_group_row_count(Some(row_group_rows(self.config.parquet_row_group_rows)))
             // 32 KB pages hold 64 rows at 128 dims x f32. Small enough that a
             // 40-candidate rerank touches ~40 pages (~1.3 MB) instead of a whole
             // row group, large enough that the page index stays ~3 MB/segment
             // rather than ~13 MB at 8 KB pages.
-            .set_data_page_size_limit(data_page_size_limit());
+            .set_data_page_size_limit(data_page_size_limit(self.config.parquet_page_bytes));
 
         // Enable Bloom Filters for Primary Keys if defined
         for pk in &self.primary_key {
@@ -2006,12 +2006,12 @@ impl HybridSegmentWriter {
 /// ablation, which writes one corpus at several page sizes and compares the
 /// physical bytes read per query. Values below 1 KiB are ignored so a typo
 /// cannot produce a pathological page index.
-fn data_page_size_limit() -> usize {
-    32 * 1024
+fn data_page_size_limit(override_bytes: Option<usize>) -> usize {
+    override_bytes.filter(|&b| b >= 1024).unwrap_or(32 * 1024)
 }
 
-fn row_group_rows() -> usize {
-    1_048_576
+fn row_group_rows(override_rows: Option<usize>) -> usize {
+    override_rows.filter(|&r| r > 0).unwrap_or(1_048_576)
 }
 
 #[cfg(test)]

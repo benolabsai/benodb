@@ -413,6 +413,92 @@ impl PyTable {
         self.table.get_auto_cluster_index()
     }
 
+    /// Override Parquet data page size (bytes; `< 1024` ignored) and/or max
+    /// row-group row count (`0` ignored) for subsequent segment writes.
+    #[pyo3(signature = (page_bytes=None, row_group_rows=None))]
+    fn set_parquet_layout(&self, page_bytes: Option<usize>, row_group_rows: Option<usize>) {
+        self.table.set_parquet_layout(page_bytes, row_group_rows);
+    }
+
+    fn get_parquet_page_bytes(&self) -> Option<usize> {
+        self.table.get_parquet_page_bytes()
+    }
+
+    fn get_parquet_row_group_rows(&self) -> Option<usize> {
+        self.table.get_parquet_row_group_rows()
+    }
+
+    /// Override the ClusterIndex Moka cache capacity in KiB (`None` or `0`
+    /// restores the default `BDB_CACHE_GB / 4`). Clears cached handles so the
+    /// next query reloads with the new capacity.
+    #[pyo3(signature = (kib=None))]
+    fn set_cluster_cache_kib(&self, kib: Option<u64>) {
+        self.table.set_cluster_cache_kib(kib);
+    }
+
+    fn get_cluster_cache_kib(&self) -> Option<u64> {
+        self.table.get_cluster_cache_kib()
+    }
+
+    /// Configure ClusterIndex search/ablation knobs for this table without
+    /// expanding runtime `BDB_*` env vars. Omitted (`None`) fields preserve
+    /// their current value.
+    #[pyo3(signature = (mode=None, prefetch=None, selective_meta=None, streaming=None, residency_probe=None))]
+    fn set_cluster_search_options(
+        &self,
+        mode: Option<&str>,
+        prefetch: Option<bool>,
+        selective_meta: Option<bool>,
+        streaming: Option<bool>,
+        residency_probe: Option<bool>,
+    ) -> PyResult<()> {
+        use crate::core::index::cluster_index::ClusterSearchMode;
+        let mut opts = self.table.get_cluster_search_options();
+        if let Some(m) = mode {
+            opts.mode = match m.trim().to_ascii_lowercase().as_str() {
+                "auto" => ClusterSearchMode::Auto,
+                "codes" => ClusterSearchMode::Codes,
+                "graph" => ClusterSearchMode::Graph,
+                other => {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "invalid cluster search mode '{other}'; expected 'auto', 'codes', or 'graph'"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = prefetch {
+            opts.prefetch = v;
+        }
+        if let Some(v) = selective_meta {
+            opts.selective_meta = v;
+        }
+        if let Some(v) = streaming {
+            opts.streaming = v;
+        }
+        if let Some(v) = residency_probe {
+            opts.residency_probe = v;
+        }
+        self.table.set_cluster_search_options(opts);
+        Ok(())
+    }
+
+    fn get_cluster_search_options(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        use crate::core::index::cluster_index::ClusterSearchMode;
+        let opts = self.table.get_cluster_search_options();
+        let dict = pyo3::types::PyDict::new(py);
+        let mode_str = match opts.mode {
+            ClusterSearchMode::Auto => "auto",
+            ClusterSearchMode::Codes => "codes",
+            ClusterSearchMode::Graph => "graph",
+        };
+        dict.set_item("mode", mode_str)?;
+        dict.set_item("prefetch", opts.prefetch)?;
+        dict.set_item("selective_meta", opts.selective_meta)?;
+        dict.set_item("streaming", opts.streaming)?;
+        dict.set_item("residency_probe", opts.residency_probe)?;
+        Ok(dict.into_any().unbind())
+    }
+
     /// Build the indexes deferred by `set_defer_indexes(true)` (idempotent).
     fn build_deferred_indexes(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| TOKIO_RUNTIME.block_on(self.table.build_deferred_indexes_async()))

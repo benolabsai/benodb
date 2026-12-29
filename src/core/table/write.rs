@@ -1794,6 +1794,8 @@ impl Table {
             // calls `build_deferred_indexes_async` once at the end.
             let defer_indexes = self.get_defer_indexes();
             let default_device = self.indexing.default_device.read().clone();
+            let parquet_page_bytes = self.get_parquet_page_bytes();
+            let parquet_row_group_rows = self.get_parquet_row_group_rows();
 
             let concurrency = self
                 .query_config
@@ -1825,7 +1827,9 @@ impl Table {
                             .with_index_all(false)
                             .with_columns_to_index(Vec::new())
                             .with_partition_values(partition_values.clone())
-                            .with_default_device(default_device_inner);
+                            .with_default_device(default_device_inner)
+                            .with_parquet_page_bytes(parquet_page_bytes)
+                            .with_parquet_row_group_rows(parquet_row_group_rows);
                         let mut writer_write = HybridSegmentWriter::new(config_write);
                         writer_write.primary_key = self.schema_state.primary_key.read().clone();
                         writer_write.set_store(self.store.clone());

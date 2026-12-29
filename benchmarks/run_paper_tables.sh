@@ -30,12 +30,11 @@
 # 8 vCPU / 16 GiB, no swap, matching the paper's evaluation envelope.
 set -uo pipefail
 
-export PYTHONPATH=/home/ralbright/projects/benodb/python
 export XDG_RUNTIME_DIR=/run/user/1000
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 export BDB_ALLOW_UNVERIFIED=1
 
-PY=${PY:-/home/ralbright/projects/benodb/.venv/bin/python}
+PY=${PY:-/home/ralbright/projects/benolabs/.venv/bin/python}
 B=/home/ralbright/projects/benodb/benchmarks
 HARNESS=$B/run_neurips_bigann.py
 DATA_BIGANN=/home/ralbright/data/datasets/bigann
@@ -93,7 +92,7 @@ run_scoped() {
   local name=$1 log=$2; shift 2
   systemd-run --user --scope --unit="bdb-$name-$$" \
     -p MemoryMax=16G -p MemorySwapMax=0 -p CPUQuota=800% --quiet \
-    env PYTHONPATH="$PYTHONPATH" BDB_ALLOW_UNVERIFIED=1 "$@"
+    env -u PYTHONPATH BDB_ALLOW_UNVERIFIED=1 "$@"
 }
 
 # ---------------------------------------------------------------------------
@@ -114,18 +113,18 @@ table1() {
     rm -rf "$db"
     say "table1 page=$page ingest"
     run_scoped "t1-ingest-$page" "$out/ingest_$page.log" \
-      env BDB_PARQUET_PAGE_BYTES="$page" BDB_PARQUET_ROW_GROUP_ROWS=1048576 \
-        BDB_READER_SKIP=1 BDB_CLUSTER_BUILD_TMPDIR="$scratch/tmp" \
+      env BDB_READER_SKIP=1 TMPDIR="$scratch/tmp" \
       "$PY" "$HARNESS" ingest --dataset 10m --profile d8lds --allow-dirty \
+        --parquet-page-bytes "$page" --parquet-row-group-rows 1048576 \
         --data-dir "$DATA_BIGANN" --db-dir "$db" --out "$out" \
         --modes tq8 --threads 8 > "$out/ingest_$page.log" 2>&1
     say "ingest exit=$?"
 
     say "table1 page=$page compact"
     run_scoped "t1-compact-$page" "$out/compact_$page.log" \
-      env BDB_PARQUET_PAGE_BYTES="$page" BDB_PARQUET_ROW_GROUP_ROWS=1048576 \
-        BDB_READER_SKIP=1 BDB_BENCH_CLUSTER_ONLY=1 BDB_CLUSTER_BUILD_TMPDIR="$scratch/tmp" \
+      env BDB_READER_SKIP=1 BDB_BENCH_CLUSTER_ONLY=1 TMPDIR="$scratch/tmp" \
       "$PY" "$HARNESS" compact --reindex --dataset 10m --profile d8lds --allow-dirty \
+        --parquet-page-bytes "$page" --parquet-row-group-rows 1048576 \
         --data-dir "$DATA_BIGANN" --db-dir "$db" --out "$out" \
         --modes tq8 --threads 8 \
         --compaction-k 512 --compaction-m 4 --compaction-ef-construction 10 \
@@ -134,9 +133,9 @@ table1() {
 
     say "table1 page=$page measure"
     run_scoped "t1-query-$page" "$out/query_$page.log" \
-      env BDB_PARQUET_PAGE_BYTES="$page" BDB_PARQUET_ROW_GROUP_ROWS=1048576 \
-        BDB_READER_SKIP=1 BDB_BENCH_EVICT=query BDB_BENCH_WARMUP_QUERIES=0 \
+      env BDB_READER_SKIP=1 BDB_BENCH_EVICT=query BDB_BENCH_WARMUP_QUERIES=0 \
       "$PY" "$HARNESS" query --dataset 10m --profile d8lds --allow-dirty \
+        --parquet-page-bytes "$page" --parquet-row-group-rows 1048576 \
         --data-dir "$DATA_BIGANN" --db-dir "$db" --out "$out" \
         --modes tq8 --grid 64/8 --refine-factor 4 \
         --queries 50 --repeat 3 --threads 8 > "$out/query_$page.log" 2>&1
@@ -156,17 +155,17 @@ build_table23_db() {
   mkdir -p "$B/scratch_table23/tmp" "$RESULTS_ROOT/table2"
   say "table23 ingest"
   run_scoped "t23-ingest" "$RESULTS_ROOT/table2/ingest.log" \
-    env BDB_PARQUET_PAGE_BYTES=32768 BDB_PARQUET_ROW_GROUP_ROWS=1048576 \
-      BDB_READER_SKIP=1 BDB_CLUSTER_BUILD_TMPDIR="$B/scratch_table23/tmp" \
+    env BDB_READER_SKIP=1 TMPDIR="$B/scratch_table23/tmp" \
     "$PY" "$HARNESS" ingest --dataset 10m --profile d8lds --allow-dirty \
+      --parquet-page-bytes 32768 --parquet-row-group-rows 1048576 \
       --data-dir "$DATA_BIGANN" --db-dir "$db" --out "$RESULTS_ROOT/table2" \
       --modes tq8 --threads 8 > "$RESULTS_ROOT/table2/ingest.log" 2>&1
   say "ingest exit=$?"
   say "table23 compact"
   run_scoped "t23-compact" "$RESULTS_ROOT/table2/compact.log" \
-    env BDB_PARQUET_PAGE_BYTES=32768 BDB_PARQUET_ROW_GROUP_ROWS=1048576 \
-      BDB_READER_SKIP=1 BDB_BENCH_CLUSTER_ONLY=1 BDB_CLUSTER_BUILD_TMPDIR="$B/scratch_table23/tmp" \
+    env BDB_READER_SKIP=1 BDB_BENCH_CLUSTER_ONLY=1 TMPDIR="$B/scratch_table23/tmp" \
     "$PY" "$HARNESS" compact --reindex --dataset 10m --profile d8lds --allow-dirty \
+      --parquet-page-bytes 32768 --parquet-row-group-rows 1048576 \
       --data-dir "$DATA_BIGANN" --db-dir "$db" --out "$RESULTS_ROOT/table2" \
       --modes tq8 --threads 8 \
       --compaction-k 512 --compaction-m 16 --compaction-ef-construction 200 \
@@ -189,33 +188,33 @@ table2() {
     say "table2 cold $name"
     run_scoped "t2-cold-$name" "$out/cold_$name.log" \
       env BDB_BENCH_EVICT=puffin BDB_BENCH_WARMUP_QUERIES=0 \
-        BDB_CLUSTER_CACHE_KIB=1 "$@" \
       "$PY" "$HARNESS" query --dataset 10m --profile d8lds --allow-dirty \
+        --cluster-cache-kib 1 "$@" \
         --data-dir "$DATA_BIGANN" --db-dir "$db" --out "$out" \
         --modes tq8 --grid 64/16 --refine-factor 1 \
         --queries 500 --repeat 5 --threads 1 > "$out/cold_$name.log" 2>&1
     say "cold $name exit=$?"
   }
   cold_cell full
-  cold_cell no_fadvise      BDB_CLUSTER_PREFETCH=0
-  cold_cell no_selmeta      BDB_CLUSTER_SELECTIVE_META=0
-  cold_cell no_pref_selmeta BDB_CLUSTER_PREFETCH=0 BDB_CLUSTER_SELECTIVE_META=0
-  cold_cell graph           BDB_CLUSTER_SEARCH_MODE=graph
+  cold_cell no_fadvise      --no-prefetch
+  cold_cell no_selmeta      --no-selective-meta
+  cold_cell no_pref_selmeta --no-prefetch --no-selective-meta
+  cold_cell graph           --search-mode graph
 
   warm_cell() {
     local name=$1; shift
     say "table2 warm $name"
     run_scoped "t2-warm-$name" "$out/warm_$name.log" \
-      env BDB_BENCH_WARMUP_QUERIES=500 BDB_CACHE_GB=8 "$@" \
-      "$PY" "$HARNESS" query --dataset 10m --profile d8lds --allow-dirty \
+      env BDB_BENCH_WARMUP_QUERIES=500 BDB_CACHE_GB=8 \
+      "$PY" "$HARNESS" query --dataset 10m --profile d8lds --allow-dirty "$@" \
         --data-dir "$DATA_BIGANN" --db-dir "$db" --out "$out" \
         --modes tq8 --grid 64/16 --refine-factor 1 \
         --queries 500 --repeat 5 --threads 8 > "$out/warm_$name.log" 2>&1
     say "warm $name exit=$?"
   }
   warm_cell full
-  warm_cell no_selmeta      BDB_CLUSTER_SELECTIVE_META=0
-  warm_cell no_fadvise      BDB_CLUSTER_PREFETCH=0
+  warm_cell no_selmeta      --no-selective-meta
+  warm_cell no_fadvise      --no-prefetch
   say "table2 complete"
 }
 
@@ -259,7 +258,7 @@ table4() {
   if [ ! -d "$BIG/db/_manifest" ]; then
     say "table4 ingest (base Parquet, ~30 min)"
     run_scoped "t4-ingest" "$out/ingest.log" \
-      env BDB_CLUSTER_BUILD_TMPDIR="$BIG/tmp" \
+      env TMPDIR="$BIG/tmp" \
       "$PY" "$HARNESS" ingest --dataset cohere-10m --profile d8lds --allow-dirty \
         --db-dir "$BIG/db" --data-dir "$DATA_COHERE" --out "$BIG/results" \
         --modes sq8 --threads 8 > "$out/ingest.log" 2>&1
@@ -274,7 +273,7 @@ table4() {
     local rf_args=""; [ "$arm" = "tq4" ] && rf_args="--refine-factor 4"
     say "table4 compact $arm metric=l2"
     run_scoped "t4-compact-$arm" "$out/compact_$arm.log" \
-      env BDB_BENCH_CLUSTER_ONLY=1 BDB_CLUSTER_BUILD_TMPDIR="$BIG/tmp" \
+      env BDB_BENCH_CLUSTER_ONLY=1 TMPDIR="$BIG/tmp" \
       "$PY" "$HARNESS" compact --reindex --dataset cohere-10m --profile d8lds \
         --allow-dirty --db-dir "$db" --data-dir "$DATA_COHERE" --out "$BIG/results" \
         --queries 1000 --repeat 1 --threads 8 --grid "32/16" --modes "$arm" \
@@ -404,7 +403,7 @@ build100m() {
     if [ ! -d "$db/_manifest" ]; then
       say "build100m $arm ingest"
       run_scoped "b100-ingest-$arm" "$out/ingest_$arm.log" \
-        env BDB_CLUSTER_BUILD_TMPDIR="$BIG/tmp" \
+        env TMPDIR="$BIG/tmp" \
         "$PY" "$HARNESS" ingest --dataset 100m --profile d8lds --allow-dirty \
           --db-dir "$db" --data-dir "$DATA_BIGANN" --out "$out" \
           --modes "$arm" --threads 8 $rf_args > "$out/ingest_$arm.log" 2>&1
@@ -414,7 +413,7 @@ build100m() {
     fi
     say "build100m $arm compact"
     run_scoped "b100-compact-$arm" "$out/compact_$arm.log" \
-      env BDB_BENCH_CLUSTER_ONLY=1 BDB_CLUSTER_BUILD_TMPDIR="$BIG/tmp" \
+      env BDB_BENCH_CLUSTER_ONLY=1 TMPDIR="$BIG/tmp" \
       "$PY" "$HARNESS" compact --reindex --dataset 100m --profile d8lds --allow-dirty \
         --db-dir "$db" --data-dir "$DATA_BIGANN" --out "$out" \
         --modes "$arm" --threads 8 \
@@ -426,18 +425,23 @@ build100m() {
 }
 
 # ---------------------------------------------------------------------------
-# Table 7: BigANN 100M cgroup-limit scaling sweep (SQ8 then TQ4).
+# Table 7: BigANN 100M cgroup-limit scaling sweep (SQ8 then TQ4, both
+# demand-paged and streaming paths).
 # ---------------------------------------------------------------------------
 table7() {
   say "=== table7: 100M cgroup scaling sweep ==="
   local out=$RESULTS_ROOT/table7
   mkdir -p "$out"
-  DB_DIR=$B/scratch_100m/db OUT_DIR="$out" \
-    bash "$B/sweep100m.sh" > "$out/sweep_sq8.log" 2>&1
-  say "sq8 sweep exit=$?"
-  DB_DIR=$B/scratch_100m/db_tq4 OUT_DIR="$out" \
-    bash "$B/sweep100m.sh" > "$out/sweep_tq4.log" 2>&1
-  say "tq4 sweep exit=$?"
+  for spec in "sq8:$B/scratch_100m/db" "tq4:$B/scratch_100m/db_tq4"; do
+    local arm="${spec%%:*}" db="${spec#*:}" log="$out/sweep_${arm}.log"
+    : > "$log"
+    STREAMING=0 RESIDENCY_PROBE=1 DB_DIR="$db" OUT_DIR="$out" \
+      bash "$B/sweep100m.sh" >> "$log" 2>&1
+    say "$arm demand-paged sweep exit=$?"
+    STREAMING=1 RESIDENCY_PROBE=1 DB_DIR="$db" OUT_DIR="$out" \
+      bash "$B/sweep100m.sh" >> "$log" 2>&1
+    say "$arm streaming sweep exit=$?"
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -448,7 +452,7 @@ table8() {
   say "=== table8: BigANN 100M warmed head-to-head ==="
   local out=$RESULTS_ROOT/table8
   mkdir -p "$out"
-  ( cd "$B" && ARMS=${T8_ARMS:-sq8 tq8 tq4} CELLS=${T8_CELLS:-32/4 32/8 32/16 128/32} \
+  ( cd "$B" && PY="$PY" ARMS=${T8_ARMS:-"sq8 tq8 tq4"} CELLS=${T8_CELLS:-"32/4 32/8 32/16 128/32"} \
     OUT_DIR="$out" bash "$B/table8_warm.sh" ) > "$out/run.log" 2>&1
   say "table8 exit=$? (log $out/run.log)"
 }

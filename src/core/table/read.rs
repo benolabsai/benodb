@@ -2643,14 +2643,15 @@ impl Table {
         // Stage 1: coarse scan over the table-level ClusterIndex (excluding
         // position-deleted rows or applying exact scalar prefilters before
         // top-`k` selection when `row_filter` is set).
+        let search_opts = self.get_cluster_search_options();
         let mut base_scored = index
-            .search_async_with_mode_and_filter(
+            .search_async_with_search_options(
                 &self.store,
                 query,
                 k_fetch,
                 probes,
                 ef_search,
-                crate::core::index::cluster_index::ClusterSearchMode::Auto,
+                search_opts,
                 row_filter,
             )
             .await?;

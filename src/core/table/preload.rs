@@ -828,20 +828,23 @@ impl Table {
             return Ok(None);
         }
 
+        let cache_kib = self.get_cluster_cache_kib();
         let index = if !entry.shard_files.is_empty() {
-            crate::core::index::ClusterIndex::load_sharded(
+            crate::core::index::ClusterIndex::load_sharded_with_cache_kib(
                 self.store.clone(),
                 &entry.shard_files,
                 column,
                 version,
+                cache_kib,
             )
             .await?
         } else {
-            crate::core::index::ClusterIndex::load(
+            crate::core::index::ClusterIndex::load_with_cache_kib(
                 self.store.clone(),
                 &entry.file_path,
                 column,
                 version,
+                cache_kib,
             )
             .await?
         };
