@@ -93,7 +93,7 @@ pub const DEFAULT_CLUSTER_COUNT: usize = 1024;
 /// balanced cluster sizes instead of saturating at 4,096.
 pub const DEFAULT_CLUSTER_MAX_COUNT: usize = 65_536;
 
-/// Cluster count threshold above which [`ClusterIndex::rank_probes`] lazily
+/// Cluster count threshold above which `ClusterIndex::rank_probes` lazily
 /// builds a small in-memory navigable graph over centroids (`OnceLock`, zero
 /// on-disk format change) instead of scanning every centroid per query.
 pub const CENTROID_GRAPH_MIN_CLUSTERS: usize = 1_024;
