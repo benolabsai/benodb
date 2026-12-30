@@ -326,7 +326,7 @@ def _fmt_bytes_short(num_bytes: int | float) -> str:
 
 
 def _load_table_rerun_data() -> dict:
-    """Load structured v0.19.0 large-scale and Parquet artifacts from results/table_rerun/."""
+    """Load structured v0.21.0 large-scale and Parquet artifacts from results/table_rerun/."""
     rerun_dir = os.path.join(RESULTS_DIR, "table_rerun")
     data: dict = {
         "table1": [],
@@ -1634,7 +1634,7 @@ def generate_summary(
                 sections.append(
                     "> [!NOTE]\n"
                     "> **NeurIPS BigANN 10M Out of Core Competitor Baseline & Quantizer Taxonomy (1 client thread).**\n"
-                    "> Evaluated on official NeurIPS BigANN 10M (10,000,000 vectors × 128-D uint8, 10,000 official queries, official ground truth `GT.10M`) under an 8 vCPU, 16 GiB RAM container envelope at `c=1` client concurrency. BenoDB `v0.19.0` measurements reflect `table_rerun` `c=1` runs.\n"
+                    "> Evaluated on official NeurIPS BigANN 10M (10,000,000 vectors × 128-D uint8, 10,000 official queries, official ground truth `GT.10M`) under an 8 vCPU, 16 GiB RAM container envelope at `c=1` client concurrency. BenoDB `v0.21.0` measurements reflect `table_rerun` `c=1` runs.\n"
                     ">\n"
                     "> **Quantizer Architecture & Codebook Distinction:**\n"
                     "> - **PQ-16 (`faiss_ivfpq`)**: 16 independently trained 8-dimensional subspace codebooks (`s=8`) with IVF exact rescoring.\n"
