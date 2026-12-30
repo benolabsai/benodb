@@ -453,7 +453,7 @@ def _load_table_rerun_data() -> dict:
 
 
 def _load_vector_graph_sql_records(rerun_data: dict) -> tuple[list[dict], list[dict], list[dict]]:
-    """Load current competitor results, 10M historical baselines, and v0.19.0 BigANN 10M points."""
+    """Load current competitor results, 10M historical baselines, and v0.21.0 BigANN 10M points."""
     records: list[dict] = []
     paths = sorted(glob.glob(os.path.join(BASE_DIR, "competitors", "results", "*.json")))
     paths += sorted(glob.glob(os.path.join(BASE_DIR, "competitors", "results_bigann10m", "*.json")))
@@ -1800,10 +1800,10 @@ def generate_summary(
         sections.append(f"| {wl} | {engine} | {config} | {layer} |")
     sections.append("")
 
-    # 11. Large-scale out-of-core evaluation (NeurIPS BigANN 100M, v0.19.0)
+    # 11. Large-scale out-of-core evaluation (NeurIPS BigANN 100M, v0.21.0)
     t8_rows = rerun_data.get("table8", [])
     t7_rows = rerun_data.get("table7", [])
-    sections.append("## 11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0)")
+    sections.append("## 11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.21.0)")
     sections.append("")
     sections.append(
         "**Workload Profile:** NeurIPS BigANN 100M (100,000,000 vectors, 128-D uint8, L2, 200 official queries × 3 repeats).  \n"
@@ -1855,11 +1855,19 @@ def generate_summary(
                 f"{nvme_mib:.2f} | {float(r.get('cgroup_peak_mb') or 0.0):,.1f} |"
             )
         sections.append("")
-        sections.append(
-            "TQ4 with Stage 2 exact float32 rescoring (`rf=4`) reaches **0.9870** Recall@10 at `n_probe=32` while "
-            "keeping peak cgroup memory at **8,190.7 MiB** (about half of the 16 GiB container ceiling) and "
-            "reading **3.76 MiB/q** from NVMe."
+        tq4_top = next(
+            (r for _, _, r in t8_sorted if str(r.get("mode")) == "tq4" and int(r.get("n_probe") or 0) == 32),
+            None,
         )
+        if tq4_top is not None:
+            tq4_rec = float(tq4_top.get("recall_at_k") or 0.0)
+            tq4_peak = float(tq4_top.get("cgroup_peak_mb") or 0.0)
+            tq4_nvme = float(tq4_top.get("bytes_read_per_query") or 0.0) / (1024.0 * 1024.0)
+            sections.append(
+                f"TQ4 with Stage 2 exact float32 rescoring (`rf=4`) reaches **{tq4_rec:.4f}** Recall@10 at `n_probe=32` while "
+                f"keeping peak cgroup memory at **{tq4_peak:,.1f} MiB** (just over half of the 16 GiB container ceiling) and "
+                f"reading **{tq4_nvme:.2f} MiB/q** from NVMe."
+            )
         sections.append("")
     else:
         sections.append("*No BigANN 100M artifacts found under `benchmarks/results/table_rerun/table8/`.*")
@@ -1901,10 +1909,10 @@ def generate_summary(
     sections.append("---")
     sections.append("")
 
-    # 12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)
+    # 12. High-Dimensional Cohere 10M Benchmark Audit (v0.21.0)
     t4_rows = rerun_data.get("table4", [])
     if t4_rows:
-        sections.append("## 12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)")
+        sections.append("## 12. High-Dimensional Cohere 10M Benchmark Audit (v0.21.0)")
         sections.append("")
         sections.append(
             "**Workload Profile:** Cohere 10M (10,000,000 vectors, 768-D, L2 over normalized embeddings, 1,000 queries × 3 repeats).  \n"
@@ -1940,10 +1948,10 @@ def generate_summary(
         sections.append("---")
         sections.append("")
 
-    # 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0)
+    # 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.21.0)
     t1_rows = rerun_data.get("table1", [])
     t2_rows = rerun_data.get("table2", [])
-    sections.append("## 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0)")
+    sections.append("## 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.21.0)")
     sections.append("")
     sections.append(
         "**Workload Profile:** NeurIPS BigANN 10M (10,000,000 vectors, 128-D uint8, L2). "

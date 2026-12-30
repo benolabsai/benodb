@@ -196,10 +196,16 @@ runs per cell:
   6.6 ns). The regenerated report reflects the `44e3d883` quiet pass
   (3-repeat CPU matrix medians + refined + GPU + 24 host ANN-Benchmarks runs +
   production concurrency; 203 vector records verified, 0 failures / 0 warnings).
-- **Not re-measured**: §11–§13 (BigANN 100M / Cohere 10M out-of-core) keep
-  their 0.19.x artifacts; §1 internal ANN-Benchmarks and §5 production
-  concurrency were re-run on the shared host and land within session noise
-  (−2…−10%), so no gain is claimed there.
+- **Out-of-core and MuSiQue re-runs (`v0.21.0`)**: §11–§13 (BigANN 10M
+  `table1`–`table3`, Cohere 10M `table4`, BigANN 100M `table7`–`table8` +
+  `table8_default_rf2`) and MuSiQue `table5` (full `f32`/`tq8`/`tq4` matrix
+  including `Qwen3-Reranker-4B`, `Jev 1.13`, alternate embedders, and
+  `ClusterIndex` codes-only baselines) were re-measured on `v0.21.0`
+  (`2026-12-29`/`30`; prebuilt on-disk 100M database directories were reused
+  rather than rebuilt from scratch). `entity_rag_results.json` and
+  `musique_graphrag_sq8.json` were not re-run. §1 internal ANN-Benchmarks
+  and §5 production concurrency were re-run on the shared host and land
+  within session noise (−2…−10%), so no gain is claimed there.
 
 ### Changed
 

@@ -1,6 +1,6 @@
 # BenoDB Comprehensive Benchmark Report
 
-- **Generated At**: 2026-12-30 12:33:36 UTC
+- **Generated At**: 2026-12-30 13:03:33 UTC
 - **Engine version**: 0.21.0
 - **Updated At**: 2026-12-30
 - **Platform**: Linux-7.0.0-48-generic-x86_64-with-glibc2.43
@@ -887,7 +887,7 @@ Every engine runs inside the same Docker envelope (`BENCH_CPUS`/`BENCH_MEM`, rec
 | sql | clickhouse | MergeTree ORDER BY tuple(); Parquet loaded via the client | client → server (ClickHouse) |
 | sql | trino | Hive connector over the shared Parquet (external table) | client → server (Trino) |
 
-## 11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0)
+## 11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.21.0)
 
 **Workload Profile:** NeurIPS BigANN 100M (100,000,000 vectors, 128-D uint8, L2, 200 official queries × 3 repeats).  
 **Hardware Envelope:** Controlled `Standard_D8lds_v5` limit (8 vCPUs, 16 GiB RAM cgroup, `oom_kill = 0`).
@@ -911,7 +911,7 @@ Every engine runs inside the same Docker envelope (`BENCH_CPUS`/`BENCH_MEM`, rec
 | BenoQuant TQ4 | 32 | 16 | 4 | 0.9785 | 150.7 | 50.33 | 80.88 | 3.72 | 8,893.0 |
 | BenoQuant TQ4 | 128 | 32 | 4 | 0.9870 | 88.2 | 88.29 | 129.73 | 3.76 | 8,631.6 |
 
-TQ4 with Stage 2 exact float32 rescoring (`rf=4`) reaches **0.9870** Recall@10 at `n_probe=32` while keeping peak cgroup memory at **8,190.7 MiB** (about half of the 16 GiB container ceiling) and reading **3.76 MiB/q** from NVMe.
+TQ4 with Stage 2 exact float32 rescoring (`rf=4`) reaches **0.9870** Recall@10 at `n_probe=32` while keeping peak cgroup memory at **8,631.6 MiB** (just over half of the 16 GiB container ceiling) and reading **3.76 MiB/q** from NVMe.
 
 ### 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)
 
@@ -930,7 +930,7 @@ Measured on the same 100M BigANN indexes at `n_probe=16` across tightening cgrou
 
 ---
 
-## 12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)
+## 12. High-Dimensional Cohere 10M Benchmark Audit (v0.21.0)
 
 **Workload Profile:** Cohere 10M (10,000,000 vectors, 768-D, L2 over normalized embeddings, 1,000 queries × 3 repeats).  
 **Hardware Envelope:** Controlled `Standard_D8lds_v5` limit (8 vCPUs, 16 GiB RAM cgroup).
@@ -953,7 +953,7 @@ Measured on the same 100M BigANN indexes at `n_probe=16` across tightening cgrou
 
 ---
 
-## 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0)
+## 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.21.0)
 
 **Workload Profile:** NeurIPS BigANN 10M (10,000,000 vectors, 128-D uint8, L2). Cold page cache sweeps evict kernel pages via `posix_fadvise(POSIX_FADV_DONTNEED)` prior to timing.
 

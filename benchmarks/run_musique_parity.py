@@ -91,8 +91,8 @@ def main():
     parser.add_argument("--sample-manifest", default="",
                         help="Zilliz/HippoRAG manifest.json (samples.<dataset>).")
     parser.add_argument("--manifest-dataset", default="musique")
-    parser.add_argument("--mode", choices=["f32", "tq8"], default="f32",
-                        help="f32 for quality, tq8 for latency/throughput.")
+    parser.add_argument("--mode", choices=["f32", "tq8", "tq4"], default="f32",
+                        help="f32 for quality, tq8/tq4 for compressed index modes.")
     parser.add_argument("--embed-model", choices=list(m.EMBED_MODEL_PROFILES),
                         default="bge-large",
                         help="Retrieval embedder profile (default: bge-large, the parity track). "
