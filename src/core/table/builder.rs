@@ -7,8 +7,8 @@ use crate::core::query::QueryConfig;
 use crate::core::storage::create_object_store;
 use crate::core::wal::WriteAheadLog;
 use anyhow::Result;
-use arrow::array::Array;
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::array::{Array, ArrayRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use object_store::ObjectStore;
 use std::collections::HashMap;
@@ -27,25 +27,86 @@ fn clean_wal_metadata(schema: &Schema) -> Schema {
     schema.clone().with_metadata(meta)
 }
 
+/// Merge two Arrow `DataType`s, preserving `base`'s nested child field names
+/// and metadata (such as `iceberg.id`) while relaxing nullability and accepting
+/// newly evolved `Struct` fields from `incoming`.
+fn merge_data_types(base: &DataType, incoming: &DataType) -> DataType {
+    if base == incoming {
+        return base.clone();
+    }
+    match (base, incoming) {
+        (DataType::List(a), DataType::List(b)) => DataType::List(Arc::new(merge_field(a, b))),
+        (DataType::LargeList(a), DataType::LargeList(b)) => {
+            DataType::LargeList(Arc::new(merge_field(a, b)))
+        }
+        (DataType::FixedSizeList(a, len_a), DataType::FixedSizeList(b, len_b))
+            if len_a == len_b =>
+        {
+            DataType::FixedSizeList(Arc::new(merge_field(a, b)), *len_a)
+        }
+        (DataType::Struct(a_fields), DataType::Struct(b_fields)) => {
+            let mut merged: Vec<arrow::datatypes::Field> =
+                a_fields.iter().map(|f| (**f).clone()).collect();
+            for b_field in b_fields {
+                if let Some(idx) = merged.iter().position(|f| f.name() == b_field.name()) {
+                    merged[idx] = merge_field(&merged[idx], b_field);
+                } else {
+                    merged.push((**b_field).clone());
+                }
+            }
+            DataType::Struct(arrow::datatypes::Fields::from(merged))
+        }
+        (DataType::Map(a_entries, a_sorted), DataType::Map(b_entries, b_sorted))
+            if a_sorted == b_sorted =>
+        {
+            DataType::Map(Arc::new(merge_field(a_entries, b_entries)), *a_sorted)
+        }
+        _ => {
+            let tmp_a = Schema::new(vec![arrow::datatypes::Field::new("c", base.clone(), true)]);
+            let tmp_b = Schema::new(vec![arrow::datatypes::Field::new(
+                "c",
+                incoming.clone(),
+                true,
+            )]);
+            Schema::try_merge(vec![tmp_a, tmp_b])
+                .ok()
+                .and_then(|s| s.fields().first().map(|f| f.data_type().clone()))
+                .unwrap_or_else(|| incoming.clone())
+        }
+    }
+}
+
+/// Merge two Arrow `Field`s, keeping `base`'s name and metadata (e.g.
+/// `iceberg.id`) while pulling in any new metadata keys from `incoming` and
+/// relaxing nullability.
+fn merge_field(
+    base: &arrow::datatypes::Field,
+    incoming: &arrow::datatypes::Field,
+) -> arrow::datatypes::Field {
+    let mut meta = base.metadata().clone();
+    for (k, v) in incoming.metadata() {
+        meta.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    arrow::datatypes::Field::new(
+        base.name(),
+        merge_data_types(base.data_type(), incoming.data_type()),
+        base.is_nullable() || incoming.is_nullable(),
+    )
+    .with_metadata(meta)
+}
+
 /// Robust schema merge that handles column additions, nullability relaxation,
-/// and metadata reconciliation without failing on transaction tags.
+/// and metadata reconciliation without failing on transaction tags or losing
+/// nested `iceberg.id` metadata from the authoritative table schema.
 fn merge_arrow_schemas(base: &Schema, incoming: &Schema) -> Schema {
     let base_clean = clean_wal_metadata(base);
     let incoming_clean = clean_wal_metadata(incoming);
-
-    if let Ok(merged) = Schema::try_merge(vec![base_clean.clone(), incoming_clean.clone()]) {
-        return merged;
-    }
 
     let mut fields: Vec<arrow::datatypes::Field> =
         base_clean.fields().iter().map(|f| (**f).clone()).collect();
     for field in incoming_clean.fields() {
         if let Some(idx) = fields.iter().position(|f| f.name() == field.name()) {
-            let existing = &fields[idx];
-            let is_nullable = existing.is_nullable() || field.is_nullable();
-            let mut updated = (**field).clone();
-            updated.set_nullable(is_nullable);
-            fields[idx] = updated;
+            fields[idx] = merge_field(&fields[idx], field);
         } else {
             fields.push((**field).clone());
         }
@@ -57,6 +118,86 @@ fn merge_arrow_schemas(base: &Schema, incoming: &Schema) -> Schema {
     }
 
     Schema::new_with_metadata(fields, merged_meta)
+}
+
+/// Recursively conform `array` to `target_dt`, relabeling nested `List`,
+/// `LargeList`, `FixedSizeList`, `Struct`, and `Map` child fields (e.g.
+/// `iceberg.id` metadata or `element` vs `item` names lost across Arrow IPC
+/// WAL replay) without copying buffers when element representations match.
+fn conform_array_to_type(array: &ArrayRef, target_dt: &DataType) -> Result<ArrayRef> {
+    if array.data_type() == target_dt {
+        return Ok(array.clone());
+    }
+    match (array.data_type(), target_dt) {
+        (DataType::List(_), DataType::List(dst_field))
+        | (DataType::LargeList(_), DataType::LargeList(dst_field)) => {
+            let data = array.to_data();
+            let Some(child) = data.child_data().first() else {
+                return Ok(arrow::compute::cast(array.as_ref(), target_dt)?);
+            };
+            let child_arr = arrow::array::make_array(child.clone());
+            let conformed_child = conform_array_to_type(&child_arr, dst_field.data_type())?;
+            let rebuilt = data
+                .into_builder()
+                .data_type(target_dt.clone())
+                .child_data(vec![conformed_child.into_data()])
+                .build()?;
+            Ok(arrow::array::make_array(rebuilt))
+        }
+        (DataType::FixedSizeList(_, src_len), DataType::FixedSizeList(dst_field, dst_len))
+            if src_len == dst_len =>
+        {
+            let data = array.to_data();
+            let Some(child) = data.child_data().first() else {
+                return Ok(arrow::compute::cast(array.as_ref(), target_dt)?);
+            };
+            let child_arr = arrow::array::make_array(child.clone());
+            let conformed_child = conform_array_to_type(&child_arr, dst_field.data_type())?;
+            let rebuilt = data
+                .into_builder()
+                .data_type(target_dt.clone())
+                .child_data(vec![conformed_child.into_data()])
+                .build()?;
+            Ok(arrow::array::make_array(rebuilt))
+        }
+        (DataType::Struct(_), DataType::Struct(dst_fields)) => {
+            let Some(struct_arr) = array.as_any().downcast_ref::<arrow::array::StructArray>()
+            else {
+                return Ok(arrow::compute::cast(array.as_ref(), target_dt)?);
+            };
+            let mut cols = Vec::with_capacity(dst_fields.len());
+            for dst_field in dst_fields {
+                let col = match struct_arr.column_by_name(dst_field.name()) {
+                    Some(c) => conform_array_to_type(c, dst_field.data_type())?,
+                    None => arrow::array::new_null_array(dst_field.data_type(), struct_arr.len()),
+                };
+                cols.push(col);
+            }
+            let rebuilt = arrow::array::StructArray::try_new(
+                dst_fields.clone(),
+                cols,
+                struct_arr.nulls().cloned(),
+            )?;
+            Ok(Arc::new(rebuilt))
+        }
+        (DataType::Map(_, src_sorted), DataType::Map(dst_entries, dst_sorted))
+            if src_sorted == dst_sorted =>
+        {
+            let data = array.to_data();
+            let Some(child) = data.child_data().first() else {
+                return Ok(arrow::compute::cast(array.as_ref(), target_dt)?);
+            };
+            let child_arr = arrow::array::make_array(child.clone());
+            let conformed_child = conform_array_to_type(&child_arr, dst_entries.data_type())?;
+            let rebuilt = data
+                .into_builder()
+                .data_type(target_dt.clone())
+                .child_data(vec![conformed_child.into_data()])
+                .build()?;
+            Ok(arrow::array::make_array(rebuilt))
+        }
+        _ => Ok(arrow::compute::cast(array.as_ref(), target_dt)?),
+    }
 }
 
 /// Shared WAL recovery logic used by both sync and async Table constructors.
@@ -104,15 +245,45 @@ pub(crate) fn recover_wal_state(
             let mut cols = Vec::with_capacity(schema_val.fields().len());
             for field in schema_val.fields() {
                 let col = if let Some(c) = b.column_by_name(field.name()) {
-                    c.clone()
+                    match conform_array_to_type(c, field.data_type()) {
+                        Ok(conformed) => conformed,
+                        Err(e) => {
+                            tracing::warn!(
+                                "WAL recovery: failed to conform column '{}' from {} to {}: {}",
+                                field.name(),
+                                c.data_type(),
+                                field.data_type(),
+                                e
+                            );
+                            c.clone()
+                        }
+                    }
                 } else {
                     arrow::array::new_null_array(field.data_type(), b.num_rows())
                 };
                 cols.push(col);
             }
-            RecordBatch::try_new(schema_val.clone(), cols).unwrap_or(b)
+            match RecordBatch::try_new(schema_val.clone(), cols) {
+                Ok(rb) => rb,
+                Err(e) => {
+                    tracing::error!(
+                        "WAL recovery: failed to align recovered batch to table schema: {}",
+                        e
+                    );
+                    b
+                }
+            }
         } else if b.schema().as_ref() != schema_val.as_ref() {
-            RecordBatch::try_new(schema_val.clone(), b.columns().to_vec()).unwrap_or(b)
+            match RecordBatch::try_new(schema_val.clone(), b.columns().to_vec()) {
+                Ok(rb) => rb,
+                Err(e) => {
+                    tracing::error!(
+                        "WAL recovery: failed to relabel recovered batch schema metadata: {}",
+                        e
+                    );
+                    b
+                }
+            }
         } else {
             b
         };
@@ -218,10 +389,7 @@ impl TableBuilder {
                     _ => crate::core::table::WalDurability::Sync,
                 })
                 .unwrap_or_default(),
-            streaming_flush_interval: std::env::var("BDB_STREAMING_FLUSH_INTERVAL_SECS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .map(std::time::Duration::from_secs),
+            streaming_flush_interval: None,
             // Always active: an explicit `BDB_MAX_INGEST_RAM_GB` wins, otherwise
             // the high-water mark is 80% of the memory actually available to the
             // process (the container's cgroup limit when set, else host RAM).
@@ -232,9 +400,7 @@ impl TableBuilder {
                     .filter(|gb| *gb > 0.0)
                     .unwrap_or_else(crate::core::resources::default_max_ingest_ram_gb),
             ),
-            auto_warmup: std::env::var("BDB_AUTO_WARMUP")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+            auto_warmup: false,
         }
     }
 
@@ -617,6 +783,16 @@ impl TableBuilder {
                 )),
                 indexed_through_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 defer_indexes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                auto_cluster_index: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                auto_cluster_min_rows: Arc::new(std::sync::atomic::AtomicU64::new(
+                    crate::core::config::DEFAULT_AUTO_CLUSTER_MIN_ROWS,
+                )),
+                parquet_page_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                parquet_row_group_rows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                cluster_cache_kib: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                cluster_search_options: Arc::new(std::sync::atomic::AtomicU8::new(
+                    crate::core::index::cluster_index::ClusterSearchOptions::default().to_bits(),
+                )),
             },
 
             catalog_state: crate::core::table::TableCatalogState {
@@ -832,5 +1008,161 @@ mod wal_dir_tests {
     fn local_table_defaults_to_wal_under_the_table() {
         let d = resolve_wal_dir("file:///tmp/tbl", None, None);
         assert_eq!(d, PathBuf::from("/tmp/tbl/_wal"));
+    }
+
+    #[test]
+    fn recover_wal_state_conforms_nested_iceberg_metadata() {
+        use super::recover_wal_state;
+        use arrow::array::{
+            Array, ArrayRef, Float32Array, Int64Array, ListArray, MapArray, StringArray,
+            StructArray,
+        };
+        use arrow::buffer::OffsetBuffer;
+        use arrow::datatypes::{DataType, Field, Fields, Schema};
+        use arrow::record_batch::RecordBatch;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let mut list_elem_meta = HashMap::new();
+        list_elem_meta.insert("iceberg.id".to_string(), "201".to_string());
+        let mut struct_x_meta = HashMap::new();
+        struct_x_meta.insert("iceberg.id".to_string(), "301".to_string());
+        let mut struct_y_meta = HashMap::new();
+        struct_y_meta.insert("iceberg.id".to_string(), "302".to_string());
+        let mut map_key_meta = HashMap::new();
+        map_key_meta.insert("iceberg.id".to_string(), "401".to_string());
+        let mut map_val_meta = HashMap::new();
+        map_val_meta.insert("iceberg.id".to_string(), "402".to_string());
+
+        let target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "vec",
+                DataType::List(Arc::new(
+                    Field::new("element", DataType::Float32, true).with_metadata(list_elem_meta),
+                )),
+                true,
+            ),
+            Field::new(
+                "nested",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Int64, true).with_metadata(struct_x_meta),
+                    Field::new("y", DataType::Utf8, true).with_metadata(struct_y_meta),
+                ])),
+                true,
+            ),
+            Field::new(
+                "attrs",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            Field::new("key", DataType::Utf8, false).with_metadata(map_key_meta),
+                            Field::new("value", DataType::Int64, true).with_metadata(map_val_meta),
+                        ])),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            ),
+        ]));
+
+        // WAL-replayed batch lacks `iceberg.id` metadata and uses Arrow's default `item` field name.
+        let wal_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(
+                "vec",
+                DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+                true,
+            ),
+            Field::new(
+                "nested",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Int64, true),
+                    Field::new("y", DataType::Utf8, true),
+                ])),
+                true,
+            ),
+            Field::new(
+                "attrs",
+                DataType::Map(
+                    Arc::new(Field::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            Field::new("key", DataType::Utf8, false),
+                            Field::new("value", DataType::Int64, true),
+                        ])),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            ),
+        ]));
+
+        let list_arr = ListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            OffsetBuffer::new(vec![0i32, 2, 4].into()),
+            Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0])),
+            None,
+        );
+        let struct_arr = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("x", DataType::Int64, true),
+                Field::new("y", DataType::Utf8, true),
+            ]),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+            ],
+            None,
+        )
+        .unwrap();
+        let entries_arr = StructArray::try_new(
+            Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Int64, true),
+            ]),
+            vec![
+                Arc::new(StringArray::from(vec!["k1", "k2"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+            ],
+            None,
+        )
+        .unwrap();
+        let map_arr = MapArray::new(
+            Arc::new(Field::new(
+                "entries",
+                entries_arr.data_type().clone(),
+                false,
+            )),
+            OffsetBuffer::new(vec![0i32, 1, 2].into()),
+            entries_arr,
+            None,
+            false,
+        );
+        let wal_batch = RecordBatch::try_new(
+            wal_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(list_arr) as ArrayRef,
+                Arc::new(struct_arr) as ArrayRef,
+                Arc::new(map_arr) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let (buf, _, promoted) = recover_wal_state(
+            Box::new(vec![Ok(wal_batch)].into_iter()),
+            target_schema.clone(),
+        );
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf[0].num_rows(), 2);
+        assert_eq!(buf[0].schema(), promoted);
+        assert_eq!(promoted.fields(), target_schema.fields());
+        for (col, field) in buf[0].columns().iter().zip(promoted.fields().iter()) {
+            assert_eq!(col.data_type(), field.data_type());
+        }
     }
 }

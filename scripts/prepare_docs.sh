@@ -6,8 +6,11 @@
 # its anchor and renders as an inert `<span class="xref myst">`. Copying makes
 # each page a real document and the links resolve to generated `.html`.
 #
-# Both names are materialised: the lowercase docname the toctree uses, and the
-# original mixed-case filename the sources link to.
+# Both names are materialised: the lower-case docname the toctree uses, and the
+# original mixed-case filename the .md cross-links resolve to (pages link to
+# e.g. `PYTHON_VECTOR_API.md`). The mixed-case copy is a duplicate of the
+# lower-case page: scripts/inject_canonical.py points its canonical at the
+# lower-case docname and benolabs 301s it.
 #
 # This script is the single implementation used by .github/workflows/docs.yml
 # and by local builds.

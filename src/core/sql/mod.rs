@@ -41,8 +41,8 @@ use crate::core::table::Table;
 ///
 /// Scales to the CPU budget visible to the process (respects cgroup limits via
 /// `std::thread::available_parallelism`) rather than hard-coding a value, so a
-/// container gets the parallelism it is actually allowed. `BDB_TARGET_PARTITIONS`
-/// overrides for tuning. Resolved once per process; see `core::config`.
+/// container gets the parallelism it is actually allowed. Resolved once per
+/// process.
 pub fn effective_target_partitions() -> usize {
     crate::core::config::target_partitions()
 }

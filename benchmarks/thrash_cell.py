@@ -11,6 +11,7 @@ counter for an mmap path where no read syscalls are issued. `syscr` counts read
 syscalls, so a near zero count alongside a large `read_bytes` is itself evidence
 that the I/O is fault driven rather than issued.
 """
+import argparse
 import json
 import sys
 import time
@@ -72,12 +73,24 @@ def evict_puffin(db: str) -> int:
 
 
 def main() -> int:
-    db, qf = sys.argv[1], sys.argv[2]
-    dim = int(sys.argv[3]) if len(sys.argv) > 3 else 128
-    probes = int(sys.argv[4]) if len(sys.argv) > 4 else 16
-    nq = int(sys.argv[5]) if len(sys.argv) > 5 else 50
-    threads = int(sys.argv[6]) if len(sys.argv) > 6 else 1
-    warmup = int(sys.argv[7]) if len(sys.argv) > 7 else 0
+    parser = argparse.ArgumentParser(description="One instrumented out-of-core query cell.")
+    parser.add_argument("db")
+    parser.add_argument("qf")
+    parser.add_argument("dim", nargs="?", type=int, default=128)
+    parser.add_argument("probes", nargs="?", type=int, default=16)
+    parser.add_argument("nq", nargs="?", type=int, default=50)
+    parser.add_argument("threads", nargs="?", type=int, default=1)
+    parser.add_argument("warmup", nargs="?", type=int, default=0)
+    parser.add_argument("--cluster-cache-kib", type=int, default=None)
+    parser.add_argument("--search-mode", choices=["auto", "codes", "graph"], default=None)
+    parser.add_argument("--no-prefetch", action="store_true")
+    parser.add_argument("--no-selective-meta", action="store_true")
+    parser.add_argument("--no-streaming", action="store_true")
+    parser.add_argument("--residency-probe", action="store_true")
+    args = parser.parse_args()
+
+    db, qf = args.db, args.qf
+    dim, probes, nq, threads, warmup = args.dim, args.probes, args.nq, args.threads, args.warmup
 
     with open(qf, "rb") as f:
         n, d = np.fromfile(f, dtype=np.int32, count=2)
@@ -85,6 +98,22 @@ def main() -> int:
     queries = raw[:nq].astype(np.float32)
 
     table = bdb.Table(db)
+    if args.cluster_cache_kib is not None and hasattr(table, "set_cluster_cache_kib"):
+        table.set_cluster_cache_kib(args.cluster_cache_kib)
+    if (
+        args.search_mode is not None
+        or args.no_prefetch
+        or args.no_selective_meta
+        or args.no_streaming
+        or args.residency_probe
+    ) and hasattr(table, "set_cluster_search_options"):
+        table.set_cluster_search_options(
+            mode=args.search_mode,
+            prefetch=False if args.no_prefetch else None,
+            selective_meta=False if args.no_selective_meta else None,
+            streaming=False if args.no_streaming else None,
+            residency_probe=True if args.residency_probe else None,
+        )
     vf = {"k": 10, "ef_search": 32, "probes": probes}
 
     dropped = evict_puffin(db)

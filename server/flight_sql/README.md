@@ -45,7 +45,13 @@ Client Application (JDBC / ODBC / ADBC / Go / C++ / BI tools)
 ## Running the Server
 
 ```bash
+# Recommended: bind to 127.0.0.1 (default) with authentication required
+export BDB_AUTH_REQUIRED=1
+export BDB_JWT_PUBLIC_KEY="$(cat /etc/benodb/secrets/jwt_pub.pem)"
 cargo run -p benodb-flight
+
+# Non-loopback binds refuse to start without BDB_API_KEY / BDB_JWT_SECRET / BDB_JWT_PUBLIC_KEY
+# and must sit behind a TLS-terminating reverse proxy.
 ```
 
 ### Configuration
@@ -76,6 +82,10 @@ token is read from the gRPC `authorization: Bearer <token>` metadata.
 | `BDB_JWT_AUDIENCE` | Required `aud` claim (if set). | unset |
 | `BDB_JWT_ISSUER` | Required `iss` claim (if set). | unset |
 | `BDB_AUTH_REQUIRED` | Fail closed (`UNAUTHENTICATED`) when no credential is configured. | `false` |
+
+> **Security & Session Isolation notes (S1, S2):**
+> - **S1:** `BDB_API_KEY` always resolves to `subject: "api-key"` with role `admin`. Treat it as an administrator secret and prefer JWTs with distinct subjects and roles for multi-user deployments.
+> - **S2:** Transaction state keyed by `x-benodb-session-id` is scoped to `hdr:{subject}:{value}`. Two clients authenticating with the same shared `BDB_API_KEY` share subject `"api-key"` and will share transaction state if they reuse the same `x-benodb-session-id`. Always supply a **unique `x-benodb-session-id` per logical connection** (or use distinct JWT subjects).
 
 ```python
 # ADBC with a bearer token

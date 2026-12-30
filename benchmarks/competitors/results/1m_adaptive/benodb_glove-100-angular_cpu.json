@@ -1,0 +1,40 @@
+{
+  "engine": "benodb",
+  "index_type": "hnsw",
+  "dataset": "glove-100-angular",
+  "workload": "vector_ann",
+  "device": "cpu",
+  "requested_device": "cpu",
+  "refine_factor": 1,
+  "n": 1183514,
+  "dim": 100,
+  "index": {
+    "type": "hnsw",
+    "m": 16,
+    "ef_construction": 200,
+    "ef_search": 200,
+    "refine_factor": 1,
+    "metric": "cosine"
+  },
+  "queries": 500,
+  "k": 10,
+  "build_s": 79.888,
+  "index_mb": 1324.69,
+  "recall_at_k": 0.9288,
+  "qps": 148.7,
+  "p50_ms": 5.421,
+  "p99_ms": 14.541,
+  "pure_index_qps": 169.7,
+  "pure_p50_ms": 4.526,
+  "pure_p99_ms": 13.945,
+  "work_per_query": {
+    "graph_nodes_visited": 15949.05,
+    "graph_distance_evals": 184957.46
+  },
+  "peak_rss_hwm_mb": 3063.4,
+  "loader": "hdf5_stream_arrow_chunk50000",
+  "envelope": {
+    "cpus": 8,
+    "mem_gb": 16.0
+  }
+}

@@ -630,14 +630,7 @@ pub async fn execute_vector_search_with_config(
     // Semaphore to limit concurrent HNSW loads
     let semaphore = Arc::new(Semaphore::new(max_parallel));
 
-    let effective_refine = request
-        .refine_factor
-        .or_else(|| {
-            std::env::var("BDB_REFINE_FACTOR")
-                .ok()
-                .and_then(|s| s.parse().ok())
-        })
-        .unwrap_or(1);
+    let effective_refine = request.refine_factor.unwrap_or(1);
 
     if effective_refine > 1 {
         // TWO-STAGE RETRIEVE-AND-RERANK (Global Cross-Segment Architecture)

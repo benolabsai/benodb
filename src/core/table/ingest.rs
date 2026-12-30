@@ -45,8 +45,8 @@ pub struct IngestOptions {
     /// bounded at TB scale (chunked loads create many small segments by design).
     pub compact_after: bool,
     /// Return freed heap pages to the OS after a committed unit once RSS exceeds
-    /// this budget. `None` falls back to `BDB_INGEST_MEMORY_BUDGET_GB`, then to
-    /// the memory-derived default. See [`crate::core::memory`].
+    /// this budget. `None` falls back to the memory-derived default (see
+    /// [`crate::core::memory`]).
     pub memory_budget_bytes: Option<u64>,
 }
 
@@ -419,11 +419,7 @@ impl Table {
         let mut trim_policy =
             crate::core::memory::HeapTrimPolicy::from_budget_or_env(options.memory_budget_bytes);
         let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
-        let idle_timeout_secs = std::env::var("BDB_COORDINATOR_IDLE_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(300);
+        let idle_timeout_secs = 300u64;
         let mut backoff_ms = 50u64;
         let mut last_progress_count = completed.len();
         let mut last_progress_at = std::time::Instant::now();
@@ -891,7 +887,9 @@ impl Table {
                 .with_columns_to_index(index_cols.to_vec())
                 .with_default_device(default_device.map(|s| s.to_string()))
                 .with_partition_values(partition_values)
-                .with_parquet_path(parquet_path_rel);
+                .with_parquet_path(parquet_path_rel)
+                .with_parquet_page_bytes(self.get_parquet_page_bytes())
+                .with_parquet_row_group_rows(self.get_parquet_row_group_rows());
             let mut writer = HybridSegmentWriter::new(config)
                 .with_index_configs(index_configs.clone())
                 .with_global_centroids(global_centroids.clone());

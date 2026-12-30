@@ -1,0 +1,63 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='960' height='560' font-family='system-ui, sans-serif' font-size='12'>
+<rect width='960' height='560' fill='white'/>
+<text x='90' y='24' font-size='16' font-weight='600'>MuSiQue Evidence R@5 vs p50 latency (local, $0/query)</text>
+<line x1='90' y1='470.0' x2='920' y2='470.0' stroke='#e5e7eb' stroke-width='1'/>
+<text x='82' y='474.0' text-anchor='end' fill='#374151'>0.45</text>
+<line x1='90' y1='408.6' x2='920' y2='408.6' stroke='#e5e7eb' stroke-width='1'/>
+<text x='82' y='412.6' text-anchor='end' fill='#374151'>0.50</text>
+<line x1='90' y1='347.1' x2='920' y2='347.1' stroke='#e5e7eb' stroke-width='1'/>
+<text x='82' y='351.1' text-anchor='end' fill='#374151'>0.55</text>
+<line x1='90' y1='285.7' x2='920' y2='285.7' stroke='#e5e7eb' stroke-width='1'/>
+<text x='82' y='289.7' text-anchor='end' fill='#374151'>0.60</text>
+<line x1='90' y1='224.3' x2='920' y2='224.3' stroke='#e5e7eb' stroke-width='1'/>
+<text x='82' y='228.3' text-anchor='end' fill='#374151'>0.65</text>
+<line x1='90' y1='162.9' x2='920' y2='162.9' stroke='#e5e7eb' stroke-width='1'/>
+<text x='82' y='166.9' text-anchor='end' fill='#374151'>0.70</text>
+<line x1='90' y1='101.4' x2='920' y2='101.4' stroke='#e5e7eb' stroke-width='1'/>
+<text x='82' y='105.4' text-anchor='end' fill='#374151'>0.75</text>
+<line x1='90' y1='40.0' x2='920' y2='40.0' stroke='#e5e7eb' stroke-width='1'/>
+<text x='82' y='44.0' text-anchor='end' fill='#374151'>0.80</text>
+<line x1='90.0' y1='40' x2='90.0' y2='470' stroke='#e5e7eb' stroke-width='1'/>
+<text x='90.0' y='490' text-anchor='middle' fill='#374151'>1</text>
+<line x1='297.5' y1='40' x2='297.5' y2='470' stroke='#e5e7eb' stroke-width='1'/>
+<text x='297.5' y='490' text-anchor='middle' fill='#374151'>10</text>
+<line x1='505.0' y1='40' x2='505.0' y2='470' stroke='#e5e7eb' stroke-width='1'/>
+<text x='505.0' y='490' text-anchor='middle' fill='#374151'>100</text>
+<line x1='712.5' y1='40' x2='712.5' y2='470' stroke='#e5e7eb' stroke-width='1'/>
+<text x='712.5' y='490' text-anchor='middle' fill='#374151'>1000</text>
+<line x1='920.0' y1='40' x2='920.0' y2='470' stroke='#e5e7eb' stroke-width='1'/>
+<text x='920.0' y='490' text-anchor='middle' fill='#374151'>10000</text>
+<text x='505.0' y='538' text-anchor='middle' fill='#111827'>p50 latency per query (ms, log scale)</text>
+<text transform='translate(22,255.0) rotate(-90)' text-anchor='middle' fill='#111827'>Evidence Recall@5</text>
+<line x1='90' y1='309.9' x2='920' y2='309.9' stroke='#9ca3af' stroke-width='1.5' stroke-dasharray='6 4'/>
+<text x='96' y='304.9' fill='#6b7280'>Zilliz Naive RAG (BGE-large-en-v1.5, hosted): 0.5803</text>
+<line x1='90' y1='126.0' x2='920' y2='126.0' stroke='#9ca3af' stroke-width='1.5' stroke-dasharray='6 4'/>
+<text x='96' y='121.0' fill='#6b7280'>HippoRAG/Zilliz band (LLM relationship selection): 0.7300</text>
+<circle cx='655.7' cy='160.8' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='717.0' cy='169.9' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='718.6' cy='185.5' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='656.4' cy='185.6' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='718.3' cy='186.1' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='657.6' cy='190.5' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='656.7' cy='197.2' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='657.1' cy='197.6' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='660.5' cy='201.8' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='655.0' cy='211.5' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='541.5' cy='211.5' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='654.4' cy='217.6' r='5' fill='#2563eb' opacity='0.85'/>
+<circle cx='541.9' cy='232.9' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='595.1' cy='236.0' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='537.6' cy='239.0' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='551.2' cy='239.2' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='621.1' cy='239.6' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='533.5' cy='240.7' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='535.7' cy='241.2' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='602.6' cy='241.8' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='535.5' cy='241.9' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='649.3' cy='243.5' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='531.1' cy='249.9' r='5' fill='#16a34a' opacity='0.85'/>
+<circle cx='535.2' cy='254.7' r='5' fill='#2563eb' opacity='0.85'/>
+<rect x='700' y='32' width='210' height='54' fill='white' stroke='#e5e7eb' rx='6'/>
+<circle cx='710' cy='48' r='5' fill='#2563eb'/><text x='722' y='52'>Parity track (bge-large)</text>
+<circle cx='710' cy='68' r='5' fill='#16a34a'/><text x='722' y='72'>Open-weights Pareto track</text>
+</svg>

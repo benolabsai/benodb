@@ -119,6 +119,7 @@ run_*.sh
 !benchmarks/run_musique_entrypoint.sh
 !benchmarks/run_neurips_docker.sh
 !benchmarks/run_paper_tables.sh
+!benchmarks/run_musique_pareto_sweep.sh
 bench_*.py
 
 # ── Private / commercial planning (not part of the public repo) ─────────────

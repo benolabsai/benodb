@@ -73,6 +73,20 @@ pub(crate) struct TableIndexState {
     /// building index artifacts for the appended segments. The end of the load
     /// calls `build_deferred_indexes_async` to build them in one pass.
     pub defer_indexes: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-table override for automatic cluster index builds on commit:
+    /// `0` = unset (fall back to `BDB_AUTO_CLUSTER_INDEX`, default off),
+    /// `1` = explicitly disabled, `2` = explicitly enabled.
+    pub auto_cluster_index: Arc<std::sync::atomic::AtomicU8>,
+    /// Row threshold at which automatic cluster index builds kick in.
+    pub auto_cluster_min_rows: Arc<std::sync::atomic::AtomicU64>,
+    /// Optional per-table Parquet data page size override (`0` = default 32 KiB).
+    pub parquet_page_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Optional per-table Parquet max row-group row count override (`0` = default 1,048,576).
+    pub parquet_row_group_rows: Arc<std::sync::atomic::AtomicUsize>,
+    /// Optional per-table ClusterIndex Moka cache budget override in KiB (`0` = `BDB_CACHE_GB / 4`).
+    pub cluster_cache_kib: Arc<std::sync::atomic::AtomicU64>,
+    /// Packed [`crate::core::index::cluster_index::ClusterSearchOptions`] bitfield.
+    pub cluster_search_options: Arc<std::sync::atomic::AtomicU8>,
 }
 
 /// Catalog identity and synchronization state for a Table
@@ -164,6 +178,8 @@ impl Table {
         SegmentConfig::new(&self.uri, "")
             .with_index_all(self.indexing.index_all)
             .with_columns_to_index(self.indexing.index_columns.read().clone())
+            .with_parquet_page_bytes(self.get_parquet_page_bytes())
+            .with_parquet_row_group_rows(self.get_parquet_row_group_rows())
     }
 
     pub fn set_index_all(&mut self, enabled: bool) {
@@ -197,6 +213,115 @@ impl Table {
         self.indexing
             .defer_indexes
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Enable or disable automatic table-level cluster index builds on commit
+    /// for this table. Overrides the process-wide `BDB_AUTO_CLUSTER_INDEX` env
+    /// var (which defaults to **off**).
+    pub fn set_auto_cluster_index(&self, enabled: bool) {
+        self.indexing.auto_cluster_index.store(
+            if enabled { 2 } else { 1 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Whether automatic table-level cluster index builds are enabled for this
+    /// table (checks the per-table override first, then `BDB_AUTO_CLUSTER_INDEX`,
+    /// defaulting to **off**).
+    pub fn get_auto_cluster_index(&self) -> bool {
+        match self
+            .indexing
+            .auto_cluster_index
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            2 => true,
+            1 => false,
+            _ => crate::core::config::auto_cluster_index_enabled(),
+        }
+    }
+
+    /// Override the row threshold at which automatic cluster index builds kick in.
+    pub fn set_auto_cluster_min_rows(&self, min_rows: u64) {
+        self.indexing
+            .auto_cluster_min_rows
+            .store(min_rows.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Row threshold at which automatic cluster index builds kick in.
+    pub fn get_auto_cluster_min_rows(&self) -> u64 {
+        self.indexing
+            .auto_cluster_min_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Override Parquet data page size (bytes, values `< 1024` ignored) and/or
+    /// max row-group row count (`0` ignored) for subsequent segment writes.
+    /// Pass `None` for either field to reset to the engine default.
+    pub fn set_parquet_layout(&self, page_bytes: Option<usize>, row_group_rows: Option<usize>) {
+        self.indexing.parquet_page_bytes.store(
+            page_bytes.filter(|&b| b >= 1024).unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.indexing.parquet_row_group_rows.store(
+            row_group_rows.unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn get_parquet_page_bytes(&self) -> Option<usize> {
+        let v = self
+            .indexing
+            .parquet_page_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (v >= 1024).then_some(v)
+    }
+
+    pub fn get_parquet_row_group_rows(&self) -> Option<usize> {
+        let v = self
+            .indexing
+            .parquet_row_group_rows
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    /// Override the deserialized ClusterIndex Moka cache capacity (in KiB).
+    /// Passing `None` or `0` restores the default (`BDB_CACHE_GB / 4`).
+    /// Drops already-cached ClusterIndex handles so the next search reloads
+    /// with the new capacity.
+    pub fn set_cluster_cache_kib(&self, kib: Option<u64>) {
+        self.indexing
+            .cluster_cache_kib
+            .store(kib.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+        self.indexing.cluster_indexes.write().clear();
+    }
+
+    pub fn get_cluster_cache_kib(&self) -> Option<u64> {
+        let v = self
+            .indexing
+            .cluster_cache_kib
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    /// Configure default ClusterIndex search/ablation knobs for this table
+    /// (zero-lock atomic load on the hot path).
+    pub fn set_cluster_search_options(
+        &self,
+        options: crate::core::index::cluster_index::ClusterSearchOptions,
+    ) {
+        self.indexing
+            .cluster_search_options
+            .store(options.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn get_cluster_search_options(
+        &self,
+    ) -> crate::core::index::cluster_index::ClusterSearchOptions {
+        crate::core::index::cluster_index::ClusterSearchOptions::from_bits(
+            self.indexing
+                .cluster_search_options
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     pub fn set_autocommit(&self, enabled: bool) {

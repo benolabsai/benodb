@@ -61,7 +61,7 @@ pub use crate::core::config::DEFAULT_DISK_CACHE_BUDGET_GB;
 
 /// Whether the secondary [`DiskCache`] is enabled at all.
 ///
-/// `BDB_DISK_CACHE=off|0|false|no` and `BDB_DISK_CACHE_GB=0` both disable it.
+/// `BDB_DISK_CACHE_GB=0` disables it.
 /// Local (`file://`) stores are always served in place regardless — see
 /// [`DiskCache::new`]. Resolved once per process; see `core::config`.
 fn disk_cache_enabled() -> bool {
@@ -623,10 +623,8 @@ pub static INDEX_CACHE: Lazy<Cache<String, Arc<RoaringBitmap>>> = Lazy::new(|| {
 });
 
 pub static BYTE_CACHE: Lazy<Cache<String, Arc<Vec<u8>>>> = Lazy::new(|| {
-    let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
-        .unwrap_or_else(|_| "1".to_string())
-        .parse()
-        .unwrap_or(1);
+    // Memory-derived default (clamp(M/8 GiB, 1, 64)); BDB_CACHE_GB overrides.
+    let cache_gb: u64 = crate::core::resources::cache_gb_from_env();
 
     // Allocate 10% of global cache to Byte Cache (max 512MB)
     let limit_bytes = (cache_gb * 1024 * 1024 * 1024 / 10).min(512 * 1024 * 1024);
@@ -658,10 +656,8 @@ pub static BYTE_CACHE: Lazy<Cache<String, Arc<Vec<u8>>>> = Lazy::new(|| {
 /// larger files are read through `ParquetObjectReader`, which fetches only the
 /// needed column chunks.
 pub static PARQUET_BYTES_CACHE: Lazy<Cache<String, bytes::Bytes>> = Lazy::new(|| {
-    let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
-        .unwrap_or_else(|_| "1".to_string())
-        .parse()
-        .unwrap_or(1);
+    // Memory-derived default (clamp(M/8 GiB, 1, 64)); BDB_CACHE_GB overrides.
+    let cache_gb: u64 = crate::core::resources::cache_gb_from_env();
 
     // Allocate 10% of the global cache to whole-file parquet bytes (max 512MB).
     let limit_bytes = (cache_gb * 1024 * 1024 * 1024 / 10).min(512 * 1024 * 1024);
@@ -691,10 +687,8 @@ pub static HNSW_CACHE: Lazy<Cache<String, Arc<Hnsw<f32, DistL2>>>> = Lazy::new(|
 /// These are more memory-efficient than plain HNSW since they only load needed clusters
 pub static HNSW_IVF_CACHE: Lazy<Cache<String, Arc<HnswIvfIndex>>> = Lazy::new(|| {
     // Default to 1GB cache if not set
-    let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
-        .unwrap_or_else(|_| "1".to_string())
-        .parse()
-        .unwrap_or(1);
+    // Memory-derived default (clamp(M/8 GiB, 1, 64)); BDB_CACHE_GB overrides.
+    let cache_gb: u64 = crate::core::resources::cache_gb_from_env();
 
     // Convert to KB to avoid u32 overflow in weigher (moka requirement)
     // u32::MAX KB = 4TB, which is plenty for a single item.
@@ -720,10 +714,8 @@ pub static HNSW_IVF_CACHE: Lazy<Cache<String, Arc<HnswIvfIndex>>> = Lazy::new(||
 /// Budgeted from `BDB_CACHE_GB` (25% of the global cache, like the inverted
 /// index cache).
 pub static CSR_GRAPH_CACHE: Lazy<Cache<String, Arc<MmapCsrGraph>>> = Lazy::new(|| {
-    let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
-        .unwrap_or_else(|_| "1".to_string())
-        .parse()
-        .unwrap_or(1);
+    // Memory-derived default (clamp(M/8 GiB, 1, 64)); BDB_CACHE_GB overrides.
+    let cache_gb: u64 = crate::core::resources::cache_gb_from_env();
 
     // Allocate 25% of the global cache to CSR graphs.
     let limit_bytes = cache_gb * 1024 * 1024 * 1024 / 4;
@@ -745,10 +737,8 @@ pub static CSR_GRAPH_CACHE: Lazy<Cache<String, Arc<MmapCsrGraph>>> = Lazy::new(|
 });
 
 pub static INVERTED_INDEX_CACHE: Lazy<Cache<String, Arc<Vec<RecordBatch>>>> = Lazy::new(|| {
-    let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
-        .unwrap_or_else(|_| "1".to_string())
-        .parse()
-        .unwrap_or(1);
+    // Memory-derived default (clamp(M/8 GiB, 1, 64)); BDB_CACHE_GB overrides.
+    let cache_gb: u64 = crate::core::resources::cache_gb_from_env();
 
     // Allocate 25% of global cache to Inverted Index Cache
     let limit_bytes = cache_gb * 1024 * 1024 * 1024 / 4;
@@ -775,10 +765,7 @@ pub static INVERTED_INDEX_CACHE: Lazy<Cache<String, Arc<Vec<RecordBatch>>>> = La
 /// global cache budget; rebuilt lazily from the cached posting batches.
 pub static BM25_AUX_CACHE: Lazy<Cache<String, Arc<crate::core::index::bm25::Bm25AuxIndex>>> =
     Lazy::new(|| {
-        let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
-            .unwrap_or_else(|_| "1".to_string())
-            .parse()
-            .unwrap_or(1);
+        let cache_gb: u64 = crate::core::resources::cache_gb_from_env();
         // 12.5% of the global cache (half of the inverted-index budget).
         let limit_bytes = cache_gb * 1024 * 1024 * 1024 / 8;
         let max_kb = limit_bytes / 1024;
@@ -862,11 +849,16 @@ pub static EQUALITY_DELETE_CACHE: Lazy<
 /// Doris-inspired Block Cache for decoded RecordBatches.
 /// Bypasses Parquet decoding/decompression for frequently accessed blocks.
 pub static BLOCK_CACHE: Lazy<Cache<String, Arc<RecordBatch>>> = Lazy::new(|| {
-    // Default to 1GB cache if not set
-    let cache_gb: u64 = std::env::var("BDB_BLOCK_CACHE_GB")
-        .unwrap_or_else(|_| "1".to_string())
-        .parse()
-        .unwrap_or(1);
+    // Memory-derived default (clamp(M/16 GiB, 1, 32)); BDB_CACHE_GB overrides.
+    let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or_else(|| {
+            crate::core::resources::default_block_cache_gb_for(
+                crate::core::resources::effective_memory_bytes(),
+            )
+        });
 
     let max_kb = cache_gb * 1024 * 1024;
 

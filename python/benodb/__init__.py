@@ -1421,8 +1421,7 @@ class Table:
 
         `mode` selects the graph backend:
           - ``"auto"`` (default): in-memory when the regional subgraph fits the
-            DRIFT memory budget (``BDB_DRIFT_MEMORY_MB``, else the derived
-            budget), else out-of-core.
+            derived graph memory budget, else out-of-core.
           - ``"in_memory"``: materialize the regional subgraph (fastest per hop).
           - ``"out_of_core"``: walk the mmap CSR directly (no materialization).
           - ``"cached"``: CSR backing with a bounded in-memory neighbor cache.
@@ -3473,6 +3472,59 @@ class Table:
             "vector_column": vector_column or f"{column}_vector"
         }
 
+    def set_embedding_provenance(
+        self,
+        model: str,
+        dim: Optional[int] = None,
+        provider: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        query_prefix: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Persist table-level ``benodb.embedding.*`` provenance metadata (#186).
+
+        Delegates to ``set_properties()`` so the engine automatically derives
+        ``benodb.embedding.dim`` for known models (when ``dim`` is omitted) and
+        locks the declared model once the table contains data.
+
+        Unlike ``define_embedding()``, which only configures in-memory Python
+        auto-vectorization during ``write()``, this commits Iceberg table
+        properties immediately so Spark, Trino, and PyIceberg see which
+        embedding space produced the vectors.
+
+        Args:
+            model: Non-empty model identifier (e.g. ``"BAAI/bge-small-en-v1.5"``).
+            dim: Optional positive integer vector dimension (overrides curated
+                model-map lookup; required for custom or MRL-truncated models).
+            provider: Optional embedding provider name (e.g. ``"local"``, ``"openai"``).
+            endpoint: Optional embedding endpoint URL.
+            query_prefix: Optional query instruction prefix (empty string ``""``
+                is preserved to explicitly disable a default prefix).
+
+        Returns:
+            The ``benodb.embedding.*`` property dict committed to the table.
+        """
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
+        props: Dict[str, str] = {"benodb.embedding.model": model.strip()}
+        if dim is not None:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                raise ValueError("dim must be a positive integer")
+            props["benodb.embedding.dim"] = str(dim)
+        if provider is not None:
+            if not isinstance(provider, str) or not provider.strip():
+                raise ValueError("provider must be a non-empty string")
+            props["benodb.embedding.provider"] = provider.strip()
+        if endpoint is not None:
+            if not isinstance(endpoint, str) or not endpoint.strip():
+                raise ValueError("endpoint must be a non-empty string")
+            props["benodb.embedding.endpoint"] = endpoint.strip()
+        if query_prefix is not None:
+            if not isinstance(query_prefix, str):
+                raise ValueError("query_prefix must be a string")
+            props["benodb.embedding.query_prefix"] = query_prefix
+        self.set_properties(props)
+        return props
+
     def write(self, data: Any, device: Optional[Any] = None, mode: str = "append"):
         """
         Write data to the table, automatically generating embeddings for configured columns.
@@ -3552,6 +3604,27 @@ class Table:
             table = _coerce_arrow_to_schema(table, schema)
         return self._write_arrow(table, device=device)
 
+    def merge_arrow(
+        self,
+        arrow_table: Any,
+        key_column: Union[str, List[str]],
+        mode: Optional[Any] = None,
+        device: Optional[Any] = None,
+    ):
+        """Merge a PyArrow Table into the table (Upsert) without Pandas conversion."""
+        key_str = ",".join(key_column) if isinstance(key_column, list) else key_column
+        return self._inner.merge_arrow(arrow_table, key_str, mode, device=device)
+
+    def merge_polars(
+        self,
+        df: Any,
+        key_column: Union[str, List[str]],
+        mode: Optional[Any] = None,
+        device: Optional[Any] = None,
+    ):
+        """Merge a Polars DataFrame into the table via zero-copy Arrow."""
+        return self.merge_arrow(df.to_arrow(), key_column, mode, device=device)
+
     def upsert(self, data: Any, key_column: Union[str, List[str]], mode: str = "merge_on_read", device: Optional[Any] = None):
         """Update or insert data using a key column (or list of columns) to avoid duplicates."""
         from .benodb import PyMergeMode
@@ -3561,13 +3634,20 @@ class Table:
         if mode.lower() == "merge_on_write":
             enum_mode = PyMergeMode.MergeOnWrite
             
+        key_str = ",".join(key_column) if isinstance(key_column, list) else key_column
+
+        # Prefer zero-copy PyArrow / Polars paths over Pandas.
+        try:
+            import pyarrow as pa
+            if isinstance(data, pa.Table):
+                return self._inner.merge_arrow(data, key_str, enum_mode, device=device)
+        except ImportError:
+            pass
+        if type(data).__module__.startswith("polars") and hasattr(data, "to_arrow"):
+            return self._inner.merge_arrow(data.to_arrow(), key_str, enum_mode, device=device)
+            
         if isinstance(data, pd.DataFrame):
             processed_df = self._auto_vectorize(data)
-            # If key_column is a list, join it with commas for the Rust side (or update Rust to take list)
-            if isinstance(key_column, list):
-                key_str = ",".join(key_column)
-            else:
-                key_str = key_column
             return self._inner.merge_pandas(processed_df, key_str, enum_mode, device=device)
         
         df = pd.DataFrame(data)
@@ -4193,6 +4273,60 @@ class Table:
     def defer_indexes(self, value):
         self._inner.set_defer_indexes(bool(value))
 
+    @property
+    def auto_cluster_index(self):
+        """Whether automatic table-level cluster index builds run on commit.
+
+        Defaults to **False** (opt-in) so bulk ingest commits never trigger
+        unexpected rebuilds. Set ``table.auto_cluster_index = True`` or
+        ``BDB_AUTO_CLUSTER_INDEX=1`` to opt in.
+        """
+        return self._inner.get_auto_cluster_index()
+
+    @auto_cluster_index.setter
+    def auto_cluster_index(self, value):
+        self._inner.set_auto_cluster_index(bool(value))
+
+    def set_parquet_layout(self, page_bytes: Optional[int] = None, row_group_rows: Optional[int] = None):
+        """Override Parquet data page size (bytes) and/or max row-group row count
+        for subsequent writes. Pass ``None`` to reset to engine defaults
+        (32 KiB pages, 1,048,576 rows per row group).
+        """
+        self._inner.set_parquet_layout(page_bytes, row_group_rows)
+
+    def set_cluster_cache_kib(self, kib: Optional[int] = None):
+        """Override the ClusterIndex Moka cache capacity in KiB (``None`` or
+        ``0`` restores ``BDB_CACHE_GB / 4``). Drops cached index handles so the
+        next query reloads with the new capacity.
+        """
+        self._inner.set_cluster_cache_kib(kib)
+
+    def set_cluster_search_options(
+        self,
+        mode: Optional[str] = None,
+        prefetch: Optional[bool] = None,
+        selective_meta: Optional[bool] = None,
+        streaming: Optional[bool] = None,
+        residency_probe: Optional[bool] = None,
+    ):
+        """Configure per-table ClusterIndex search/ablation knobs.
+
+        Replaces the removed ``BDB_CLUSTER_*`` and ``BDB_INDEX_RESIDENCY_PROBE``
+        env vars without expanding runtime environment variables. Omitted
+        (``None``) fields keep their current value.
+        """
+        self._inner.set_cluster_search_options(
+            mode=mode,
+            prefetch=prefetch,
+            selective_meta=selective_meta,
+            streaming=streaming,
+            residency_probe=residency_probe,
+        )
+
+    def get_cluster_search_options(self) -> dict:
+        """Return the active ClusterIndex search/ablation options for this table."""
+        return self._inner.get_cluster_search_options()
+
     def build_deferred_indexes(self):
         """Build indexes skipped while ``defer_indexes`` was set (idempotent)."""
         return self._inner.build_deferred_indexes()
@@ -4408,9 +4542,8 @@ class Table:
             compact_after: run ``rewrite_data_files`` after the ingest so segment
                 and manifest counts stay bounded at TB scale.
             memory_budget_gb: return freed heap pages to the OS after a unit once
-                RSS exceeds this budget (GB). Falls back to the
-                ``BDB_INGEST_MEMORY_BUDGET_GB`` env var when unset; disabled if
-                neither is set.
+                RSS exceeds this budget (GB). Falls back to
+                ``BDB_MAX_INGEST_RAM_GB`` (or 80% of host/cgroup RAM) when unset.
             coordinate: multi-machine mode — claim units from a shared
                 object-store lease queue instead of a fixed local list. Run on N
                 machines with the same ``paths`` to split the work; a dead

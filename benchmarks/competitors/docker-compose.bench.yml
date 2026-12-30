@@ -292,6 +292,10 @@ services:
       # Not mounting it is how `refine_factor` ended up written in two different
       # places by the two harnesses.
       - ../ann_benchmarks/run.py:/opt/bench/ann_benchmarks.py:ro
+      # run.py imports `data_stage` (archive-to-local table staging) from the
+      # benchmarks/ root; inside the container the harness is flattened into
+      # /opt/bench, so the module has to be mounted next to it.
+      - ../data_stage.py:/opt/bench/data_stage.py:ro
       - ./results:/results
       - ./data:/opt/bench/data
       # BEIR corpus/queries/qrels (read-only) and the report output dir. The

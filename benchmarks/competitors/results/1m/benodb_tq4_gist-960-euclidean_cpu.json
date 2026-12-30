@@ -1,0 +1,40 @@
+{
+  "engine": "benodb_tq4",
+  "index_type": "hnsw_tq4",
+  "dataset": "gist-960-euclidean",
+  "workload": "vector_ann",
+  "device": "cpu",
+  "requested_device": "cpu",
+  "refine_factor": 1,
+  "n": 1000000,
+  "dim": 960,
+  "index": {
+    "type": "hnsw_tq4",
+    "m": 16,
+    "ef_construction": 200,
+    "ef_search": 200,
+    "refine_factor": 1,
+    "metric": "l2"
+  },
+  "queries": 500,
+  "k": 10,
+  "build_s": 115.907,
+  "index_mb": 4651.08,
+  "recall_at_k": 0.7598,
+  "qps": 77.9,
+  "p50_ms": 12.873,
+  "p99_ms": 14.78,
+  "pure_index_qps": 110.1,
+  "pure_p50_ms": 9.016,
+  "pure_p99_ms": 10.907,
+  "work_per_query": {
+    "graph_nodes_visited": 51443.08,
+    "graph_distance_evals": 283499.61
+  },
+  "peak_rss_hwm_mb": 12278.0,
+  "loader": "hdf5_stream_arrow_chunk50000",
+  "envelope": {
+    "cpus": 8,
+    "mem_gb": 16.0
+  }
+}

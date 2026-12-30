@@ -181,7 +181,7 @@ device = bdb.Device("mps")    # Apple Silicon Metal
 device = bdb.Device("cpu")    # CPU fallback
 ```
 
-For stand-alone batch vector distance computations outside tables, see the [Python Vector API Guide)](https://benolabsai.com/docs/guides/python_vector_api.html).
+For stand-alone batch vector distance computations outside tables, see the [Python Vector API Guide)](https://www.benolabsai.com/docs/guides/python_vector_api.html).
 
 ## Architecture
 

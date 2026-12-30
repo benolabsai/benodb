@@ -14,6 +14,12 @@ multi-hop GraphRAG benchmark:
 Both use the same upstream inputs Zilliz/HippoRAG publish, so the comparison is
 like-for-like on the corpus, the graph, and the 1,000-question sample.
 
+> **Two tracks.** The tables in this file are the parity track
+> (`BAAI/bge-large-en-v1.5`, 1024-d, f32) and the entity-level demo. The
+> open-weights Pareto track (`Qwen/Qwen3-Embedding-0.6B` / `-4B` plus a local
+> `Qwen3-Reranker-0.6B` / `-4B`, still $0/query) and the Stage-1 pool-recall
+> sweep live in [`MUSIQUE_RESULTS.md`](MUSIQUE_RESULTS.md).
+
 ---
 
 ## 1. Engine-native passage-level retrieval (headline)
@@ -25,7 +31,9 @@ index, BGE cross-encoder reranker. **No hosted LLM, no outbound calls.**
 |---|---:|
 | Hop-1 vector search | 0.5600 |
 | Native Personalized PageRank (`graph_rag_search`) | 0.5520 |
-| **Two-stage + BGE cross-encoder** | **0.5943** |
+| Two-stage + BGE cross-encoder | 0.5943 |
+| Two-stage + Qwen3-Reranker-0.6B (local llama.cpp) | 0.6252 |
+| Two-stage + Qwen3-Reranker-4B (local llama.cpp) | 0.6554 |
 
 Zilliz's published **Naive RAG (BGE-large-en-v1.5) is 0.5803**. The two-stage
 row clears it with the entire retrieval loop running inside BenoDB —
@@ -152,8 +160,10 @@ GPU=1 BENCH_SCRIPT=run_musique_entity_rag.py ./benchmarks/run_musique_docker.sh 
 
 - **Embedder:** `BAAI/bge-large-en-v1.5` (1024-d), BGE retrieval instruction on
   queries only; L2-normalized, cosine index.
-- **Index:** `--mode f32` for the quality numbers; `--mode tq8` for
-  latency/throughput (costs ~10 points of recall on 1024-d).
+- **Index:** `--mode f32` for the parity numbers; `--mode tq8` is the engine
+  default 8-bit quantizer, and v0.20.2's default refine factor of 2 closes the
+  recall gap earlier tq8 runs showed on 1024-d (measured parity on the
+  open-weights track: 0.6721 tq8 against 0.6717 f32 at 2560-d).
 - **Reranker:** BGE cross-encoder for the headline; MiniLM is the faster default.
 - **Metrics:** micro Recall@5 (`hits / len(gold)`), hit-rate@5 (≥1 gold),
   all-hit@5 (all gold), precision@5.

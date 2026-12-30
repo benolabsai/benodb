@@ -4,14 +4,14 @@ This document outlines the formal recovery procedures for BenoDB, detailing RPO/
 
 BenoDB is designed around a strict separation of **authoritative state** (Iceberg snapshots, Parquet data files) and **derived state** (HNSW/BM25 indexes). This architecture ensures that most "database corruption" events are merely cache-invalidation events that can be resolved without data loss.
 
-> **Remote tables keep the WAL in the table's own bucket.** For an `s3://`, `gs://`, or `az://` URI the local WAL directory is staging only: every batch is uploaded to `<table>/_wal/<segment>/part-<seq>.arrow` before the `WalDurability::Sync` barrier acknowledges it, and startup restores any segment the bucket holds and staging does not. A node loss therefore does not discard acknowledged writes, and the staging location (`BDB_WAL_DIR`, `TableBuilder::with_wal_dir()`, or the default `/tmp/benodb_wal_staging/...`) affects only how much is re-downloaded on restart, not durability. See [`RELEASING.md`](RELEASING.md#durability-prerequisite-read-this-before-deploying).
+> **Remote tables keep the WAL in the table's own bucket.** For an `s3://`, `gs://`, or `az://` URI the local WAL directory is staging only: every batch is uploaded to `<table>/_wal/<segment>/part-<seq>.arrow` before the `WalDurability::Sync` barrier acknowledges it, and startup restores any segment the bucket holds and staging does not. A node loss therefore does not discard acknowledged writes, and the staging location (`BDB_WAL_DIR`, `TableBuilder::with_wal_dir()`, or the default `/tmp/benodb_wal_staging/...`) affects only how much is re-downloaded on restart, not durability. See [`RELEASING.md`](RELEASING.md#durability-model-read-this-before-deploying).
 
 ## Recovery Objectives
 
 ### RPO (Recovery Point Objective)
 BenoDB’s RPO depends entirely on your configured `WalDurability` setting (`BDB_WAL_DURABILITY` / `TableBuilder::with_durability`):
 - **`WalDurability::Sync` (`"sync"`, Default)**: **RPO = 0**. Every acknowledged write waits for `fdatasync` (`File::sync_data`, falling back to `File::sync_all`) on the WAL segment before the caller receives `Ok`, and for a remote table it also waits for the upload of that batch into the table's bucket. A failed sync or upload returns an error to the caller; the batches stay queued and the next flush retries them. Local tables have no bucket to upload to, so `fdatasync` is the whole guarantee.
-- **`WalDurability::Async` (`"async"`)**: **RPO <= sync window**. Batches are handed to the WAL worker channel without blocking for `fdatasync`; the worker syncs every `BDB_WAL_SYNC_BATCH_SIZE` (`10` batches) or `BDB_WAL_SYNC_INTERVAL_MS` (`100` ms). Writes buffered inside the un-synced window are lost on hard termination.
+- **`WalDurability::Async` (`"async"`)**: **RPO <= sync window**. Batches are handed to the WAL worker channel without blocking for `fdatasync`; the worker syncs every `10` batches or `100` ms. Writes buffered inside the un-synced window are lost on hard termination.
 
 ### RTO (Recovery Time Objective)
 - **Data Availability**: **Seconds**. On startup, BenoDB reads the latest manifest (`_manifest/v{N}.json`), replays uncommitted records from the segmented WAL while skipping any `benodb:tx_id` already present in the manifest property `benodb.committed_wal_tx` (or the `benodb.wal_tx_archive` history chain for older unpruned segments), and immediately resumes queries (falling back to Parquet scans while secondary indexes rebuild).
@@ -31,7 +31,7 @@ Because Iceberg/Parquet in the object store is the authoritative source of truth
    ```rust
    let table = Table::new_async("s3://my-bucket/my-table").await?;
    ```
-4. **Result:** The system loads the latest atomic manifest (`_manifest/v{N}.json` via `load_latest_direct`) and Iceberg metadata pointer, replays any uncommitted WAL segments, and resumes reads and writes.
+4. **Result:** The system loads the latest atomic manifest (`_manifest/v{N}.json` via `load_latest_direct`) and Iceberg metadata pointer, replays any uncommitted WAL segments, and resumes reads and writes. Note that remote WAL namespaces are keyed by the staging path (`instance_id_for_staging`): restarting with the **same** staging path restores immediately, while a replacement host using a **different** staging path claims and recovers the previous writer's uncommitted segments once its `120 s` lease expires (`recover_abandoned_writers`).
 
 ---
 

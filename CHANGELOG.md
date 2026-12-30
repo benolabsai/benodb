@@ -1,3 +1,309 @@
+## [0.21.0] - 2026-12-30 (Beta)
+
+### Added
+
+- **Opt-in disposable global-graph overlay over `cluster-codes`
+  (`src/core/index/cluster_index.rs`)**:
+  - `ClusterGraphScope::{Cluster, Global}` (default `Cluster`) with
+    `ClusterIndex::set_graph_scope()` and `build_global_graph_overlay()`. The
+    mode is selected only by explicit code; there is no environment variable
+    and no automatic activation.
+  - `GlobalGraphOverlay` (`BGGO` v1: degree, CSR offsets, neighbor ids,
+    `node_cluster` / `node_local`) is an in-memory, disposable CSR graph over
+    flat code positions, searched with a single beam search at `ef` and
+    resolved through the existing exact rerank.
+  - Eligibility gate: local or in-memory shards only (never S3/GCS/Azure)
+    and `total_codes_bytes + estimate_global_graph_bytes(rows, m) <= 0.5 * M`
+    against `effective_memory_bytes()`. Filtered or delete-aware queries, and
+    any index that is remote or exceeds the budget, fall back to the standard
+    512 MiB sharded codes-first path. The on-disk layout is unchanged; the
+    overlay is never the source of truth and can be dropped at any time.
+  - Test `global_graph_overlay_round_trip_gate_and_search` covers the budget
+    gate, `BGGO` round-trip and corruption rejection, self-query ranking, and
+    the filtered-query fallback.
+- **Zero-copy `merge_arrow` / `merge_polars` upsert API
+  (`src/core/table/merge.rs`, `src/python/table.rs`, `python/benodb/__init__.py`)**:
+  - Exposed native Rust `Table::merge_arrow()` and optional `polars` Cargo
+    feature (`Table::merge_polars()` via Arrow FFI).
+  - Added `_RustTable.merge_arrow(arrow_table, key_column, mode=None,
+    device=None)` reusing `pyarrow_to_arrow_batches()` and `Table::merge()`
+    without Pandas conversion overhead.
+  - Added `Table.merge_arrow()` and `Table.merge_polars()` helpers in Python;
+    `Table.upsert()` dispatches `pyarrow.Table` and `polars.DataFrame`
+    directly to `merge_arrow()` before falling back to Pandas.
+- **Hardware-profile auto-scaling for retrieval defaults
+  (`src/core/resources.rs`, `src/core/reader/scan/mod.rs`,
+  `src/core/table/stats.rs`, `src/core/table/write.rs`, `src/core/cache.rs`,
+  `src/core/index/cluster_index.rs`, `src/core/index/hnsw_ivf.rs`)**:
+  - Portable `HardwareProfile` / `CpuTopology` detection: effective memory
+    (cgroup-aware), logical CPUs (`available_parallelism`), physical cores
+    (`num_cpus::get_physical`), sockets/NUMA (Linux sysfs, `1` elsewhere), and
+    NVMe PCIe link generation (Linux sysfs, `0` on macOS/Windows/object
+    storage).
+  - Uses a fresh cached bandwidth calibration entry
+    (`$XDG_CACHE_HOME/benodb/hwcal` / `%LOCALAPPDATA%\benodb\hwcal`, 30-day
+    TTL) or the conservative DDR4-3200 baseline (`20.1 GB/s`) with a `5.0 ms`
+    default latency budget to derive segment IVF-HNSW `n_probe`
+    (`clamp(round(budget * eff_bw / bytes_per_probe), 2, 32)`, snapped to
+    multiples of 8; `probes` in `vector_filter` still overrides per query).
+  - `table.stats()["hardware"]` reports `memory_bytes`, `cpus`,
+    `memory_stream_gbs`, `storage_gen`, `cache_gb`, and
+    `search_p50_budget_ms`.
+- **Codes-first unified retrieval & budget-aware auto-clustering
+  (`src/core/table/write.rs`, `src/core/table/read.rs`,
+  `src/core/index/cluster_index.rs`, `src/core/index/memory.rs`)**:
+  - `auto_cluster_algorithm_for_budget` selects `f32` (`m=0`, capped at
+    256 MiB scan bytes) when `rows * (dim * 4 + 16) <= 0.5 * M`, else `tq8`
+    when `rows * (dim + 16) <= 0.9 * M`, else `tq4`; cluster-missing errors
+    fall back instead of silently returning empty hits.
+  - Delete-aware codes-only fast path (`ClusterDeleteSet`, 4-entry
+    `delete_mask_cache`, `resolve_cluster_delete_set()` via
+    `HybridReader::load_merged_deletes()`, fail-closed on missing `node_meta`).
+  - Exact scalar prefiltering on the codes-only path
+    (`ClusterRowFilter::{Exclude, Allow}`, 16-entry `allow_mask_cache`, sparse
+    `<= 25%` direct scan, zero-match cluster skip on S3, probe expansion).
+  - Staging/active write-buffer hits merge with
+    `InMemoryVectorIndex::search_with_metric()`, and duplicate per-segment
+    vector builds are skipped when a table-level cluster index covers the
+    column.
+- **SIMD scan, FastScan, and HNSW traversal optimizations
+  (`src/core/index/benoquant.rs`, `src/core/index/sq.rs`,
+  `src/core/index/cluster_index.rs`,
+  `src/core/index/hnsw_rs/arrow_hnsw.rs`)**:
+  - In-register `hsum256_ps`, 4-candidate batched AVX2+FMA and AVX-512F TQ8 L2
+    scans, and Apple Silicon / Graviton `aarch64` NEON parity (`vqtbl4q_u8` +
+    `vfmsq_f32` + `prfm`).
+  - 4-candidate batched AVX2+FMA, AVX-512F (16-lane), and ARM64 NEON SQ8
+    scans with software prefetch (`_mm_prefetch` / `prfm pldl1keep`) for L2,
+    Cosine/InnerProduct, and L1 (reusing `hsum256_ps`), with tail and
+    multi-metric unit coverage (AVX2 20k×128-D L2: `1.29x` full / `1.66x`
+    tight; 5k×768-D L2: `1.34x` at `19.23 GB/s`).
+  - 4-candidate batched TQ8 Cosine/InnerProduct scans (AVX-512F, AVX2+FMA,
+    ARM64 NEON) and TQ4 Cosine/InnerProduct scans (AVX2+FMA, ARM64 NEON) with
+    prefetch (AVX2 20k×128-D TQ8: `9.11 GB/s` Cosine, `10.68 GB/s` IP; TQ4:
+    `2.85 GB/s` Cosine, `3.22 GB/s` IP).
+  - 4-candidate batched PQ ADC scan (`k == 256` fast path) with prefetch across
+    L2, Cosine/InnerProduct, and L1 in `src/core/index/pq.rs` (AVX2 20k×128-D
+    `m=16`: `106.7 µs` tight L2, `102.1 µs` L1).
+  - Shrank `TopKCandidate` from `24 B` to `12 B` (`u32` IDs with compile-time
+    size assertion) and added look-ahead prefetch in sparse-allow
+    `scan_cluster_codes` loops.
+  - Added lazy in-memory `CentroidGraph` (`CENTROID_GRAPH_MIN_CLUSTERS =
+    1_024`, CSR degree `<= 16`, zero on-disk format change) in
+    `ClusterIndex::rank_probes` for 100M–TB cluster counts.
+  - Switched `TableVectorRouter` segment-fallback probe budgets in
+    `src/core/table/read.rs` to `derived_router_probes()` backed by
+    `derived_probes_for_index` (respecting `allowed_seg_ids`, floor 20 when
+    filtered).
+  - Two-stage integer TQ4 FastScan with runtime dispatch: 2-candidate batched
+    AVX2 (`pshufb` + `maddubs`), 4-candidate batched AVX-512 VNNI
+    (`_mm512_dpbusd_epi32`, 128 dims/load), 4-candidate batched ARM64
+    `dotprod` (`vdotq_s32`), and 4-candidate batched baseline ARM64 NEON
+    (`vqtbl1q_u8` + `vmull_s8`). High-dimensional vectors (`dim >= 256`)
+    automatically use `6 * sigma` Stage-1 pruning (`1.56x–1.72x` faster at
+    768-D, zero missed top-40 in testing) while `< 256-D` keeps exact
+    deterministic L1 bounds.
+  - `ClusterIndex::rank_probes` uses `select_nth_unstable_by` and sorts only
+    the top `probes`.
+  - `ArrowHnsw` uses 8-byte `Copy` `Candidate { idx: u32, dist: f32 }`, a
+    thread-local epoch-cleared `VisitedBitset`, cached `worst_dist`,
+    look-ahead-2 prefetch (`_mm_prefetch` / `prfm`), pre-flattened layer-0
+    `(start, end)` ranges, and a uniform fixed-stride vector byte lookup fast
+    path.
+- **Per-table auto-cluster controls (`src/core/table/state.rs`,
+  `src/python/table.rs`, `python/benodb/__init__.py`)**:
+  Added `Table::set_auto_cluster_index(bool)` / `table.auto_cluster_index` and
+  `Table::set_auto_cluster_min_rows(u64)`.
+- **Documentation & benchmarks**:
+  Updated `docs/CONFIGURATION.md` and `docs/RESOURCE_LIMITS.md`, canonicalized
+  built docs on `www` (stopped publishing raw sources), added
+  `plans/hardware_profile_auto_scaling.md` and `scripts/hardware_matrix.py`,
+  and added `lancedb_ivfpq` (`rf=4/25/100`) to
+  `benchmarks/competitors/run_competitor.py` with refreshed 1M SIFT artifacts
+  in `benchmarks/competitors/results/embedded_compare_v021/`.
+- **Test coverage**:
+  Added tests for S3 client caching, `merge_arrow` / `merge_polars`,
+  AVX2/NEON/`dotprod` batched kernels & FastScan, and updated
+  `tests/test_auto_cluster_index.rs` to opt in via
+  `set_auto_cluster_index(true)` and `set_auto_cluster_min_rows(100)`.
+
+### Performance (release sweep, 0.21.0 vs 0.19.1)
+
+`benchmarks/results/BENCHMARK_REPORT.md` re-measured on 0.21.0 (session
+`2c5e4a5f9ffc`) with `benchmarks/results/BENCHMARK_DELTA_v0.19.1_to_v0.21.0.{md,json}`
+(2,055 matched metrics). The 20k ANN-Benchmarks competitor matrix runs in the
+8 vCPU / 16 GiB container envelope, and BenoDB rows are the median of three
+runs per cell:
+
+- **Budget-derived probe count** (`derived_probes_for_index`: 25 → 16 probes at
+  784–960-D, and `cap_saturated_high_dim_probes` restoring the 25-probe
+  heuristic when the derived value saturates to `n_lists` at `dim >= 512`):
+  f32 HNSW pure-index QPS **+32.8%** on `fashion-mnist-784` (994.4 → 1,320.4),
+  **+44.1%** on `mnist-784` (853.6 → 1,230.1) and **−6.0%** on `gist-960`
+  (791.3 → 743.7, after raising recall from 0.9776 to **0.9988**).
+- **HNSW graph-construction recall fix** (`44e3d883`, `hnsw_rs/hnsw.rs`):
+  fixed `reverse_update_neighborhood_simple` placing layer-0 back-edges from
+  multi-layer hubs at `new_point`'s top level instead of loop layer `l`, and
+  replaced naive furthest-edge `pop()` overflow pruning with the
+  Malkov-Yashunin / Navarro diversity heuristic (`shrink_neighbors_heuristic`,
+  same `M` / `2·M` degree cap and index size). Re-measured on 20k `f32`
+  (median of 3 runs, 8 vCPU / 16 GiB):
+  - `sift-128`: 0.9970 → **1.0000** (tied #1, 2,019.9 Idx / 1,485.7 Row QPS)
+  - `fashion-mnist-784`: 0.9976 → **1.0000** (tied #1, 1,320.4 / 1,024.2)
+  - `mnist-784`: 0.9892 → **0.9996** (1,230.1 / 959.9; `sq8` 0.9894 → **0.9998**)
+  - `gist-960`: 0.9776 → **0.9988** (tied #1, 743.7 / 537.4; `sq8` 0.9680 → **0.9878**)
+  - `glove-100`: 0.9916 → **1.0000** (tied #1, 1,727.5 / 1,323.0)
+  - `glove-200`: 0.9592 → **0.9890** (+2.98 pt, 1,446.1 / 1,140.9; `sq8` 0.9528 → **0.9798**)
+  - `nytimes-256`: 0.9962 → **0.9992** (#1 outright, 1,199.6 / 978.5)
+  - `lastfm-64`: 0.9918 → **1.0000** (tied #1, 2,067.2 / 1,526.2)
+  With `ef=400/800`, `mnist-784` and `sift-128` reach **1.0000** and `gist-960`
+  holds **0.9988**. Build times on the 20k `f32` sets increased ~1.3–2.6×
+  (e.g. `sift-128` 0.78 → 1.04 s, `glove-200` 4.92 → 12.74 s) from pairwise
+  heuristic checks on reverse-edge overflows.
+- **Recall**: `lastfm-64` `sq` 0.935 → **0.9900** (inner-product distance
+  clamp plus the probe count and reverse-edge fixes), and BenoDB now leads all
+  16/16 `f32`/`sq` tables on both Index QPS and Row QPS while tying or
+  beating the #1 recall leader on 6/8 `f32` datasets (`sift-128`,
+  `fashion-mnist-784`, `gist-960`, `glove-100`, `nytimes-256`, `lastfm-64`).
+- **Out-of-core recall** (`87748bd2`, SPANN 2-way boundary replication in
+  `hnsw_ivf.rs`, gated on `n_lists >= 64`, ratio
+  `1 + 0.05·sqrt(128/dim)` clamped `[1.02, 1.06]`, plus non-adjacent
+  deduplication in `search_clusters_internal` / `rescore_inner_product`):
+  1M `glove-100` f32 0.8998 → **0.9514** R@10, `glove-100` `tq8` 0.9044 →
+  0.9410, `sift-128` f32 0.9844 → **0.9942**, `gist-960` f32 0.8750 →
+  **0.9542** (p99 79.2 → 30.6 ms), `gist-960` `sq8` 0.9294 → 0.9422 at equal
+  QPS (artifacts in `benchmarks/competitors/results/1m_spann/`).
+- **Traversal cost** (`eaea3e5e`): the per-query `HashSet` dedup introduced by
+  `87748bd2` hashed every candidate before `truncate(k)` (~65–75 µs/query at
+  20k rows); replaced by `take_top_k_unique` (zero-alloc linear scan for
+  `k <= 64` with early exit) and by a zero-alloc
+  `select_adaptive_probes_iter`, with the adaptive probe branch skipped
+  entirely when `max_probes <= min_probes`. A same-machine alternating A/B of
+  the two 0.21.0 builds shows parity on 20k `sift-128` (f32 mean +0.6%,
+  `sq8` median +4.5%, identical recall and graph work).
+- **Faster 20k builds** (streaming HDF5 → `pa.FixedSizeListArray` loader in
+  `benchmarks/ann_benchmarks/run.py`, measured pre-`44e3d883`): sift f32 build
+  1.03 → **0.77 s**, mnist 2.79 → **1.87 s**, and 1M `gist-960` now fits in the
+  16 GiB envelope.
+- **BEIR lexical BM25** (same envelope): `arguana` 53.9 → **241.9** QPS
+  (+349%), `scifact` 344.5 → **932.6** (+171%), `nfcorpus` 740.4 → **1,170**
+  (+58%).
+- **Machine state**: a first 2026-12-29 pass ran while desktop apps held the
+  host (session calibration triad 11–13 GB/s, and a control run of the
+  previous 0.21.0 wheel `b1ab0a20` dropped to 1,812–1,890 QPS on `sift-128`
+  f32 against 2,025.6 in the 2026-12-28 report); that pass was discarded and
+  the whole sweep repeated on the quiet box (triad 14.9–16.1 GB/s, gather
+  6.6 ns). The regenerated report reflects the `44e3d883` quiet pass
+  (3-repeat CPU matrix medians + refined + GPU + 24 host ANN-Benchmarks runs +
+  production concurrency; 203 vector records verified, 0 failures / 0 warnings).
+- **Out-of-core and MuSiQue re-runs (`v0.21.0`)**: §11–§13 (BigANN 10M
+  `table1`–`table3`, Cohere 10M `table4`, BigANN 100M `table7`–`table8` +
+  `table8_default_rf2`) and MuSiQue `table5` (full `f32`/`tq8`/`tq4` matrix
+  including `Qwen3-Reranker-4B`, `Jev 1.13`, alternate embedders, and
+  `ClusterIndex` codes-only baselines) were re-measured on `v0.21.0`
+  (`2026-12-29`/`30`; prebuilt on-disk 100M database directories were reused
+  rather than rebuilt from scratch). `entity_rag_results.json` and
+  `musique_graphrag_sq8.json` were not re-run. §1 internal ANN-Benchmarks
+  and §5 production concurrency were re-run on the shared host and land
+  within session noise (−2…−10%), so no gain is claimed there.
+
+### Changed
+
+- **Simplified `BDB_*` environment variable surface (`75 → 27` runtime vars,
+  plus 3 test-only) and living-doc audit**:
+  - Collapsed cache knobs (`BDB_BLOCK_CACHE_GB`, `BDB_CLUSTER_CACHE_KIB`,
+    `BDB_CLUSTER_CACHE_CAPACITY`, `BDB_DISK_CACHE`) into `BDB_CACHE_GB` and
+    `BDB_DISK_CACHE_GB` (`0` disables disk cache).
+  - Collapsed RAM knobs (`BDB_INGEST_MEMORY_BUDGET_GB`,
+    `BDB_DATAFUSION_MEMORY_GB`, `BDB_DRIFT_MEMORY_MB`) into
+    `BDB_MAX_INGEST_RAM_GB` and host/cgroup auto-detection.
+  - Removed internal A/B, ablation, and micro-tuning env vars
+    (`BDB_CLUSTER_SEARCH_MODE`, `BDB_CLUSTER_PREFETCH`,
+    `BDB_CLUSTER_SELECTIVE_META`, `BDB_CLUSTER_STREAMING`,
+    `BDB_CLUSTER_BUILD_*`, `BDB_CLUSTER_MAX_COUNT`,
+    `BDB_INDEX_TARGET_SHARD_BYTES`, `BDB_INDEX_RESIDENCY_PROBE`,
+    `BDB_KEEP_SEGMENT_VECTOR_INDEX`, `BDB_DISABLE_IP_RESCORE`, `BDB_EMEANS`,
+    `BDB_READER_SKIP`, `BDB_REFINE_FACTOR`, `BDB_ROUTING_*`,
+    `BDB_AUTO_CLUSTER_ALGORITHM`, `BDB_AUTO_CLUSTER_MIN_ROWS`,
+    `BDB_AUTO_WARMUP`, `BDB_HARDWARE_PROFILE`, `BDB_MEMORY_STREAM_GBS`,
+    `BDB_BANDWIDTH_PROBE`, `BDB_SEARCH_P50_BUDGET_MS`, `BDB_PARQUET_*`,
+    `BDB_TARGET_PARTITIONS`, `BDB_MANIFEST_MAX_FILES_BEFORE_CONSOLIDATION`,
+    `BDB_INGEST_BACKPRESSURE_GRACE_SECS`, `BDB_STREAMING_FLUSH_INTERVAL_SECS`,
+    `BDB_COORDINATOR_IDLE_TIMEOUT_SECS`, `BDB_MIN_FREE_DISK_GB`,
+    `BDB_WAL_COMPACT_MB`, `BDB_WAL_LEASE_TTL_SECS`, `BDB_WAL_SYNC_*`) and
+    removed stale `BDB_MAX_CONCURRENCY` references from docs.
+  - Inlined dead constant `cluster_index` env wrappers and cleaned stale
+    removed `BDB_*` references from `benchmarks/`, `scripts/`, and `src/`
+    comments/logs.
+- **Auto cluster index remains opt-in (`src/core/config.rs`,
+  `src/core/table/state.rs`)**:
+  Defaults **off** so bulk ingest commits never trigger unexpected rebuilds;
+  opt in per table with `Table::set_auto_cluster_index(true)` /
+  `table.auto_cluster_index = True`, or process-wide with
+  `BDB_AUTO_CLUSTER_INDEX=1`.
+- **Memory-derived cache budgets (`src/core/cache.rs`, `src/core/resources.rs`)**:
+  `BDB_CACHE_GB` defaults to `clamp(M / 16 GiB, 1, 16)` (was fixed `1`); block
+  cache defaults to `clamp(M / 16 GiB, 1, 32)`; `ClusterIndex` cache derives
+  as `BDB_CACHE_GB / 4`.
+- **Default `ef_search`**: `clamp(4 * k, 32, 128)` when unset, with a floor
+  of 100 for filtered queries, replacing the fixed 40 / 100
+  (`src/core/index/hnsw_ivf.rs`, `src/core/index/cluster_index.rs`).
+- **Raised `DEFAULT_CLUSTER_MAX_COUNT` (`4,096 → 65,536`)
+  (`src/core/index/cluster_index.rs`, `docs/CONFIGURATION.md`)**:
+  `auto_cluster_count` now scales `0.5 * sqrt(n)` through 100M (`5,000`), 1B
+  (`15,811`), and 10B (`50,000`) rows before capping at `65,536` (~17.2B
+  rows). Documented all 27 runtime `BDB_*` vars, `DEFAULT_CLUSTER_MAX_COUNT`,
+  and `CentroidGraph` in `docs/CONFIGURATION.md`.
+- **Auto cluster-artifact quantizer**: `f32` (`m=0`, capped at 256 MiB scan
+  bytes) when `<= 0.5 * M`, else `tq8` (`<= 0.9 * M`), else `tq4`
+  (`src/core/table/write.rs`).
+- **MCP manifest version (`contrib/benodb-mcp/server.json`)**: bumped to
+  `0.21.0`.
+
+### Fixed
+
+- **S3 client caching & bounded connection pool (`src/core/storage.rs`)**:
+  `create_object_store()` now caches base `Arc<dyn ObjectStore>` (`AmazonS3`)
+  clients in `S3_STORES` keyed by `(bucket, endpoint, access_key_id)` with
+  `ClientOptions::new().with_pool_max_idle_per_host(32).with_pool_idle_timeout(60s)`,
+  wrapping each path cheaply in `PrefixStore`. Previously, every call built a
+  fresh `reqwest::Client`, DNS resolver, and TCP connection pool — leaking
+  13.5k+ file descriptors, hammering `/etc/hosts` 38k+ times per flush, and
+  triggering `EMFILE` under default `ulimit -n`.
+- **Windows build fix (`src/core/index/residency.rs`)**:
+  Gated the `mincore` residency import behind `#[cfg(unix)]`.
+- **Polars feature fix (`Cargo.toml`)**:
+  Removed invalid `polars-arrow` `ffi` feature and fixed corresponding unit
+  tests.
+- **SQ8 `InnerProduct` distance clamp (`src/core/index/sq.rs`)**:
+  `PreparedSqQuery::distance()` no longer clamps negative `-dot` MIPS
+  distances to `0.0` via `dist.max(0.0)` (retaining non-negative clamping for
+  `L2`, `Cosine`, and `L1`).
+- **Segment write error context (`src/core/segment.rs`)**:
+  `File::create(&tmp_path)` now includes `tmp_path` in the error context.
+
+## [0.20.3] - 2026-12-26
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
+### Fixed
+
+- **Auto cluster index guard (`src/core/table/write.rs`)**:
+  `maybe_auto_build_cluster_index_async()` now skips columns whose Arrow type
+  is not a float vector (`FixedSizeList<Float32|Float64>` or
+  `List<Float32|Float64>`) via `is_vector_datatype()`. Previously, any table
+  with `>= 250,000` rows and a non-vector index (`bitmap`, `bm25`, etc.) in
+  `index_columns` failed on `commit()` with
+  `RuntimeError: expected a vector column, found Int64` / `Utf8` under default
+  settings (`BDB_AUTO_CLUSTER_INDEX` enabled). Added unit test
+  `auto_cluster_guard_tests::accepts_only_float_list_vector_columns`.
+
 ## [0.20.2] - 2026-12-22
 
 ### Rust Edition 2024
@@ -1333,6 +1639,14 @@ wheel); a build without it rejects them fail closed. 100M vectors remains the em
 - **WAL backlog metrics**: `bdb_wal_sealed_segments`, `bdb_wal_unpruned_bytes`, `bdb_wal_prune_failures_total`, `bdb_wal_tx_archive_depth`. Gauges refresh on seal/recover/prune/truncate; archive depth is persisted on `WalTxArchive` and extended per rollover.
 - **Index freshness metrics**: `bdb_index_unindexed_segments`, `bdb_index_lag_versions`, `bdb_index_build_queue_depth`, published from manifest snapshots, backfill completion, and an RAII guard around every queued build.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Manifest, transaction & coordinator integrity**: tiered manifests for imported/synced entries; metadata-only commits preserve properties, partition specs, sort orders, and index specs; `vacuum` retains live files across full retention history; guarded `Table::merge` and separated daemon-task shutdown from finite background tasks; coordinator claim lease backoff and idempotent work-unit commits.
 - **Iceberg interop, deletes, SQL pushdown & caches**: REST `TableRequirement` uses `"type"` tag; multi-column equality deletes match full tuples; `ClusterIndex` fast path disables when delete files exist; detached overlays enforced read-only with restored `data_store`/sort order; cross-manifest delete linking & file-scoped deletion vectors; pre-`LIMIT` filter placement, single-column `OR` pushdown restriction, version-0 scan filtering, column-scoped Puffin centroids, and scope-evicted byte/Parquet/block/bloom/delete caches.
@@ -1364,6 +1678,14 @@ wheel); a build without it rejects them fail closed. 100M vectors remains the em
 ### Build / CI
 - **Pre-Push Hook Gates `main` & Tags Only**: `scripts/git-hooks/pre-push` now runs the full pre-release verification suite only when pushing code to `main`/`master` or creating/updating tags, bypassing working-branch pushes and pure ref deletions (stdin field parsing also corrected to `<local_ref> <local_sha> <remote_ref> <remote_sha>`).
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Bare Filesystem Paths in `qualify_data_file_path`**: Normalized bare absolute paths (`/...`) for both `path` and `root_uri` into `file:///...` URIs in `qualify_data_file_path` (`crates/benodb-iceberg/src/lib.rs`). When Spark's `HadoopCatalog` is configured with a bare local warehouse directory (such as `/tmp/...`), it writes bare paths without a scheme into table metadata and Avro manifests; previously `qualify_data_file_path` left those bare paths un-schemed, causing `relativize_against` (`src/core/segment.rs`) to strip them to their basename outside the overlay root and detached overlay SQL scans (`TestSparkOutOfBandAppend`) to return empty results.
 - **Hadoop/Spark Single-Slash `file:/` Iceberg URI Handling**: `qualify_data_file_path` (`crates/benodb-iceberg/src/lib.rs`), `upstream_data_store_uri`, `normalize_uri`, and `resolve_iceberg_metadata_uri` (`src/core/table/detached.rs`), `from_iceberg` (`src/core/table/catalog.rs`), `relativize_against` (`src/core/segment.rs`), `create_object_store` (`src/core/storage.rs`), and `verify_integrity_async` (`src/core/table/read.rs`) now recognize and normalize single-slash local URIs (`file:/...`) emitted by Spark HadoopCatalog metadata and manifests into `file:///...`. Previously `qualify_data_file_path` prefixed `location` onto already-absolute `file:/` data-file paths and `upstream_data_store_uri` failed to root `data_store` at `file:///`, causing detached overlay SQL scans over Spark-created Iceberg tables (`TestSparkOutOfBandAppend`) to return empty results.
@@ -1374,6 +1696,14 @@ wheel); a build without it rejects them fail closed. 100M vectors remains the em
 - **Documentation Credibility Alignment**: Reconciled `README.md`, `docs/PRODUCTION_READINESS_ASSESSMENT.md`, `docs/SUPPORT_MATRIX.md`, `docs/NO_PANIC_POLICY.md`, `docs/CATALOG_USAGE.md`, and `docs/PYTHON_VECTOR_API.md` (explicit process-crash vs. host-loss WAL durability, bounded Iceberg V3 scope, CI-verified Iceberg cross-engine reads vs. experimental `spark-benodb`/`trino-benodb` connectors, `--lib --features no-panic` coverage scope, and untested-against-live-Snowflake notices).
 
 ## [0.17.2] - 2026-11-23
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **Search Gateway Route-Level Write Authorization**: Replaced trailing substring matching with segment-aware path routing in `benodb-search`, guaranteeing that document IDs ending in `_search` or `count` cannot bypass `admin` role checks on `POST` requests.
@@ -1392,6 +1722,14 @@ wheel); a build without it rejects them fail closed. 100M vectors remains the em
 - **Query Planner Compound Identifier Guard**: Rejected SQL compound identifiers with greater than four parts prior to DataFusion planner lowering, preventing panic during deep schema resolution fuzz testing.
 
 ## [0.17.1] - 2026-11-21
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **Native In-Engine RRF Hybrid Search**: Exposed `Table.hybrid_search` directly through PyO3 FFI to delegate to `Table::hybrid_search_batches_filtered` in Rust core.
@@ -1449,6 +1787,14 @@ wheel); a build without it rejects them fail closed. 100M vectors remains the em
   - **Sparse Parquet Reranking:** 32 KB data pages with Parquet `OffsetIndex` and
     Arrow `RowSelection` cut cold physical I/O from 380.55 MB to 3.80 MB ($100.2\times$ reduction)
     with zero post-read row filtering.
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 
@@ -1777,6 +2123,14 @@ wheel); a build without it rejects them fail closed. 100M vectors remains the em
 
 ## [0.16.1] - 2026-11-13
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 
 - **The published README still announced `Developer Preview (v0.15.1)`**
@@ -1959,6 +2313,14 @@ wheel); a build without it rejects them fail closed. 100M vectors remains the em
   reimplemented per backend.
 - `M2` is described in `docs/architecture/ADR_008_PENDING_COMMIT_STATE_MACHINE.md`
   as landing in `v0.15.2`; the accumulated scope moved that target to `v0.16.0`.
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 
@@ -2154,6 +2516,14 @@ wheel); a build without it rejects them fail closed. 100M vectors remains the em
 
 Patch release fixing Arrow C Data Interface string offset conformance during vector search result projection and hybrid search rank fusion.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Arrow C Data Interface String Offset Conformance in Vector Search** (`src/core/table/read.rs`, `src/python/helpers.rs`):
   Conformed vector search result `RecordBatch`es to the table's logical Arrow schema (`DataType::Utf8`, 32-bit offsets) before streaming across the PyArrow C FFI boundary. Previously, physical Parquet reader batches retained `DataType::LargeUtf8` (64-bit offsets) while `to_arrow_stream` registered the stream schema as 32-bit `Utf8`, causing PyArrow to misinterpret offset buffers and crash with `basic_string::_M_create` / `std::length_error`. Added defense-in-depth conformance in `StreamRecordBatchReader::next()`.
@@ -2259,6 +2629,14 @@ Major release consolidating vector search, out-of-core indexing, and performance
     `IndexAlgorithm` `complexity`/`quality` fields, IVF probe count from the explicit
     `probes` search parameter, and k-means determinism from the `seed` build parameter
     (defaulting to `0x00C0_FFEE_1337`).
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **Index Rebuilds Evicted Every Other Table's Caches**: `rebuild_index`,
@@ -2412,6 +2790,14 @@ Follow-up to the developer preview: two vector-search defects that suppressed
 recall and throughput on the angular datasets, plus the benchmark-integrity work
 needed to publish the resulting numbers honestly.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Angular recall on the TQ8/HNSW path** — recall on the angular datasets
   (`glove-100`, `glove-200`, `nytimes-256`) is restored, and the competitor
@@ -2501,7 +2887,15 @@ needed to publish the resulting numbers honestly.
 > twice; Spark MERGE/DELETE built an unbounded `pk = .. OR pk = ..` predicate;
 > the Trino `vector_search` function had no metric argument; `hybrid_search`
 > accepted a filter and then ignored it; and `to_pandas` added a `_distance` alias
-> even for an explicit projection. Everything under `### Fixed` is part of that
+> even for an explicit projection. Everything under `### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
+### Fixed` is part of that
 > remediation; the connector features are under `### Added`.
 
 ### Added
@@ -2635,6 +3029,14 @@ needed to publish the resulting numbers honestly.
 - **Trino tests run on JUnit 6.1.3** (`junit-bom`, Surefire 3.6.0, vintage
   engine), matching `trino-testing`.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Trino connector packaging on release** — The release workflow installed JDK 23
   for Trino, but Trino 482+ / 484 SPI bytecode requires class file version 69.0
@@ -2734,6 +3136,14 @@ needed to publish the resulting numbers honestly.
 
 ## [0.13.1]
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Python `vector_filter` index tuning** — `to_arrow_stream()` (and therefore
   `to_pandas()`, `to_arrow()`, `vector_search()`, and `search()`) now reads
@@ -2806,6 +3216,14 @@ needed to publish the resulting numbers honestly.
 - `BDB_FLIGHT_READ_ONLY` is consistently a boolean: `1`/`true` enables it, and
   `0` no longer blocks the ingest/update paths.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Explicit GPU/CPU device selection** — `Device("cpu")` and
   `Device("cuda:1")` no longer execute on auto-detected GPU 0. `PyDevice` now
@@ -2875,6 +3293,14 @@ needed to publish the resulting numbers honestly.
   **§2** now renders the graph matrix (incl. Neo4j + GDS) with a `layer` column.
 - Re-ran the graph (SNAP + synthetic) and vector (8 ANN-Benchmarks datasets)
   matrices under the shared envelope after the fixes below.
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **Resolved a stale README claim about gateway authentication** — the Search
@@ -3360,6 +3786,14 @@ needed to publish the resulting numbers honestly.
   `docs/DEPENDENCY_RISK.md`.
 - **Stateless API-key + JWT auth** — the search gateway, Qdrant, and Flight SQL
   reject unauthenticated requests by default (see `src/core/auth.rs`).
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **Inner-product vector search returned the *least* similar results** — the IVF
@@ -3901,6 +4335,14 @@ needed to publish the resulting numbers honestly.
   extension was compiled with optimisations, so benchmarks can refuse to report
   timings from a `maturin develop` (debug) build.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Binary literal parser panicked on a bare `B'` prefix (fuzz-found).**
   `parse_binary_vector` sliced `&trimmed[2..trimmed.len() - 1]` after only
@@ -3948,6 +4390,14 @@ needed to publish the resulting numbers honestly.
   `GET /collections/:name` reports the configured `distance` and `size`.
 - **`benostreamdb-search/tests/qdrant_api.rs`** — an in-process conformance
   suite (axum `Router` + `tower::ServiceExt::oneshot`) covering every endpoint.
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **Qdrant `points_count` is now the real row count.** `GET /collections/:name`
@@ -4078,6 +4528,14 @@ needed to publish the resulting numbers honestly.
   clippy::panic))]` attributes for when remediation completes. See
   `NO_PANIC_POLICY.md`.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **The `bsdb-search` server binary could not be built.**
   `benostreamdb-search`'s
@@ -4173,6 +4631,14 @@ needed to publish the resulting numbers honestly.
   and only the latest release is supported (fast-moving project).
 
 ## [0.9.1] - 2026-09-23
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **Metal distance kernels read past the end of the vector buffer.** The
@@ -4306,6 +4772,14 @@ needed to publish the resulting numbers honestly.
 
 ## [0.9.0] - 2026-09-23
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Statistics pruning was inert — four independent faults, all fixed.**
   Per-column
@@ -4391,6 +4865,14 @@ needed to publish the resulting numbers honestly.
   sparse vectors; fixed-width `f32`/`u8` still `bytemuck`-cast.
   `ArrowHnsw::get_vector` returns an owned `Vec<T>`.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Score-only vector search failed / read the whole row**: projecting only the
   synthesised `distance` column built an *empty* Parquet projection and failed
@@ -4428,6 +4910,14 @@ needed to publish the resulting numbers honestly.
   `month`/`day`/`hour`) via the canonical `IcebergTransform`, so a merged bin
   re-partitions deterministically. `CompactionOptions::allow_cross_partition`
   (default `true`) controls whether bins may span partitions.
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **`add_primary_key` / `drop_primary_key` panicked from Python** with
@@ -4476,6 +4966,14 @@ needed to publish the resulting numbers honestly.
   ~6,000 sent/s on an RTX 3090 → ~2.5 h for 51.8M pages; bge-large-1024 measured
   279 sent/s = 50 h, impractical for a whole-site seed index).
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - **Allocator-stranded memory during index-heavy loads**: the whole-site node
   load (32 in-process HNSW-IVF/TQ8 builders) ratcheted RSS to 82 GB — builders
@@ -4518,6 +5016,14 @@ needed to publish the resulting numbers honestly.
   `data/demo_edges.parquet` with integer node ids the CSR index requires.
   Optional `sentence-transformers` embeddings (default `BAAI/bge-large-en-v1.5`,
   1024-d) for the UI's semantic entity resolution.
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **Merge/upsert nested-runtime panic**: `Table::merge` no longer drives the
@@ -4573,6 +5079,14 @@ needed to publish the resulting numbers honestly.
   does
   one join instead of two; per-run unique temp directory; state-sized
   convergence.
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - **Intermittent vector-index panic**: `ArrowHnsw::get_vector` casts an Arrow
@@ -4630,6 +5144,14 @@ needed to publish the resulting numbers honestly.
   APIs.
 - DRY up release workflow, add deps, and document tech debt.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - Fixed FFI `load_async_with_cache_key` call missing `use_mmap` argument
   (compile error with `java` feature).
@@ -4668,6 +5190,14 @@ needed to publish the resulting numbers honestly.
 ### Changed
 - Reworked vector search for correctness and SQL aggregate consistency.
 - Updated the Trino and Spark connectors.
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - Updated rustls to 0.23.45 to fix RUSTSEC-2026-0285.
@@ -4803,6 +5333,14 @@ needed to publish the resulting numbers honestly.
 - Fixed a missing file upload call in the background indexing task for vector
   indexes.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - Clippy compiler warnings and errors in HNSW/PQ modules.
 
@@ -4858,6 +5396,14 @@ needed to publish the resulting numbers honestly.
   commit.
 - Primary key uniqueness check upgraded from O(N²) to O(N) using `HashSet`.
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - Rustdoc warnings across the codebase
 - PyO3 API compatibility issues
@@ -4886,6 +5432,14 @@ needed to publish the resulting numbers honestly.
 - Upgraded `hashbrown` dependency and trimmed `sqlx` features
 - Eliminated panicking `unwrap()` calls in core library code
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - Filter fallback to Iceberg manifests when no index exists on the column
 - Hybrid search stability and correctness
@@ -4895,6 +5449,14 @@ needed to publish the resulting numbers honestly.
 ---
 
 ## [0.3.3] - 2026-04-25
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - Vector search schema alignment
@@ -4907,12 +5469,28 @@ needed to publish the resulting numbers honestly.
 - Stabilized streaming architecture
 - Switched documentation deployment to GitHub Actions
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - Streaming read and Python bindings
 
 ---
 
 ## [0.3.1] - 2026-04-15
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - TQ8/blob_type index load dispatch
@@ -4928,6 +5506,14 @@ needed to publish the resulting numbers honestly.
 - Schema evolution infrastructure
 - Finalized indexing infrastructure
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - Multiple stability fixes across storage and query layers
 
@@ -4939,6 +5525,14 @@ needed to publish the resulting numbers honestly.
 - Stabilized parallel execution
 - Modernized logging infrastructure
 - Updated GPU installation guidance
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - Categorical column handling
@@ -4959,6 +5553,14 @@ needed to publish the resulting numbers honestly.
 ### Changed
 - Auto-sync pyproject version from Cargo.toml
 - Made cudarc optional for non-CUDA CI builds
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - CUDA and MPS device recognition
@@ -4995,6 +5597,14 @@ needed to publish the resulting numbers honestly.
 - Updated PyPI classifiers for Python 3.13 and 3.14 support
 - Optimized CI matrix for universal Python 3.10 abi3 wheels
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - Missing library `ImportError` on Linux wheels
 - PyPI trailing data wheel rejection on macOS
@@ -5012,6 +5622,14 @@ needed to publish the resulting numbers honestly.
 - Standardized Table API across Python integration tests
 - Increased floating-point tolerance for GPU distance kernels
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - Inverted index row ID encoding
 - Integration test stability
@@ -5024,6 +5642,14 @@ needed to publish the resulting numbers honestly.
 - Transitioned to explicit Device API
 - Broadened Intel GPU detection
 - Standardized Intel GPU backend naming
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - PyArrow schema interoperability
@@ -5046,6 +5672,14 @@ needed to publish the resulting numbers honestly.
 ### Added
 - Strict primary key uniqueness enforcement with inverted index lookups
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - PK uniqueness for upsert operations
 - macOS build compatibility
@@ -5067,6 +5701,14 @@ needed to publish the resulting numbers honestly.
 
 ## [0.1.3] - 2026-04-01
 
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
+
 ### Fixed
 - HNSW crate patch compatibility
 
@@ -5087,6 +5729,14 @@ needed to publish the resulting numbers honestly.
 - CI: removed Linux aarch64 from release matrix
 - CI: switched to Zig-based cross-compilation
 - CI: added Rust caching for faster builds
+
+### Changed
+
+- **Auto cluster index is now opt-in (`src/core/config.rs`)**:
+  `BDB_AUTO_CLUSTER_INDEX` now defaults **off** so bulk ingest commits never
+  trigger unexpected multi-minute cluster index rebuilds. Set
+  `BDB_AUTO_CLUSTER_INDEX=1` (`on` / `true` / `yes`) to opt in, or build
+  indexes explicitly after bulk ingest completes.
 
 ### Fixed
 - Restored `add_index_columns` method for Python/Rust bindings

@@ -14,10 +14,97 @@ use crate::core::index::hnsw_rs::arrow_ipc::ArrowType;
 use crate::core::index::hnsw_rs::dist::Distance;
 use crate::core::index::hnsw_rs::hnsw::Neighbour;
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Candidate {
-    idx: usize,
+    idx: u32,
     dist: f32,
+}
+
+/// Reusable bitset visited tracker cleared in `O(touched)` per search.
+/// Avoids allocating and zeroing a `Vec<u32>` on every cluster graph walk.
+struct VisitedBitset {
+    words: Vec<u64>,
+    touched: Vec<usize>,
+}
+
+impl VisitedBitset {
+    fn new() -> Self {
+        Self {
+            words: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn prepare(&mut self, num_nodes: usize) {
+        let needed_words = num_nodes.div_ceil(64);
+        if self.words.len() < needed_words {
+            self.words.resize(needed_words, 0);
+        }
+        for word_idx in self.touched.drain(..) {
+            // SAFETY: only indices previously pushed while in bounds are stored.
+            self.words[word_idx] = 0;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: usize) -> bool {
+        let word_idx = id >> 6;
+        let bit = 1u64 << (id & 63);
+        let word = self.words[word_idx];
+        if (word & bit) != 0 {
+            return false;
+        }
+        if word == 0 {
+            self.touched.push(word_idx);
+        }
+        self.words[word_idx] = word | bit;
+        true
+    }
+}
+
+thread_local! {
+    static VISITED_POOL: std::cell::RefCell<VisitedBitset> =
+        std::cell::RefCell::new(VisitedBitset::new());
+}
+
+#[inline]
+fn prefetch_bytes(bytes: &[u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !bytes.is_empty() {
+            let ptr = bytes.as_ptr();
+            // Prefetch up to two 64-byte cache lines (covers TQ8/SQ8/TQ4 codes
+            // and the leading lines of f32 vectors without excess traffic).
+            // SAFETY: `_mm_prefetch` is a non-faulting hint on valid slice bounds.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+                if bytes.len() > 64 {
+                    std::arch::x86_64::_mm_prefetch(
+                        ptr.add(64) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if !bytes.is_empty() {
+            let ptr = bytes.as_ptr();
+            unsafe {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) ptr,
+                    options(nostack, readonly, preserves_flags)
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = bytes;
+    }
 }
 
 impl PartialEq for Candidate {
@@ -50,6 +137,13 @@ pub struct ArrowHnsw<T: ArrowType, D: Distance<T>> {
     l0_offsets: arrow::buffer::OffsetBuffer<i32>,
     l1_offsets: arrow::buffer::OffsetBuffer<i32>,
     neighbors_flat: Arc<UInt32Array>,
+    /// Pre-flattened `(start, end)` ranges into `neighbors_flat` for layer 0,
+    /// bypassing the `l0_offsets -> l1_offsets` double indirection during beam search.
+    layer0_ranges: Box<[(u32, u32)]>,
+    /// Base byte offset and uniform byte stride when `vector_array` is dense,
+    /// non-null, and fixed-width (`vec_stride == 0` disables the fast path).
+    vec_base_offset: usize,
+    vec_stride: usize,
     dimension: usize,
     entry_point: usize,
     max_layer: u8,
@@ -286,6 +380,44 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
                 .clone(),
         );
 
+        // Precompute flat layer-0 `(start, end)` ranges into `neighbors_flat`.
+        let num_nodes = neighbors_array.len();
+        let flat_len = neighbors_flat.len();
+        let mut layer0_ranges = Vec::with_capacity(num_nodes);
+        for point_idx in 0..num_nodes {
+            let l1_start = l0_offsets[point_idx] as usize;
+            let l1_end = l0_offsets[point_idx + 1] as usize;
+            if l1_start < l1_end {
+                let u_start = l1_offsets[l1_start] as usize;
+                let u_end = l1_offsets[l1_start + 1] as usize;
+                if u_start <= u_end && u_end <= flat_len {
+                    layer0_ranges.push((u_start as u32, u_end as u32));
+                } else {
+                    layer0_ranges.push((0, 0));
+                }
+            } else {
+                layer0_ranges.push((0, 0));
+            }
+        }
+        let layer0_ranges = layer0_ranges.into_boxed_slice();
+
+        // Detect uniform fixed-width non-null vectors so hot lookups avoid
+        // repeated `BinaryArray` offset loads and bounds slicing.
+        let (vec_base_offset, vec_stride) =
+            if vector_array.null_count() == 0 && !vector_array.is_empty() {
+                let offsets = vector_array.value_offsets();
+                let base = offsets[0] as usize;
+                let stride = vector_array.value(0).len();
+                let uniform = stride > 0
+                    && offsets.windows(2).all(|w| (w[1] - w[0]) as usize == stride)
+                    && base
+                        .checked_add(vector_array.len().saturating_mul(stride))
+                        .is_some_and(|end| end <= vector_array.value_data().len());
+                if uniform { (base, stride) } else { (0, 0) }
+            } else {
+                (0, 0)
+            };
+
         // Assume all vectors have the same dimension
         let dimension = if vector_array.len() > 0 {
             let b = vector_array.value(0);
@@ -315,11 +447,33 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
             l0_offsets,
             l1_offsets,
             neighbors_flat,
+            layer0_ranges,
+            vec_base_offset,
+            vec_stride,
             dimension,
             entry_point,
             max_layer,
             _marker: std::marker::PhantomData,
         })
+    }
+
+    #[inline]
+    fn vector_bytes(&self, idx: usize) -> &[u8] {
+        if self.vec_stride != 0 {
+            let start = self.vec_base_offset + idx * self.vec_stride;
+            &self.vector_array.value_data()[start..start + self.vec_stride]
+        } else {
+            self.vector_array.value(idx)
+        }
+    }
+
+    #[inline]
+    fn layer0_neighbors(&self, point_idx: usize) -> &[u32] {
+        if let Some(&(start, end)) = self.layer0_ranges.get(point_idx) {
+            &self.neighbors_flat.values()[start as usize..end as usize]
+        } else {
+            &[]
+        }
     }
 
     /// Decode the value stored for `idx`.
@@ -328,12 +482,12 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
     /// contiguous `&[T]` for fixed-width types, so variable-length values (e.g.
     /// `SparseVector`) must be decoded.
     pub fn get_vector(&self, idx: usize) -> Vec<T> {
-        let bytes = self.vector_array.value(idx);
+        let bytes = self.vector_bytes(idx);
         T::from_bytes(bytes)
     }
 
     pub fn get_vector_slice<'a>(&'a self, idx: usize, scratch: &'a mut Vec<T>) -> &'a [T] {
-        let bytes = self.vector_array.value(idx);
+        let bytes = self.vector_bytes(idx);
         if let Some(s) = T::slice_from_bytes(bytes) {
             s
         } else {
@@ -346,6 +500,10 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
     where
         F: FnMut(&[u32]),
     {
+        if layer == 0 {
+            f(self.layer0_neighbors(point_idx));
+            return;
+        }
         let l1_start = self.l0_offsets[point_idx] as usize;
         let l1_end = self.l0_offsets[point_idx + 1] as usize;
         let l1_len = l1_end - l1_start;
@@ -372,8 +530,9 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         score_fn: &F,
         work: &mut SearchWork,
     ) -> std::collections::BinaryHeap<Candidate> {
-        let mut return_points = std::collections::BinaryHeap::with_capacity(ef);
-        if self.neighbors_array.len() == 0 {
+        let mut return_points = std::collections::BinaryHeap::with_capacity(ef.saturating_add(1));
+        let num_nodes = self.neighbors_array.len();
+        if num_nodes == 0 {
             return return_points;
         }
 
@@ -383,89 +542,152 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         let dist_to_entry = score_fn(self.get_vector_slice(entry_point, &mut scratch));
         work.evals += 1;
 
-        // Visited tracking: a version array indexed by point id. A hash set
-        // hashes every neighbour id and reallocates as it grows; a flat array is
-        // one bounds-checked load per neighbour. Sized to the cluster, which is
-        // bounded by the IVF list size.
-        let mut visited = vec![0u32; self.neighbors_array.len()];
-        let visit_mark: u32 = 1;
-        if entry_point < visited.len() {
-            visited[entry_point] = visit_mark;
-        }
-
-        // Min-heap for candidates (using negative distance)
-        let mut candidate_points = std::collections::BinaryHeap::with_capacity(ef);
-
-        candidate_points.push(Candidate {
-            idx: entry_point,
-            dist: -dist_to_entry,
-        });
-
-        let mut entry_valid = true;
-        if let Some(f) = filter
-            && !f.contains(self.data_id_array.value(entry_point) as u32)
-        {
-            entry_valid = false;
-        }
-        if entry_valid {
-            return_points.push(Candidate {
-                idx: entry_point,
-                dist: dist_to_entry,
-            });
-        }
-
-        while let Some(c) = candidate_points.pop() {
-            work.nodes += 1;
-            if let Some(f) = return_points.peek()
-                && return_points.len() >= ef
-                && -(c.dist) > f.dist
-            {
-                break;
+        VISITED_POOL.with(|cell| {
+            let mut visited = cell.borrow_mut();
+            visited.prepare(num_nodes);
+            if entry_point < num_nodes {
+                visited.insert(entry_point);
             }
 
-            self.with_neighbors(c.idx, layer, |neighbors| {
-                for &e_idx in neighbors {
-                    let e_idx = e_idx as usize;
-                    if e_idx < visited.len() && visited[e_idx] != visit_mark {
-                        visited[e_idx] = visit_mark;
-                        let v_slice = self.get_vector_slice(e_idx, &mut scratch);
-                        let e_dist = score_fn(v_slice);
-                        work.evals += 1;
+            // Min-heap for candidates (using negative distance).
+            let mut candidate_points =
+                std::collections::BinaryHeap::with_capacity(ef.saturating_add(1));
+            candidate_points.push(Candidate {
+                idx: entry_point as u32,
+                dist: -dist_to_entry,
+            });
 
-                        let is_promising = if return_points.len() < ef {
-                            true
-                        } else if let Some(f_pt) = return_points.peek() {
-                            e_dist < f_pt.dist
-                        } else {
-                            true
-                        };
+            let mut entry_valid = true;
+            if let Some(f) = filter
+                && !f.contains(self.data_id_array.value(entry_point) as u32)
+            {
+                entry_valid = false;
+            }
+            let mut worst_dist = f32::INFINITY;
+            if entry_valid {
+                return_points.push(Candidate {
+                    idx: entry_point as u32,
+                    dist: dist_to_entry,
+                });
+                if return_points.len() >= ef {
+                    worst_dist = dist_to_entry;
+                }
+            }
 
-                        let mut enters_return = is_promising;
-                        if let Some(f) = filter
-                            && !f.contains(self.data_id_array.value(e_idx) as u32)
-                        {
-                            enters_return = false;
-                        }
+            // Hoist uniform vector buffer metadata out of the hot loop to avoid
+            // repeated Arrow array indirections and branch checks per neighbor.
+            let vec_stride = self.vec_stride;
+            let vec_base = self.vec_base_offset;
+            let vec_data: &[u8] = if vec_stride != 0 {
+                self.vector_array.value_data()
+            } else {
+                &[]
+            };
+            let is_layer0 = layer == 0;
+            let layer0_ranges = &self.layer0_ranges;
+            let flat_values = self.neighbors_flat.values();
 
-                        if is_promising || enters_return {
-                            candidate_points.push(Candidate {
-                                idx: e_idx,
-                                dist: -e_dist,
+            // Helper: slice one neighbor's raw code bytes using hoisted state.
+            let raw_bytes = |idx: usize| -> &[u8] {
+                if vec_stride != 0 {
+                    let start = vec_base + idx * vec_stride;
+                    &vec_data[start..start + vec_stride]
+                } else {
+                    self.vector_array.value(idx)
+                }
+            };
+
+            // Evaluate one unvisited neighbor using already-sliced raw bytes.
+            macro_rules! eval_neighbor {
+                ($e_idx:expr, $bytes:expr) => {{
+                    let e_idx = $e_idx;
+                    let bytes = $bytes;
+                    let v_slice = if let Some(s) = T::slice_from_bytes(bytes) {
+                        s
+                    } else {
+                        scratch = T::from_bytes(bytes);
+                        scratch.as_slice()
+                    };
+                    let e_dist = score_fn(v_slice);
+                    work.evals += 1;
+
+                    let is_promising = return_points.len() < ef || e_dist < worst_dist;
+                    let mut enters_return = is_promising;
+                    if enters_return
+                        && let Some(f) = filter
+                        && !f.contains(self.data_id_array.value(e_idx) as u32)
+                    {
+                        enters_return = false;
+                    }
+
+                    if is_promising || enters_return {
+                        candidate_points.push(Candidate {
+                            idx: e_idx as u32,
+                            dist: -e_dist,
+                        });
+                        if enters_return {
+                            return_points.push(Candidate {
+                                idx: e_idx as u32,
+                                dist: e_dist,
                             });
-                            if enters_return {
-                                return_points.push(Candidate {
-                                    idx: e_idx,
-                                    dist: e_dist,
-                                });
-                                if return_points.len() > ef {
-                                    return_points.pop();
-                                }
+                            if return_points.len() > ef {
+                                return_points.pop();
+                            }
+                            if return_points.len() >= ef
+                                && let Some(top) = return_points.peek()
+                            {
+                                worst_dist = top.dist;
                             }
                         }
                     }
+                }};
+            }
+
+            while let Some(c) = candidate_points.pop() {
+                work.nodes += 1;
+                if return_points.len() >= ef && -(c.dist) > worst_dist {
+                    break;
                 }
-            });
-        }
+
+                let c_idx = c.idx as usize;
+                let neighbors: &[u32] = if is_layer0 {
+                    if let Some(&(start, end)) = layer0_ranges.get(c_idx) {
+                        &flat_values[start as usize..end as usize]
+                    } else {
+                        &[]
+                    }
+                } else {
+                    let l1_start = self.l0_offsets[c_idx] as usize;
+                    let l1_end = self.l0_offsets[c_idx + 1] as usize;
+                    if layer < l1_end - l1_start {
+                        let l1_idx = l1_start + layer;
+                        let u_start = self.l1_offsets[l1_idx] as usize;
+                        let u_end = self.l1_offsets[l1_idx + 1] as usize;
+                        &flat_values[u_start..u_end]
+                    } else {
+                        &[]
+                    }
+                };
+
+                // Single-pass look-ahead-1 software prefetch: zero heap
+                // allocation, zero secondary `unvisited` buffer, and one byte
+                // slice lookup per unvisited neighbor.
+                let mut pending: Option<(usize, &[u8])> = None;
+                for &e_idx in neighbors {
+                    let idx = e_idx as usize;
+                    if idx < num_nodes && visited.insert(idx) {
+                        let next_bytes = raw_bytes(idx);
+                        prefetch_bytes(next_bytes);
+                        if let Some((prev_idx, prev_bytes)) = pending.replace((idx, next_bytes)) {
+                            eval_neighbor!(prev_idx, prev_bytes);
+                        }
+                    }
+                }
+                if let Some((last_idx, last_bytes)) = pending {
+                    eval_neighbor!(last_idx, last_bytes);
+                }
+            }
+        });
         return_points
     }
 
@@ -523,7 +745,7 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
         let mut results = Vec::with_capacity(last);
         for p in neighbours.iter().take(last) {
             results.push(Neighbour {
-                d_id: self.data_id_array.value(p.idx) as usize,
+                d_id: self.data_id_array.value(p.idx as usize) as usize,
                 distance: p.dist,
                 p_id: crate::core::index::hnsw_rs::hnsw::PointId(0, p.idx as i32),
             });

@@ -9,7 +9,7 @@
       "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
       "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
     ],
-    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
     "python": "3.14.4"
   },
   "nodes": 10000,
@@ -17,7 +17,7 @@
     {
       "algorithm": "pagerank",
       "available": true,
-      "build_s": 0.160113,
+      "build_s": 0.160156,
       "dataset": "synth_10k",
       "device": "cpu",
       "edges": 49975,
@@ -30,10 +30,10 @@
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
         ],
-        "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4"
       },
-      "load_s": 0.160113,
+      "load_s": 0.160156,
       "nodes": 10000,
       "params": {
         "damping": 0.85,
@@ -42,7 +42,7 @@
       },
       "project_s": 0.0,
       "result_size": 10000,
-      "seconds": 0.010379,
+      "seconds": 0.010659,
       "source": {
         "node": 0,
         "target": 10
@@ -53,7 +53,7 @@
     {
       "algorithm": "pagerank",
       "available": true,
-      "build_s": 0.070349,
+      "build_s": 0.079319,
       "dataset": "synth_10k",
       "device": "cpu",
       "edges": 49975,
@@ -66,10 +66,10 @@
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
         ],
-        "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4"
       },
-      "load_s": 0.070349,
+      "load_s": 0.079319,
       "nodes": 10000,
       "params": {
         "damping": 0.85,
@@ -78,7 +78,7 @@
       },
       "project_s": 0.0,
       "result_size": 10000,
-      "seconds": 0.075073,
+      "seconds": 0.072488,
       "source": {
         "node": 0,
         "target": 10
@@ -89,7 +89,7 @@
     {
       "algorithm": "pagerank",
       "available": true,
-      "build_s": 3.116912,
+      "build_s": 2.687923,
       "dataset": "synth_10k",
       "device": "cpu",
       "edges": 49975,
@@ -102,30 +102,30 @@
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
         ],
-        "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4"
       },
-      "load_s": 2.240814,
+      "load_s": 1.993268,
       "nodes": 10000,
       "params": {
         "damping": 0.85,
         "iterations": 30,
         "max_edges": 0
       },
-      "project_s": 0.876098,
+      "project_s": 0.694654,
       "result_size": 10000,
-      "seconds": 0.338444,
+      "seconds": 0.365931,
       "source": {
         "node": 0,
         "target": 10
       },
-      "teardown_s": 0.212721,
+      "teardown_s": 31.632879,
       "workload": "graph"
     },
     {
       "algorithm": "connected_components",
       "available": true,
-      "build_s": 0.15107,
+      "build_s": 0.158254,
       "dataset": "synth_10k",
       "device": "cpu",
       "edges": 49975,
@@ -138,10 +138,10 @@
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
         ],
-        "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4"
       },
-      "load_s": 0.15107,
+      "load_s": 0.158254,
       "nodes": 10000,
       "params": {
         "damping": 0.85,
@@ -150,7 +150,7 @@
       },
       "project_s": 0.0,
       "result_size": 1,
-      "seconds": 0.002324,
+      "seconds": 0.002178,
       "source": {
         "node": 0,
         "target": 10
@@ -161,7 +161,7 @@
     {
       "algorithm": "connected_components",
       "available": true,
-      "build_s": 0.059917,
+      "build_s": 0.068507,
       "dataset": "synth_10k",
       "device": "cpu",
       "edges": 49975,
@@ -174,10 +174,10 @@
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
         ],
-        "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4"
       },
-      "load_s": 0.059917,
+      "load_s": 0.068507,
       "nodes": 10000,
       "params": {
         "damping": 0.85,
@@ -186,7 +186,7 @@
       },
       "project_s": 0.0,
       "result_size": 1,
-      "seconds": 0.005285,
+      "seconds": 0.004781,
       "source": {
         "node": 0,
         "target": 10
@@ -197,7 +197,7 @@
     {
       "algorithm": "connected_components",
       "available": true,
-      "build_s": 3.116912,
+      "build_s": 2.687923,
       "dataset": "synth_10k",
       "device": "cpu",
       "edges": 49975,
@@ -210,30 +210,30 @@
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
         ],
-        "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4"
       },
-      "load_s": 2.240814,
+      "load_s": 1.993268,
       "nodes": 10000,
       "params": {
         "damping": 0.85,
         "iterations": 30,
         "max_edges": 0
       },
-      "project_s": 0.876098,
+      "project_s": 0.694654,
       "result_size": 10000,
-      "seconds": 0.232653,
+      "seconds": 0.229684,
       "source": {
         "node": 0,
         "target": 10
       },
-      "teardown_s": 0.212721,
+      "teardown_s": 31.632879,
       "workload": "graph"
     },
     {
       "algorithm": "shortest_path",
       "available": true,
-      "build_s": 0.150503,
+      "build_s": 0.156279,
       "dataset": "synth_10k",
       "device": "cpu",
       "edges": 49975,
@@ -246,10 +246,10 @@
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
         ],
-        "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4"
       },
-      "load_s": 0.150503,
+      "load_s": 0.156279,
       "nodes": 10000,
       "params": {
         "damping": 0.85,
@@ -258,7 +258,7 @@
       },
       "project_s": 0.0,
       "result_size": 3,
-      "seconds": 4.3e-05,
+      "seconds": 3.6e-05,
       "source": {
         "node": 0,
         "target": 10
@@ -269,7 +269,7 @@
     {
       "algorithm": "shortest_path",
       "available": true,
-      "build_s": 0.069477,
+      "build_s": 0.070638,
       "dataset": "synth_10k",
       "device": "cpu",
       "edges": 49975,
@@ -282,10 +282,10 @@
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
         ],
-        "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4"
       },
-      "load_s": 0.069477,
+      "load_s": 0.070638,
       "nodes": 10000,
       "params": {
         "damping": 0.85,
@@ -294,7 +294,7 @@
       },
       "project_s": 0.0,
       "result_size": 3,
-      "seconds": 0.000372,
+      "seconds": 0.000327,
       "source": {
         "node": 0,
         "target": 10
@@ -305,7 +305,7 @@
     {
       "algorithm": "shortest_path",
       "available": true,
-      "build_s": 3.116912,
+      "build_s": 2.687923,
       "dataset": "synth_10k",
       "device": "cpu",
       "edges": 49975,
@@ -318,24 +318,24 @@
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
           "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
         ],
-        "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+        "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
         "python": "3.14.4"
       },
-      "load_s": 2.240814,
+      "load_s": 1.993268,
       "nodes": 10000,
       "params": {
         "damping": 0.85,
         "iterations": 30,
         "max_edges": 0
       },
-      "project_s": 0.876098,
+      "project_s": 0.694654,
       "result_size": 1,
-      "seconds": 0.185804,
+      "seconds": 0.188253,
       "source": {
         "node": 0,
         "target": 10
       },
-      "teardown_s": 0.212721,
+      "teardown_s": 31.632879,
       "workload": "graph"
     }
   ],

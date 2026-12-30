@@ -106,34 +106,8 @@ async fn caller_reserved_bytes_round_trip() {
 }
 
 #[test]
-fn backpressure_grace_defaults_and_parses() {
-    // The fail-open grace is the liveness backstop for the ingest RAM
-    // high-water mark: when RSS is stuck above the cap because of pre-existing
-    // process memory no background task can reclaim, the writer bails out after
-    // this long instead of blocking forever. A missing, non-positive, or
-    // unparseable value must fall back to the 60s default so a typo cannot
-    // silently disable it.
-    assert_eq!(crate::core::config::backpressure_grace_secs(None), 60.0);
-    assert_eq!(
-        crate::core::config::backpressure_grace_secs(Some("15")),
-        15.0
-    );
-    assert_eq!(
-        crate::core::config::backpressure_grace_secs(Some("2.5")),
-        2.5
-    );
-    assert_eq!(
-        crate::core::config::backpressure_grace_secs(Some("0")),
-        60.0
-    );
-    assert_eq!(
-        crate::core::config::backpressure_grace_secs(Some("-3")),
-        60.0
-    );
-    assert_eq!(
-        crate::core::config::backpressure_grace_secs(Some("nope")),
-        60.0
-    );
+fn backpressure_grace_defaults_to_sixty_seconds() {
+    assert_eq!(crate::core::config::ingest_backpressure_grace_secs(), 60.0);
 }
 
 #[tokio::test]

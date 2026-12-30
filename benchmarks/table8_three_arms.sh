@@ -32,9 +32,9 @@ K=${K:-512}
 TQ4_REFINE_FACTOR=${TQ4_REFINE_FACTOR:-4}
 FORCE=${FORCE:-0}
 
-export BDB_CLUSTER_BUILD_TMPDIR=${BDB_CLUSTER_BUILD_TMPDIR:-$BIG/tmp}
+export TMPDIR=${TMPDIR:-$BIG/tmp}
 export BDB_ALLOW_UNVERIFIED=1
-mkdir -p "$BIG" "$OUT" "$LOGS" "$BDB_CLUSTER_BUILD_TMPDIR"
+mkdir -p "$BIG" "$OUT" "$LOGS" "$TMPDIR"
 
 say() { echo "[$(date -Is)] $*"; }
 
@@ -133,7 +133,7 @@ run_arm() {
 
   if [ "$FORCE" = "1" ] || [ "$got" != "$want.00" ]; then
     say "compact: build the cluster artifact, then measure $arm under MemoryMax=$MEM"
-    scoped "$arm" env BDB_BENCH_CLUSTER_ONLY=1 BDB_CLUSTER_STREAMING=0 "$PY" \
+    scoped "$arm" env BDB_BENCH_CLUSTER_ONLY=1 "$PY" \
       "$B/run_neurips_bigann.py" compact --reindex --dataset 100m --profile d8lds \
       --allow-dirty --db-dir "$db" --out "$OUT" \
       --queries "$QUERIES" --repeat "$REPEAT" --threads 8 --grid "$GRID" --modes "$arm" \
@@ -141,7 +141,7 @@ run_arm() {
     say "compact exit=$?"
   else
     say "artifact already $want B/vector, measuring only with the query stage"
-    scoped "$arm" env BDB_CLUSTER_STREAMING=0 "$PY" \
+    scoped "$arm" "$PY" \
       "$B/run_neurips_bigann.py" query --dataset 100m --profile d8lds \
       --allow-dirty --db-dir "$db" --out "$OUT" \
       --queries "$QUERIES" --repeat "$REPEAT" --threads 8 --grid "$GRID" --modes "$arm" \

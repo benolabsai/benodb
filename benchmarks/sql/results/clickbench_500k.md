@@ -8,21 +8,21 @@
 
 | Query | benodb | duckdb | datafusion |
 |---| --- | --- | --- |
-| **Q0 (count)** | 1.5 ms | 0.6 ms | 0.5 ms |
-| **Q1 (filter count)** | 7.2 ms | 3.3 ms | 2.8 ms |
-| **Q2 (multi-agg)** | 11.2 ms | 3.4 ms | 3.4 ms |
-| **Q3 (avg int)** | 4.7 ms | 4.8 ms | 3.7 ms |
-| **Q4 (distinct user)** | 11.1 ms | 19.1 ms | 12.2 ms |
-| **Q5 (distinct phrase)** | 16.4 ms | 4.6 ms | 10.9 ms |
-| **Q6 (min/max date)** | 4.6 ms | 0.5 ms | 0.4 ms |
-| **Q7 (group by agg)** | 7.4 ms | 4.0 ms | 4.9 ms |
-| **Q8 (group by distinct)** | 15.4 ms | 22.1 ms | 15.6 ms |
-| **Q9 (string filter group)** | 23.9 ms | 32.2 ms | 22.5 ms |
+| **Q0 (count)** | 1.3 ms | 0.6 ms | N/A |
+| **Q1 (filter count)** | 5.0 ms | 2.8 ms | N/A |
+| **Q2 (multi-agg)** | 10.7 ms | 3.4 ms | N/A |
+| **Q3 (avg int)** | 6.1 ms | 4.7 ms | N/A |
+| **Q4 (distinct user)** | 11.0 ms | 19.4 ms | N/A |
+| **Q5 (distinct phrase)** | 15.3 ms | 4.1 ms | N/A |
+| **Q6 (min/max date)** | 5.4 ms | 0.5 ms | N/A |
+| **Q7 (group by agg)** | 6.5 ms | 3.7 ms | N/A |
+| **Q8 (group by distinct)** | 14.2 ms | 21.6 ms | N/A |
+| **Q9 (string filter group)** | 22.3 ms | 30.8 ms | N/A |
 
 ### Ingestion & Total Execution Time
 
 | Engine | Ingestion (s) | Total Warm SQL Time (ms) | Status |
 |---|---|---|---|
-| benodb | 0.17s | 103.5 ms | ✅ Pass |
-| duckdb | Direct Parquet Scan | 94.6 ms | ✅ Pass |
-| datafusion | Direct Parquet Scan | 76.9 ms | ✅ Pass |
+| benodb | 0.19s | 97.9 ms | ✅ Pass |
+| duckdb | Direct Parquet Scan | 91.7 ms | ✅ Pass |
+| datafusion | - | - | ❌ datafusion not installed |

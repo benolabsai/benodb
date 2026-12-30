@@ -305,6 +305,7 @@ def ingest_stage(bdb, args, base_path: str, dim: int = DEFAULT_DIM, dtype: np.dt
         table = bdb.Table(db_path, inner_table=inner)
     else:
         table = bdb.Table(db_path)
+    apply_table_options(table, args)
 
     since_flush = 0
     t_ingest = time.time()
@@ -526,10 +527,8 @@ def write_index_mode(db_path: str, mode: str, idx_type: str, args) -> None:
         "n_vectors": getattr(args, "n", None),
         "dataset": getattr(args, "dataset", None),
         "flush_every": getattr(args, "flush_every", None),
-        "parquet_page_bytes": parquet_page_bytes(),
-        "parquet_row_group_rows": int(
-            os.environ.get("BDB_PARQUET_ROW_GROUP_ROWS", "1048576") or 1048576
-        ),
+        "parquet_page_bytes": parquet_page_bytes(args),
+        "parquet_row_group_rows": parquet_row_group_rows(args),
         "cache_gb": getattr(args, "cache_gb", None),
         "index_compaction": bool(getattr(args, "index_compaction", False)),
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -586,6 +585,7 @@ def reindex_and_preload(bdb, args, mode: str):
             table = bdb.Table(db_path, inner_table=inner)
         else:
             table = bdb.Table(db_path)
+    apply_table_options(table, args)
 
     # Which algorithm this mode builds. Each quantizer is a distinct, first-class
     # `IndexAlgorithm` (`hnsw`, `hnsw_sq8`, `hnsw_tq8`, `hnsw_tq4`, `hnsw_pq`),
@@ -866,11 +866,18 @@ def search_pass(table, args, queries, gt_indices, ef_search: int, n_probe: int, 
         "k": args.k,
         "threads": workers,
         "evict": evict_mode,
+        # Record the active ClusterIndex ablation options (passed via CLI / Table API).
         "cluster_ablation": {
-            "search_mode": os.environ.get("BDB_CLUSTER_SEARCH_MODE", "auto").strip().lower(),
-            "prefetch": os.environ.get("BDB_CLUSTER_PREFETCH", "1").strip().lower(),
-            "selective_meta": os.environ.get("BDB_CLUSTER_SELECTIVE_META", "1").strip().lower(),
-            "cluster_cache_kib": os.environ.get("BDB_CLUSTER_CACHE_KIB", "").strip() or None,
+            "search_mode": getattr(args, "search_mode", None) or "auto",
+            "prefetch": "0" if getattr(args, "no_prefetch", False) else "1",
+            "selective_meta": "0" if getattr(args, "no_selective_meta", False) else "1",
+            "streaming": "0" if getattr(args, "no_streaming", False) else "1",
+            "residency_probe": "1" if getattr(args, "residency_probe", False) else "0",
+            "cluster_cache_kib": (
+                str(args.cluster_cache_kib)
+                if getattr(args, "cluster_cache_kib", None) is not None
+                else None
+            ),
         },
         "ef_search": ef_search,
         "n_probe": n_probe,
@@ -950,20 +957,50 @@ def git_state() -> dict:
     }
 
 
-def parquet_page_bytes() -> int:
-    """The Parquet data page size the writer will use for this run.
+def apply_table_options(table, args) -> None:
+    """Apply explicit v0.21.0 ablation/layout options without BDB_* env vars."""
+    page_bytes = getattr(args, "parquet_page_bytes", None)
+    rg_rows = getattr(args, "parquet_row_group_rows", None)
+    if (page_bytes is not None or rg_rows is not None) and hasattr(table, "set_parquet_layout"):
+        table.set_parquet_layout(page_bytes=page_bytes, row_group_rows=rg_rows)
+    cache_kib = getattr(args, "cluster_cache_kib", None)
+    if cache_kib is not None and hasattr(table, "set_cluster_cache_kib"):
+        table.set_cluster_cache_kib(cache_kib)
+    search_mode = getattr(args, "search_mode", None)
+    no_prefetch = bool(getattr(args, "no_prefetch", False))
+    no_selmeta = bool(getattr(args, "no_selective_meta", False))
+    no_streaming = bool(getattr(args, "no_streaming", False))
+    res_probe = bool(getattr(args, "residency_probe", False))
+    if (
+        search_mode is not None
+        or no_prefetch
+        or no_selmeta
+        or no_streaming
+        or res_probe
+    ) and hasattr(table, "set_cluster_search_options"):
+        table.set_cluster_search_options(
+            mode=search_mode,
+            prefetch=False if no_prefetch else None,
+            selective_meta=False if no_selmeta else None,
+            streaming=False if no_streaming else None,
+            residency_probe=True if res_probe else None,
+        )
 
-    The default of 32 KB is what the rerank path is tuned for. The environment
-    override exists so the page size ablation can write the same corpus at
-    several page sizes and compare the physical bytes read per query, which is
-    the measurement the paper's central claim currently lacks.
-    """
-    raw = os.environ.get("BDB_PARQUET_PAGE_BYTES", "").strip()
-    try:
-        value = int(raw)
-    except ValueError:
-        return 32 * 1024
-    return value if value >= 1024 else 32 * 1024
+
+def parquet_page_bytes(args=None) -> int:
+    """The Parquet data page size the writer uses (default 32 KiB)."""
+    override = getattr(args, "parquet_page_bytes", None) if args is not None else None
+    if override is not None and override >= 1024:
+        return int(override)
+    return 32 * 1024
+
+
+def parquet_row_group_rows(args=None) -> int:
+    """The Parquet max row-group row count the writer uses (default 1,048,576)."""
+    override = getattr(args, "parquet_row_group_rows", None) if args is not None else None
+    if override is not None and override > 0:
+        return int(override)
+    return 1_048_576
 
 
 def aggregate_repeats(runs: list) -> dict:
@@ -1655,6 +1692,22 @@ def main():
                         help="Vector dimension (overrides dataset default)")
     parser.add_argument("--metric", choices=["l2", "ip", "inner_product", "cosine"], default=None,
                         help="Distance metric (overrides dataset default)")
+    parser.add_argument("--parquet-page-bytes", type=int, default=None,
+                        help="Override Parquet data page size in bytes (default: 32768)")
+    parser.add_argument("--parquet-row-group-rows", type=int, default=None,
+                        help="Override Parquet max row-group row count (default: 1048576)")
+    parser.add_argument("--cluster-cache-kib", type=int, default=None,
+                        help="Override ClusterIndex Moka cache capacity in KiB (default: BDB_CACHE_GB/4)")
+    parser.add_argument("--search-mode", choices=["auto", "codes", "graph"], default=None,
+                        help="Explicit ClusterIndex search mode (default: auto)")
+    parser.add_argument("--no-prefetch", action="store_true",
+                        help="Disable ClusterIndex posix_fadvise / F_RDADVISE prefetch")
+    parser.add_argument("--no-selective-meta", action="store_true",
+                        help="Load ClusterIndex node_meta for every probed cluster, not only winners")
+    parser.add_argument("--no-streaming", action="store_true",
+                        help="Disable ClusterIndex coalesced sequential pread warming (demand-paged mmap)")
+    parser.add_argument("--residency-probe", action="store_true",
+                        help="Probe span residency via mincore even when --no-streaming is set")
     parser.add_argument("--out", type=str,
                         default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                              "results", "neurips_bigann"),
@@ -1709,7 +1762,6 @@ def main():
     apply_hardware(args)
 
     # The table is local, so a second on-disk copy of every index is pure waste.
-    os.environ.setdefault("BDB_DISK_CACHE", "off")
     os.environ.setdefault("BDB_DISK_CACHE_GB", "0")
     os.environ["BDB_CACHE_GB"] = str(args.cache_gb)
 
@@ -1990,11 +2042,9 @@ def main():
                 "k": args.k,
                 "queries": args.queries,
                 "repeat": args.repeat,
-                "parquet_page_bytes": parquet_page_bytes(),
-                "parquet_row_group_rows": int(
-                    os.environ.get("BDB_PARQUET_ROW_GROUP_ROWS", "1048576") or 1048576
-                ),
-                "reader_skip": os.environ.get("BDB_READER_SKIP", "1") != "0",
+                "parquet_page_bytes": parquet_page_bytes(args),
+                "parquet_row_group_rows": parquet_row_group_rows(args),
+                "reader_skip": True,
                 "reused_index": bool(args.skip_reindex),
                 "allow_dirty": bool(args.allow_dirty),
             },

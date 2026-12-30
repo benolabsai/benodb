@@ -27,8 +27,15 @@ pip install benodb-search
 ## Running the Server
 
 ```bash
-# Start server listening on port 9200 (OpenSearch) and 6333 (Qdrant)
-bdb-search --bind 0.0.0.0 --port 9200 --storage-uri file:///data/benodb
+# Recommended: bind to loopback by default and enable authentication (JWT preferred for multi-user)
+export BDB_AUTH_REQUIRED=1
+export BDB_JWT_PUBLIC_KEY="$(cat /etc/benodb/secrets/jwt_pub.pem)"
+bdb-search --bind 127.0.0.1 --port 9200 --storage-uri file:///data/benodb
+
+# Non-loopback bind REQUIRES credentials (refuses to start otherwise) and a TLS-terminating reverse proxy
+# BDB_API_KEY is an administrator-only shared secret; prefer JWTs for multi-user access.
+BDB_AUTH_REQUIRED=1 BDB_API_KEY="$(cat /run/secrets/bdb_api_key)" \
+  bdb-search --bind 0.0.0.0 --port 9200 --storage-uri file:///data/benodb
 ```
 
 ## Configuration
@@ -42,7 +49,7 @@ documented in [`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md).
 | Variable | Description | Default |
 |:---|:---|:---|
 | `BDB_SEARCH_PORT` | Port for the OpenSearch/Elasticsearch 7.10 compatible HTTP REST API. | `9200` |
-| `BDB_SEARCH_BIND` | Bind IP address for the OpenSearch REST server. | `0.0.0.0` |
+| `BDB_SEARCH_BIND` | Bind IP address for the OpenSearch REST server. | `127.0.0.1` |
 | `BDB_SEARCH_DEVICE` | Compute device target (`"auto"`, `"cpu"`, `"cuda"`, `"rocm"`, `"metal"`). | `"auto"` |
 | `BDB_SEARCH_STORAGE_URI` | Storage URI for search indices (e.g. `s3://bucket/search` or `file:///data`). | `./data` |
 | `BDB_SEARCH_INDEX_CACHE_GB` | Size cap in GB for on-demand sidecar index file LRU cache. | `1` |
@@ -69,6 +76,9 @@ same credentials protect **both** the OpenSearch/ES API and the Qdrant API.
 | `BDB_JWT_ISSUER` | Required `iss` claim (if set). | unset |
 | `BDB_AUTH_REQUIRED` | Fail closed (`401`) when no credential is configured. | `false` |
 | `BDB_METRICS_PUBLIC` | Exempt `/metrics` from auth (for an internal Prometheus scraper). | `false` |
+
+> **Security note (S1):** `BDB_API_KEY` is a shared administrator credential (`subject: "api-key"`, `roles: ["admin"]`). It does not provide per-client identity or scoped revocation. Treat it as an admin secret and prefer JWTs (`BDB_JWT_PUBLIC_KEY` / `BDB_JWT_SECRET`) with distinct `sub` and `roles` claims for multi-user deployments.
+> Non-loopback binds (`BDB_SEARCH_BIND` or `BDB_QDRANT_BIND` outside `127.0.0.1`/`::1`/`localhost`) refuse to start when no credential is configured.
 
 Health endpoints (`/_health`, `/_cluster/health`, `/_cat/health`, `/healthz`,
 `/readyz`, `/livez`) and `GET /` are always public.
@@ -132,7 +142,7 @@ With this policy the gateway may write `analytics.*` and `reporting.*` indexes,
 may only read `analytics`, `reporting`, and `archive`, and denies everything
 else.
 
-> **Operational note:** a deployment that publishes **no** policy is read-only —
+> **Operational note (S4):** The gateway resolves `.benodb-policy.json` **once at startup**. Changes to the policy file do not take effect until the gateway restarts. Deployments that publish **no** policy are read-only —
 > the gateway logs a `WARN` at startup (`"search gateway is READ-ONLY: no writable
 > schema"`). Provision the schema(s) and publish a policy before expecting writes.
 > Set `BDB_SEARCH_REQUIRE_POLICY=1` to **refuse to start** rather than run

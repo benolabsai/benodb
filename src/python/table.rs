@@ -403,6 +403,102 @@ impl PyTable {
         self.table.get_defer_indexes()
     }
 
+    /// Enable or disable automatic table-level cluster index builds on commit
+    /// for this table (default off; overrides `BDB_AUTO_CLUSTER_INDEX`).
+    fn set_auto_cluster_index(&self, enabled: bool) {
+        self.table.set_auto_cluster_index(enabled);
+    }
+
+    fn get_auto_cluster_index(&self) -> bool {
+        self.table.get_auto_cluster_index()
+    }
+
+    /// Override Parquet data page size (bytes; `< 1024` ignored) and/or max
+    /// row-group row count (`0` ignored) for subsequent segment writes.
+    #[pyo3(signature = (page_bytes=None, row_group_rows=None))]
+    fn set_parquet_layout(&self, page_bytes: Option<usize>, row_group_rows: Option<usize>) {
+        self.table.set_parquet_layout(page_bytes, row_group_rows);
+    }
+
+    fn get_parquet_page_bytes(&self) -> Option<usize> {
+        self.table.get_parquet_page_bytes()
+    }
+
+    fn get_parquet_row_group_rows(&self) -> Option<usize> {
+        self.table.get_parquet_row_group_rows()
+    }
+
+    /// Override the ClusterIndex Moka cache capacity in KiB (`None` or `0`
+    /// restores the default `BDB_CACHE_GB / 4`). Clears cached handles so the
+    /// next query reloads with the new capacity.
+    #[pyo3(signature = (kib=None))]
+    fn set_cluster_cache_kib(&self, kib: Option<u64>) {
+        self.table.set_cluster_cache_kib(kib);
+    }
+
+    fn get_cluster_cache_kib(&self) -> Option<u64> {
+        self.table.get_cluster_cache_kib()
+    }
+
+    /// Configure ClusterIndex search/ablation knobs for this table without
+    /// expanding runtime `BDB_*` env vars. Omitted (`None`) fields preserve
+    /// their current value.
+    #[pyo3(signature = (mode=None, prefetch=None, selective_meta=None, streaming=None, residency_probe=None))]
+    fn set_cluster_search_options(
+        &self,
+        mode: Option<&str>,
+        prefetch: Option<bool>,
+        selective_meta: Option<bool>,
+        streaming: Option<bool>,
+        residency_probe: Option<bool>,
+    ) -> PyResult<()> {
+        use crate::core::index::cluster_index::ClusterSearchMode;
+        let mut opts = self.table.get_cluster_search_options();
+        if let Some(m) = mode {
+            opts.mode = match m.trim().to_ascii_lowercase().as_str() {
+                "auto" => ClusterSearchMode::Auto,
+                "codes" => ClusterSearchMode::Codes,
+                "graph" => ClusterSearchMode::Graph,
+                other => {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "invalid cluster search mode '{other}'; expected 'auto', 'codes', or 'graph'"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = prefetch {
+            opts.prefetch = v;
+        }
+        if let Some(v) = selective_meta {
+            opts.selective_meta = v;
+        }
+        if let Some(v) = streaming {
+            opts.streaming = v;
+        }
+        if let Some(v) = residency_probe {
+            opts.residency_probe = v;
+        }
+        self.table.set_cluster_search_options(opts);
+        Ok(())
+    }
+
+    fn get_cluster_search_options(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        use crate::core::index::cluster_index::ClusterSearchMode;
+        let opts = self.table.get_cluster_search_options();
+        let dict = pyo3::types::PyDict::new(py);
+        let mode_str = match opts.mode {
+            ClusterSearchMode::Auto => "auto",
+            ClusterSearchMode::Codes => "codes",
+            ClusterSearchMode::Graph => "graph",
+        };
+        dict.set_item("mode", mode_str)?;
+        dict.set_item("prefetch", opts.prefetch)?;
+        dict.set_item("selective_meta", opts.selective_meta)?;
+        dict.set_item("streaming", opts.streaming)?;
+        dict.set_item("residency_probe", opts.residency_probe)?;
+        Ok(dict.into_any().unbind())
+    }
+
     /// Build the indexes deferred by `set_defer_indexes(true)` (idempotent).
     fn build_deferred_indexes(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| TOKIO_RUNTIME.block_on(self.table.build_deferred_indexes_async()))
@@ -1797,6 +1893,45 @@ impl PyTable {
         };
 
         // 2. Call core Table API, releasing the GIL
+        let merge_mode = mode.unwrap_or(PyMergeMode::MergeOnRead).into();
+        py.detach(move || {
+            if let Some(c) = rust_context {
+                crate::core::index::gpu::set_thread_gpu_context(Some(c));
+            }
+            self.table.merge(batches, &key_column, merge_mode)
+        })
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
+    }
+
+    /// Merge a PyArrow Table into the table (Upsert) without Pandas conversion.
+    ///
+    /// Args:
+    ///     arrow_table: PyArrow Table
+    ///     key_column: Column name (or comma-separated names) to merge on
+    ///     mode: Optional PyMergeMode (MergeOnRead or MergeOnWrite)
+    ///     device: Optional ComputeContext for GPU acceleration
+    #[pyo3(signature = (arrow_table, key_column, mode=None, device=None))]
+    fn merge_arrow(
+        &self,
+        py: Python<'_>,
+        arrow_table: Py<PyAny>,
+        key_column: String,
+        mode: Option<PyMergeMode>,
+        device: Option<Py<PyDevice>>,
+    ) -> PyResult<()> {
+        let batches = pyarrow_to_arrow_batches(py, arrow_table)?;
+
+        let ctx = device
+            .as_ref()
+            .or(self.device.as_ref())
+            .map(|c| c.clone_ref(py));
+        let rust_context = if let Some(py_ctx) = ctx {
+            let ctx_borrow = py_ctx.bind(py).borrow();
+            Some(ctx_borrow.context.clone())
+        } else {
+            None
+        };
+
         let merge_mode = mode.unwrap_or(PyMergeMode::MergeOnRead).into();
         py.detach(move || {
             if let Some(c) = rust_context {
@@ -4018,8 +4153,8 @@ impl PyTable {
             use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
             use datafusion::prelude::{SessionConfig, SessionContext};
 
-            // Apply the configurable DataFusion query memory limit
-            // (`BDB_DATAFUSION_MEMORY_GB`, else half the effective memory) so
+            // Apply the derived DataFusion query memory limit
+            // (half the effective host/cgroup memory) so
             // SQL operators spill to disk instead of OOMing. This is the path the
             // graph UDFs (`subgraph`, `communities`, `bfs`) run on.
             let memory_limit = crate::core::resources::default_datafusion_memory_bytes();

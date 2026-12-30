@@ -133,7 +133,9 @@ impl Table {
                 .with_index_all(false)
                 .with_columns_to_index(Vec::new())
                 .with_partition_values(partition_values.clone())
-                .with_default_device(default_device.clone());
+                .with_default_device(default_device.clone())
+                .with_parquet_page_bytes(self.get_parquet_page_bytes())
+                .with_parquet_row_group_rows(self.get_parquet_row_group_rows());
             let mut writer = HybridSegmentWriter::new(config);
             writer.primary_key = primary_key.clone();
             writer.set_store(self.store.clone());

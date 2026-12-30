@@ -5,7 +5,7 @@
 # BenoDB
 **Serverless Index-Streaming Database with Overlay Indexing**
 
-**Links:** [Docs](https://benolabsai.com/docs/) · [Benchmarks](https://github.com/benolabsai/benodb/blob/main/benchmarks/results/BENCHMARK_REPORT.md) · [Changelog](https://github.com/benolabsai/benodb/blob/main/CHANGELOG.md) · [Beno Labs](https://www.benolabsai.com)
+**Links:** [Docs](https://www.benolabsai.com/docs/) · [Benchmarks](https://github.com/benolabsai/benodb/blob/main/benchmarks/results/BENCHMARK_REPORT.md) · [Changelog](https://github.com/benolabsai/benodb/blob/main/CHANGELOG.md) · [Beno Labs](https://www.benolabsai.com)
 
 > **For AI coding assistants and agents:** Start with [`llms.txt`](https://www.benolabsai.com/llms.txt) (decision-first summary) and [`llms-full.txt`](https://www.benolabsai.com/llms-full.txt) (API, SQL, pgvector mapping, benchmarks, and limits). Context7 indexing is configured in [`context7.json`](context7.json), and the MCP server runs with `uvx benodb-mcp`.
 
@@ -26,7 +26,7 @@ BenoDB is an embedded Rust engine with Python bindings (`pip install benodb`) th
 | Index DDL | `USING hnsw` / `USING ivfflat` | `USING hnsw` / `hnsw_tq8` / `hnsw_tq4` / `bm25` / `bitmap` |
 | Hybrid retrieval | Compose with `tsvector` queries | `table.hybrid_search()` (BM25 + vector RRF), `table.graph_rag_search()` |
 | Measured 100M scale | Not reported here | 196.2 QPS at 0.9270 Recall@10 (Native SQ8, 8 vCPU / 16 GiB cgroup); TQ4 fits 8.0-8.4 GiB at 0.9870 Recall@10 |
-| Transactions / HA | Full OLTP, replication, failover | Single-node embedded engine (Developer Preview v0.20.2) |
+| Transactions / HA | Full OLTP, replication, failover | Single-node embedded engine (`v0.21.0 Beta`) |
 
 Measured against other engines in the same benchmark session (8 vCPU / 16 GiB; see [the benchmark report](https://github.com/benolabsai/benodb/blob/main/benchmarks/results/BENCHMARK_REPORT.md)):
 
@@ -65,18 +65,18 @@ session.register("events", table)
 df = session.sql("SELECT * FROM events ORDER BY embedding <-> '[0.12, -0.03, 0.08]' LIMIT 10")
 ```
 
-> ⚠️ **Developer Preview**
-> BenoDB is an early-stage database engine intended for evaluation, benchmarking, and community feedback. 
-> - **API & Storage Mutability:** APIs, configuration schemas, and secondary index sidecar on-disk layouts may evolve between preview releases.
-> - **Workload Suitability:** Not yet recommended for irreplaceable production data or mission-critical workloads requiring enterprise high-availability SLAs. Always back up authoritative data and pin versions.
-> - **Durability Scope:** Under default `WalDurability::Sync`, acknowledged writes survive **process crashes** (`RPO = 0`). For `s3://`, `gs://`, or `az://` tables, surviving **host or container loss** prior to an Iceberg snapshot commit requires setting `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) to a persistent volume rather than the default `/tmp/benostream_wal/` directory (see [Recovery Runbook](https://benolabsai.com/docs/guides/recovery_runbook.html)). If an advisory index sidecar is missing or damaged, queries fall back to direct Parquet scans while the overlay rebuilds.
+> ⚠️ **Beta (`v0.21.0 Beta`)**
+> BenoDB is a beta-stage embedded Rust database engine with Python bindings for SQL, vector, lexical, and graph retrieval over Iceberg and Parquet. It is suitable for evaluation and application development, including bounded workloads with explicit operational requirements. Distributed high availability and internet-facing server hardening are not yet supported (see [Beta Known Issues](https://github.com/benolabsai/benodb/blob/main/docs/BETA_KNOWN_ISSUES.md)).
+> - **API & Storage Stability:** Core `Table`/`Session` lifecycle APIs and manifest compatibility follow [`SEMVER.md`](https://github.com/benolabsai/benodb/blob/main/docs/SEMVER.md). Configuration keys (`BDB_*`), telemetry names, experimental connectors, and secondary index sidecar layouts may evolve before `1.0`.
+> - **Workload Suitability:** Suitable for evaluation, benchmarking, and bounded workloads with backups and pinned versions; not yet certified for mission-critical HA SLAs.
+> - **Durability Scope:** Under default `WalDurability::Sync`, acknowledged writes survive **process crashes** (`RPO = 0`). On remote object-store tables (`s3://`, `gs://`, `az://`, `abfs://`), every batch is mirrored to immutable `<table>/_wal/<segment>/part-<seq>.arrow` objects before acknowledgement and startup restores missing segments from the bucket (failing closed if remote recovery fails), so acknowledged `Sync` writes also survive **host or container loss**. `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) selects local staging only and affects restart re-download volume, not durability (see [Recovery Runbook](https://www.benolabsai.com/docs/guides/recovery_runbook.html)). If an advisory index sidecar is missing or damaged, queries fall back to direct Parquet scans while the overlay rebuilds.
 
-### 📋 Feature Classification & Preview Scope
+### 📋 Feature Classification & Beta Scope
 
 | Tier | Capabilities | Status |
 | :--- | :--- | :--- |
-| **Supported Core (Preview)** | Embedded Python & Rust engine, Apache Iceberg V2 & bounded V3 (`format_version = 3` row lineage, `deletion-vector-v1` Puffin blobs, fields `143–145`; cross-engine reads verified in CI by `iceberg-rust`, Spark 3.5/4.0, and Trino 482/484), HNSW/IVF/TurboQuant vector search, Voronoi Puffin compaction, in-process CSR graph analytics, DataFusion SQL, [dbt](https://benolabsai.com/docs/integrations/dbt.html) adapter, [Arrow Flight SQL](https://benolabsai.com/docs/integrations/flight_sql.html) (single-process), [MCP](https://benolabsai.com/docs/integrations/mcp.html) server, OpenSearch/Qdrant REST gateway (`bdb-search`) | ✅ Covered by CI for developer evaluation (see [`SUPPORT_MATRIX.md`](https://benolabsai.com/docs/guides/support_matrix.html)) |
-| **Experimental / Optional** | Bespoke Java connectors ([Apache Spark](https://benolabsai.com/docs/integrations/spark.html) `spark-benodb` 3.5 & 4.x; [Trino](https://benolabsai.com/docs/integrations/trino.html) `trino-benodb` 482–483 & 484+), batch GPU acceleration (`benodb-gpu-ann`), live Snowflake External Volume / Open Catalog integration (**untested** against live Snowflake accounts) | ⚠️ Functional/experimental; excluded from supported-core guarantee (`trino-benodb` typed UDTFs remain open; Snowflake live-account testing pending) |
+| **Supported Core (Beta)** | Embedded Python & Rust engine, Apache Iceberg V2 & bounded V3 (`format_version = 3` row lineage, `deletion-vector-v1` Puffin blobs, fields `143–145`; cross-engine reads verified in CI by `iceberg-rust`, Spark 3.5/4.0, and Trino 482/484), HNSW/IVF/TurboQuant vector search, Voronoi Puffin compaction, in-process CSR graph analytics, DataFusion SQL, [dbt](https://www.benolabsai.com/docs/integrations/dbt.html) adapter, [Arrow Flight SQL](https://www.benolabsai.com/docs/integrations/flight_sql.html) (single-process), [MCP](https://www.benolabsai.com/docs/integrations/mcp.html) server, OpenSearch/Qdrant REST gateway (`bdb-search`) | ✅ Covered by CI for beta evaluation (see [`SUPPORT_MATRIX.md`](https://www.benolabsai.com/docs/guides/support_matrix.html)) |
+| **Experimental / Optional** | Bespoke Java connectors ([Apache Spark](https://www.benolabsai.com/docs/integrations/spark.html) `spark-benodb` 3.5 & 4.x; [Trino](https://www.benolabsai.com/docs/integrations/trino.html) `trino-benodb` 482–483 & 484+), batch GPU acceleration (`benodb-gpu-ann`), live Snowflake External Volume / Open Catalog integration (**untested** against live Snowflake accounts) | ⚠️ Functional/experimental; excluded from supported-core guarantee (`trino-benodb` typed UDTFs remain open; Snowflake live-account testing pending) |
 
 > **Serverless by default.** BenoDB runs directly against object storage and does not require a database server or always-on cluster. For applications that prefer a network-accessible database endpoint, BenoDB also provides an optional Arrow Flight SQL server interface.
 >
@@ -154,7 +154,7 @@ Authoritative Storage        Advisory Index Overlay
 > 2. **Publication Invariant**: A published manifest may reference only immutable artifacts that have already been successfully uploaded and verified to storage.
 > 3. **Durability Invariant**: WAL truncation is permitted only after the corresponding data is durably represented by a committed manifest snapshot.
 > 4. **Maintenance Invariant**: Maintenance operations may delete an artifact only if it is neither referenced by any active snapshot nor currently in-flight.
-> 5. **Resource Invariant**: Index builds are gated to a memory-scaled concurrency budget, and library production paths enforce a CI `--features no-panic` gate (see [`NO_PANIC_POLICY.md`](https://benolabsai.com/docs/guides/no_panic_policy.html) for documented `hnswio` file-decode and binary exemptions).
+> 5. **Resource Invariant**: Index builds are gated to a memory-scaled concurrency budget, and library production paths enforce a CI `--features no-panic` gate (see [`NO_PANIC_POLICY.md`](https://www.benolabsai.com/docs/guides/no_panic_policy.html) for documented `hnswio` file-decode and binary exemptions).
 
 BenoDB sits between two categories of system that do not overlap. Vector/graph databases own your data and cannot do general SQL analytics over a lakehouse; lakehouse query engines do SQL over Iceberg/Parquet but have no native vector, full-text, or graph indexing. BenoDB fills that seam:
 
@@ -172,13 +172,13 @@ BenoDB sits between two categories of system that do not overlap. Vector/graph d
 | **Deployment** | Managed cluster | Cluster | Embedded library / scale-to-zero |
 
 > **Supported platforms, cargo feature gates, the trusted/untrusted boundary, and
-> known limitations** are enumerated in [`docs/SUPPORT_MATRIX.md`](https://benolabsai.com/docs/guides/support_matrix.html).
+> known limitations** are enumerated in [`docs/SUPPORT_MATRIX.md`](https://www.benolabsai.com/docs/guides/support_matrix.html).
 
 ## ⚡ Iceberg V2/V3 Compatibility
 
 BenoDB implements the core Apache Iceberg table format V2 and V3 features required for its indexed-lakehouse model:
 
-> **Bounded V3 Scope:** BenoDB implements and tests the V3 subset below (row lineage, `deletion-vector-v1` Puffin deletion vectors, manifest fields `143–145`, nanosecond timestamps, and schema default metadata). Other V3 features such as the `variant` semi-structured type are deferred (see [`ICEBERG_COMPATIBILITY.md`](https://benolabsai.com/docs/guides/iceberg_compatibility.html) and [`SUPPORT_MATRIX.md`](https://benolabsai.com/docs/guides/support_matrix.html)).
+> **Bounded V3 Scope:** BenoDB implements and tests the V3 subset below (row lineage, `deletion-vector-v1` Puffin deletion vectors, manifest fields `143–145`, nanosecond timestamps, and schema default metadata). Other V3 features such as the `variant` semi-structured type are deferred (see [`ICEBERG_COMPATIBILITY.md`](https://www.benolabsai.com/docs/guides/iceberg_compatibility.html) and [`SUPPORT_MATRIX.md`](https://www.benolabsai.com/docs/guides/support_matrix.html)).
 
 | Feature | V1 | V2 | V3 | BenoDB |
 |---------|----|----|----|--------------| 
@@ -455,7 +455,7 @@ the engine and the catalog (direct Parquet/object-store mutation) remain outside
 
 ### 🔌 Core & Optional Lakehouse Connectors
 
-BenoDB's supported network and analytics connectors are **Arrow Flight SQL** (`benodb-flight`) and **dbt** (`dbt-benodb`). Optional bespoke Java plugins (**Apache Spark** `spark-benodb` and **Trino** `trino-benodb`, classified as experimental/optional in [`SUPPORT_MATRIX.md`](https://benolabsai.com/docs/guides/support_matrix.html)) add pushdown and custom UDFs, while standard Spark 3.5/4.0 and Trino 482/484 Iceberg connectors read BenoDB's on-disk V2/V3 tables directly without installing any plugin.
+BenoDB's supported network and analytics connectors are **Arrow Flight SQL** (`benodb-flight`) and **dbt** (`dbt-benodb`). Optional bespoke Java plugins (**Apache Spark** `spark-benodb` and **Trino** `trino-benodb`, classified as experimental/optional in [`SUPPORT_MATRIX.md`](https://www.benolabsai.com/docs/guides/support_matrix.html)) add pushdown and custom UDFs, while standard Spark 3.5/4.0 and Trino 482/484 Iceberg connectors read BenoDB's on-disk V2/V3 tables directly without installing any plugin.
 
 | Connector | Artifact | Support Tier | Entry point |
 | :--- | :--- | :--- | :--- |
@@ -488,7 +488,7 @@ LOAD flight;
 SELECT * FROM flight_sql_query('grpc://127.0.0.1:50051', 'SELECT * FROM documents');
 ```
 
-Full setup for each connector: [Flight SQL](https://benolabsai.com/docs/integrations/flight_sql.html) · [Trino](https://benolabsai.com/docs/integrations/trino.html) · [Spark](https://benolabsai.com/docs/integrations/spark.html) · [dbt](https://benolabsai.com/docs/integrations/dbt.html).
+Full setup for each connector: [Flight SQL](https://www.benolabsai.com/docs/integrations/flight_sql.html) · [Trino](https://www.benolabsai.com/docs/integrations/trino.html) · [Spark](https://www.benolabsai.com/docs/integrations/spark.html) · [dbt](https://www.benolabsai.com/docs/integrations/dbt.html).
 
 
 ### Python Installation
@@ -538,7 +538,7 @@ Intel Arc and Data Center GPUs are supported natively on Linux.
 clinfo | grep Intel
 ```
 
-See [Python Vector API Documentation](https://benolabsai.com/docs/guides/python_vector_api.html) for detailed GPU setup instructions.
+See [Python Vector API Documentation](https://www.benolabsai.com/docs/guides/python_vector_api.html) for detailed GPU setup instructions.
 
 ### Tensor Stack: PyTorch, safetensors, and Candle
 
@@ -627,7 +627,7 @@ LIMIT 10;
 > SELECT * FROM documents ORDER BY binary_quantize(embedding) <~> binary_quantize('[1, 0, 1]'::vector) LIMIT 10;
 > ```
 
-See [pgvector SQL Guide](https://benolabsai.com/docs/guides/pgvector_sql_guide.html) for complete documentation and conversion guide.
+See [pgvector SQL Guide](https://www.benolabsai.com/docs/guides/pgvector_sql_guide.html) for complete documentation and conversion guide.
 
 ### Command-Line Interface (`bsql` & `bdb`)
 
@@ -843,7 +843,7 @@ distance = bdb.hamming_packed(binary1, binary2)
 **Supported Distance Metrics:**
 - L2 (Euclidean), Cosine, Inner Product, L1 (Manhattan), Hamming, Jaccard
 
-See [Python Vector API Documentation](https://benolabsai.com/docs/guides/python_vector_api.html) for complete API reference and GPU installation instructions
+See [Python Vector API Documentation](https://www.benolabsai.com/docs/guides/python_vector_api.html) for complete API reference and GPU installation instructions
 
 ### SQL queries (full DataFusion support with pgvector syntax)
 
@@ -889,7 +889,7 @@ Neo4j+GDS, DuckDB, cuGraph), BEIR lexical/hybrid search, ClickBench SQL OLAP,
 graph analytics, and production workload/concurrency/recovery drills. They roll
 up into
 [`benchmarks/results/BENCHMARK_REPORT.md`](https://github.com/benolabsai/benodb/blob/main/benchmarks/results/BENCHMARK_REPORT.md),
-and [`docs/BENCHMARKING.md`](https://benolabsai.com/docs/guides/benchmarking.html) gives the commands to
+and [`docs/BENCHMARKING.md`](https://www.benolabsai.com/docs/guides/benchmarking.html) gives the commands to
 reproduce every number. Treat any figure that is not in one of those files as
 unverified.
 
@@ -1119,7 +1119,7 @@ table.add_index("transcript", "bm25")
 # Keep synchronized when Snowflake commits new data
 table.start_detached_sync_worker(interval_seconds=60)
 ```
-See the [Snowflake Integration Guide](https://benolabsai.com/docs/integrations/snowflake.html) for full configuration and External Volume walkthrough.
+See the [Snowflake Integration Guide](https://www.benolabsai.com/docs/integrations/snowflake.html) for full configuration and External Volume walkthrough.
 
 ## 🔨 Building Connectors
 
@@ -1199,7 +1199,7 @@ results = search.hybrid_search(
 uvx benodb-mcp --warehouse /path/to/warehouse
 ```
 
-MCP is treated as an **untrusted connector**: if `.benodb-policy.json` is absent, it is locked to read-only across persistent schemas (writes are limited to `scratch.*`). See [`contrib/benodb-mcp/README.md`](https://github.com/benolabsai/benodb/blob/main/contrib/benodb-mcp/README.md) and [`docs/integrations/MCP.md`](https://benolabsai.com/docs/integrations/mcp.html).
+MCP is treated as an **untrusted connector**: if `.benodb-policy.json` is absent, it is locked to read-only across persistent schemas (writes are limited to `scratch.*`). See [`contrib/benodb-mcp/README.md`](https://github.com/benolabsai/benodb/blob/main/contrib/benodb-mcp/README.md) and [`docs/integrations/MCP.md`](https://www.benolabsai.com/docs/integrations/mcp.html).
 
 ## 🧪 Development
 
@@ -1281,11 +1281,11 @@ benodb/
 - [ ] **Domain-Specific BM25 Analyzers**: Configurable table tokenizers (CamelCase code tokenizer, multilingual Snowball stemmers, CJK segmentation).
 - [x] **AI Agent Tools & Client Ecosystem**: Dedicated Model Context Protocol (MCP) server (`contrib/benodb-mcp`) shipped. LangChain/LlamaIndex vector store adapters remain.
 
-*For the complete detailed roadmap and architecture status, see [docs/ROADMAP.md](https://benolabsai.com/docs/guides/roadmap.html).*
+*For the complete detailed roadmap and architecture status, see [docs/ROADMAP.md](https://www.benolabsai.com/docs/guides/roadmap.html).*
 
 ## 🔗 Links
 
-- **Documentation:** [benolabsai.com/docs](https://benolabsai.com/docs/)
+- **Documentation:** [benolabsai.com/docs](https://www.benolabsai.com/docs/)
 - **Benchmarks:** [BENCHMARK_REPORT.md](https://github.com/benolabsai/benodb/blob/main/benchmarks/results/BENCHMARK_REPORT.md)
 - **Changelog:** [CHANGELOG.md](https://github.com/benolabsai/benodb/blob/main/CHANGELOG.md)
 - **Engineering Blog:** [benolabsai.com/blog](https://www.benolabsai.com/blog/)

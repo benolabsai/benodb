@@ -1335,6 +1335,51 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
         datas.par_iter().for_each(|&item| self.insert_slice(item));
     } // end of parallel_insert
 
+    /// Prune an overflowing neighbor list using the Malkov-Yashunin / Navarro
+    /// diversity heuristic (keeping angularly diverse bridge edges instead of
+    /// blindly popping the furthest neighbors). When `self.keep_pruned` is set,
+    /// remaining slots are refilled with the closest occluded candidates.
+    fn shrink_neighbors_heuristic(
+        &self,
+        list: &mut Vec<Arc<PointWithOrder<T>>>,
+        threshold_shrinking: usize,
+    ) {
+        if list.len() <= threshold_shrinking {
+            return;
+        }
+        list.sort_unstable();
+        let mut selected: Vec<Arc<PointWithOrder<T>>> = Vec::with_capacity(threshold_shrinking);
+        let mut discarded: Vec<Arc<PointWithOrder<T>>> = if self.keep_pruned {
+            Vec::with_capacity(list.len().saturating_sub(threshold_shrinking))
+        } else {
+            Vec::new()
+        };
+        for cand in list.drain(..) {
+            if selected.len() >= threshold_shrinking {
+                break;
+            }
+            let diverse = selected.is_empty()
+                || !selected.iter().any(|s| {
+                    self.dist_f.eval(&cand.point_ref.v, &s.point_ref.v) <= cand.dist_to_ref
+                });
+            if diverse {
+                selected.push(cand);
+            } else if self.keep_pruned {
+                discarded.push(cand);
+            }
+        }
+        if self.keep_pruned && selected.len() < threshold_shrinking {
+            for cand in discarded {
+                selected.push(cand);
+                if selected.len() >= threshold_shrinking {
+                    break;
+                }
+            }
+        }
+        selected.sort_unstable();
+        *list = selected;
+    }
+
     /// insert new_point in neighbourhood info of point
     fn reverse_update_neighborhood_simple(&self, new_point: Arc<Point<T>>) {
         //  println!("reverse update neighbourhood for  new point {:?} ", new_point.p_id);
@@ -1344,40 +1389,35 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
         );
         let level = new_point.p_id.0;
         for l in (0..level + 1).rev() {
-            for q in &new_point.neighbours.read()[l as usize] {
+            let l_n = l as usize;
+            let threshold_shrinking = if l_n > 0 {
+                self.max_nb_connection
+            } else {
+                2 * self.max_nb_connection
+            };
+            for q in &new_point.neighbours.read()[l_n] {
                 if new_point.p_id != q.point_ref.p_id {
                     // as new point is in global table, do not loop and deadlock!!
                     let q_point = &q.point_ref;
                     let mut q_point_neighbours = q_point.neighbours.write();
-                    let n_to_add = PointWithOrder::<T>::new(&Arc::clone(&new_point), q.dist_to_ref);
-                    // must be sure that we add a point at the correct level. See the comment to search_layer!
-                    // this ensures that reverse updating do not add problems.
-                    let l_n = n_to_add.point_ref.p_id.0 as usize;
+                    if l_n >= q_point_neighbours.len() {
+                        continue;
+                    }
                     let already = q_point_neighbours[l_n]
                         .iter()
                         .position(|old| old.point_ref.p_id == new_point.p_id);
                     if already.is_some() {
-                        // log::debug!(" new_point.p_id {:?} already in neighbourhood of  q_point {:?} at index {:?}", new_point.p_id, q_point.p_id, already.unwrap());
-                        // q_point.debug_dump();  cannot be called as its neighbours are locked write by this method.
-                        //   new_point.debug_dump();
-                        //   panic!();
                         continue;
                     }
+                    let n_to_add = PointWithOrder::<T>::new(&Arc::clone(&new_point), q.dist_to_ref);
                     q_point_neighbours[l_n].push(Arc::new(n_to_add));
-                    //
-                    // if l < level, update upward chaining, insert does a sort! t_q has a neighbour not yet in global table of points!
-                    let threshold_shrinking: usize;
-                    if l_n > 0 {
-                        threshold_shrinking = self.max_nb_connection;
+                    if q_point_neighbours[l_n].len() > threshold_shrinking {
+                        self.shrink_neighbors_heuristic(
+                            &mut q_point_neighbours[l_n],
+                            threshold_shrinking,
+                        );
                     } else {
-                        threshold_shrinking = 2 * self.max_nb_connection;
-                    }
-                    {
-                        // sort and shrink if necessary
                         q_point_neighbours[l_n].sort_unstable();
-                        while q_point_neighbours[l_n].len() > threshold_shrinking {
-                            q_point_neighbours[l_n].pop();
-                        }
                     }
                 } // end protection against point identity
             }
@@ -1986,4 +2026,46 @@ mod tests {
         let reset = hns.profile_snapshot();
         assert_eq!(reset, HnswProfileSnapshot::default());
     } // end of test_profile_hooks_record_build_and_search
+
+    #[test]
+    fn test_shrink_neighbors_heuristic_preserves_diverse_edge() {
+        let mut hns = Hnsw::<f32, dist::DistL2>::new(2, 16, 4, 16, dist::DistL2 {});
+        hns.set_keeping_pruned(true);
+        // Near neighbor p1 and occluded near-duplicate p2 along +x, plus a
+        // slightly further diverse neighbor p3 along +y.
+        let p1 = Arc::new(Point::new(&[1.0, 0.0], 1, PointId(0, 1)));
+        let p2 = Arc::new(Point::new(&[1.2, 0.0], 2, PointId(0, 2)));
+        let p3 = Arc::new(Point::new(&[0.0, 1.5], 3, PointId(0, 3)));
+        let mut list = vec![
+            Arc::new(PointWithOrder::new(&p1, 1.0)),
+            Arc::new(PointWithOrder::new(&p2, 1.2)),
+            Arc::new(PointWithOrder::new(&p3, 1.5)),
+        ];
+        hns.shrink_neighbors_heuristic(&mut list, 2);
+        let ids: Vec<usize> = list.iter().map(|p| p.point_ref.origin_id).collect();
+        assert_eq!(ids, vec![1, 3]);
+    }
+
+    #[test]
+    fn test_reverse_update_places_back_edge_at_layer_zero() {
+        let hns = Hnsw::<f32, dist::DistL2>::new(4, 16, 4, 16, dist::DistL2 {});
+        let q = Arc::new(Point::new(&[0.0, 0.0], 1, PointId(0, 0)));
+        let hub = Arc::new(Point::new(&[1.0, 0.0], 2, PointId(2, 0)));
+        hub.neighbours.write()[0].push(Arc::new(PointWithOrder::new(&q, 1.0)));
+        hns.reverse_update_neighborhood_simple(Arc::clone(&hub));
+
+        let q_nb = q.neighbours.read();
+        assert_eq!(
+            q_nb[0]
+                .iter()
+                .map(|p| p.point_ref.origin_id)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "layer-0 reverse edge from a level-2 hub must land at layer 0"
+        );
+        assert!(
+            q_nb[2].is_empty(),
+            "layer-0 reverse edge must not be dumped into layer 2"
+        );
+    }
 } // end of module test

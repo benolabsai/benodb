@@ -13,17 +13,17 @@
 | index | m=16, ef_construction=200, ef_search=200, metric=l2, nlist=1024, nprobe=0, pq_m=16, pq_nbits=8, refine=False, mmap_invlists=False |
 | queries | 500 |
 | k | 10 |
-| build_s | 0.875 |
+| build_s | 0.836 |
 | index_mb | 81.67 |
 | recall_at_k | 1.0 |
-| pure_index_qps | 464.6 |
+| pure_index_qps | 567.5 |
 | refine_factor | 2 |
-| pure_p50_ms | 2.089 |
-| pure_p99_ms | 2.994 |
-| full_row_qps | 425.6 |
-| full_p50_ms | 2.269 |
-| full_p99_ms | 3.42 |
-| qps | 425.6 |
-| p50_ms | 2.269 |
-| p99_ms | 3.42 |
-| env | cpu_model=AMD Ryzen 9 5900XT 16-Core Processor, cores=8.0, ram_gb=16.0, host_cores=32, host_ram_gb=121.4, os=Linux-7.0.0-44-generic-x86_64-with-glibc2.41, python=3.12.16, containerized=True, gpus=[] |
+| pure_p50_ms | 1.748 |
+| pure_p99_ms | 2.106 |
+| full_row_qps | 517.9 |
+| full_p50_ms | 1.916 |
+| full_p99_ms | 2.446 |
+| qps | 517.9 |
+| p50_ms | 1.916 |
+| p99_ms | 2.446 |
+| env | cpu_model=AMD Ryzen 9 5900XT 16-Core Processor, cores=8.0, ram_gb=16.0, host_cores=32, host_ram_gb=121.4, os=Linux-7.0.0-48-generic-x86_64-with-glibc2.41, python=3.12.16, containerized=True, gpus=[] |

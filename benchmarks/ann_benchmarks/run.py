@@ -19,11 +19,8 @@ Two things are exposed so the comparison is apples-to-apples:
    same cores and RAM the competitor is given, via the engine's own knobs:
 
        RAYON_NUM_THREADS              = cores
-       BDB_MAX_CONCURRENCY           = cores
        BDB_INDEX_BUILD_CONCURRENCY   = cores
        BDB_MAX_INGEST_RAM_GB         = 0.8 * ram_gb
-       BDB_INGEST_MEMORY_BUDGET_GB   = 0.8 * ram_gb
-       BDB_DATAFUSION_MEMORY_GB      = 0.5 * ram_gb
 
    Run the competitor with the same `--cores` / `--ram-gb` (e.g. Docker
    `--cpus` / `--memory`, or the process's cgroup limit).
@@ -49,9 +46,16 @@ import urllib.request
 
 import h5py
 import numpy as np
-import pandas as pd
+import pyarrow as pa
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# In the competitor runner image this file is flattened to /opt/bench/ann_benchmarks.py
+# and data_stage.py is mounted beside it, so the sibling directory matters too.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _cand in (_HERE, os.path.dirname(_HERE)):
+    if os.path.exists(os.path.join(_cand, "data_stage.py")):
+        sys.path.insert(0, _cand)
+        break
 from data_stage import stage_data_dir  # noqa: E402
 
 ANN_BASE = "http://ann-benchmarks.com"
@@ -77,11 +81,8 @@ def configure_env(cores: int, ram_gb: float) -> None:
     engine reads them.
     """
     os.environ.setdefault("RAYON_NUM_THREADS", str(cores))
-    os.environ.setdefault("BDB_MAX_CONCURRENCY", str(cores))
     os.environ.setdefault("BDB_INDEX_BUILD_CONCURRENCY", str(cores))
     os.environ.setdefault("BDB_MAX_INGEST_RAM_GB", f"{ram_gb * 0.8:.2f}")
-    os.environ.setdefault("BDB_INGEST_MEMORY_BUDGET_GB", f"{ram_gb * 0.8:.2f}")
-    os.environ.setdefault("BDB_DATAFUSION_MEMORY_GB", f"{ram_gb * 0.5:.2f}")
 
 
 def download(dataset: str) -> str:
@@ -186,6 +187,12 @@ def main() -> None:
     ap.add_argument("--ef-construction", type=int, default=200, help="HNSW ef_construction (quality)")
     ap.add_argument("--ef-search", type=int, default=200, help="HNSW ef_search (query beam width)")
     ap.add_argument(
+        "--probes",
+        type=int,
+        default=0,
+        help="pin the IVF probe count (0 = let the engine derive it)",
+    )
+    ap.add_argument(
         "--refine-factor",
         type=int,
         default=1,
@@ -228,50 +235,66 @@ def main() -> None:
     metric = args.metric or DATASET_METRIC.get(args.dataset, "l2")
 
     path = download(args.dataset)
-    train, test, neighbors = load(path)
-    if args.limit and args.limit < len(train):
-        train = train[: args.limit]
-        neighbors = None  # ground truth is only valid for the full set
-    n, dim = train.shape
-    print(
-        f"dataset={args.dataset} train={train.shape} test={test.shape} dim={dim} "
-        f"metric={metric} index={args.index} M={args.m} ef_construction={args.ef_construction} "
-        f"ef_search={args.ef_search}",
-        flush=True,
-    )
-
-    db_path = os.path.join(CACHE_DIR, f"db_{args.dataset}")
-    # Tables moved to the archive disk sit behind a symlink; stage the table
-    # back to local disk for the run (restored to the archive on exit).
-    stage_data_dir(db_path)
-    if os.path.exists(db_path):
-        shutil.rmtree(db_path)
-
-    t0 = time.time()
-    table = bdb.Table(db_path)
-    table.add_index(
-        "embedding",
-        {
-            "type": args.index,
-            "complexity": args.m,
-            "quality": args.ef_construction,
-            "metric": metric,
-        },
-    )
-    # Write in chunks. The engine's ingest RAM back-pressure counts *process*
-    # RSS, so holding the whole 1M-row frame in the caller would push RSS over
-    # the limit and deadlock the write (the caller cannot free the frame until
-    # the write returns). Chunking keeps the caller-side footprint bounded.
-    chunk = 100_000
-    for start in range(0, n, chunk):
-        end = min(start + chunk, n)
-        df = pd.DataFrame(
-            {
-                "id": np.arange(start, end, dtype=np.int64),
-                "embedding": [row.tolist() for row in train[start:end]],
-            }
+    with h5py.File(path, "r") as hf:
+        full_n, dim = hf["train"].shape
+        use_limit = bool(args.limit and args.limit < full_n)
+        n = args.limit if use_limit else full_n
+        test = np.array(hf["test"], dtype=np.float32)
+        if use_limit:
+            train = np.array(hf["train"][:n], dtype=np.float32)
+            neighbors = None  # ground truth is only valid for the full set
+        else:
+            train = None
+            neighbors = np.array(hf["neighbors"], dtype=np.int64)
+        print(
+            f"dataset={args.dataset} train=({n}, {dim}) test={test.shape} dim={dim} "
+            f"metric={metric} index={args.index} M={args.m} ef_construction={args.ef_construction} "
+            f"ef_search={args.ef_search}",
+            flush=True,
         )
-        table.write(df)
+
+        db_path = os.path.join(CACHE_DIR, f"db_{args.dataset}")
+        # Tables moved to the archive disk sit behind a symlink; stage the table
+        # back to local disk for the run (restored to the archive on exit). Inside
+        # the competitor runner the archive path is not mounted, so a dangling link
+        # is redirected to a container-local build directory instead of unlinking
+        # the host's link.
+        if os.path.islink(db_path) and not os.path.isdir(db_path):
+            import tempfile
+
+            db_path = os.path.join(tempfile.gettempdir(), f"db_{args.dataset}")
+        else:
+            stage_data_dir(db_path)
+        if os.path.exists(db_path):
+            shutil.rmtree(db_path)
+
+        t0 = time.time()
+        table = bdb.Table(db_path)
+        table.add_index(
+            "embedding",
+            {
+                "type": args.index,
+                "complexity": args.m,
+                "quality": args.ef_construction,
+                "metric": metric,
+            },
+        )
+        # Stream chunks directly as PyArrow FixedSizeListArray<float32> instead
+        # of loading the entire HDF5 dataset into RAM and boxing Python floats
+        # through pandas (which blew past 16 GiB on 1M gist-960-euclidean).
+        chunk = 50_000
+        for start in range(0, n, chunk):
+            end = min(start + chunk, n)
+            arr = (
+                train[start:end]
+                if train is not None
+                else np.array(hf["train"][start:end], dtype=np.float32, copy=True)
+            )
+            flat = pa.array(np.ascontiguousarray(arr).ravel(), type=pa.float32())
+            vec_col = pa.FixedSizeListArray.from_arrays(flat, dim)
+            id_col = pa.array(np.arange(start, end, dtype=np.int64))
+            table.write(pa.table({"id": id_col, "embedding": vec_col}))
+            del arr, flat, vec_col, id_col
     table.commit()
     # The vector index is built as a background task after the commit. Wait for
     # it (and count that in build time) or every query silently falls back to a
@@ -329,6 +352,7 @@ def main() -> None:
             # implicit default (such as hnsw_tq4, whose default when omitted is 4)
             # otherwise silently apply Stage 2 rescoring on the unrefined pass.
             "refine_factor": rf,
+            **({"probes": int(args.probes)} if int(args.probes) > 0 else {}),
         }
 
     def _index_query(i: int) -> None:

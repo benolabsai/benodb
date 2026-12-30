@@ -55,6 +55,7 @@ use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::file::properties::WriterProperties;
 use rayon::prelude::*;
+use roaring::RoaringBitmap;
 
 // `hnsw_ivf` defines its own L1/Hamming/Jaccard distance wrappers (the prelude
 // exports same-named types from `hnsw_rs::dist`); the graph variants are typed
@@ -85,18 +86,324 @@ use parquet::file::reader::FileReader;
 /// Default number of global clusters when the caller does not choose one.
 pub const DEFAULT_CLUSTER_COUNT: usize = 1024;
 
+/// Upper bound on automatically selected cluster count.
+///
+/// Scales `0.5 * sqrt(n)` up to `65_536` clusters (saturating at ~17.2B rows)
+/// so 100M (`5,000`), 1B (`15,811`), and 10B (`50,000`) row tables stay near
+/// balanced cluster sizes instead of saturating at 4,096.
+pub const DEFAULT_CLUSTER_MAX_COUNT: usize = 65_536;
+
+/// Cluster count threshold above which `ClusterIndex::rank_probes` lazily
+/// builds a small in-memory navigable graph over centroids (`OnceLock`, zero
+/// on-disk format change) instead of scanning every centroid per query.
+pub const CENTROID_GRAPH_MIN_CLUSTERS: usize = 1_024;
+const CENTROID_GRAPH_DEGREE: usize = 16;
+
+/// Lightweight in-memory navigable graph over global cluster centroids.
+///
+/// Built lazily on first `rank_probes` when `centroids.len() >=
+/// CENTROID_GRAPH_MIN_CLUSTERS`. Uses flat CSR adjacency (`degree <= 16` per
+/// centroid) and greedy beam search so routing scales sublinearly at 100M–TB
+/// cluster counts with zero on-disk format change and zero extra S3 GETs.
+struct CentroidGraph {
+    /// Flat row-major neighbor lists: `offsets[i]..offsets[i+1]` holds node `i`.
+    offsets: Vec<u32>,
+    neighbors: Vec<u32>,
+}
+
+impl CentroidGraph {
+    fn build(centroids: &[Vec<f32>], metric: VectorMetric) -> Option<Self> {
+        let n = centroids.len();
+        if n < CENTROID_GRAPH_MIN_CLUSTERS {
+            return None;
+        }
+        let degree = CENTROID_GRAPH_DEGREE.min(n - 1);
+        // Sample a bounded candidate pool per node (fast build, good long-range
+        // connectivity across locality-ordered centroids).
+        let stride = (n / 64).max(1);
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut neighbors = Vec::with_capacity(n * degree);
+        offsets.push(0);
+
+        let mut cand: Vec<(u32, f32)> = Vec::with_capacity(128);
+        for i in 0..n {
+            cand.clear();
+            // Nearby centroids in locality order (local clustering) + strided
+            // long-range links (small-world navigation).
+            let local_radius = 16usize;
+            let lo = i.saturating_sub(local_radius);
+            let hi = (i + local_radius + 1).min(n);
+            for j in lo..hi {
+                if j != i {
+                    cand.push((
+                        j as u32,
+                        metric_distance(metric, &centroids[i], &centroids[j]),
+                    ));
+                }
+            }
+            let mut s = (i * 2654435761usize) % stride;
+            while s < n {
+                if s != i && !(lo..hi).contains(&s) {
+                    cand.push((
+                        s as u32,
+                        metric_distance(metric, &centroids[i], &centroids[s]),
+                    ));
+                }
+                s += stride;
+            }
+            if cand.len() > degree {
+                cand.select_nth_unstable_by(degree - 1, |a, b| a.1.total_cmp(&b.1));
+                cand.truncate(degree);
+            }
+            cand.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (nb, _) in &cand {
+                neighbors.push(*nb);
+            }
+            offsets.push(neighbors.len() as u32);
+        }
+        Some(Self { offsets, neighbors })
+    }
+
+    /// Greedy beam search returning up to `probes` closest centroid IDs,
+    /// sorted by ascending distance.
+    fn search(
+        &self,
+        centroids: &[Vec<f32>],
+        metric: VectorMetric,
+        query: &[f32],
+        probes: usize,
+    ) -> Vec<usize> {
+        use std::cmp::Reverse;
+        let n = centroids.len();
+        let ef = (probes.saturating_mul(4)).max(64).min(n);
+        let mut visited = vec![false; n];
+        // Min-heap of frontier candidates; max-heap of best `ef` results.
+        #[derive(Clone, Copy)]
+        struct OrdNode(u32, f32);
+        impl PartialEq for OrdNode {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.to_bits() == other.1.to_bits() && self.0 == other.0
+            }
+        }
+        impl Eq for OrdNode {}
+        impl PartialOrd for OrdNode {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for OrdNode {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.1
+                    .total_cmp(&other.1)
+                    .then_with(|| self.0.cmp(&other.0))
+            }
+        }
+
+        let mut frontier: BinaryHeap<Reverse<OrdNode>> = BinaryHeap::with_capacity(ef);
+        let mut best: BinaryHeap<OrdNode> = BinaryHeap::with_capacity(ef + 1);
+
+        // Seed with evenly spaced entry points so search never gets trapped in
+        // a single disconnected region.
+        let seeds = 8usize.min(n);
+        let step = (n / seeds).max(1);
+        for s in 0..seeds {
+            let idx = (s * step).min(n - 1);
+            if !visited[idx] {
+                visited[idx] = true;
+                let d = metric_distance(metric, query, &centroids[idx]);
+                let node = OrdNode(idx as u32, d);
+                frontier.push(Reverse(node));
+                best.push(node);
+            }
+        }
+
+        while let Some(Reverse(curr)) = frontier.pop() {
+            let worst = best.peek().map_or(f32::INFINITY, |b| b.1);
+            if best.len() >= ef && curr.1 > worst {
+                break;
+            }
+            let start = self.offsets[curr.0 as usize] as usize;
+            let end = self.offsets[curr.0 as usize + 1] as usize;
+            for &nb in &self.neighbors[start..end] {
+                let nb_idx = nb as usize;
+                if visited[nb_idx] {
+                    continue;
+                }
+                visited[nb_idx] = true;
+                let d = metric_distance(metric, query, &centroids[nb_idx]);
+                let worst = best.peek().map_or(f32::INFINITY, |b| b.1);
+                if best.len() < ef || d < worst {
+                    let node = OrdNode(nb, d);
+                    frontier.push(Reverse(node));
+                    best.push(node);
+                    if best.len() > ef {
+                        best.pop();
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<OrdNode> = best.into_vec();
+        out.sort_unstable();
+        out.truncate(probes);
+        out.into_iter().map(|node| node.0 as usize).collect()
+    }
+}
+
 /// Choose a bounded Voronoi cluster count automatically from corpus row count.
 ///
-/// Uses a `0.5 * sqrt(n)` heuristic clamped to `[16, 4096]` for tables with at
-/// least 16 rows (and `n.max(1)` for smaller tables). On 1M SIFT-128 (`m=0`),
-/// `k=500` stays near the Pareto knee between build time (~34s) and high-recall
-/// QPS (407 QPS at 0.99 R@10).
+/// Uses a `0.5 * sqrt(n)` heuristic clamped to `[16, DEFAULT_CLUSTER_MAX_COUNT]`
+/// for tables with at least 16 rows (and `n.max(1)` for smaller tables). On 1M
+/// SIFT-128 (`m=0`), `k=500` stays near the Pareto knee between build time
+/// (~34s) and high-recall QPS (407 QPS at 0.99 R@10).
 pub fn auto_cluster_count(row_count: u64) -> usize {
     if row_count <= 16 {
         return row_count.max(1) as usize;
     }
     let root = (0.5 * (row_count as f64).sqrt()).round() as usize;
-    root.clamp(16, 4096)
+    root.clamp(16, DEFAULT_CLUSTER_MAX_COUNT)
+}
+
+/// Search execution scope for [`ClusterIndex`].
+///
+/// - [`ClusterGraphScope::Cluster`] *(default)* — S3-safe 512 MiB sharded
+///   codes-first search.
+/// - [`ClusterGraphScope::Global`] — opt-in disposable global-graph overlay
+///   over flat code positions for local/RAM-resident unfiltered workloads.
+///   Automatically gated on locality and `codes + adjacency <= 0.5 * M`; falls
+///   back cleanly to sharded codes-first whenever ineligible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClusterGraphScope {
+    #[default]
+    Cluster,
+    Global,
+}
+
+/// Magic header for serialized disposable global-graph overlay blobs (`BGGO`).
+pub const GLOBAL_GRAPH_MAGIC: &[u8; 4] = b"BGGO";
+const GLOBAL_GRAPH_VERSION: u32 = 1;
+const GLOBAL_GRAPH_DEGREE: usize = 16;
+
+/// Disposable global CSR graph overlay referencing positions inside the
+/// sharded `cluster-codes` arrays.
+///
+/// Always optional and safe to drop or ignore: the 512 MiB sharded codes-first
+/// layout remains the single source of truth on disk and over object storage.
+#[derive(Debug, Clone)]
+pub struct GlobalGraphOverlay {
+    /// Target max out-degree per node.
+    pub degree: usize,
+    /// Flat CSR row offsets (`len == num_nodes + 1`).
+    pub offsets: Vec<u32>,
+    /// Flat CSR neighbor global node IDs (`len == offsets[num_nodes]`).
+    pub neighbors: Vec<u32>,
+    /// `global_id -> cluster_id`.
+    pub node_cluster: Vec<u32>,
+    /// `global_id -> local_id` within `cluster_id`.
+    pub node_local: Vec<u32>,
+}
+
+impl GlobalGraphOverlay {
+    /// Number of indexed nodes in the overlay.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.node_cluster.len()
+    }
+
+    /// True if the overlay contains no nodes.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.node_cluster.is_empty()
+    }
+
+    /// Approximate in-memory / on-disk footprint of the overlay in bytes.
+    pub fn size_bytes(&self) -> u64 {
+        let bytes = self.offsets.len().saturating_mul(4)
+            + self.neighbors.len().saturating_mul(4)
+            + self.node_cluster.len().saturating_mul(4)
+            + self.node_local.len().saturating_mul(4)
+            + 16;
+        bytes as u64
+    }
+
+    /// Serialize the overlay with the `BGGO` v1 header.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let n = self.len() as u32;
+        let e = self.neighbors.len() as u32;
+        let mut out = Vec::with_capacity(self.size_bytes() as usize + 4);
+        out.extend_from_slice(GLOBAL_GRAPH_MAGIC);
+        out.extend_from_slice(&GLOBAL_GRAPH_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.degree as u32).to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&e.to_le_bytes());
+        for &v in &self.offsets {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.neighbors {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.node_cluster {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &self.node_local {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Deserialize and validate a `BGGO` v1 overlay blob.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 20 || &bytes[0..4] != GLOBAL_GRAPH_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if version != GLOBAL_GRAPH_VERSION {
+            return None;
+        }
+        let degree = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+        let n = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        let e = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+        let expected_u32s = (n + 1).checked_add(e)?.checked_add(n)?.checked_add(n)?;
+        let expected_len = 20usize.checked_add(expected_u32s.checked_mul(4)?)?;
+        if bytes.len() != expected_len {
+            return None;
+        }
+        let mut off = 20usize;
+        let read_vec = |buf: &[u8], pos: &mut usize, count: usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(count);
+            for _ in 0..count {
+                let val =
+                    u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+                v.push(val);
+                *pos += 4;
+            }
+            v
+        };
+        let offsets = read_vec(bytes, &mut off, n + 1);
+        let neighbors = read_vec(bytes, &mut off, e);
+        let node_cluster = read_vec(bytes, &mut off, n);
+        let node_local = read_vec(bytes, &mut off, n);
+        if *offsets.last()? as usize != e {
+            return None;
+        }
+        if neighbors.iter().any(|&nb| nb as usize >= n) {
+            return None;
+        }
+        Some(Self {
+            degree,
+            offsets,
+            neighbors,
+            node_cluster,
+            node_local,
+        })
+    }
+}
+
+/// Estimated adjacency bytes for a global CSR graph with degree `m`.
+#[inline]
+pub fn estimate_global_graph_bytes(row_count: u64, degree: usize) -> u64 {
+    // offsets (4 B) + node_cluster (4 B) + node_local (4 B) + neighbors (m * 4 B)
+    row_count.saturating_mul((degree as u64).saturating_mul(4).saturating_add(12))
 }
 
 /// Default HNSW graph degree.
@@ -111,14 +418,9 @@ pub const DEFAULT_CLUSTER_EF_CONSTRUCTION: usize = 200;
 /// and strictly respects cloud object storage single-PUT boundaries (e.g. AWS S3 5 GiB limit).
 pub const DEFAULT_TARGET_SHARD_BYTES: usize = 536_870_912;
 
-/// Get the target shard size in bytes from the environment (`BDB_INDEX_TARGET_SHARD_BYTES`)
-/// or fallback to [`DEFAULT_TARGET_SHARD_BYTES`].
+/// Target shard size in bytes ([`DEFAULT_TARGET_SHARD_BYTES`]).
 pub fn target_shard_bytes() -> usize {
-    std::env::var("BDB_INDEX_TARGET_SHARD_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_TARGET_SHARD_BYTES)
+    DEFAULT_TARGET_SHARD_BYTES
 }
 
 /// Rows sampled for global k-means training.
@@ -157,14 +459,9 @@ mod bucket_count_tests {
 }
 
 /// Root directory for the bucket and shard spill of a table level build.
-///
-/// At 100M the builder passes about 90 GB through this directory, so the system
-/// temp directory is a poor default on hosts where `/tmp` is a sized tmpfs.
-/// `BDB_CLUSTER_BUILD_TMPDIR` points it at the storage volume instead.
+/// Honors the standard OS `TMPDIR` via [`std::env::temp_dir`].
 fn build_spill_root() -> std::path::PathBuf {
-    std::env::var_os("BDB_CLUSTER_BUILD_TMPDIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    std::env::temp_dir()
 }
 
 /// Remove spill directories left behind by a build that was killed outright.
@@ -215,35 +512,15 @@ fn available_spill_bytes(_path: &std::path::Path) -> Option<u64> {
 }
 
 fn build_bucket_count(total_vector_bytes: usize) -> usize {
-    if let Some(n) = std::env::var("BDB_CLUSTER_BUILD_BUCKETS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-    {
-        return n;
-    }
-    // Pass 3 reads one bucket file whole and then groups it, which duplicates
-    // its vectors on the heap. A fixed count of 64 put about 800 MB in each
-    // bucket for 100M x 128 dimensions, and the grouped copy doubled that on top
-    // of the graph builds. Sizing buckets to roughly 256 MB of spilled records
-    // keeps that transient to a few hundred megabytes regardless of table size.
+    // Sizing buckets to roughly 256 MB of spilled records keeps the grouped
+    // heap transient bounded regardless of table size.
     let target = 256 * 1024 * 1024;
     total_vector_bytes.div_ceil(target).clamp(64, 1024)
 }
 
 /// Number of buckets read, grouped, and built together.
-///
-/// The graph build is the long pole, and a bucket holds only
-/// `centroids / buckets` clusters, so one bucket at a time caps the phase at
-/// that many threads. Three buckets in flight gives the cores work while
-/// holding a few GB of grouped vectors, not the whole artifact.
 fn bucket_parallelism() -> usize {
-    std::env::var("BDB_CLUSTER_BUILD_PARALLEL_BUCKETS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(3)
-        .clamp(1, 8)
+    3
 }
 
 /// Per-node locator: which data file, and which row inside it.
@@ -288,96 +565,63 @@ pub enum ClusterSearchMode {
     Graph,
 }
 
-/// Parse `BDB_CLUSTER_SEARCH_MODE`. Unset or unrecognized values fall back to
-/// `Auto`. Pure so tests can assert the ladder without process global env.
-fn parse_search_mode(raw: Option<&str>) -> ClusterSearchMode {
-    match raw.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("graph") => ClusterSearchMode::Graph,
-        Some(v) if v.eq_ignore_ascii_case("codes") => ClusterSearchMode::Codes,
-        _ => ClusterSearchMode::Auto,
+/// Per-table / per-query execution knobs for [`ClusterIndex`] (replaces the
+/// removed `BDB_CLUSTER_*` / `BDB_INDEX_RESIDENCY_PROBE` ablation env vars
+/// without expanding the runtime environment surface).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterSearchOptions {
+    pub mode: ClusterSearchMode,
+    /// Issue `posix_fadvise` / `F_RDADVISE` ahead of probed batches and winners.
+    pub prefetch: bool,
+    /// Hydrate `node_meta` only for clusters contributing to the top-`k`.
+    pub selective_meta: bool,
+    /// Coalesce missing mapped spans into sequential `pread` calls instead of
+    /// letting them arrive as 4-KiB demand faults.
+    pub streaming: bool,
+    /// Probe span residency via `mincore` even when `streaming` is disabled.
+    pub residency_probe: bool,
+}
+
+impl Default for ClusterSearchOptions {
+    fn default() -> Self {
+        Self {
+            mode: ClusterSearchMode::Auto,
+            prefetch: true,
+            selective_meta: true,
+            streaming: true,
+            residency_probe: false,
+        }
     }
 }
 
-/// Resolved once per process. The mode exists for A/B benchmarking and is set
-/// before process start, so caching does not change that workflow; it removes
-/// an environment read and string compare from every search.
-pub(crate) fn configured_search_mode() -> ClusterSearchMode {
-    static CACHED: std::sync::OnceLock<ClusterSearchMode> = std::sync::OnceLock::new();
-    *CACHED
-        .get_or_init(|| parse_search_mode(std::env::var("BDB_CLUSTER_SEARCH_MODE").ok().as_deref()))
-}
-
-/// Parse an optional boolean ablation flag, falling back to `default` when unset or unrecognized.
-fn parse_bool_flag(raw: Option<&str>, default: bool) -> bool {
-    match raw.map(str::trim) {
-        Some(v)
-            if v == "0"
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("no") =>
-        {
-            false
-        }
-        Some(v)
-            if v == "1"
-                || v.eq_ignore_ascii_case("true")
-                || v.eq_ignore_ascii_case("on")
-                || v.eq_ignore_ascii_case("yes") =>
-        {
-            true
-        }
-        _ => default,
+impl ClusterSearchOptions {
+    pub const fn to_bits(self) -> u8 {
+        let mode_bits = match self.mode {
+            ClusterSearchMode::Auto => 0u8,
+            ClusterSearchMode::Codes => 1u8,
+            ClusterSearchMode::Graph => 2u8,
+        };
+        mode_bits
+            | ((self.prefetch as u8) << 2)
+            | ((self.selective_meta as u8) << 3)
+            | ((self.streaming as u8) << 4)
+            | ((self.residency_probe as u8) << 5)
     }
-}
 
-/// Controls asynchronous `posix_fadvise` / `F_RDADVISE` page cache prefetching
-/// during cluster probing (`BDB_CLUSTER_PREFETCH=0` disables it for ablations).
-fn configured_prefetch_enabled() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_bool_flag(std::env::var("BDB_CLUSTER_PREFETCH").ok().as_deref(), true)
-    })
-}
-
-/// Controls selective `node_meta` hydration in Phase 3 (`BDB_CLUSTER_SELECTIVE_META=0`
-/// forces eager `node_meta` hydration for every probed cluster in Phase 2).
-fn configured_selective_meta_enabled() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_bool_flag(
-            std::env::var("BDB_CLUSTER_SELECTIVE_META").ok().as_deref(),
-            true,
-        )
-    })
-}
-
-/// Whether to probe page residency with `mincore` on each probed codes span.
-///
-/// Off by default, because it costs one syscall per probed cluster. It exists to
-/// size the streaming path: a reader that issues large reads only needs to fetch
-/// the bytes that are not already resident, and the ratio of resident to fault
-/// bytes is what decides whether streaming can pay at a given memory limit.
-#[cfg(unix)]
-fn configured_residency_probe_enabled() -> bool {
-    // One gate for every index family: see core::index::residency.
-    super::residency::residency_probe_enabled()
-}
-
-/// Whether to warm non-resident local shard spans with coalesced sequential
-/// reads instead of letting them arrive as 4-KiB page faults (`BDB_CLUSTER_STREAMING=0`
-/// disables it for A/B ablations; defaults to enabled).
-///
-/// The measured motivation: in the out of core regime the device served 4.6 KiB
-/// requests at about 20,000 IOPS and 90 MB/s, with a queue depth near one, while
-/// the same device does 1,739 MB/s at QD1 on large sequential reads. Warming only
-/// the non-resident spans into the OS page cache keeps the `mmap` view zero-copy
-/// with zero duplicate anonymous heap retention.
-#[cfg(unix)]
-fn configured_streaming_enabled() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        parse_bool_flag(std::env::var("BDB_CLUSTER_STREAMING").ok().as_deref(), true)
-    })
+    pub const fn from_bits(bits: u8) -> Self {
+        let mode = match bits & 0b11 {
+            1 => ClusterSearchMode::Codes,
+            2 => ClusterSearchMode::Graph,
+            _ => ClusterSearchMode::Auto,
+        };
+        Self {
+            mode,
+            prefetch: (bits & (1 << 2)) != 0,
+            selective_meta: (bits & (1 << 3)) != 0,
+            streaming: (bits & (1 << 4)) != 0,
+            residency_probe: (bits & (1 << 5)) != 0,
+        }
+    }
 }
 
 /// Byte slices of one cluster's blobs inside a Puffin container.
@@ -540,20 +784,11 @@ fn warm_shard_spans(file: &std::fs::File, spans: &[(usize, usize)]) -> std::io::
 /// already being reclaimed: the 16 GiB sweep measured 250 MB/s of refaults while
 /// the 8 GiB budget sat unused.
 ///
-/// `BDB_CLUSTER_CACHE_KIB` sets it directly. Otherwise a quarter of
-/// `BDB_CACHE_GB` when that is set, because the shard mappings share the same
-/// cap and page cache is the cheaper thing to lose. 256 MiB otherwise.
+/// Quarter of the resolved memory cache budget (`BDB_CACHE_GB`), because shard
+/// mappings share the same host RAM and OS page cache is cheaper to lose.
 fn cluster_cache_budget_kib() -> u64 {
-    fn from_env(name: &str) -> Option<u64> {
-        std::env::var(name).ok()?.trim().parse::<u64>().ok()
-    }
-    if let Some(kib) = from_env("BDB_CLUSTER_CACHE_KIB") {
-        return kib.max(1);
-    }
-    if let Some(gb) = from_env("BDB_CACHE_GB") {
-        return (gb.saturating_mul(1024 * 1024) / 4).max(1);
-    }
-    256 * 1024
+    let gb = crate::core::resources::cache_gb_from_env();
+    (gb.saturating_mul(1024 * 1024) / 4).max(1)
 }
 
 /// Cache key unifying full graphs, codes-only blobs, and per-cluster node
@@ -955,6 +1190,13 @@ pub struct ClusterIndex {
     pub metric: VectorMetric,
     /// Global centroids, one per cluster.
     pub centroids: Vec<Vec<f32>>,
+    /// Lazily constructed in-memory centroid routing graph (built only when
+    /// `centroids.len() >= CENTROID_GRAPH_MIN_CLUSTERS`).
+    centroid_graph: std::sync::OnceLock<Option<CentroidGraph>>,
+    /// Active graph scope (`0 = Cluster`, `1 = Global`). Defaults to `Cluster`.
+    graph_scope: std::sync::atomic::AtomicU8,
+    /// Optional disposable global-graph overlay over `cluster-codes` positions.
+    global_graph: std::sync::OnceLock<Option<GlobalGraphOverlay>>,
     /// Quantizer used for the graph codes, if any.
     pub quantizer: Option<QuantizerImpl>,
     /// `segment_idx -> segment_id`.
@@ -994,8 +1236,167 @@ pub struct ClusterIndex {
     inflight_codes: SingleFlight<usize>,
     inflight_meta: SingleFlight<usize>,
     inflight_clusters: SingleFlight<usize>,
+    /// Bounded cache of compiled per-cluster deleted `local_id` bitmaps keyed
+    /// by a [`ClusterDeleteSet`] fingerprint (most recent at the back).
+    delete_mask_cache: std::sync::Mutex<Vec<(u128, Arc<ClusterDeleteMask>)>>,
+    /// Separate bounded cache for scalar-prefilter `Allow` masks so ad-hoc
+    /// filters never evict hot delete masks.
+    allow_mask_cache: std::sync::Mutex<Vec<(u128, Arc<ClusterDeleteMask>)>>,
     /// Optional temporary directory backing memory-mapped build shards.
     pub _temp_dir: Option<std::path::PathBuf>,
+}
+
+/// Row-level visibility filter mapped to a [`ClusterIndex`]'s `segment_table`.
+///
+/// - [`ClusterRowFilter::Exclude`] skips `(segment_idx, row_id)` pairs marked
+///   deleted by committed `Position` delete files or `DeletionVector`s.
+/// - [`ClusterRowFilter::Allow`] restricts search exclusively to the listed
+///   `(segment_idx, row_id)` pairs (an exact scalar prefilter with position
+///   deletes already subtracted). An empty `Allow` set matches zero rows.
+#[derive(Debug, Clone)]
+pub enum ClusterRowFilter {
+    Exclude(ClusterDeleteSet),
+    Allow(ClusterDeleteSet),
+}
+
+impl ClusterRowFilter {
+    #[inline]
+    pub fn set(&self) -> &ClusterDeleteSet {
+        match self {
+            ClusterRowFilter::Exclude(s) | ClusterRowFilter::Allow(s) => s,
+        }
+    }
+
+    #[inline]
+    pub fn is_allow(&self) -> bool {
+        matches!(self, ClusterRowFilter::Allow(_))
+    }
+
+    #[inline]
+    pub fn allows_segment_row(&self, segment_idx: u32, row_id: u32) -> bool {
+        match self {
+            ClusterRowFilter::Exclude(s) => !s.is_deleted(segment_idx, row_id),
+            ClusterRowFilter::Allow(s) => s.is_deleted(segment_idx, row_id),
+        }
+    }
+}
+
+/// Position-delete filter mapped to a [`ClusterIndex`]'s `segment_table`.
+///
+/// Keys are `segment_idx` (index into [`ClusterIndex::segment_table`]) and
+/// values are deleted row ids within that segment. Built from committed
+/// `Position` delete files and `DeletionVector`s; equality deletes are
+/// handled by the per-segment fallback path.
+#[derive(Debug, Clone)]
+pub struct ClusterDeleteSet {
+    by_segment: HashMap<u32, RoaringBitmap>,
+    fingerprint: u128,
+    total_deleted: u64,
+}
+
+impl ClusterDeleteSet {
+    /// Construct a delete set from `segment_idx -> deleted row_id bitmap`
+    /// entries and a collision-negligible fingerprint over the source delete
+    /// files. Empty bitmaps are dropped.
+    pub fn from_segment_bitmaps(
+        mut by_segment: HashMap<u32, RoaringBitmap>,
+        fingerprint: u128,
+    ) -> Self {
+        by_segment.retain(|_, bm| !bm.is_empty());
+        let total_deleted = by_segment.values().map(RoaringBitmap::len).sum();
+        Self {
+            by_segment,
+            fingerprint,
+            total_deleted,
+        }
+    }
+
+    /// Returns `true` when no row in `segment_table` is marked deleted.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.total_deleted == 0
+    }
+
+    /// Total deleted rows across `segment_table`.
+    #[inline]
+    pub fn total_deleted(&self) -> u64 {
+        self.total_deleted
+    }
+
+    /// Fingerprint identifying the exact set of delete files and mappings.
+    #[inline]
+    pub fn fingerprint(&self) -> u128 {
+        self.fingerprint
+    }
+
+    /// Returns `true` if `(segment_idx, row_id)` is present in this set.
+    #[inline]
+    pub fn contains(&self, segment_idx: u32, row_id: u32) -> bool {
+        self.by_segment
+            .get(&segment_idx)
+            .is_some_and(|bm| bm.contains(row_id))
+    }
+
+    /// Returns `true` if `(segment_idx, row_id)` is marked deleted.
+    #[inline]
+    pub fn is_deleted(&self, segment_idx: u32, row_id: u32) -> bool {
+        self.contains(segment_idx, row_id)
+    }
+
+    /// Returns `true` when this set has no entries for `segment_idx`.
+    #[inline]
+    pub fn has_segment(&self, segment_idx: u32) -> bool {
+        self.by_segment.contains_key(&segment_idx)
+    }
+}
+
+/// Lazily compiled per-cluster `local_id` bitmaps for one
+/// [`ClusterDeleteSet`] fingerprint (either excluded deletes or allowed
+/// scalar-prefilter rows).
+///
+/// Missing map key means the cluster has not yet been compiled against the
+/// set; `Some(None)` means compiled with zero matching rows; `Some(Some(bm))`
+/// holds matching `local_id`s within that cluster.
+#[derive(Debug, Default)]
+struct ClusterDeleteMask {
+    by_cluster: std::sync::RwLock<HashMap<usize, Option<Arc<RoaringBitmap>>>>,
+}
+
+/// Per-cluster `local_id` mask mode passed into `scan_cluster_codes`.
+#[derive(Clone, Copy)]
+enum ClusterLocalMask<'a> {
+    /// No filter (or 0 deletes / 100% allowed) — run untouched fast loop.
+    None,
+    /// Exclude every `local_id` present in the bitmap.
+    Exclude(&'a RoaringBitmap),
+    /// Permit only `local_id`s present in the bitmap.
+    Allow(&'a RoaringBitmap),
+}
+
+const DELETE_MASK_CACHE_CAP: usize = 4;
+const ALLOW_MASK_CACHE_CAP: usize = 16;
+/// Below or at this pass rate (25%), `Allow` scans iterate only matching
+/// `local_id`s instead of scanning every vector in the cluster.
+const SPARSE_ALLOW_NUMERATOR: usize = 1;
+const SPARSE_ALLOW_DENOMINATOR: usize = 4;
+
+fn compile_deleted_local_ids(
+    entries: &[NodeMeta],
+    delete_set: &ClusterDeleteSet,
+) -> Option<Arc<RoaringBitmap>> {
+    let mut bm = RoaringBitmap::new();
+    for (local_id, meta) in entries.iter().enumerate() {
+        if delete_set.is_deleted(meta.segment_idx, meta.row_id)
+            && let Ok(id) = u32::try_from(local_id)
+        {
+            bm.insert(id);
+        }
+    }
+    if bm.is_empty() {
+        None
+    } else {
+        Some(Arc::new(bm))
+    }
 }
 
 impl Drop for ClusterIndex {
@@ -1222,7 +1623,7 @@ impl ClusterIndex {
             if free < needed as u64 {
                 anyhow::bail!(
                     "cluster build spills buckets and shards through {} and needs about {} \
-                     bytes, but only {} is available. Set BDB_CLUSTER_BUILD_TMPDIR to a \
+                     bytes, but only {} is available. Set TMPDIR to a \
                      directory on a filesystem with room, about 100 GB at 100M.",
                     spill_root.display(),
                     needed,
@@ -1778,6 +2179,7 @@ impl ClusterIndex {
     }
 
     /// Assemble an index from sequential shards.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_shards(
         shards: Vec<ClusterShard>,
         column: String,
@@ -1788,6 +2190,35 @@ impl ClusterIndex {
         segment_table: Vec<String>,
         manifest_version: u64,
         record_count: i64,
+    ) -> Result<Self> {
+        Self::from_shards_with_cache_kib(
+            shards,
+            column,
+            dim,
+            metric,
+            centroids,
+            quantizer,
+            segment_table,
+            manifest_version,
+            record_count,
+            None,
+        )
+    }
+
+    /// Assemble an index from sequential shards with an optional explicit Moka
+    /// cache capacity override in KiB (`None` uses `BDB_CACHE_GB / 4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_shards_with_cache_kib(
+        shards: Vec<ClusterShard>,
+        column: String,
+        dim: usize,
+        metric: VectorMetric,
+        centroids: Vec<Vec<f32>>,
+        quantizer: Option<QuantizerImpl>,
+        segment_table: Vec<String>,
+        manifest_version: u64,
+        record_count: i64,
+        cache_capacity_kib: Option<u64>,
     ) -> Result<Self> {
         let mut cluster_to_shard = HashMap::new();
         for (s_idx, shard) in shards.iter().enumerate() {
@@ -1824,6 +2255,9 @@ impl ClusterIndex {
             dim,
             metric,
             centroids,
+            centroid_graph: std::sync::OnceLock::new(),
+            graph_scope: std::sync::atomic::AtomicU8::new(0),
+            global_graph: std::sync::OnceLock::new(),
             quantizer,
             segment_table,
             manifest_version,
@@ -1840,13 +2274,19 @@ impl ClusterIndex {
                 .weigher(|_key: &ClusterCacheKey, value: &CachedClusterEntry| {
                     cache_entry_kib(value)
                 })
-                .max_capacity(cluster_cache_budget_kib())
+                .max_capacity(
+                    cache_capacity_kib
+                        .filter(|&k| k > 0)
+                        .unwrap_or_else(cluster_cache_budget_kib),
+                )
                 .build(),
             remote_slices: std::sync::Mutex::new(resolved),
             inflight_footers: SingleFlight::default(),
             inflight_codes: SingleFlight::default(),
             inflight_meta: SingleFlight::default(),
             inflight_clusters: SingleFlight::default(),
+            delete_mask_cache: std::sync::Mutex::new(Vec::new()),
+            allow_mask_cache: std::sync::Mutex::new(Vec::new()),
             _temp_dir: None,
         })
     }
@@ -1869,6 +2309,7 @@ impl ClusterIndex {
         shard_paths: &[String],
         column: &str,
         manifest_version: u64,
+        cache_capacity_kib: Option<u64>,
     ) -> Result<Self> {
         let first = shard_paths
             .first()
@@ -1943,7 +2384,7 @@ impl ClusterIndex {
         }
 
         let dim = centroids.first().map(|c| c.len()).unwrap_or(0);
-        Self::from_shards(
+        Self::from_shards_with_cache_kib(
             shards,
             column.to_string(),
             dim,
@@ -1953,6 +2394,7 @@ impl ClusterIndex {
             segment_table,
             manifest_version,
             0,
+            cache_capacity_kib,
         )
     }
 
@@ -1998,6 +2440,18 @@ impl ClusterIndex {
         column: &str,
         manifest_version: u64,
     ) -> Result<Self> {
+        Self::load_with_cache_kib(store, path, column, manifest_version, None).await
+    }
+
+    /// Load an artifact (or sequential shard set) with an optional explicit Moka
+    /// cache capacity override in KiB (`None` uses `BDB_CACHE_GB / 4`).
+    pub async fn load_with_cache_kib(
+        store: Arc<dyn ObjectStore>,
+        path: &str,
+        column: &str,
+        manifest_version: u64,
+        cache_capacity_kib: Option<u64>,
+    ) -> Result<Self> {
         let object_path = object_store::path::Path::from(path);
         let container = store
             .get(&object_path)
@@ -2021,7 +2475,14 @@ impl ClusterIndex {
                 Ok(shard_paths_from_descriptor(&shard_meta_bytes))
             })?;
             if let Some(shard_paths) = shard_paths.filter(|paths| paths.len() > 1) {
-                return Self::load_sharded(store, &shard_paths, column, manifest_version).await;
+                return Self::load_sharded_with_cache_kib(
+                    store,
+                    &shard_paths,
+                    column,
+                    manifest_version,
+                    cache_capacity_kib,
+                )
+                .await;
             }
         }
 
@@ -2035,7 +2496,7 @@ impl ClusterIndex {
             let segment_table = read_segments_blob(&container)?;
             let dim = centroids.first().map(|c| c.len()).unwrap_or(0);
             let record_count = 0;
-            Self::from_container(
+            let mut index = Self::from_container(
                 container,
                 column.to_string(),
                 dim,
@@ -2045,7 +2506,16 @@ impl ClusterIndex {
                 segment_table,
                 manifest_version,
                 record_count,
-            )
+            )?;
+            if let Some(kib) = cache_capacity_kib.filter(|&k| k > 0) {
+                index.cache = moka::sync::Cache::builder()
+                    .weigher(|_key: &ClusterCacheKey, value: &CachedClusterEntry| {
+                        cache_entry_kib(value)
+                    })
+                    .max_capacity(kib)
+                    .build();
+            }
+            Ok(index)
         }));
 
         match decoded {
@@ -2064,6 +2534,18 @@ impl ClusterIndex {
         column: &str,
         manifest_version: u64,
     ) -> Result<Self> {
+        Self::load_sharded_with_cache_kib(store, shard_paths, column, manifest_version, None).await
+    }
+
+    /// Load a sequential multi-shard index with an optional explicit Moka cache
+    /// capacity override in KiB (`None` uses `BDB_CACHE_GB / 4`).
+    pub async fn load_sharded_with_cache_kib(
+        store: Arc<dyn ObjectStore>,
+        shard_paths: &[String],
+        column: &str,
+        manifest_version: u64,
+        cache_capacity_kib: Option<u64>,
+    ) -> Result<Self> {
         if shard_paths.is_empty() {
             anyhow::bail!("load_sharded requires at least one shard path");
         }
@@ -2074,7 +2556,14 @@ impl ClusterIndex {
         // from their footers instead and let `hydrate_for_query` range-read the
         // clusters a query actually probes.
         if crate::core::cache::local_store_root(store.as_ref()).is_none() {
-            return Self::load_sharded_remote(store, shard_paths, column, manifest_version).await;
+            return Self::load_sharded_remote(
+                store,
+                shard_paths,
+                column,
+                manifest_version,
+                cache_capacity_kib,
+            )
+            .await;
         }
 
         // Shard 0 always contains the global centroids and segment table.
@@ -2124,7 +2613,7 @@ impl ClusterIndex {
         }
 
         let local_root = crate::core::cache::local_store_root(store.as_ref());
-        let mut index = Self::from_shards(
+        let mut index = Self::from_shards_with_cache_kib(
             shards,
             column.to_string(),
             dim,
@@ -2134,6 +2623,7 @@ impl ClusterIndex {
             segment_table,
             manifest_version,
             0,
+            cache_capacity_kib,
         )?;
         index.local_root = local_root;
         Ok(index)
@@ -2375,8 +2865,58 @@ impl ClusterIndex {
 #[derive(Debug, Clone, Copy)]
 struct TopKCandidate {
     dist: f32,
-    cluster_id: usize,
-    local_id: usize,
+    cluster_id: u32,
+    local_id: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<TopKCandidate>() == 12);
+
+impl TopKCandidate {
+    #[inline(always)]
+    fn new(dist: f32, cluster_id: usize, local_id: usize) -> Self {
+        Self {
+            dist,
+            cluster_id: cluster_id as u32,
+            local_id: local_id as u32,
+        }
+    }
+}
+
+/// Non-faulting L1 cache prefetch for up to two 64 B cache lines of a code slice.
+#[inline(always)]
+fn prefetch_code_bytes(bytes: &[u8]) {
+    let ptr = bytes.as_ptr();
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        if !bytes.is_empty() {
+            std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+            if bytes.len() > 64 {
+                std::arch::x86_64::_mm_prefetch(
+                    ptr.add(64) as *const i8,
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        if !bytes.is_empty() {
+            core::arch::asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr,
+                options(nostack, readonly, preserves_flags)
+            );
+            if bytes.len() > 64 {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) ptr.add(64),
+                    options(nostack, readonly, preserves_flags)
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
 }
 
 impl PartialEq for TopKCandidate {
@@ -2436,7 +2976,7 @@ impl ClusterIndex {
     /// Uses the codes-only first stage with pipelined local prefetch whenever
     /// the artifact carries `cluster-codes` blobs (falling back transparently to
     /// HNSW graph traversal on legacy artifacts or when
-    /// `BDB_CLUSTER_SEARCH_MODE=graph`).
+    /// `ClusterSearchMode::Graph` is passed to [`Self::search_with_mode`]).
     pub fn search(
         &self,
         query: &[f32],
@@ -2444,7 +2984,7 @@ impl ClusterIndex {
         n_probe: usize,
         ef_search: Option<usize>,
     ) -> Result<Vec<ScoredResult>> {
-        self.search_with_mode(query, k, n_probe, ef_search, configured_search_mode())
+        self.search_with_mode(query, k, n_probe, ef_search, ClusterSearchMode::Auto)
     }
 
     /// Search synchronously with an explicit [`ClusterSearchMode`].
@@ -2456,16 +2996,450 @@ impl ClusterIndex {
         ef_search: Option<usize>,
         mode: ClusterSearchMode,
     ) -> Result<Vec<ScoredResult>> {
-        self.search_with_options(
+        self.search_with_options(query, k, n_probe, ef_search, mode, true, None)
+    }
+
+    /// Search synchronously while excluding position-deleted rows supplied in
+    /// `deletes`. When `deletes` is `None` or empty, executes the untouched
+    /// zero-overhead fast path.
+    pub fn search_with_deletes(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        deletes: Option<&ClusterDeleteSet>,
+    ) -> Result<Vec<ScoredResult>> {
+        self.search_with_mode_and_deletes(
             query,
             k,
             n_probe,
             ef_search,
-            mode,
-            configured_selective_meta_enabled(),
+            ClusterSearchMode::Auto,
+            deletes,
         )
     }
 
+    /// Search synchronously with an explicit [`ClusterSearchMode`] and optional
+    /// position-delete filter.
+    pub fn search_with_mode_and_deletes(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        mode: ClusterSearchMode,
+        deletes: Option<&ClusterDeleteSet>,
+    ) -> Result<Vec<ScoredResult>> {
+        let filter = deletes
+            .filter(|d| !d.is_empty())
+            .cloned()
+            .map(ClusterRowFilter::Exclude);
+        self.search_with_mode_and_filter(query, k, n_probe, ef_search, mode, filter.as_ref())
+    }
+
+    /// Search synchronously with an explicit [`ClusterSearchMode`] and optional
+    /// [`ClusterRowFilter`] (`Exclude` for position deletes or `Allow` for
+    /// exact scalar prefilters with deletes already subtracted).
+    pub fn search_with_mode_and_filter(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        mode: ClusterSearchMode,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        let active_filter = match row_filter {
+            Some(ClusterRowFilter::Exclude(d)) if d.is_empty() => None,
+            Some(ClusterRowFilter::Allow(a)) if a.is_empty() => return Ok(Vec::new()),
+            other => other,
+        };
+        self.search_with_options(query, k, n_probe, ef_search, mode, true, active_filter)
+    }
+
+    fn row_mask_for(&self, fingerprint: u128, is_allow: bool) -> Arc<ClusterDeleteMask> {
+        let (mutex, cap) = if is_allow {
+            (&self.allow_mask_cache, ALLOW_MASK_CACHE_CAP)
+        } else {
+            (&self.delete_mask_cache, DELETE_MASK_CACHE_CAP)
+        };
+        let mut cache = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|(fp, _)| *fp == fingerprint) {
+            let entry = cache.remove(pos);
+            let mask = Arc::clone(&entry.1);
+            cache.push(entry);
+            return mask;
+        }
+        let mask = Arc::new(ClusterDeleteMask::default());
+        if cache.len() >= cap {
+            cache.remove(0);
+        }
+        cache.push((fingerprint, Arc::clone(&mask)));
+        mask
+    }
+
+    fn missing_mask_clusters(&self, mask: &ClusterDeleteMask, cluster_ids: &[usize]) -> Vec<usize> {
+        let guard = mask.by_cluster.read().unwrap_or_else(|e| e.into_inner());
+        cluster_ids
+            .iter()
+            .copied()
+            .filter(|cid| !guard.contains_key(cid))
+            .collect()
+    }
+
+    fn resolve_cluster_row_bitmap(
+        &self,
+        mask: &ClusterDeleteMask,
+        cluster_id: usize,
+        row_set: &ClusterDeleteSet,
+    ) -> Option<Option<Arc<RoaringBitmap>>> {
+        if let Some(cached) = mask
+            .by_cluster
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cluster_id)
+            .cloned()
+        {
+            return Some(cached);
+        }
+
+        // Compile from `node_meta` (or the legacy cluster bundle when codes
+        // are absent). If neither is available, return `None` so the caller
+        // fails closed to segment scan rather than returning stale rows.
+        let compiled = if let Some(node_meta) = self.get_node_meta(cluster_id) {
+            compile_deleted_local_ids(&node_meta.entries, row_set)
+        } else if let Some(cluster) = self.get_cluster(cluster_id) {
+            compile_deleted_local_ids(&cluster.node_meta, row_set)
+        } else {
+            return None;
+        };
+
+        mask.by_cluster
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cluster_id, compiled.clone());
+        Some(compiled)
+    }
+
+    /// Current graph execution scope (default [`ClusterGraphScope::Cluster`]).
+    pub fn graph_scope(&self) -> ClusterGraphScope {
+        if self.graph_scope.load(AtomicOrdering::Relaxed) == 1 {
+            ClusterGraphScope::Global
+        } else {
+            ClusterGraphScope::Cluster
+        }
+    }
+
+    /// Set the opt-in graph execution scope on this [`ClusterIndex`].
+    ///
+    /// Even when set to [`ClusterGraphScope::Global`], queries automatically
+    /// fall back to sharded codes-first whenever the index is remote, exceeds
+    /// `0.5 * effective_memory_bytes()`, or carries a scalar/delete filter.
+    pub fn set_graph_scope(&self, scope: ClusterGraphScope) {
+        let val = match scope {
+            ClusterGraphScope::Cluster => 0,
+            ClusterGraphScope::Global => 1,
+        };
+        self.graph_scope.store(val, AtomicOrdering::Relaxed);
+    }
+
+    /// Whether this index currently satisfies the residency and locality gate
+    /// for a disposable global-graph overlay:
+    /// 1. Local or in-memory shards (never remote S3/GCS/Azure object storage).
+    /// 2. `total_codes_bytes + est_adjacency_bytes <= 0.5 * effective_memory`.
+    pub fn global_graph_eligible(&self) -> bool {
+        let is_local_or_mem =
+            self.local_root.is_some() || self.shards.iter().all(|s| s.file_path.is_none());
+        if !is_local_or_mem {
+            return false;
+        }
+        let budget = crate::core::resources::effective_memory_bytes() / 2;
+        self.global_graph_eligible_within_budget(budget)
+    }
+
+    /// Same eligibility check as [`Self::global_graph_eligible`] against an
+    /// explicit byte budget (useful for deterministic testing).
+    pub fn global_graph_eligible_within_budget(&self, budget_bytes: u64) -> bool {
+        let is_local_or_mem =
+            self.local_root.is_some() || self.shards.iter().all(|s| s.file_path.is_none());
+        if !is_local_or_mem {
+            return false;
+        }
+        let codes_bytes = self.total_codes_bytes();
+        let adj_bytes =
+            estimate_global_graph_bytes(self.record_count.max(0) as u64, GLOBAL_GRAPH_DEGREE);
+        codes_bytes.saturating_add(adj_bytes) <= budget_bytes
+    }
+
+    /// Build and attach the disposable [`GlobalGraphOverlay`] in memory when
+    /// eligible. Returns `Ok(false)` (leaving sharded codes-first active) when
+    /// the index is remote or exceeds `0.5 * effective_memory_bytes()`.
+    pub fn build_global_graph_overlay(&self) -> Result<bool> {
+        if !self.global_graph_eligible() {
+            tracing::info!(
+                column = %self.column,
+                "cluster_index: skipping global graph overlay (remote or exceeds 0.5*M); staying on sharded codes-first"
+            );
+            return Ok(false);
+        }
+        let mut node_cluster: Vec<u32> = Vec::new();
+        let mut node_local: Vec<u32> = Vec::new();
+        let mut cluster_offsets: Vec<(usize, usize, usize)> = Vec::new(); // (cid, start, count)
+        let mut decoded_vecs: Vec<Vec<f32>> = Vec::new();
+
+        for cid in 0..self.centroids.len() {
+            let Some(codes) = self.get_codes(cid) else {
+                continue;
+            };
+            let start = node_cluster.len();
+            let data = codes.data();
+            let stride = codes.code_len;
+            if stride == 0 {
+                continue;
+            }
+            for lid in 0..codes.num_vectors {
+                let raw = &data[lid * stride..(lid + 1) * stride];
+                let vec_f32 = match &self.quantizer {
+                    Some(q) => q.decode(raw),
+                    None if stride == self.dim * 4 => {
+                        let (chunks, _) = raw.as_chunks::<4>();
+                        chunks.iter().map(|&c| f32::from_le_bytes(c)).collect()
+                    }
+                    None => continue,
+                };
+                if vec_f32.len() == self.dim {
+                    node_cluster.push(cid as u32);
+                    node_local.push(lid as u32);
+                    decoded_vecs.push(vec_f32);
+                }
+            }
+            let count = node_cluster.len() - start;
+            if count > 0 {
+                cluster_offsets.push((cid, start, count));
+            }
+        }
+
+        let n = node_cluster.len();
+        if n == 0 {
+            return Ok(false);
+        }
+        let degree = GLOBAL_GRAPH_DEGREE.min(n.saturating_sub(1));
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut neighbors = Vec::with_capacity(n * degree);
+        offsets.push(0);
+
+        // Precompute nearby cluster ranges for cross-cluster navigation bridges.
+        let mut cluster_starts: HashMap<usize, (usize, usize)> =
+            HashMap::with_capacity(cluster_offsets.len());
+        for &(cid, st, cnt) in &cluster_offsets {
+            cluster_starts.insert(cid, (st, cnt));
+        }
+
+        let mut cand: Vec<(u32, f32)> = Vec::with_capacity(64);
+        for gid in 0..n {
+            cand.clear();
+            let cid = node_cluster[gid] as usize;
+            let v = &decoded_vecs[gid];
+            // Intra-cluster candidates + sampled cross-cluster bridges from
+            // the nearest 3 centroids.
+            let near_clusters = self.rank_probes(&self.centroids[cid], 4);
+            for &nb_cid in &near_clusters {
+                if let Some(&(st, cnt)) = cluster_starts.get(&nb_cid) {
+                    let step = if nb_cid == cid {
+                        (cnt / 24).max(1)
+                    } else {
+                        (cnt / 8).max(1)
+                    };
+                    let mut j = (gid * 2654435761usize) % step;
+                    while j < cnt {
+                        let nb_gid = st + j;
+                        if nb_gid != gid {
+                            cand.push((
+                                nb_gid as u32,
+                                metric_distance(self.metric, v, &decoded_vecs[nb_gid]),
+                            ));
+                        }
+                        j += step;
+                    }
+                }
+            }
+            if cand.len() > degree {
+                cand.select_nth_unstable_by(degree - 1, |a, b| a.1.total_cmp(&b.1));
+                cand.truncate(degree);
+            }
+            cand.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (nb, _) in &cand {
+                neighbors.push(*nb);
+            }
+            offsets.push(neighbors.len() as u32);
+        }
+
+        let overlay = GlobalGraphOverlay {
+            degree,
+            offsets,
+            neighbors,
+            node_cluster,
+            node_local,
+        };
+        let _ = self.global_graph.set(Some(overlay));
+        Ok(true)
+    }
+
+    /// Run a single beam search over the attached [`GlobalGraphOverlay`].
+    fn search_global_graph_overlay(
+        &self,
+        overlay: &GlobalGraphOverlay,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+    ) -> BinaryHeap<TopKCandidate> {
+        use std::cmp::Reverse;
+        let n = overlay.len();
+        let mut out: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
+        if n == 0 || k == 0 {
+            return out;
+        }
+        let prepared = self
+            .quantizer
+            .as_ref()
+            .map(|q| q.prepare_query(query, self.metric));
+
+        // Cache codes slices by cluster_id for fast random-hop scoring.
+        let mut cluster_codes: HashMap<usize, Option<Arc<CachedClusterCodes>>> = HashMap::new();
+        let mut f32_scratch: Vec<f32> = Vec::new();
+        let mut score_node = |gid: usize| -> f32 {
+            let cid = overlay.node_cluster[gid] as usize;
+            let lid = overlay.node_local[gid] as usize;
+            let Some(codes) = cluster_codes
+                .entry(cid)
+                .or_insert_with(|| self.get_codes(cid))
+                .as_ref()
+            else {
+                return f32::MAX;
+            };
+            let stride = codes.code_len;
+            let start = lid.saturating_mul(stride);
+            let Some(raw) = codes.data().get(start..start.saturating_add(stride)) else {
+                return f32::MAX;
+            };
+            if let Some(ref pq) = prepared {
+                pq.distance(raw)
+            } else if stride == self.dim * 4 {
+                #[cfg(target_endian = "little")]
+                if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(raw) {
+                    return metric_distance(self.metric, query, all_f32);
+                }
+                f32_scratch.resize(self.dim, 0.0);
+                let (chunks, _) = raw.as_chunks::<4>();
+                for (dst, &chunk) in f32_scratch.iter_mut().zip(chunks) {
+                    *dst = f32::from_le_bytes(chunk);
+                }
+                metric_distance(self.metric, query, &f32_scratch)
+            } else {
+                f32::MAX
+            }
+        };
+
+        let beam = ef.max(k).min(n);
+        let mut visited = vec![false; n];
+        #[derive(Clone, Copy)]
+        struct BeamNode(u32, f32);
+        impl PartialEq for BeamNode {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.to_bits() == other.1.to_bits() && self.0 == other.0
+            }
+        }
+        impl Eq for BeamNode {}
+        impl PartialOrd for BeamNode {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for BeamNode {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.1
+                    .total_cmp(&other.1)
+                    .then_with(|| self.0.cmp(&other.0))
+            }
+        }
+
+        let mut frontier: BinaryHeap<Reverse<BeamNode>> = BinaryHeap::with_capacity(beam);
+        let mut best: BinaryHeap<BeamNode> = BinaryHeap::with_capacity(beam + 1);
+        let seeds = 8usize.min(n);
+        let step = (n / seeds).max(1);
+        for s in 0..seeds {
+            let gid = (s * step).min(n - 1);
+            if !visited[gid] {
+                visited[gid] = true;
+                let d = score_node(gid);
+                let node = BeamNode(gid as u32, d);
+                frontier.push(Reverse(node));
+                best.push(node);
+            }
+        }
+
+        while let Some(Reverse(curr)) = frontier.pop() {
+            let worst = best.peek().map_or(f32::INFINITY, |b| b.1);
+            if best.len() >= beam && curr.1 > worst {
+                break;
+            }
+            let start = overlay.offsets[curr.0 as usize] as usize;
+            let end = overlay.offsets[curr.0 as usize + 1] as usize;
+            for &nb in &overlay.neighbors[start..end] {
+                let nb_idx = nb as usize;
+                if visited[nb_idx] {
+                    continue;
+                }
+                visited[nb_idx] = true;
+                let d = score_node(nb_idx);
+                let worst = best.peek().map_or(f32::INFINITY, |b| b.1);
+                if best.len() < beam || d < worst {
+                    let node = BeamNode(nb, d);
+                    frontier.push(Reverse(node));
+                    best.push(node);
+                    if best.len() > beam {
+                        best.pop();
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<BeamNode> = best.into_vec();
+        ranked.sort_unstable();
+        ranked.truncate(k);
+        for node in ranked {
+            let gid = node.0 as usize;
+            out.push(TopKCandidate::new(
+                node.1,
+                overlay.node_cluster[gid] as usize,
+                overlay.node_local[gid] as usize,
+            ));
+        }
+        out
+    }
+
+    /// Search synchronously with explicit [`ClusterSearchOptions`] and optional
+    /// [`ClusterRowFilter`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_search_options(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        opts: ClusterSearchOptions,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        let active_filter = match row_filter {
+            Some(ClusterRowFilter::Exclude(d)) if d.is_empty() => None,
+            Some(ClusterRowFilter::Allow(a)) if a.is_empty() => return Ok(Vec::new()),
+            other => other,
+        };
+        self.search_with_full_options(query, k, n_probe, ef_search, opts, active_filter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_with_options(
         &self,
         query: &[f32],
@@ -2474,9 +3448,57 @@ impl ClusterIndex {
         ef_search: Option<usize>,
         mode: ClusterSearchMode,
         selective_meta: bool,
+        row_filter: Option<&ClusterRowFilter>,
     ) -> Result<Vec<ScoredResult>> {
+        let opts = ClusterSearchOptions {
+            mode,
+            selective_meta,
+            ..Default::default()
+        };
+        self.search_with_full_options(query, k, n_probe, ef_search, opts, row_filter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_full_options(
+        &self,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        opts: ClusterSearchOptions,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        let mode = opts.mode;
+        let selective_meta = opts.selective_meta;
         if k == 0 || self.centroids.is_empty() || query.len() != self.dim {
             return Ok(Vec::new());
+        }
+        if matches!(row_filter, Some(ClusterRowFilter::Allow(a)) if a.is_empty()) {
+            return Ok(Vec::new());
+        }
+
+        // Disposable opt-in global-graph overlay for local/RAM-resident
+        // unfiltered workloads. Falls straight through to sharded codes-first
+        // whenever ineligible, filtered, or not built.
+        if row_filter.is_none()
+            && self.graph_scope() == ClusterGraphScope::Global
+            && matches!(mode, ClusterSearchMode::Auto | ClusterSearchMode::Graph)
+        {
+            if self.global_graph_eligible() {
+                if let Some(Some(overlay)) = self.global_graph.get() {
+                    let ef = ef_search
+                        .unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
+                    let heap = self.search_global_graph_overlay(overlay, query, k, ef);
+                    let mut out = Vec::with_capacity(k);
+                    self.resolve_codes_winners(heap, &mut out);
+                    return Ok(self.finalize_candidates(out, k));
+                }
+            } else {
+                tracing::debug!(
+                    column = %self.column,
+                    "cluster_index: global graph overlay ineligible (remote or exceeds 0.5*M); falling back to sharded codes-first"
+                );
+            }
         }
 
         let probe_ids = self.rank_probes(query, n_probe);
@@ -2485,54 +3507,157 @@ impl ClusterIndex {
             .as_ref()
             .map(|q| q.prepare_query(query, self.metric));
         let fallback_query = VectorValue::Float32(query.to_vec());
-        let ef = ef_search.unwrap_or(40);
+        let ef = ef_search.unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
         let cluster_k = (k * 4).max(ef.min(k * 8));
         let prefer_codes = !matches!(mode, ClusterSearchMode::Graph);
+        let row_mask = row_filter.map(|f| self.row_mask_for(f.set().fingerprint(), f.is_allow()));
 
         let mut codes_heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
         let mut graph_candidates: Vec<ScoredResult> = Vec::new();
         let mut f32_scratch: Vec<f32> = Vec::new();
+        let mut missing_clusters: usize = 0;
 
-        // Pipelined local prefetch: advise batch `i + 1` before scanning batch `i`,
-        // overlapping NVMe readahead with CPU scoring.
-        let batches: Vec<&[usize]> = probe_ids.chunks(LOCAL_PREFETCH_BATCH).collect();
-        if let Some(first_batch) = batches.first() {
-            self.prefetch_batch(first_batch, prefer_codes);
-        }
-
-        for (batch_idx, batch) in batches.iter().enumerate() {
-            if let Some(next_batch) = batches.get(batch_idx + 1) {
-                self.prefetch_batch(next_batch, prefer_codes);
+        let scan_wave = |wave_ids: &[usize],
+                         codes_heap: &mut BinaryHeap<TopKCandidate>,
+                         graph_candidates: &mut Vec<ScoredResult>,
+                         f32_scratch: &mut Vec<f32>,
+                         missing_clusters: &mut usize| {
+            // For `Allow` filters, resolve per-cluster bitmaps first so
+            // clusters with zero matching rows never prefetch or read codes.
+            let mut work: Vec<(usize, Option<Arc<RoaringBitmap>>)> =
+                Vec::with_capacity(wave_ids.len());
+            if let (Some(filter), Some(mask)) = (row_filter, row_mask.as_deref()) {
+                let uncompiled = self.missing_mask_clusters(mask, wave_ids);
+                if !uncompiled.is_empty() && opts.prefetch {
+                    self.prefetch_node_meta(&uncompiled);
+                }
+                for &cluster_id in wave_ids {
+                    match self.resolve_cluster_row_bitmap(mask, cluster_id, filter.set()) {
+                        Some(bm) => {
+                            if filter.is_allow() && bm.is_none() {
+                                continue;
+                            }
+                            work.push((cluster_id, bm));
+                        }
+                        None => {
+                            *missing_clusters += 1;
+                        }
+                    }
+                }
+            } else {
+                for &cluster_id in wave_ids {
+                    work.push((cluster_id, None));
+                }
             }
-            for &cluster_id in *batch {
-                self.score_probed_cluster(
-                    cluster_id,
-                    query,
-                    prepared_query.as_ref(),
-                    &fallback_query,
-                    k,
-                    cluster_k,
-                    ef,
-                    prefer_codes,
+
+            let batches: Vec<&[(usize, Option<Arc<RoaringBitmap>>)]> =
+                work.chunks(LOCAL_PREFETCH_BATCH).collect();
+            let prefetch_ids = |slice: &[(usize, Option<Arc<RoaringBitmap>>)]| -> Vec<usize> {
+                slice.iter().map(|(cid, _)| *cid).collect()
+            };
+            if opts.prefetch
+                && let Some(first_batch) = batches.first()
+            {
+                self.prefetch_batch(&prefetch_ids(first_batch), prefer_codes);
+            }
+
+            for (batch_idx, batch) in batches.iter().enumerate() {
+                if opts.prefetch
+                    && let Some(next_batch) = batches.get(batch_idx + 1)
+                {
+                    self.prefetch_batch(&prefetch_ids(next_batch), prefer_codes);
+                }
+                for (cluster_id, bm) in *batch {
+                    let local_mask = match (row_filter, bm.as_deref()) {
+                        (Some(ClusterRowFilter::Exclude(_)), Some(bm)) => {
+                            ClusterLocalMask::Exclude(bm)
+                        }
+                        (Some(ClusterRowFilter::Allow(_)), Some(bm)) => ClusterLocalMask::Allow(bm),
+                        _ => ClusterLocalMask::None,
+                    };
+                    if !self.score_probed_cluster_with_options(
+                        *cluster_id,
+                        query,
+                        prepared_query.as_ref(),
+                        &fallback_query,
+                        k,
+                        cluster_k,
+                        ef,
+                        prefer_codes,
+                        opts.streaming,
+                        opts.residency_probe,
+                        row_filter,
+                        local_mask,
+                        codes_heap,
+                        graph_candidates,
+                        f32_scratch,
+                    ) {
+                        *missing_clusters += 1;
+                    }
+                    if prefer_codes
+                        && !selective_meta
+                        && row_filter.is_none()
+                        && !self
+                            .cache
+                            .contains_key(&ClusterCacheKey::Graph(*cluster_id))
+                    {
+                        let _ = self.get_node_meta_with_options(*cluster_id, opts.streaming);
+                    }
+                }
+            }
+        };
+
+        scan_wave(
+            &probe_ids,
+            &mut codes_heap,
+            &mut graph_candidates,
+            &mut f32_scratch,
+            &mut missing_clusters,
+        );
+
+        // If a selective `Allow` filter left fewer than `k` candidates inside
+        // the initial probe window, expand to the remaining ranked centroids so
+        // rare matching rows in outer clusters are never silently dropped.
+        if missing_clusters == 0
+            && matches!(row_filter, Some(ClusterRowFilter::Allow(_)))
+            && (codes_heap.len() + graph_candidates.len()) < k
+            && probe_ids.len() < self.centroids.len()
+        {
+            let probed: HashSet<usize> = probe_ids.iter().copied().collect();
+            let rest: Vec<usize> = self
+                .rank_probes(query, self.centroids.len())
+                .into_iter()
+                .filter(|cid| !probed.contains(cid))
+                .collect();
+            if !rest.is_empty() {
+                scan_wave(
+                    &rest,
                     &mut codes_heap,
                     &mut graph_candidates,
                     &mut f32_scratch,
+                    &mut missing_clusters,
                 );
-                if prefer_codes
-                    && !selective_meta
-                    && !self.cache.contains_key(&ClusterCacheKey::Graph(cluster_id))
-                {
-                    let _ = self.get_node_meta(cluster_id);
-                }
             }
+        }
+
+        if missing_clusters > 0 {
+            anyhow::bail!(
+                "cluster_index: {missing_clusters} probed cluster(s) had neither valid codes nor graph"
+            );
         }
 
         // Phase 3 (selective metadata resolution): only load `node_meta` for the
         // small set of clusters that actually produced a top-k candidate.
         if !codes_heap.is_empty() {
-            let winning_clusters = unique_winning_clusters(&codes_heap);
-            self.prefetch_node_meta(&winning_clusters);
-            self.resolve_codes_winners(codes_heap, &mut graph_candidates);
+            if opts.prefetch {
+                let winning_clusters = unique_winning_clusters(&codes_heap);
+                self.prefetch_node_meta(&winning_clusters);
+            }
+            self.resolve_codes_winners_with_options(
+                codes_heap,
+                &mut graph_candidates,
+                opts.streaming,
+            );
         }
 
         Ok(self.finalize_candidates(graph_candidates, k))
@@ -2555,15 +3680,8 @@ impl ClusterIndex {
         n_probe: usize,
         ef_search: Option<usize>,
     ) -> Result<Vec<ScoredResult>> {
-        self.search_async_with_mode(
-            store,
-            query,
-            k,
-            n_probe,
-            ef_search,
-            configured_search_mode(),
-        )
-        .await
+        self.search_async_with_mode(store, query, k, n_probe, ef_search, ClusterSearchMode::Auto)
+            .await
     }
 
     /// Async search with an explicit [`ClusterSearchMode`].
@@ -2576,12 +3694,123 @@ impl ClusterIndex {
         ef_search: Option<usize>,
         mode: ClusterSearchMode,
     ) -> Result<Vec<ScoredResult>> {
+        self.search_async_with_mode_and_deletes(store, query, k, n_probe, ef_search, mode, None)
+            .await
+    }
+
+    /// Async search while excluding position-deleted rows supplied in
+    /// `deletes`. When `deletes` is `None` or empty, executes the untouched
+    /// zero-overhead fast path with selective metadata hydration.
+    pub async fn search_async_with_deletes(
+        self: &Arc<Self>,
+        store: &std::sync::Arc<dyn object_store::ObjectStore>,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        deletes: Option<&ClusterDeleteSet>,
+    ) -> Result<Vec<ScoredResult>> {
+        self.search_async_with_mode_and_deletes(
+            store,
+            query,
+            k,
+            n_probe,
+            ef_search,
+            ClusterSearchMode::Auto,
+            deletes,
+        )
+        .await
+    }
+
+    /// Async search with an explicit [`ClusterSearchMode`] and optional
+    /// position-delete filter.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_async_with_mode_and_deletes(
+        self: &Arc<Self>,
+        store: &std::sync::Arc<dyn object_store::ObjectStore>,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        mode: ClusterSearchMode,
+        deletes: Option<&ClusterDeleteSet>,
+    ) -> Result<Vec<ScoredResult>> {
+        let filter = deletes
+            .filter(|d| !d.is_empty())
+            .cloned()
+            .map(ClusterRowFilter::Exclude);
+        self.search_async_with_mode_and_filter(
+            store,
+            query,
+            k,
+            n_probe,
+            ef_search,
+            mode,
+            filter.as_ref(),
+        )
+        .await
+    }
+
+    /// Async search with an explicit [`ClusterSearchMode`] and optional
+    /// [`ClusterRowFilter`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_async_with_mode_and_filter(
+        self: &Arc<Self>,
+        store: &std::sync::Arc<dyn object_store::ObjectStore>,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        mode: ClusterSearchMode,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        self.search_async_with_search_options(
+            store,
+            query,
+            k,
+            n_probe,
+            ef_search,
+            ClusterSearchOptions {
+                mode,
+                ..Default::default()
+            },
+            row_filter,
+        )
+        .await
+    }
+
+    /// Async search with explicit [`ClusterSearchOptions`] and optional
+    /// [`ClusterRowFilter`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_async_with_search_options(
+        self: &Arc<Self>,
+        store: &std::sync::Arc<dyn object_store::ObjectStore>,
+        query: &[f32],
+        k: usize,
+        n_probe: usize,
+        ef_search: Option<usize>,
+        opts: ClusterSearchOptions,
+        row_filter: Option<&ClusterRowFilter>,
+    ) -> Result<Vec<ScoredResult>> {
+        let mode = opts.mode;
+        let active_filter = match row_filter {
+            Some(ClusterRowFilter::Exclude(d)) if d.is_empty() => None,
+            Some(ClusterRowFilter::Allow(a)) if a.is_empty() => return Ok(Vec::new()),
+            other => other,
+        };
         if k == 0 || self.centroids.is_empty() || query.len() != self.dim {
             return Ok(Vec::new());
         }
 
         if self.local_root.is_some() {
-            return self.search_with_mode(query, k, n_probe, ef_search, mode);
+            return self.search_with_search_options(
+                query,
+                k,
+                n_probe,
+                ef_search,
+                opts,
+                active_filter,
+            );
         }
 
         let probe_ids = self.rank_probes(query, n_probe);
@@ -2590,62 +3819,130 @@ impl ClusterIndex {
             .as_ref()
             .map(|q| q.prepare_query(query, self.metric));
         let fallback_query = VectorValue::Float32(query.to_vec());
-        let ef = ef_search.unwrap_or(40);
+        let ef = ef_search.unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
         let cluster_k = (k * 4).max(ef.min(k * 8));
         let prefer_codes = !matches!(mode, ClusterSearchMode::Graph);
+        let row_mask =
+            active_filter.map(|f| self.row_mask_for(f.set().fingerprint(), f.is_allow()));
 
         let mut codes_heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
         let mut graph_candidates: Vec<ScoredResult> = Vec::new();
         let mut f32_scratch: Vec<f32> = Vec::new();
+        let mut missing_clusters: usize = 0;
 
-        // Phase 1 + 2: Pipelined remote hydration and CPU scoring.
-        // Spawn the next batch's S3 ranged GETs on the Tokio runtime before
-        // scanning the current batch on CPU so network RTT overlaps scoring.
-        let batches: Vec<Vec<usize>> = probe_ids
-            .chunks(REMOTE_PIPELINE_BATCH)
-            .map(|c| c.to_vec())
-            .collect();
+        // Run one wave of probed clusters; for `Allow` filters, clusters with
+        // zero matching rows never trigger remote codes GETs.
+        let mut waves: Vec<Vec<usize>> = vec![probe_ids.clone()];
+        let mut expanded = false;
 
-        let mut next_prefetch: Option<tokio::task::JoinHandle<()>> =
-            if let Some(first) = batches.first() {
-                let idx = Arc::clone(self);
-                let st = Arc::clone(store);
-                let ids = first.clone();
-                Some(tokio::spawn(async move {
-                    idx.hydrate_probe_batch(&st, &ids, prefer_codes).await;
-                }))
+        while let Some(wave_ids) = waves.pop() {
+            let mut work: Vec<(usize, Option<Arc<RoaringBitmap>>)> =
+                Vec::with_capacity(wave_ids.len());
+            if let (Some(filter), Some(mask)) = (active_filter, row_mask.as_deref()) {
+                let uncompiled = self.missing_mask_clusters(mask, &wave_ids);
+                if !uncompiled.is_empty() {
+                    self.hydrate_node_meta(store, &uncompiled).await;
+                }
+                for cluster_id in wave_ids {
+                    match self.resolve_cluster_row_bitmap(mask, cluster_id, filter.set()) {
+                        Some(bm) => {
+                            if filter.is_allow() && bm.is_none() {
+                                continue;
+                            }
+                            work.push((cluster_id, bm));
+                        }
+                        None => {
+                            missing_clusters += 1;
+                        }
+                    }
+                }
             } else {
-                None
-            };
-
-        for (batch_idx, batch) in batches.iter().enumerate() {
-            if let Some(handle) = next_prefetch.take() {
-                let _ = handle.await;
-            }
-            if let Some(next_ids) = batches.get(batch_idx + 1) {
-                let idx = Arc::clone(self);
-                let st = Arc::clone(store);
-                let ids = next_ids.clone();
-                next_prefetch = Some(tokio::spawn(async move {
-                    idx.hydrate_probe_batch(&st, &ids, prefer_codes).await;
-                }));
+                for cluster_id in wave_ids {
+                    work.push((cluster_id, None));
+                }
             }
 
-            for &cluster_id in batch {
-                self.score_probed_cluster(
-                    cluster_id,
-                    query,
-                    prepared_query.as_ref(),
-                    &fallback_query,
-                    k,
-                    cluster_k,
-                    ef,
-                    prefer_codes,
-                    &mut codes_heap,
-                    &mut graph_candidates,
-                    &mut f32_scratch,
-                );
+            let batches: Vec<Vec<(usize, Option<Arc<RoaringBitmap>>)>> = work
+                .chunks(REMOTE_PIPELINE_BATCH)
+                .map(|c| c.to_vec())
+                .collect();
+
+            let mut next_prefetch: Option<tokio::task::JoinHandle<()>> =
+                if let Some(first) = batches.first() {
+                    let idx = Arc::clone(self);
+                    let st = Arc::clone(store);
+                    let ids: Vec<usize> = first.iter().map(|(cid, _)| *cid).collect();
+                    Some(tokio::spawn(async move {
+                        idx.hydrate_probe_batch(&st, &ids, prefer_codes).await;
+                    }))
+                } else {
+                    None
+                };
+
+            for (batch_idx, batch) in batches.iter().enumerate() {
+                if let Some(handle) = next_prefetch.take() {
+                    let _ = handle.await;
+                }
+                if let Some(next_batch) = batches.get(batch_idx + 1) {
+                    let idx = Arc::clone(self);
+                    let st = Arc::clone(store);
+                    let ids: Vec<usize> = next_batch.iter().map(|(cid, _)| *cid).collect();
+                    next_prefetch = Some(tokio::spawn(async move {
+                        idx.hydrate_probe_batch(&st, &ids, prefer_codes).await;
+                    }));
+                }
+
+                for (cluster_id, bm) in batch {
+                    let local_mask = match (active_filter, bm.as_deref()) {
+                        (Some(ClusterRowFilter::Exclude(_)), Some(bm)) => {
+                            ClusterLocalMask::Exclude(bm)
+                        }
+                        (Some(ClusterRowFilter::Allow(_)), Some(bm)) => ClusterLocalMask::Allow(bm),
+                        _ => ClusterLocalMask::None,
+                    };
+                    if !self.score_probed_cluster(
+                        *cluster_id,
+                        query,
+                        prepared_query.as_ref(),
+                        &fallback_query,
+                        k,
+                        cluster_k,
+                        ef,
+                        prefer_codes,
+                        active_filter,
+                        local_mask,
+                        &mut codes_heap,
+                        &mut graph_candidates,
+                        &mut f32_scratch,
+                    ) {
+                        missing_clusters += 1;
+                    }
+                }
             }
+
+            if !expanded
+                && missing_clusters == 0
+                && matches!(active_filter, Some(ClusterRowFilter::Allow(_)))
+                && (codes_heap.len() + graph_candidates.len()) < k
+                && probe_ids.len() < self.centroids.len()
+            {
+                expanded = true;
+                let probed: HashSet<usize> = probe_ids.iter().copied().collect();
+                let rest: Vec<usize> = self
+                    .rank_probes(query, self.centroids.len())
+                    .into_iter()
+                    .filter(|cid| !probed.contains(cid))
+                    .collect();
+                if !rest.is_empty() {
+                    waves.push(rest);
+                }
+            }
+        }
+
+        if missing_clusters > 0 {
+            anyhow::bail!(
+                "cluster_index: {missing_clusters} probed cluster(s) had neither valid codes nor graph"
+            );
         }
 
         // Phase 3: Selective `node_meta` hydration for winning clusters only.
@@ -2660,6 +3957,11 @@ impl ClusterIndex {
 
     /// Score a single probed cluster via codes-only linear scan when available,
     /// falling back to HNSW graph traversal on legacy clusters or `Graph` mode.
+    ///
+    /// Returns `false` when neither valid codes nor a graph exist (e.g. an
+    /// `m == 0` codes-only cluster whose blob failed validation or hydration),
+    /// so the caller can surface an error and fall back to segment scan instead
+    /// of silently returning fewer results.
     #[allow(clippy::too_many_arguments)]
     fn score_probed_cluster(
         &self,
@@ -2671,40 +3973,150 @@ impl ClusterIndex {
         cluster_k: usize,
         ef: usize,
         prefer_codes: bool,
+        row_filter: Option<&ClusterRowFilter>,
+        local_mask: ClusterLocalMask<'_>,
         codes_heap: &mut BinaryHeap<TopKCandidate>,
         graph_candidates: &mut Vec<ScoredResult>,
         f32_scratch: &mut Vec<f32>,
-    ) {
-        if prefer_codes && let Some(codes) = self.get_codes(cluster_id) {
+    ) -> bool {
+        self.score_probed_cluster_with_options(
+            cluster_id,
+            query,
+            prepared_query,
+            fallback_query,
+            k,
+            cluster_k,
+            ef,
+            prefer_codes,
+            true,
+            false,
+            row_filter,
+            local_mask,
+            codes_heap,
+            graph_candidates,
+            f32_scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_probed_cluster_with_options(
+        &self,
+        cluster_id: usize,
+        query: &[f32],
+        prepared_query: Option<&PreparedQuantizedQuery<'_>>,
+        fallback_query: &VectorValue,
+        k: usize,
+        cluster_k: usize,
+        ef: usize,
+        prefer_codes: bool,
+        streaming: bool,
+        residency_probe: bool,
+        row_filter: Option<&ClusterRowFilter>,
+        local_mask: ClusterLocalMask<'_>,
+        codes_heap: &mut BinaryHeap<TopKCandidate>,
+        graph_candidates: &mut Vec<ScoredResult>,
+        f32_scratch: &mut Vec<f32>,
+    ) -> bool {
+        if prefer_codes
+            && let Some(codes) = self.get_codes_with_options(cluster_id, streaming, residency_probe)
+        {
+            let effective_mask = match local_mask {
+                ClusterLocalMask::Exclude(bm) if bm.len() as usize >= codes.num_vectors => {
+                    return true;
+                }
+                ClusterLocalMask::Allow(bm) if bm.is_empty() => {
+                    return true;
+                }
+                ClusterLocalMask::Allow(bm) if bm.len() as usize >= codes.num_vectors => {
+                    ClusterLocalMask::None
+                }
+                other => other,
+            };
             self.scan_cluster_codes(
                 cluster_id,
                 &codes,
                 query,
                 prepared_query,
                 k,
+                effective_mask,
                 codes_heap,
                 f32_scratch,
             );
-            return;
+            return true;
         }
 
         let Some(cluster) = self.get_cluster(cluster_id) else {
-            return;
+            tracing::warn!(
+                cluster_id,
+                prefer_codes,
+                "cluster_index: neither codes nor graph available for probed cluster"
+            );
+            return false;
         };
         let graph = &cluster.graph;
         let node_meta = &cluster.node_meta;
+        match local_mask {
+            ClusterLocalMask::Exclude(bm) if bm.len() as usize >= node_meta.len() => return true,
+            ClusterLocalMask::Allow(bm) if bm.is_empty() => return true,
+            _ => {}
+        }
         // The vectors this query could return from this cluster. Summed over
         // the probe set it is the coverage denominator, which is what makes
         // two clusterings comparable at equal work.
         stats::CLUSTER_CORPUS_ROWS.fetch_add(node_meta.len() as u64, AtomicOrdering::Relaxed);
-        let cluster_ef = ef.min((node_meta.len() * 3) / 4).max(cluster_k);
-        for neighbour in
-            graph.search_with_quantizer(fallback_query, prepared_query, cluster_k, cluster_ef, None)
-        {
+        let (eff_cluster_k, cluster_ef) = match local_mask {
+            ClusterLocalMask::Exclude(bm) if !node_meta.is_empty() => {
+                let live_frac = (1.0 - (bm.len() as f64 / node_meta.len() as f64)).max(0.05);
+                let ek = ((cluster_k as f64 / live_frac).ceil() as usize).min(node_meta.len());
+                (ek, ef.min((node_meta.len() * 3) / 4).max(ek))
+            }
+            ClusterLocalMask::Allow(bm) if !node_meta.is_empty() => {
+                let pass_frac = bm.len() as f64 / node_meta.len() as f64;
+                if pass_frac < 0.05 {
+                    (node_meta.len(), node_meta.len())
+                } else {
+                    let ek = ((cluster_k as f64 / pass_frac).ceil() as usize).min(node_meta.len());
+                    (ek, ef.max(ek).min(node_meta.len()))
+                }
+            }
+            _ => (cluster_k, ef.min((node_meta.len() * 3) / 4).max(cluster_k)),
+        };
+        for neighbour in graph.search_with_quantizer(
+            fallback_query,
+            prepared_query,
+            eff_cluster_k,
+            cluster_ef,
+            None,
+        ) {
             let local_id = neighbour.d_id;
+            match local_mask {
+                ClusterLocalMask::Exclude(bm) => {
+                    if let Ok(id) = u32::try_from(local_id)
+                        && bm.contains(id)
+                    {
+                        continue;
+                    }
+                }
+                ClusterLocalMask::Allow(bm) => {
+                    if let Ok(id) = u32::try_from(local_id) {
+                        if !bm.contains(id) {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                ClusterLocalMask::None => {}
+            }
             let Some(meta) = node_meta.get(local_id) else {
                 continue;
             };
+            if matches!(local_mask, ClusterLocalMask::None)
+                && let Some(rf) = row_filter
+                && !rf.allows_segment_row(meta.segment_idx, meta.row_id)
+            {
+                continue;
+            }
             let Some(segment_id) = self.segment_table.get(meta.segment_idx as usize) else {
                 continue;
             };
@@ -2714,9 +4126,15 @@ impl ClusterIndex {
                 score: neighbour.distance,
             });
         }
+        true
     }
 
     /// Linearly scan a cluster's flat `codes` blob into the global top-`k` heap.
+    ///
+    /// When `local_mask` is [`ClusterLocalMask::None`], the hot inner loop is
+    /// completely branch-free of filter/delete checks so unfiltered scans
+    /// suffer zero QPS loss. When `Allow` selectivity is `<= 25%`, only the
+    /// matching `local_id`s are scored directly.
     #[allow(clippy::too_many_arguments)]
     fn scan_cluster_codes(
         &self,
@@ -2725,6 +4143,7 @@ impl ClusterIndex {
         query: &[f32],
         prepared_query: Option<&PreparedQuantizedQuery<'_>>,
         k: usize,
+        local_mask: ClusterLocalMask<'_>,
         heap: &mut BinaryHeap<TopKCandidate>,
         f32_scratch: &mut Vec<f32>,
     ) {
@@ -2734,31 +4153,84 @@ impl ClusterIndex {
             return;
         }
         let data = codes.data();
+        let sparse_allow = match local_mask {
+            ClusterLocalMask::Allow(bm)
+                if (bm.len() as usize).saturating_mul(SPARSE_ALLOW_DENOMINATOR)
+                    <= codes.num_vectors.saturating_mul(SPARSE_ALLOW_NUMERATOR) =>
+            {
+                Some(bm)
+            }
+            _ => None,
+        };
+        let eval_count = sparse_allow.map_or(codes.num_vectors as u64, RoaringBitmap::len);
 
-        // Work counters for the two scoring modes: the quantized path decodes
-        // every code in the cluster, the unquantized fallback evaluates the
-        // exact float32 distance for every vector.
         if prepared_query.is_some() {
-            stats::CODES_DECODED.fetch_add(codes.num_vectors as u64, AtomicOrdering::Relaxed);
+            stats::CODES_DECODED.fetch_add(eval_count, AtomicOrdering::Relaxed);
         } else {
-            stats::EXACT_DISTANCE_EVALS
-                .fetch_add(codes.num_vectors as u64, AtomicOrdering::Relaxed);
+            stats::EXACT_DISTANCE_EVALS.fetch_add(eval_count, AtomicOrdering::Relaxed);
         }
 
         match prepared_query {
             Some(pq) => {
+                if let Some(allowed) = sparse_allow {
+                    let mut threshold = heap_threshold(heap, k);
+                    let mut iter = allowed.iter();
+                    let mut cur = iter.next();
+                    let mut nxt = iter.next();
+                    while let Some(id) = cur {
+                        if let Some(pf_id) = nxt {
+                            let pf_start = (pf_id as usize).saturating_mul(code_len);
+                            if let Some(pf_slice) = data.get(pf_start..pf_start + code_len) {
+                                prefetch_code_bytes(pf_slice);
+                            }
+                        }
+                        let local_id = id as usize;
+                        let start = local_id.saturating_mul(code_len);
+                        if let Some(encoded) = data.get(start..start + code_len) {
+                            let dist = pq.distance(encoded);
+                            if dist < threshold {
+                                threshold = push_top_k(
+                                    heap,
+                                    k,
+                                    TopKCandidate::new(dist, cluster_id, local_id),
+                                );
+                            }
+                        }
+                        cur = nxt;
+                        nxt = iter.next();
+                    }
+                    return;
+                }
                 let initial_thresh = heap_threshold(heap, k);
-                pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
-                    push_top_k(
-                        heap,
-                        k,
-                        TopKCandidate {
-                            dist,
-                            cluster_id,
-                            local_id,
-                        },
-                    )
-                });
+                match local_mask {
+                    ClusterLocalMask::Exclude(deleted) => {
+                        pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
+                            if let Ok(id) = u32::try_from(local_id)
+                                && deleted.contains(id)
+                            {
+                                return heap_threshold(heap, k);
+                            }
+                            push_top_k(heap, k, TopKCandidate::new(dist, cluster_id, local_id))
+                        });
+                    }
+                    ClusterLocalMask::Allow(allowed) => {
+                        pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
+                            match u32::try_from(local_id) {
+                                Ok(id) if allowed.contains(id) => push_top_k(
+                                    heap,
+                                    k,
+                                    TopKCandidate::new(dist, cluster_id, local_id),
+                                ),
+                                _ => heap_threshold(heap, k),
+                            }
+                        });
+                    }
+                    ClusterLocalMask::None => {
+                        pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
+                            push_top_k(heap, k, TopKCandidate::new(dist, cluster_id, local_id))
+                        });
+                    }
+                }
             }
             None => {
                 let expected_bytes = self.dim.saturating_mul(4);
@@ -2775,6 +4247,197 @@ impl ClusterIndex {
                     }
                 };
                 let mut sq_thresh = to_sq_thresh(threshold);
+
+                // Sparse `Allow` fast path: jump straight to matching local_ids.
+                if let Some(allowed) = sparse_allow {
+                    #[cfg(target_endian = "little")]
+                    {
+                        if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(data) {
+                            let mut iter = allowed.iter();
+                            let mut cur = iter.next();
+                            let mut nxt = iter.next();
+                            while let Some(id) = cur {
+                                if let Some(pf_id) = nxt {
+                                    let pf_start = (pf_id as usize).saturating_mul(code_len);
+                                    if let Some(pf_slice) = data.get(pf_start..pf_start + code_len)
+                                    {
+                                        prefetch_code_bytes(pf_slice);
+                                    }
+                                }
+                                let local_id = id as usize;
+                                let start = local_id.saturating_mul(self.dim);
+                                if let Some(vec_slice) = all_f32.get(start..start + self.dim) {
+                                    if is_l2 {
+                                        let dist_sq =
+                                            crate::core::index::distance::l2_distance_squared(
+                                                query, vec_slice,
+                                            );
+                                        if dist_sq <= sq_thresh {
+                                            let dist = dist_sq.max(0.0).sqrt();
+                                            if dist < threshold {
+                                                threshold = push_top_k(
+                                                    heap,
+                                                    k,
+                                                    TopKCandidate::new(dist, cluster_id, local_id),
+                                                );
+                                                sq_thresh = to_sq_thresh(threshold);
+                                            }
+                                        }
+                                    } else {
+                                        let dist = metric_distance(self.metric, query, vec_slice);
+                                        if dist < threshold {
+                                            threshold = push_top_k(
+                                                heap,
+                                                k,
+                                                TopKCandidate::new(dist, cluster_id, local_id),
+                                            );
+                                        }
+                                    }
+                                }
+                                cur = nxt;
+                                nxt = iter.next();
+                            }
+                            return;
+                        }
+                    }
+                    f32_scratch.resize(self.dim, 0.0);
+                    for id in allowed.iter() {
+                        let local_id = id as usize;
+                        let start = local_id.saturating_mul(code_len);
+                        let Some(raw) = data.get(start..start + code_len) else {
+                            continue;
+                        };
+                        let (chunks, _) = raw.as_chunks::<4>();
+                        for (dst, &chunk) in f32_scratch.iter_mut().zip(chunks) {
+                            *dst = f32::from_le_bytes(chunk);
+                        }
+                        if is_l2 {
+                            let dist_sq = crate::core::index::distance::l2_distance_squared(
+                                query,
+                                f32_scratch,
+                            );
+                            if dist_sq <= sq_thresh {
+                                let dist = dist_sq.max(0.0).sqrt();
+                                if dist < threshold {
+                                    threshold = push_top_k(
+                                        heap,
+                                        k,
+                                        TopKCandidate::new(dist, cluster_id, local_id),
+                                    );
+                                    sq_thresh = to_sq_thresh(threshold);
+                                }
+                            }
+                        } else {
+                            let dist = metric_distance(self.metric, query, f32_scratch);
+                            if dist < threshold {
+                                threshold = push_top_k(
+                                    heap,
+                                    k,
+                                    TopKCandidate::new(dist, cluster_id, local_id),
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // Dense `Exclude` or `Allow` sequential scan.
+                let mask_opt = match local_mask {
+                    ClusterLocalMask::Exclude(bm) => Some((false, bm)),
+                    ClusterLocalMask::Allow(bm) => Some((true, bm)),
+                    ClusterLocalMask::None => None,
+                };
+                if let Some((is_allow, bm)) = mask_opt {
+                    #[cfg(target_endian = "little")]
+                    {
+                        if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(data) {
+                            if is_l2 {
+                                for (local_id, vec_slice) in
+                                    all_f32.chunks_exact(self.dim).enumerate()
+                                {
+                                    let present =
+                                        u32::try_from(local_id).is_ok_and(|id| bm.contains(id));
+                                    if present != is_allow {
+                                        continue;
+                                    }
+                                    let dist_sq = crate::core::index::distance::l2_distance_squared(
+                                        query, vec_slice,
+                                    );
+                                    if dist_sq <= sq_thresh {
+                                        let dist = dist_sq.max(0.0).sqrt();
+                                        if dist < threshold {
+                                            threshold = push_top_k(
+                                                heap,
+                                                k,
+                                                TopKCandidate::new(dist, cluster_id, local_id),
+                                            );
+                                            sq_thresh = to_sq_thresh(threshold);
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (local_id, vec_slice) in
+                                    all_f32.chunks_exact(self.dim).enumerate()
+                                {
+                                    let present =
+                                        u32::try_from(local_id).is_ok_and(|id| bm.contains(id));
+                                    if present != is_allow {
+                                        continue;
+                                    }
+                                    let dist = metric_distance(self.metric, query, vec_slice);
+                                    if dist < threshold {
+                                        threshold = push_top_k(
+                                            heap,
+                                            k,
+                                            TopKCandidate::new(dist, cluster_id, local_id),
+                                        );
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    f32_scratch.resize(self.dim, 0.0);
+                    for (local_id, raw) in data.chunks_exact(code_len).enumerate() {
+                        let present = u32::try_from(local_id).is_ok_and(|id| bm.contains(id));
+                        if present != is_allow {
+                            continue;
+                        }
+                        let (chunks, _) = raw.as_chunks::<4>();
+                        for (dst, &chunk) in f32_scratch.iter_mut().zip(chunks) {
+                            *dst = f32::from_le_bytes(chunk);
+                        }
+                        if is_l2 {
+                            let dist_sq = crate::core::index::distance::l2_distance_squared(
+                                query,
+                                f32_scratch,
+                            );
+                            if dist_sq <= sq_thresh {
+                                let dist = dist_sq.max(0.0).sqrt();
+                                if dist < threshold {
+                                    threshold = push_top_k(
+                                        heap,
+                                        k,
+                                        TopKCandidate::new(dist, cluster_id, local_id),
+                                    );
+                                    sq_thresh = to_sq_thresh(threshold);
+                                }
+                            }
+                        } else {
+                            let dist = metric_distance(self.metric, query, f32_scratch);
+                            if dist < threshold {
+                                threshold = push_top_k(
+                                    heap,
+                                    k,
+                                    TopKCandidate::new(dist, cluster_id, local_id),
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // Untouched unfiltered fast loop (zero per-vector filter branches).
                 #[cfg(target_endian = "little")]
                 {
                     if let Ok(all_f32) = bytemuck::try_cast_slice::<u8, f32>(data) {
@@ -2790,11 +4453,7 @@ impl ClusterIndex {
                                         threshold = push_top_k(
                                             heap,
                                             k,
-                                            TopKCandidate {
-                                                dist,
-                                                cluster_id,
-                                                local_id,
-                                            },
+                                            TopKCandidate::new(dist, cluster_id, local_id),
                                         );
                                         sq_thresh = to_sq_thresh(threshold);
                                     }
@@ -2808,11 +4467,7 @@ impl ClusterIndex {
                                     threshold = push_top_k(
                                         heap,
                                         k,
-                                        TopKCandidate {
-                                            dist,
-                                            cluster_id,
-                                            local_id,
-                                        },
+                                        TopKCandidate::new(dist, cluster_id, local_id),
                                     );
                                 }
                             }
@@ -2835,11 +4490,7 @@ impl ClusterIndex {
                                 threshold = push_top_k(
                                     heap,
                                     k,
-                                    TopKCandidate {
-                                        dist,
-                                        cluster_id,
-                                        local_id,
-                                    },
+                                    TopKCandidate::new(dist, cluster_id, local_id),
                                 );
                                 sq_thresh = to_sq_thresh(threshold);
                             }
@@ -2847,15 +4498,8 @@ impl ClusterIndex {
                     } else {
                         let dist = metric_distance(self.metric, query, f32_scratch);
                         if dist < threshold {
-                            threshold = push_top_k(
-                                heap,
-                                k,
-                                TopKCandidate {
-                                    dist,
-                                    cluster_id,
-                                    local_id,
-                                },
-                            );
+                            threshold =
+                                push_top_k(heap, k, TopKCandidate::new(dist, cluster_id, local_id));
                         }
                     }
                 }
@@ -2866,15 +4510,24 @@ impl ClusterIndex {
     /// Resolve top-`k` codes-only candidates to `(segment_id, row_id)` using
     /// per-cluster `node_meta` loaded only for the winning clusters.
     fn resolve_codes_winners(&self, heap: BinaryHeap<TopKCandidate>, out: &mut Vec<ScoredResult>) {
+        self.resolve_codes_winners_with_options(heap, out, true);
+    }
+
+    fn resolve_codes_winners_with_options(
+        &self,
+        heap: BinaryHeap<TopKCandidate>,
+        out: &mut Vec<ScoredResult>,
+        streaming: bool,
+    ) {
         let mut by_cluster: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
         for cand in heap {
             by_cluster
-                .entry(cand.cluster_id)
+                .entry(cand.cluster_id as usize)
                 .or_default()
-                .push((cand.local_id, cand.dist));
+                .push((cand.local_id as usize, cand.dist));
         }
         for (cluster_id, items) in by_cluster {
-            let Some(node_meta) = self.get_node_meta(cluster_id) else {
+            let Some(node_meta) = self.get_node_meta_with_options(cluster_id, streaming) else {
                 continue;
             };
             for (local_id, dist) in items {
@@ -2926,17 +4579,32 @@ impl ClusterIndex {
     /// Shared by `search` and by the remote hydration, so the clusters fetched
     /// are exactly the clusters read.
     fn rank_probes(&self, query: &[f32], n_probe: usize) -> Vec<usize> {
+        let total = self.centroids.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let probes = n_probe.clamp(1, total);
+        if total >= CENTROID_GRAPH_MIN_CLUSTERS && probes * 4 < total {
+            let graph = self
+                .centroid_graph
+                .get_or_init(|| CentroidGraph::build(&self.centroids, self.metric));
+            if let Some(g) = graph {
+                return g.search(&self.centroids, self.metric, query, probes);
+            }
+        }
         let mut cluster_distances: Vec<(usize, f32)> = self
             .centroids
             .iter()
             .enumerate()
             .map(|(i, c)| (i, metric_distance(self.metric, query, c)))
             .collect();
+        if probes < cluster_distances.len() {
+            cluster_distances.select_nth_unstable_by(probes - 1, |a, b| a.1.total_cmp(&b.1));
+            cluster_distances.truncate(probes);
+        }
         cluster_distances.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let probes = n_probe.clamp(1, cluster_distances.len());
         cluster_distances
             .into_iter()
-            .take(probes)
             .map(|(cluster_id, _)| cluster_id)
             .collect()
     }
@@ -2946,7 +4614,7 @@ impl ClusterIndex {
     /// For callers that invoke `hydrate_for_query` followed by synchronous
     /// `search`, this hydrates codes + metadata (skipping the HNSW graph blob)
     /// whenever the artifact carries `cluster-codes` blobs, and falls back to
-    /// graph + metadata on legacy artifacts or `BDB_CLUSTER_SEARCH_MODE=graph`.
+    /// graph + metadata on legacy artifacts.
     /// Callers with an `Arc<ClusterIndex>` should prefer [`Self::search_async`],
     /// which pipelines codes hydration and skips `node_meta` for non-winning
     /// clusters altogether.
@@ -2967,27 +4635,22 @@ impl ClusterIndex {
     ///
     /// Fetches touched shards concurrently with singleflight request
     /// deduplication across concurrent queries. When `cluster-codes` blobs are
-    /// present and `BDB_CLUSTER_SEARCH_MODE != graph`, fetches codes and
-    /// `node_meta` only (never the HNSW graph).
+    /// present, fetches codes and `node_meta` only (never the HNSW graph).
     pub async fn hydrate_clusters(
         &self,
         store: &std::sync::Arc<dyn object_store::ObjectStore>,
         cluster_ids: &[usize],
     ) {
-        let prefer_codes = !matches!(configured_search_mode(), ClusterSearchMode::Graph);
-        self.hydrate_probe_batch(store, cluster_ids, prefer_codes)
-            .await;
-        if prefer_codes {
-            // Ensure `node_meta` is resident for any codes-only cluster so a
-            // subsequent synchronous `search()` can resolve winners immediately.
-            let codes_clusters: Vec<usize> = cluster_ids
-                .iter()
-                .copied()
-                .filter(|cid| self.cache.contains_key(&ClusterCacheKey::Codes(*cid)))
-                .collect();
-            if !codes_clusters.is_empty() {
-                self.hydrate_node_meta(store, &codes_clusters).await;
-            }
+        self.hydrate_probe_batch(store, cluster_ids, true).await;
+        // Ensure `node_meta` is resident for any codes-only cluster so a
+        // subsequent synchronous `search()` can resolve winners immediately.
+        let codes_clusters: Vec<usize> = cluster_ids
+            .iter()
+            .copied()
+            .filter(|cid| self.cache.contains_key(&ClusterCacheKey::Codes(*cid)))
+            .collect();
+        if !codes_clusters.is_empty() {
+            self.hydrate_node_meta(store, &codes_clusters).await;
         }
     }
 
@@ -3066,17 +4729,8 @@ impl ClusterIndex {
         }
 
         if !codes_ids.is_empty() {
-            if !configured_selective_meta_enabled() {
-                let meta_ids = codes_ids.clone();
-                futures::future::join(
-                    self.hydrate_shard_codes(store, shard_idx, &path, &slices, codes_ids),
-                    self.hydrate_node_meta(store, &meta_ids),
-                )
+            self.hydrate_shard_codes(store, shard_idx, &path, &slices, codes_ids)
                 .await;
-            } else {
-                self.hydrate_shard_codes(store, shard_idx, &path, &slices, codes_ids)
-                    .await;
-            }
         }
         if !graph_ids.is_empty() {
             self.hydrate_shard_graphs(store, shard_idx, &path, &slices, graph_ids)
@@ -3545,11 +5199,9 @@ impl ClusterIndex {
     fn prefetch_batch(&self, cluster_ids: &[usize], prefer_codes: bool) {
         #[cfg(unix)]
         {
-            if !configured_prefetch_enabled() || self.local_root.is_none() || cluster_ids.is_empty()
-            {
+            if self.local_root.is_none() || cluster_ids.is_empty() {
                 return;
             }
-            let selective_meta = configured_selective_meta_enabled();
             let mut per_shard: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
             for &cluster_id in cluster_ids {
                 let Some(&shard_idx) = self.cluster_to_shard.get(&cluster_id) else {
@@ -3564,16 +5216,6 @@ impl ClusterIndex {
                 if prefer_codes && let Some(codes_range) = slices.codes {
                     if !self.cache.contains_key(&ClusterCacheKey::Codes(cluster_id)) {
                         per_shard.entry(shard_idx).or_default().push(codes_range);
-                    }
-                    if !selective_meta
-                        && !self
-                            .cache
-                            .contains_key(&ClusterCacheKey::NodeMeta(cluster_id))
-                    {
-                        per_shard
-                            .entry(shard_idx)
-                            .or_default()
-                            .push(slices.node_meta);
                     }
                     continue;
                 }
@@ -3592,7 +5234,7 @@ impl ClusterIndex {
 
     /// Advise the page cache for winning clusters' `node_meta` blobs only.
     fn prefetch_node_meta(&self, cluster_ids: &[usize]) {
-        if !configured_prefetch_enabled() || self.local_root.is_none() || cluster_ids.is_empty() {
+        if self.local_root.is_none() || cluster_ids.is_empty() {
             return;
         }
         let mut per_shard: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
@@ -3726,21 +5368,18 @@ impl ClusterIndex {
         shard_idx: usize,
         file_off: usize,
         record_residency: bool,
+        streaming: bool,
+        residency_probe: bool,
     ) {
         #[cfg(unix)]
         {
-            if self.local_root.is_none() {
-                return;
-            }
-            let streaming = configured_streaming_enabled();
-            let probe = configured_residency_probe_enabled();
-            if !streaming && !(probe && record_residency) {
+            if self.local_root.is_none() || (!streaming && !residency_probe) {
                 return;
             }
             let Some(residency) = probe_span_residency(slice, file_off, streaming) else {
                 return;
             };
-            if record_residency && (probe || streaming) {
+            if record_residency && (residency_probe || streaming) {
                 stats::CLUSTER_SPAN_RESIDENT_BYTES
                     .fetch_add(residency.resident_bytes, AtomicOrdering::Relaxed);
                 stats::CLUSTER_SPAN_FAULT_BYTES
@@ -3776,7 +5415,14 @@ impl ClusterIndex {
             }
         }
         #[cfg(not(unix))]
-        let _ = (slice, shard_idx, file_off, record_residency);
+        let _ = (
+            slice,
+            shard_idx,
+            file_off,
+            record_residency,
+            streaming,
+            residency_probe,
+        );
     }
 
     /// Warm missing pages of a local mapped slice (used for `node_meta` misses)
@@ -3784,7 +5430,7 @@ impl ClusterIndex {
     fn warm_local_slice(&self, slice: &[u8], shard_idx: usize, file_off: usize) {
         #[cfg(unix)]
         {
-            if self.local_root.is_none() || !configured_streaming_enabled() {
+            if self.local_root.is_none() {
                 return;
             }
             let Some(residency) = probe_span_residency(slice, file_off, true) else {
@@ -3804,6 +5450,15 @@ impl ClusterIndex {
     /// Load a cluster's flat codes blob from cache or its local mapped shard,
     /// coalescing concurrent local misses via `moka::sync::Cache::optionally_get_with`.
     fn get_codes(&self, cluster_id: usize) -> Option<Arc<CachedClusterCodes>> {
+        self.get_codes_with_options(cluster_id, true, false)
+    }
+
+    fn get_codes_with_options(
+        &self,
+        cluster_id: usize,
+        streaming: bool,
+        residency_probe: bool,
+    ) -> Option<Arc<CachedClusterCodes>> {
         let key = ClusterCacheKey::Codes(cluster_id);
         // Count this lookup too, not only the object-store hydration path.
         // Without it a local mmap table reports zero fills and zero hits while
@@ -3820,7 +5475,7 @@ impl ClusterIndex {
             let slices = shard.cluster_slices.get(&cluster_id)?;
             let (off, len) = slices.codes?;
             let codes_bytes = shard.container.slice(off..off + len);
-            self.ensure_codes_resident(&codes_bytes, shard_idx, off, true);
+            self.ensure_codes_resident(&codes_bytes, shard_idx, off, true, streaming, residency_probe);
             match parse_codes_blob(codes_bytes) {
                 Ok(mut parsed) => {
                     if self.local_root.is_some() {
@@ -3839,7 +5494,14 @@ impl ClusterIndex {
             if let CachedClusterEntry::Codes(ref c) = entry
                 && let Some((shard_idx, off)) = c.file_origin
             {
-                self.ensure_codes_resident(&c.bytes, shard_idx, off, false);
+                self.ensure_codes_resident(
+                    &c.bytes,
+                    shard_idx,
+                    off,
+                    false,
+                    streaming,
+                    residency_probe,
+                );
             }
         } else {
             stats::CLUSTER_CODES_FILLS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -3853,6 +5515,14 @@ impl ClusterIndex {
     /// Load a cluster's node metadata from cache or its local mapped shard,
     /// coalescing concurrent misses.
     fn get_node_meta(&self, cluster_id: usize) -> Option<Arc<CachedNodeMeta>> {
+        self.get_node_meta_with_options(cluster_id, true)
+    }
+
+    fn get_node_meta_with_options(
+        &self,
+        cluster_id: usize,
+        streaming: bool,
+    ) -> Option<Arc<CachedNodeMeta>> {
         let key = ClusterCacheKey::NodeMeta(cluster_id);
         let entry = self.cache.optionally_get_with(key, || {
             let shard_idx = *self.cluster_to_shard.get(&cluster_id)?;
@@ -3864,7 +5534,9 @@ impl ClusterIndex {
             let meta_bytes = shard
                 .container
                 .slice(slices.node_meta.0..slices.node_meta.0 + slices.node_meta.1);
-            self.warm_local_slice(&meta_bytes, shard_idx, slices.node_meta.0);
+            if streaming {
+                self.warm_local_slice(&meta_bytes, shard_idx, slices.node_meta.0);
+            }
             let raw_len = meta_bytes.len();
             match node_meta_from_parquet(meta_bytes) {
                 Ok(entries) => {
@@ -3945,7 +5617,7 @@ impl ClusterIndex {
 fn unique_winning_clusters(heap: &BinaryHeap<TopKCandidate>) -> Vec<usize> {
     let mut set: HashSet<usize> = HashSet::with_capacity(heap.len());
     for cand in heap.iter() {
-        set.insert(cand.cluster_id);
+        set.insert(cand.cluster_id as usize);
     }
     let mut ids: Vec<usize> = set.into_iter().collect();
     ids.sort_unstable();
@@ -5771,17 +7443,7 @@ mod tests {
     }
 
     #[test]
-    fn ablation_bool_flag_parser_and_selective_meta_hydrates_fewer_clusters() {
-        assert!(parse_bool_flag(None, true));
-        assert!(!parse_bool_flag(None, false));
-        for truthy in ["1", "true", "ON", "yes", " True "] {
-            assert!(parse_bool_flag(Some(truthy), false));
-        }
-        for falsy in ["0", "false", "OFF", "no", " False "] {
-            assert!(!parse_bool_flag(Some(falsy), true));
-        }
-        assert!(parse_bool_flag(Some("unexpected"), true));
-
+    fn selective_meta_hydrates_fewer_clusters() {
         let records: Vec<(u32, u32, Vec<f32>)> = (0..180usize)
             .map(|i| {
                 let seg = (i % 3) as u32;
@@ -5805,7 +7467,7 @@ mod tests {
         )
         .unwrap();
         let selective_res = selective_idx
-            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, true)
+            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, true, None)
             .unwrap();
         assert_eq!(selective_res.len(), 2);
         let selective_meta_count = (0..8usize)
@@ -5827,7 +7489,15 @@ mod tests {
         )
         .unwrap();
         let eager_res = eager_idx
-            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, false)
+            .search_with_options(
+                &query,
+                2,
+                6,
+                Some(64),
+                ClusterSearchMode::Codes,
+                false,
+                None,
+            )
             .unwrap();
         assert_eq!(eager_res.len(), 2);
         let eager_meta_count = (0..8usize)
@@ -5969,7 +7639,7 @@ mod tests {
         // End-to-end codes search works identically through the local mmap + streaming path.
         let query = vec![0.5f32; dim];
         let hits = local_idx
-            .search_with_options(&query, 5, 6, Some(64), ClusterSearchMode::Codes, true)
+            .search_with_options(&query, 5, 6, Some(64), ClusterSearchMode::Codes, true, None)
             .unwrap();
         assert_eq!(hits.len(), 5);
     }
@@ -5984,7 +7654,121 @@ mod tests {
         assert_eq!(auto_cluster_count(20_000), 71);
         assert_eq!(auto_cluster_count(1_000_000), 500);
         assert_eq!(auto_cluster_count(10_000_000), 1_581);
-        assert_eq!(auto_cluster_count(100_000_000), 4_096);
+        assert_eq!(auto_cluster_count(100_000_000), 5_000);
+        assert_eq!(auto_cluster_count(1_000_000_000), 15_811);
+        assert_eq!(auto_cluster_count(10_000_000_000), 50_000);
+        assert_eq!(
+            auto_cluster_count(20_000_000_000),
+            DEFAULT_CLUSTER_MAX_COUNT
+        );
+    }
+
+    #[test]
+    fn centroid_graph_routes_high_recall_for_large_k() {
+        let k = CENTROID_GRAPH_MIN_CLUSTERS;
+        let dim = 16usize;
+        let mut rng_state: u64 = 0xCE07_0001;
+        let mut rand_f32 = || {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((rng_state >> 33) as f32 / (1u32 << 31) as f32) * 2.0 - 1.0
+        };
+        let mut centroids: Vec<Vec<f32>> = (0..k)
+            .map(|_| (0..dim).map(|_| rand_f32()).collect())
+            .collect();
+        order_centroids_by_locality(&mut centroids);
+        let graph = CentroidGraph::build(&centroids, VectorMetric::L2).unwrap();
+
+        let probes = 16usize;
+        let mut total_hits = 0usize;
+        let n_queries = 10usize;
+        for q_idx in 0..n_queries {
+            let mut q = centroids[q_idx * 97].clone();
+            for x in &mut q {
+                *x += rand_f32() * 0.05;
+            }
+            let got = graph.search(&centroids, VectorMetric::L2, &q, probes);
+            assert_eq!(got.len(), probes);
+            let mut exact: Vec<(usize, f32)> = centroids
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i, metric_distance(VectorMetric::L2, &q, c)))
+                .collect();
+            exact.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let exact_ids: Vec<usize> = exact.iter().take(probes).map(|(i, _)| *i).collect();
+            total_hits += exact_ids.iter().filter(|id| got.contains(id)).count();
+        }
+        let recall = total_hits as f32 / (n_queries * probes) as f32;
+        assert!(
+            recall >= 0.75,
+            "centroid graph recall@{probes} too low: {recall:.3}"
+        );
+    }
+
+    #[test]
+    fn global_graph_overlay_round_trip_gate_and_search() {
+        let dim = 16usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..120u32)
+            .map(|i| {
+                let v = (0..dim)
+                    .map(|d| ((i as usize * 17 + d * 31) % 97) as f32 / 97.0)
+                    .collect();
+                (0u32, i, v)
+            })
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records.clone(),
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            8,
+            0,
+            100,
+        )
+        .unwrap();
+
+        // Gate refuses when budget is too small.
+        assert!(idx.global_graph_eligible());
+        assert!(!idx.global_graph_eligible_within_budget(1024));
+
+        // Build and enable disposable global-graph overlay.
+        assert!(idx.build_global_graph_overlay().unwrap());
+        idx.set_graph_scope(ClusterGraphScope::Global);
+        assert_eq!(idx.graph_scope(), ClusterGraphScope::Global);
+
+        // Serialization round-trip & corrupt-header rejection.
+        let overlay = idx.global_graph.get().unwrap().as_ref().unwrap();
+        let encoded = overlay.to_bytes();
+        let decoded = GlobalGraphOverlay::from_bytes(&encoded).unwrap();
+        assert_eq!(decoded.len(), overlay.len());
+        assert_eq!(decoded.offsets, overlay.offsets);
+        assert_eq!(decoded.neighbors, overlay.neighbors);
+        assert!(GlobalGraphOverlay::from_bytes(b"NOPE").is_none());
+
+        // Exact self-query ranks the queried row first via the overlay.
+        let q = &records[37].2;
+        let hits = idx.search(q, 5, 4, Some(64)).unwrap();
+        assert_eq!(hits.len(), 5);
+        assert_eq!(hits[0].row_id, 37);
+
+        // Filtered queries bypass global-graph overlay cleanly to codes-first.
+        let mut bm = RoaringBitmap::new();
+        bm.insert(12);
+        bm.insert(37);
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm);
+        let allow = ClusterDeleteSet::from_segment_bitmaps(by_seg, 0xCAFE_BABE);
+        let filtered = idx
+            .search_with_mode_and_filter(
+                q,
+                5,
+                4,
+                Some(64),
+                ClusterSearchMode::Auto,
+                Some(&ClusterRowFilter::Allow(allow)),
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].row_id, 37);
     }
 
     #[test]
@@ -6028,6 +7812,7 @@ mod tests {
                 None,
                 ClusterSearchMode::Auto,
                 true,
+                None,
             )
             .unwrap();
         assert_eq!(hits.len(), 5);
@@ -6035,6 +7820,492 @@ mod tests {
             idx.get_cluster(hits[0].segment_id.parse().unwrap_or(0))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn f32_codes_only_search_excludes_position_deletes_and_full_clusters() {
+        let dim = 8usize;
+        // Two well-separated clusters: rows 0..10 near 0.0, rows 10..20 near 10.0.
+        let mut records = Vec::new();
+        for i in 0..10u32 {
+            records.push((0u32, i, vec![i as f32 * 0.1; dim]));
+        }
+        for i in 10..20u32 {
+            records.push((1u32, i, vec![10.0 + (i - 10) as f32 * 0.1; dim]));
+        }
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string(), "seg1".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            2,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let query = vec![0.0f32; dim];
+        let unfiltered = idx.search_with_deletes(&query, 3, 2, None, None).unwrap();
+        let unfiltered_rows: Vec<u32> = unfiltered.iter().map(|r| r.row_id).collect();
+        assert_eq!(unfiltered_rows, vec![0, 1, 2]);
+
+        // Empty delete set takes the untouched fast path and returns identical rows.
+        let empty = ClusterDeleteSet::from_segment_bitmaps(HashMap::new(), 1);
+        let with_empty = idx
+            .search_with_deletes(&query, 3, 2, None, Some(&empty))
+            .unwrap();
+        assert_eq!(
+            with_empty.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        // Delete nearest two rows (0, 2) -> surviving top-3 are (1, 3, 4).
+        let mut bm0 = RoaringBitmap::new();
+        bm0.insert(0);
+        bm0.insert(2);
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm0);
+        let deletes = ClusterDeleteSet::from_segment_bitmaps(by_seg, 2);
+        let filtered = idx
+            .search_with_deletes(&query, 3, 2, None, Some(&deletes))
+            .unwrap();
+        assert_eq!(
+            filtered.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+        // Cached mask populated for fingerprint 2.
+        assert_eq!(idx.delete_mask_cache.lock().unwrap().len(), 1);
+
+        // Delete the entire first cluster (all rows in seg0) -> spills into seg1 rows 10, 11, 12.
+        let mut bm_all = RoaringBitmap::new();
+        for r in 0..10u32 {
+            bm_all.insert(r);
+        }
+        let mut by_seg_full = HashMap::new();
+        by_seg_full.insert(0u32, bm_all);
+        let full_del = ClusterDeleteSet::from_segment_bitmaps(by_seg_full, 3);
+        let spilled = idx
+            .search_with_deletes(&query, 3, 2, None, Some(&full_del))
+            .unwrap();
+        assert_eq!(
+            spilled.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
+    }
+
+    #[test]
+    fn tq8_codes_only_search_excludes_position_deletes() {
+        let dim = 16usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..120u32)
+            .map(|i| (0u32, i, vec![i as f32 / 120.0; dim]))
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            4,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let query = vec![0.5f32; dim];
+        let baseline = idx.search_with_deletes(&query, 5, 4, None, None).unwrap();
+        assert_eq!(baseline.len(), 5);
+
+        let mut bm = RoaringBitmap::new();
+        for r in &baseline {
+            bm.insert(r.row_id);
+        }
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm);
+        let deletes = ClusterDeleteSet::from_segment_bitmaps(by_seg, 99);
+
+        let after = idx
+            .search_with_deletes(&query, 5, 4, None, Some(&deletes))
+            .unwrap();
+        assert_eq!(after.len(), 5);
+        for hit in &after {
+            assert!(
+                !baseline.iter().any(|b| b.row_id == hit.row_id),
+                "deleted row {} resurrected from tq8 codes scan",
+                hit.row_id
+            );
+        }
+    }
+
+    #[test]
+    fn graph_mode_search_excludes_position_deletes_with_oversampling() {
+        let dim = 8usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..60u32)
+            .map(|i| (0u32, i, vec![i as f32 * 0.2; dim]))
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            2,
+            16,
+            64,
+        )
+        .unwrap();
+
+        let query = vec![0.0f32; dim];
+        let mut bm = RoaringBitmap::new();
+        for r in 0..10u32 {
+            bm.insert(r);
+        }
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm);
+        let deletes = ClusterDeleteSet::from_segment_bitmaps(by_seg, 42);
+
+        let after = idx
+            .search_with_mode_and_deletes(
+                &query,
+                5,
+                2,
+                Some(64),
+                ClusterSearchMode::Graph,
+                Some(&deletes),
+            )
+            .unwrap();
+        assert_eq!(after.len(), 5);
+        for hit in &after {
+            assert!(
+                hit.row_id >= 10,
+                "deleted row {} resurrected from graph fallback",
+                hit.row_id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_s3_search_async_excludes_position_deletes_and_caches_mask() {
+        let dim = 16usize;
+        let mut records = Vec::new();
+        for cluster_i in 0..4usize {
+            let center = (cluster_i as f32) * 50.0;
+            for j in 0..20usize {
+                let row = (cluster_i * 20 + j) as u32;
+                let seg = row % 2;
+                let v: Vec<f32> = (0..dim)
+                    .map(|d| center + (j as f32) * 0.05 + (d as f32) * 0.001)
+                    .collect();
+                records.push((seg, row, v));
+            }
+        }
+        let built = ClusterIndex::build_from_records_with_target(
+            records,
+            vec!["seg0".to_string(), "seg1".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            4,
+            0,
+            0,
+            8_000,
+        )
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let saved_paths = built
+            .save(store.clone(), "idx/del_cluster.puffin")
+            .await
+            .unwrap();
+        let remote = Arc::new(
+            ClusterIndex::load_sharded(store.clone(), &saved_paths, "embedding", 1)
+                .await
+                .unwrap(),
+        );
+
+        let query = vec![0.0f32; dim];
+        let baseline = remote
+            .search_async_with_deletes(&store, &query, 4, 4, None, None)
+            .await
+            .unwrap();
+        assert_eq!(baseline.len(), 4);
+
+        let mut by_seg: HashMap<u32, RoaringBitmap> = HashMap::new();
+        for hit in &baseline {
+            let seg_idx = if hit.segment_id == "seg0" { 0u32 } else { 1u32 };
+            by_seg.entry(seg_idx).or_default().insert(hit.row_id);
+        }
+        let deletes = ClusterDeleteSet::from_segment_bitmaps(by_seg, 777);
+
+        let after = remote
+            .search_async_with_deletes(&store, &query, 4, 4, None, Some(&deletes))
+            .await
+            .unwrap();
+        assert_eq!(after.len(), 4);
+        for hit in &after {
+            assert!(
+                !baseline
+                    .iter()
+                    .any(|b| b.segment_id == hit.segment_id && b.row_id == hit.row_id),
+                "deleted ({}, {}) resurrected from remote cluster search",
+                hit.segment_id,
+                hit.row_id
+            );
+        }
+        // Repeat query hits the cached delete mask.
+        let cached_after = remote
+            .search_async_with_deletes(&store, &query, 4, 4, None, Some(&deletes))
+            .await
+            .unwrap();
+        assert_eq!(
+            cached_after
+                .iter()
+                .map(|r| (r.segment_id.as_str(), r.row_id))
+                .collect::<Vec<_>>(),
+            after
+                .iter()
+                .map(|r| (r.segment_id.as_str(), r.row_id))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(remote.delete_mask_cache.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn f32_codes_only_allow_filter_sparse_dense_and_empty() {
+        let dim = 8usize;
+        let mut records = Vec::new();
+        for i in 0..20u32 {
+            records.push((0u32, i, vec![i as f32 * 0.1; dim]));
+        }
+        for i in 20..40u32 {
+            records.push((1u32, i, vec![20.0 + (i - 20) as f32 * 0.1; dim]));
+        }
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string(), "seg1".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            2,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let query = vec![0.0f32; dim];
+
+        // Empty `Allow` returns zero hits immediately.
+        let empty =
+            ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(HashMap::new(), 10));
+        assert!(
+            idx.search_with_mode_and_filter(
+                &query,
+                3,
+                2,
+                None,
+                ClusterSearchMode::Auto,
+                Some(&empty)
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // Sparse `Allow` (<= 25%): only rows 22 and 25 in the *outer* cluster (seg1).
+        // With n_probe=1, initial probe misses seg1 and must expand to find both rows.
+        let mut sparse_bm = RoaringBitmap::new();
+        sparse_bm.insert(22);
+        sparse_bm.insert(25);
+        let mut sparse_map = HashMap::new();
+        sparse_map.insert(1u32, sparse_bm);
+        let sparse =
+            ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(sparse_map, 11));
+        let sparse_hits = idx
+            .search_with_mode_and_filter(&query, 2, 1, None, ClusterSearchMode::Auto, Some(&sparse))
+            .unwrap();
+        assert_eq!(
+            sparse_hits.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![22, 25]
+        );
+        // Stored separately from delete_mask_cache.
+        assert_eq!(idx.allow_mask_cache.lock().unwrap().len(), 1);
+        assert_eq!(idx.delete_mask_cache.lock().unwrap().len(), 0);
+
+        // Dense `Allow` (> 25%): even rows in seg0 -> nearest 3 are 0, 2, 4.
+        let mut dense_bm = RoaringBitmap::new();
+        for r in (0..20u32).step_by(2) {
+            dense_bm.insert(r);
+        }
+        let mut dense_map = HashMap::new();
+        dense_map.insert(0u32, dense_bm);
+        let dense = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(dense_map, 12));
+        let dense_hits = idx
+            .search_with_mode_and_filter(&query, 3, 2, None, ClusterSearchMode::Auto, Some(&dense))
+            .unwrap();
+        assert_eq!(
+            dense_hits.iter().map(|r| r.row_id).collect::<Vec<_>>(),
+            vec![0, 2, 4]
+        );
+    }
+
+    #[test]
+    fn tq8_codes_only_allow_filter_sparse_and_dense() {
+        let dim = 16usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..120u32)
+            .map(|i| (0u32, i, vec![i as f32 / 120.0; dim]))
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            4,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let query = vec![0.5f32; dim];
+
+        // Sparse allow (3 of 120 = 2.5% -> hits direct `pq.distance` branch).
+        let mut sparse_bm = RoaringBitmap::new();
+        sparse_bm.insert(10);
+        sparse_bm.insert(60);
+        sparse_bm.insert(95);
+        let mut sparse_map = HashMap::new();
+        sparse_map.insert(0u32, sparse_bm);
+        let sparse =
+            ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(sparse_map, 21));
+        let sparse_hits = idx
+            .search_with_mode_and_filter(&query, 3, 2, None, ClusterSearchMode::Auto, Some(&sparse))
+            .unwrap();
+        let mut sparse_rows: Vec<u32> = sparse_hits.iter().map(|r| r.row_id).collect();
+        sparse_rows.sort_unstable();
+        assert_eq!(sparse_rows, vec![10, 60, 95]);
+
+        // Dense allow (60 of 120 = 50% -> hits batched `pq.scan_codes` `on_hit` branch).
+        let mut dense_bm = RoaringBitmap::new();
+        for r in (0..120u32).step_by(2) {
+            dense_bm.insert(r);
+        }
+        let mut dense_map = HashMap::new();
+        dense_map.insert(0u32, dense_bm);
+        let dense = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(dense_map, 22));
+        let dense_hits = idx
+            .search_with_mode_and_filter(&query, 5, 4, None, ClusterSearchMode::Auto, Some(&dense))
+            .unwrap();
+        assert_eq!(dense_hits.len(), 5);
+        assert!(dense_hits.iter().all(|h| h.row_id % 2 == 0));
+    }
+
+    #[test]
+    fn graph_mode_allow_filter_selective_returns_rare_rows() {
+        let dim = 8usize;
+        let records: Vec<(u32, u32, Vec<f32>)> = (0..100u32)
+            .map(|i| (0u32, i, vec![i as f32 * 0.2; dim]))
+            .collect();
+        let idx = ClusterIndex::build_from_records(
+            records,
+            vec!["seg0".to_string()],
+            "embedding",
+            &IndexAlgorithm::hnsw(),
+            2,
+            16,
+            64,
+        )
+        .unwrap();
+
+        let query = vec![0.0f32; dim];
+        let mut bm = RoaringBitmap::new();
+        bm.insert(88);
+        bm.insert(92);
+        let mut by_seg = HashMap::new();
+        by_seg.insert(0u32, bm);
+        let allow = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(by_seg, 31));
+        let hits = idx
+            .search_with_mode_and_filter(
+                &query,
+                2,
+                1,
+                Some(32),
+                ClusterSearchMode::Graph,
+                Some(&allow),
+            )
+            .unwrap();
+        let mut rows: Vec<u32> = hits.iter().map(|r| r.row_id).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, vec![88, 92]);
+    }
+
+    #[tokio::test]
+    async fn remote_s3_allow_filter_skips_non_matching_cluster_codes_gets() {
+        let dim = 16usize;
+        let mut records = Vec::new();
+        for cluster_i in 0..4usize {
+            let center = (cluster_i as f32) * 50.0;
+            for j in 0..20usize {
+                let row = (cluster_i * 20 + j) as u32;
+                let seg = cluster_i as u32;
+                let v: Vec<f32> = (0..dim)
+                    .map(|d| center + (j as f32) * 0.05 + (d as f32) * 0.001)
+                    .collect();
+                records.push((seg, row, v));
+            }
+        }
+        let built = ClusterIndex::build_from_records_with_target(
+            records,
+            vec![
+                "seg0".to_string(),
+                "seg1".to_string(),
+                "seg2".to_string(),
+                "seg3".to_string(),
+            ],
+            "embedding",
+            &IndexAlgorithm::hnsw_tq8(),
+            4,
+            0,
+            0,
+            8_000,
+        )
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let saved_paths = built
+            .save(store.clone(), "idx/allow_cluster.puffin")
+            .await
+            .unwrap();
+        let remote = Arc::new(
+            ClusterIndex::load_sharded(store.clone(), &saved_paths, "embedding", 1)
+                .await
+                .unwrap(),
+        );
+
+        // Allow only rows in segment 3 (the farthest cluster from query [0.0; dim]).
+        let mut bm3 = RoaringBitmap::new();
+        bm3.insert(60);
+        bm3.insert(61);
+        bm3.insert(62);
+        let mut by_seg = HashMap::new();
+        by_seg.insert(3u32, bm3);
+        let allow = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(by_seg, 888));
+
+        let query = vec![0.0f32; dim];
+        let hits = remote
+            .search_async_with_mode_and_filter(
+                &store,
+                &query,
+                3,
+                2,
+                None,
+                ClusterSearchMode::Auto,
+                Some(&allow),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| h.segment_id == "seg3"));
+
+        // ONLY the single matching cluster should have hydrated a `Codes` blob!
+        let codes_cached = (0..4usize)
+            .filter(|&cid| remote.cache.contains_key(&ClusterCacheKey::Codes(cid)))
+            .count();
+        assert_eq!(
+            codes_cached, 1,
+            "zero-match clusters must not download codes blobs, got {codes_cached}"
+        );
+        assert_eq!(remote.allow_mask_cache.lock().unwrap().len(), 1);
     }
 
     /// Wrap a single blob in a minimal Puffin container for reader tests.

@@ -311,7 +311,7 @@ See [`../benchmarks/beir/`](https://github.com/benolabsai/benodb/tree/main/bench
 
 `--cpus` sets `OMP/MKL/OPENBLAS/NUMEXPR_NUM_THREADS`; `--mem` sets the container
 cgroup `deploy.resources.limits.memory`. The BenoDB side is constrained by
-`RAYON_NUM_THREADS`, `BDB_MAX_CONCURRENCY`, and the ingest RAM backpressure
+`RAYON_NUM_THREADS`, `BDB_INDEX_BUILD_CONCURRENCY`, and the ingest RAM backpressure
 (see [`RESOURCE_LIMITS.md`](RESOURCE_LIMITS.md)).
 
 > **`RLIMIT_AS` is not applied to GPU engines.** `RLIMIT_AS` limits *virtual*
@@ -345,7 +345,7 @@ limits itself when the profile does not pin them (`hardware = "auto"`) and deriv
 | query threads | the CPU limit (env `--cpus`) |
 | `BDB_CACHE_GB` | half the memory limit |
 | preload budget | the same half, capped |
-| `BDB_DISK_CACHE` | off — a local `file://` table is served in place, never copied |
+| `BDB_DISK_CACHE_GB=0` | disables the secondary disk cache (local `file://` tables are already served in place) |
 
 `--profile d8lds` pins the reference envelope and **aborts** if the container is
 not actually constrained, so an oversized host run cannot silently produce a
@@ -629,9 +629,9 @@ Each profile also carries `storage_note`, the storage class it expects. The star
 
 ### Page size ablation
 
-`BDB_PARQUET_PAGE_BYTES` overrides the 32 KB writer default, and the effective value is written into both the index manifest and the result metadata. Without an override the writer cannot be varied, and the page size comparison in the paper has nothing to compare.
+The Parquet writer defaults to 32 KB data pages and 1,048,576-row groups (`arrow-rs` default).
 
-`BDB_PARQUET_ROW_GROUP_ROWS` overrides the writer's row group size in rows, default 1,048,576, which is arrow-rs's own default. The rerank ablation changes it from 512 MB to 128 MB per group, so the unit is rows and the ablation script converts from bytes using the schema width. Both values land in the manifest and in `meta.harness`.
+The reader always applies `RowSelection` row-group skipping when fetching candidate rows.
 
 ### Reader counters and the skip arm
 
@@ -647,7 +647,7 @@ Each profile also carries `storage_note`, the storage class it expects. The star
 
 The pair that matters is `rows_decoded` against `rows_selected`. A sparse read that skips pages keeps them close. A read that materialises whole row groups and filters afterwards shows `rows_decoded` near `rows_requested`, and the harness records that honestly rather than asserting a skip. The result record carries every field, so the paper's I/O claim can be checked against the artifact instead of the prose.
 
-`BDB_READER_SKIP=0` forces a full `RowSelection`, every row group read to the end. It measures the read cost of the same query, but it is **not** a matched recall arm: the rescore path expects a compacted candidate array, sees the full row count instead, and returns the graph order without rescoring. The reader logs `rescore_candidates vector count mismatch` when this happens. Use it for the byte comparison only, and use a coarse page size (`BDB_PARQUET_PAGE_BYTES` near the row group size) when the control must still rescore.
+Row-group skipping is always enabled on the candidate read path (`reader::stats::skip_enabled()`).
 
 `BDB_BENCH_EVICT=query` drops the Parquet pages before every timed query with `posix_fadvise`, and forces a single query worker because a cold measurement and a thread pool are incompatible. Without it the table stays in page cache, `read_bytes` barely moves, and the skip looks like it saves nothing.
 
@@ -668,7 +668,7 @@ counters by `bdb.reset_reader_stats()` before a measured pass:
 | `exact_distance_evals` | Exact float32 distance evaluations (Parquet rerank and the unquantized fallback) |
 | `cluster_corpus_rows` | Vectors in the clusters a query actually scanned (the coverage denominator) |
 | `cluster_range_gets` / `cluster_range_bytes` | Range GETs issued to fetch cluster bytes and the bytes they returned |
-| `cluster_span_resident_bytes` / `cluster_span_fault_bytes` | Resident vs non-resident bytes of a probed codes span (`BDB_INDEX_RESIDENCY_PROBE=1`) |
+| `cluster_span_resident_bytes` / `cluster_span_fault_bytes` | Resident vs non-resident bytes of a probed codes span (when probed programmatically) |
 
 Read them together:
 
@@ -708,6 +708,6 @@ python benchmarks/ann_benchmarks/run_cluster.py \
 - The record's `work_per_query` shows what the query did: `codes_decoded`,
   `candidates_produced` and `exact_distance_evals` for the cluster path (vs
   `graph_nodes_visited` / `graph_distance_evals` for the segment HNSW).
-- Tables above `BDB_AUTO_CLUSTER_MIN_ROWS` (default 250,000) build the cluster
+- Tables opted in (`set_auto_cluster_index(true)` or `BDB_AUTO_CLUSTER_INDEX=1`) above `auto_cluster_min_rows` (default 250,000; `set_auto_cluster_min_rows`) build the cluster
   artifact automatically on commit when a vector index is declared, so a plain
   `run.py --index hnsw --limit 1000000` now exercises this path too.

@@ -1,6 +1,6 @@
 # Zero-copy reads with the Trino Iceberg connector
 
-> **Authoritative Guide:** For the comprehensive guide to Apache Iceberg storage architecture, Python APIs, and conformance specifications, see [Apache Iceberg Storage & Zero-Copy Interoperability](https://benolabsai.com/docs/guides/iceberg_storage.html).
+> **Authoritative Guide:** For the comprehensive guide to Apache Iceberg storage architecture, Python APIs, and conformance specifications, see [Apache Iceberg Storage & Zero-Copy Interoperability](https://www.benolabsai.com/docs/guides/iceberg_storage.html).
 
 BenoDB already stores its data as Parquet and already writes Iceberg-shaped
 metadata. Making that metadata **spec-compliant** means an Iceberg reader can open

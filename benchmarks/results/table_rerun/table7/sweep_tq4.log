@@ -1,91 +1,315 @@
-[2026-12-12T10:58:28-05:00] === sweep db_tq4 (/home/ralbright/projects/benodb/benchmarks/scratch_100m/db_tq4) ===
-[2026-12-12T10:58:28-05:00] artifacts: 43, segments: 20
-[2026-12-12T10:58:28-05:00] --- db_tq4 mem=16G streaming=0 probes=16 ---
+[2026-12-29T20:11:38-05:00] table7 arm=tq4 db=/home/ralbright/projects/benodb/benchmarks/scratch_100m/db_tq4
+[2026-12-29T20:11:38-05:00] === sweep db_tq4 (/home/ralbright/projects/benodb/benchmarks/scratch_100m/db_tq4) ===
+[2026-12-29T20:11:38-05:00] artifacts: 43, segments: 20
+[2026-12-29T20:11:38-05:00] table7 tq4 mem=16G streaming=0
+[2026-12-29T20:11:38-05:00] --- db_tq4 mem=16G streaming=0 probes=16 ---
+{
+ "queries": 100,
+ "probes": 16,
+ "dim": 128,
  "threads": 8,
  "warmup_queries": 80,
- "qps": 21.36,
- "p50_ms": 133.8,
- "p99_ms": 2572.7,
+ "puffin_files_evicted": 43,
+ "meminfo_before": {
+  "Dirty": "328 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after_warmup": {
+  "Dirty": "2912 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after": {
+  "Dirty": "972 kB",
+  "Writeback": "0 kB"
+ },
+ "qps": 25.1,
+ "p50_ms": 57.6,
+ "p99_ms": 2623.3,
  "bytes_per_query": 4335411,
  "rchar_per_query": 1765058,
+ "read_syscalls": 4979,
  "syscalls_per_query": 49.79,
- "cluster_span_resident_bytes": 19655684096,
- "cluster_span_fault_bytes": 341692416,
-[2026-12-12T10:59:10-05:00] --- db_tq4 mem=16G streaming=1 probes=16 ---
+ "avg_syscall_bytes": 35450,
+ "cluster_cache_hits": 183,
+ "cluster_codes_fills": 1417,
+ "cluster_corpus_rows": 336270092,
+ "cluster_span_resident_bytes": 19347832832,
+ "cluster_span_fault_bytes": 356773888,
+ "cluster_stream_reads": 0,
+ "cluster_stream_bytes": 0,
+ "cluster_stream_resident_skips": 0,
+ "cluster_stream_fallbacks": 0
+}
+[2026-12-29T20:12:12-05:00] table7 tq4 mem=16G streaming=1
+[2026-12-29T20:12:12-05:00] --- db_tq4 mem=16G streaming=1 probes=16 ---
+{
+ "queries": 100,
+ "probes": 16,
+ "dim": 128,
  "threads": 8,
  "warmup_queries": 80,
- "qps": 56.88,
- "p50_ms": 127.8,
- "p99_ms": 331.3,
- "bytes_per_query": 3888906,
- "rchar_per_query": 5583724,
- "syscalls_per_query": 51.15,
- "cluster_span_resident_bytes": 19312394240,
- "cluster_span_fault_bytes": 337317888,
-[2026-12-12T10:59:33-05:00] --- db_tq4 mem=12G streaming=0 probes=16 ---
- "threads": 8,
- "warmup_queries": 80,
- "qps": 21.26,
- "p50_ms": 141.4,
- "p99_ms": 2422.9,
- "bytes_per_query": 3940352,
- "rchar_per_query": 1765058,
- "syscalls_per_query": 49.79,
- "cluster_span_resident_bytes": 19581673472,
- "cluster_span_fault_bytes": 347398144,
-[2026-12-12T11:00:18-05:00] --- db_tq4 mem=12G streaming=1 probes=16 ---
- "threads": 8,
- "warmup_queries": 80,
- "qps": 55.42,
- "p50_ms": 130.5,
- "p99_ms": 293.0,
+ "puffin_files_evicted": 43,
+ "meminfo_before": {
+  "Dirty": "2068 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after_warmup": {
+  "Dirty": "2492 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after": {
+  "Dirty": "2492 kB",
+  "Writeback": "0 kB"
+ },
+ "qps": 120.17,
+ "p50_ms": 58.9,
+ "p99_ms": 168.0,
  "bytes_per_query": 3887596,
- "rchar_per_query": 5580350,
+ "rchar_per_query": 5583047,
+ "read_syscalls": 5115,
  "syscalls_per_query": 51.15,
- "cluster_span_resident_bytes": 19204116480,
+ "avg_syscall_bytes": 109150,
+ "cluster_cache_hits": 176,
+ "cluster_codes_fills": 1424,
+ "cluster_corpus_rows": 336270092,
+ "cluster_span_resident_bytes": 19409555456,
  "cluster_span_fault_bytes": 337317888,
-[2026-12-12T11:00:42-05:00] --- db_tq4 mem=8G streaming=0 probes=16 ---
+ "cluster_stream_reads": 27,
+ "cluster_stream_bytes": 337309554,
+ "cluster_stream_resident_skips": 1572,
+ "cluster_stream_fallbacks": 0
+}
+[2026-12-29T20:12:27-05:00] table7 tq4 mem=12G streaming=0
+[2026-12-29T20:12:27-05:00] --- db_tq4 mem=12G streaming=0 probes=16 ---
+{
+ "queries": 100,
+ "probes": 16,
+ "dim": 128,
  "threads": 8,
  "warmup_queries": 80,
- "qps": 21.95,
- "p50_ms": 132.5,
- "p99_ms": 2377.6,
+ "puffin_files_evicted": 43,
+ "meminfo_before": {
+  "Dirty": "0 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after_warmup": {
+  "Dirty": "2832 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after": {
+  "Dirty": "1812 kB",
+  "Writeback": "0 kB"
+ },
+ "qps": 25.56,
+ "p50_ms": 56.5,
+ "p99_ms": 2548.4,
  "bytes_per_query": 3940352,
  "rchar_per_query": 1765058,
+ "read_syscalls": 4979,
  "syscalls_per_query": 49.79,
- "cluster_span_resident_bytes": 19605688320,
- "cluster_span_fault_bytes": 351379456,
-[2026-12-12T11:01:26-05:00] --- db_tq4 mem=8G streaming=1 probes=16 ---
+ "avg_syscall_bytes": 35450,
+ "cluster_cache_hits": 171,
+ "cluster_codes_fills": 1429,
+ "cluster_corpus_rows": 336270092,
+ "cluster_span_resident_bytes": 19457122304,
+ "cluster_span_fault_bytes": 349417472,
+ "cluster_stream_reads": 0,
+ "cluster_stream_bytes": 0,
+ "cluster_stream_resident_skips": 0,
+ "cluster_stream_fallbacks": 0
+}
+[2026-12-29T20:13:00-05:00] table7 tq4 mem=12G streaming=1
+[2026-12-29T20:13:00-05:00] --- db_tq4 mem=12G streaming=1 probes=16 ---
+{
+ "queries": 100,
+ "probes": 16,
+ "dim": 128,
  "threads": 8,
  "warmup_queries": 80,
- "qps": 56.28,
- "p50_ms": 129.8,
- "p99_ms": 248.1,
- "bytes_per_query": 3888906,
- "rchar_per_query": 5586303,
+ "puffin_files_evicted": 43,
+ "meminfo_before": {
+  "Dirty": "12 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after_warmup": {
+  "Dirty": "1068 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after": {
+  "Dirty": "1216 kB",
+  "Writeback": "0 kB"
+ },
+ "qps": 118.98,
+ "p50_ms": 56.8,
+ "p99_ms": 167.9,
+ "bytes_per_query": 3887596,
+ "rchar_per_query": 5586307,
+ "read_syscalls": 5115,
  "syscalls_per_query": 51.15,
- "cluster_span_resident_bytes": 19488145408,
+ "avg_syscall_bytes": 109214,
+ "cluster_cache_hits": 173,
+ "cluster_codes_fills": 1427,
+ "cluster_corpus_rows": 336270092,
+ "cluster_span_resident_bytes": 19221180416,
  "cluster_span_fault_bytes": 337317888,
-[2026-12-12T11:01:49-05:00] --- db_tq4 mem=4G streaming=0 probes=16 ---
+ "cluster_stream_reads": 27,
+ "cluster_stream_bytes": 337309554,
+ "cluster_stream_resident_skips": 1572,
+ "cluster_stream_fallbacks": 0
+}
+[2026-12-29T20:13:14-05:00] table7 tq4 mem=8G streaming=0
+[2026-12-29T20:13:14-05:00] --- db_tq4 mem=8G streaming=0 probes=16 ---
+{
+ "queries": 100,
+ "probes": 16,
+ "dim": 128,
  "threads": 8,
  "warmup_queries": 80,
- "qps": 1.65,
- "p50_ms": 4702.8,
- "p99_ms": 11095.4,
- "bytes_per_query": 86052127,
+ "puffin_files_evicted": 43,
+ "meminfo_before": {
+  "Dirty": "444 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after_warmup": {
+  "Dirty": "2616 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after": {
+  "Dirty": "2284 kB",
+  "Writeback": "0 kB"
+ },
+ "qps": 24.35,
+ "p50_ms": 55.5,
+ "p99_ms": 2828.2,
+ "bytes_per_query": 3940352,
  "rchar_per_query": 1765058,
+ "read_syscalls": 4979,
  "syscalls_per_query": 49.79,
- "cluster_span_resident_bytes": 12803858432,
- "cluster_span_fault_bytes": 7780139008,
-[2026-12-12T11:03:40-05:00] --- db_tq4 mem=4G streaming=1 probes=16 ---
+ "avg_syscall_bytes": 35450,
+ "cluster_cache_hits": 184,
+ "cluster_codes_fills": 1416,
+ "cluster_corpus_rows": 336270092,
+ "cluster_span_resident_bytes": 19343093760,
+ "cluster_span_fault_bytes": 358612992,
+ "cluster_stream_reads": 0,
+ "cluster_stream_bytes": 0,
+ "cluster_stream_resident_skips": 0,
+ "cluster_stream_fallbacks": 0
+}
+[2026-12-29T20:13:48-05:00] table7 tq4 mem=8G streaming=1
+[2026-12-29T20:13:48-05:00] --- db_tq4 mem=8G streaming=1 probes=16 ---
+{
+ "queries": 100,
+ "probes": 16,
+ "dim": 128,
  "threads": 8,
  "warmup_queries": 80,
- "qps": 18.59,
- "p50_ms": 350.2,
- "p99_ms": 1437.1,
- "bytes_per_query": 91332485,
- "rchar_per_query": 90487592,
- "syscalls_per_query": 78.29,
- "cluster_span_resident_bytes": 11266469888,
- "cluster_span_fault_bytes": 8076726272,
-[2026-12-12T11:04:10-05:00] === db_tq4 sweep complete ===
+ "puffin_files_evicted": 43,
+ "meminfo_before": {
+  "Dirty": "524 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after_warmup": {
+  "Dirty": "2504 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after": {
+  "Dirty": "2504 kB",
+  "Writeback": "0 kB"
+ },
+ "qps": 120.82,
+ "p50_ms": 56.7,
+ "p99_ms": 171.6,
+ "bytes_per_query": 3887596,
+ "rchar_per_query": 5584235,
+ "read_syscalls": 5115,
+ "syscalls_per_query": 51.15,
+ "avg_syscall_bytes": 109174,
+ "cluster_cache_hits": 151,
+ "cluster_codes_fills": 1449,
+ "cluster_corpus_rows": 336270092,
+ "cluster_span_resident_bytes": 19550371840,
+ "cluster_span_fault_bytes": 337317888,
+ "cluster_stream_reads": 27,
+ "cluster_stream_bytes": 337309554,
+ "cluster_stream_resident_skips": 1571,
+ "cluster_stream_fallbacks": 0
+}
+[2026-12-29T20:14:03-05:00] table7 tq4 mem=4G streaming=0
+[2026-12-29T20:14:03-05:00] --- db_tq4 mem=4G streaming=0 probes=16 ---
+{
+ "queries": 100,
+ "probes": 16,
+ "dim": 128,
+ "threads": 8,
+ "warmup_queries": 80,
+ "puffin_files_evicted": 43,
+ "meminfo_before": {
+  "Dirty": "0 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after_warmup": {
+  "Dirty": "1404 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after": {
+  "Dirty": "2608 kB",
+  "Writeback": "0 kB"
+ },
+ "qps": 1.51,
+ "p50_ms": 4857.3,
+ "p99_ms": 12898.0,
+ "bytes_per_query": 86863913,
+ "rchar_per_query": 1765058,
+ "read_syscalls": 4979,
+ "syscalls_per_query": 49.79,
+ "avg_syscall_bytes": 35450,
+ "cluster_cache_hits": 118,
+ "cluster_codes_fills": 1482,
+ "cluster_corpus_rows": 336270092,
+ "cluster_span_resident_bytes": 12625031168,
+ "cluster_span_fault_bytes": 7849652224,
+ "cluster_stream_reads": 0,
+ "cluster_stream_bytes": 0,
+ "cluster_stream_resident_skips": 0,
+ "cluster_stream_fallbacks": 0
+}
+[2026-12-29T20:15:50-05:00] table7 tq4 mem=4G streaming=1
+[2026-12-29T20:15:50-05:00] --- db_tq4 mem=4G streaming=1 probes=16 ---
+{
+ "queries": 100,
+ "probes": 16,
+ "dim": 128,
+ "threads": 8,
+ "warmup_queries": 80,
+ "puffin_files_evicted": 43,
+ "meminfo_before": {
+  "Dirty": "524 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after_warmup": {
+  "Dirty": "3208 kB",
+  "Writeback": "0 kB"
+ },
+ "meminfo_after": {
+  "Dirty": "3272 kB",
+  "Writeback": "0 kB"
+ },
+ "qps": 23.54,
+ "p50_ms": 293.8,
+ "p99_ms": 1106.3,
+ "bytes_per_query": 90783498,
+ "rchar_per_query": 90211425,
+ "read_syscalls": 7817,
+ "syscalls_per_query": 78.17,
+ "avg_syscall_bytes": 1154042,
+ "cluster_cache_hits": 178,
+ "cluster_codes_fills": 1422,
+ "cluster_corpus_rows": 336270092,
+ "cluster_span_resident_bytes": 11096055808,
+ "cluster_span_fault_bytes": 8006524928,
+ "cluster_stream_reads": 752,
+ "cluster_stream_bytes": 8375059112,
+ "cluster_stream_resident_skips": 826,
+ "cluster_stream_fallbacks": 0
+}

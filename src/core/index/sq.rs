@@ -166,14 +166,1197 @@ pub struct PreparedSqQuery<'a> {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+use crate::core::index::benoquant::hsum256_ps;
+
 #[inline]
-unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
+fn sq8_l2_sq_thresh(t: f32) -> f32 {
+    if !t.is_finite() {
+        f32::INFINITY
+    } else {
+        t * t * (1.0 + 1e-4) + 1e-6
+    }
+}
+
+#[inline]
+fn sq8_cosine_or_ip(is_ip: bool, dot: f32, q_norm_sq: f32, v_norm_sq: f32) -> f32 {
+    if is_ip {
+        -dot
+    } else {
+        let denom = (q_norm_sq * v_norm_sq).sqrt();
+        if denom > 1e-12 {
+            (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// 4-candidate batched AVX2+FMA L2 scan over contiguous SQ8 codes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn scan_l2_sq8_avx2<F>(
+    q_shifted: &[f32],
+    inv_scales: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    n: usize,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
     unsafe {
         use std::arch::x86_64::*;
-        let mut lanes = [0.0f32; 8];
-        _mm256_storeu_ps(lanes.as_mut_ptr(), v);
-        lanes.iter().sum()
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let mut threshold = initial_threshold;
+        let mut sq_thresh = sq8_l2_sq_thresh(threshold);
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(code_len) as *const i8, _MM_HINT_T0);
+                if code_len > 64 {
+                    _mm_prefetch(pf.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 64) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut acc2 = _mm256_setzero_ps();
+            let mut acc3 = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let qv = _mm256_loadu_ps(q_ptr.add(i));
+                let sv = _mm256_loadu_ps(s_ptr.add(i));
+
+                let v0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    c0.add(i) as *const __m128i
+                )));
+                let d0 = _mm256_fnmadd_ps(v0, sv, qv);
+                acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+
+                let v1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    c1.add(i) as *const __m128i
+                )));
+                let d1 = _mm256_fnmadd_ps(v1, sv, qv);
+                acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+
+                let v2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    c2.add(i) as *const __m128i
+                )));
+                let d2 = _mm256_fnmadd_ps(v2, sv, qv);
+                acc2 = _mm256_fmadd_ps(d2, d2, acc2);
+
+                let v3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                    c3.add(i) as *const __m128i
+                )));
+                let d3 = _mm256_fnmadd_ps(v3, sv, qv);
+                acc3 = _mm256_fmadd_ps(d3, d3, acc3);
+
+                i += 8;
+            }
+            let mut s0 = hsum256_ps(acc0);
+            let mut s1 = hsum256_ps(acc1);
+            let mut s2 = hsum256_ps(acc2);
+            let mut s3 = hsum256_ps(acc3);
+            while i < n {
+                let q = *q_ptr.add(i);
+                let sc = *s_ptr.add(i);
+                let d0 = q - (*c0.add(i) as f32) * sc;
+                let d1 = q - (*c1.add(i) as f32) * sc;
+                let d2 = q - (*c2.add(i) as f32) * sc;
+                let d3 = q - (*c3.add(i) as f32) * sc;
+                s0 += d0 * d0;
+                s1 += d1 * d1;
+                s2 += d2 * d2;
+                s3 += d3 * d3;
+                i += 1;
+            }
+            for (lane, dist_sq) in [s0, s1, s2, s3].into_iter().enumerate() {
+                if dist_sq <= sq_thresh {
+                    let dist = dist_sq.max(0.0).sqrt();
+                    if dist.is_finite() && dist < threshold {
+                        threshold = on_hit(local_id + lane, dist);
+                        sq_thresh = sq8_l2_sq_thresh(threshold);
+                    }
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let code = codes.get_unchecked(local_id * code_len..local_id * code_len + n);
+            let dist_sq = sq8_l2_sq_avx2(q_shifted, inv_scales, code);
+            if dist_sq <= sq_thresh {
+                let dist = dist_sq.max(0.0).sqrt();
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id, dist);
+                    sq_thresh = sq8_l2_sq_thresh(threshold);
+                }
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched AVX2+FMA dot/norm scan over contiguous SQ8 codes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_dot_norm_sq8_avx2<F>(
+    query: &[f32],
+    inv_scales: &[f32],
+    offsets: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    n: usize,
+    q_norm_sq: f32,
+    is_ip: bool,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = query.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let o_ptr = offsets.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(code_len) as *const i8, _MM_HINT_T0);
+                if code_len > 64 {
+                    _mm_prefetch(pf.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 64) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut dot0 = _mm256_setzero_ps();
+            let mut dot1 = _mm256_setzero_ps();
+            let mut dot2 = _mm256_setzero_ps();
+            let mut dot3 = _mm256_setzero_ps();
+            let mut norm0 = _mm256_setzero_ps();
+            let mut norm1 = _mm256_setzero_ps();
+            let mut norm2 = _mm256_setzero_ps();
+            let mut norm3 = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let qv = _mm256_loadu_ps(q_ptr.add(i));
+                let sv = _mm256_loadu_ps(s_ptr.add(i));
+                let ov = _mm256_loadu_ps(o_ptr.add(i));
+
+                let dec0 = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c0.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    ov,
+                );
+                dot0 = _mm256_fmadd_ps(qv, dec0, dot0);
+                norm0 = _mm256_fmadd_ps(dec0, dec0, norm0);
+
+                let dec1 = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c1.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    ov,
+                );
+                dot1 = _mm256_fmadd_ps(qv, dec1, dot1);
+                norm1 = _mm256_fmadd_ps(dec1, dec1, norm1);
+
+                let dec2 = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c2.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    ov,
+                );
+                dot2 = _mm256_fmadd_ps(qv, dec2, dot2);
+                norm2 = _mm256_fmadd_ps(dec2, dec2, norm2);
+
+                let dec3 = _mm256_fmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c3.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    ov,
+                );
+                dot3 = _mm256_fmadd_ps(qv, dec3, dot3);
+                norm3 = _mm256_fmadd_ps(dec3, dec3, norm3);
+
+                i += 8;
+            }
+            let mut dots = [
+                hsum256_ps(dot0),
+                hsum256_ps(dot1),
+                hsum256_ps(dot2),
+                hsum256_ps(dot3),
+            ];
+            let mut norms = [
+                hsum256_ps(norm0),
+                hsum256_ps(norm1),
+                hsum256_ps(norm2),
+                hsum256_ps(norm3),
+            ];
+            while i < n {
+                let q = *q_ptr.add(i);
+                let sc = *s_ptr.add(i);
+                let off = *o_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    let dec = (*cp.add(i) as f32) * sc + off;
+                    dots[lane] += q * dec;
+                    norms[lane] += dec * dec;
+                }
+                i += 1;
+            }
+            for lane in 0..4 {
+                let dist = sq8_cosine_or_ip(is_ip, dots[lane], q_norm_sq, norms[lane]);
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist);
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let code = codes.get_unchecked(local_id * code_len..local_id * code_len + n);
+            let (dot, v_norm_sq) = sq8_dot_norm_avx2(query, inv_scales, offsets, code);
+            let dist = sq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched AVX2+FMA L1 scan over contiguous SQ8 codes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn scan_l1_sq8_avx2<F>(
+    q_shifted: &[f32],
+    inv_scales: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    n: usize,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let sign_mask = _mm256_set1_ps(-0.0f32);
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(code_len) as *const i8, _MM_HINT_T0);
+                if code_len > 64 {
+                    _mm_prefetch(pf.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 64) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut acc2 = _mm256_setzero_ps();
+            let mut acc3 = _mm256_setzero_ps();
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let qv = _mm256_loadu_ps(q_ptr.add(i));
+                let sv = _mm256_loadu_ps(s_ptr.add(i));
+
+                let d0 = _mm256_fnmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c0.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    qv,
+                );
+                acc0 = _mm256_add_ps(acc0, _mm256_andnot_ps(sign_mask, d0));
+
+                let d1 = _mm256_fnmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c1.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    qv,
+                );
+                acc1 = _mm256_add_ps(acc1, _mm256_andnot_ps(sign_mask, d1));
+
+                let d2 = _mm256_fnmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c2.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    qv,
+                );
+                acc2 = _mm256_add_ps(acc2, _mm256_andnot_ps(sign_mask, d2));
+
+                let d3 = _mm256_fnmadd_ps(
+                    _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        c3.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    qv,
+                );
+                acc3 = _mm256_add_ps(acc3, _mm256_andnot_ps(sign_mask, d3));
+
+                i += 8;
+            }
+            let mut sums = [
+                hsum256_ps(acc0),
+                hsum256_ps(acc1),
+                hsum256_ps(acc2),
+                hsum256_ps(acc3),
+            ];
+            while i < n {
+                let q = *q_ptr.add(i);
+                let sc = *s_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    sums[lane] += (q - (*cp.add(i) as f32) * sc).abs();
+                }
+                i += 1;
+            }
+            for (lane, dist) in sums.into_iter().enumerate() {
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist.max(0.0));
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let code = codes.get_unchecked(local_id * code_len..local_id * code_len + n);
+            let dist = sq8_l1_avx2(q_shifted, inv_scales, code);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist.max(0.0));
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched AVX-512F L2 scan over contiguous SQ8 codes (16 lanes/reg).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn scan_l2_sq8_avx512<F>(
+    q_shifted: &[f32],
+    inv_scales: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    n: usize,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let mut threshold = initial_threshold;
+        let mut sq_thresh = sq8_l2_sq_thresh(threshold);
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(code_len) as *const i8, _MM_HINT_T0);
+                if code_len > 64 {
+                    _mm_prefetch(pf.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 64) as *const i8, _MM_HINT_T0);
+                }
+                if code_len > 128 {
+                    _mm_prefetch(pf.add(128) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 128) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut acc0 = _mm512_setzero_ps();
+            let mut acc1 = _mm512_setzero_ps();
+            let mut acc2 = _mm512_setzero_ps();
+            let mut acc3 = _mm512_setzero_ps();
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let qv = _mm512_loadu_ps(q_ptr.add(i));
+                let sv = _mm512_loadu_ps(s_ptr.add(i));
+
+                let v0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                    c0.add(i) as *const __m128i
+                )));
+                let d0 = _mm512_fnmadd_ps(v0, sv, qv);
+                acc0 = _mm512_fmadd_ps(d0, d0, acc0);
+
+                let v1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                    c1.add(i) as *const __m128i
+                )));
+                let d1 = _mm512_fnmadd_ps(v1, sv, qv);
+                acc1 = _mm512_fmadd_ps(d1, d1, acc1);
+
+                let v2 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                    c2.add(i) as *const __m128i
+                )));
+                let d2 = _mm512_fnmadd_ps(v2, sv, qv);
+                acc2 = _mm512_fmadd_ps(d2, d2, acc2);
+
+                let v3 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                    c3.add(i) as *const __m128i
+                )));
+                let d3 = _mm512_fnmadd_ps(v3, sv, qv);
+                acc3 = _mm512_fmadd_ps(d3, d3, acc3);
+
+                i += 16;
+            }
+            let mut s0 = _mm512_reduce_add_ps(acc0);
+            let mut s1 = _mm512_reduce_add_ps(acc1);
+            let mut s2 = _mm512_reduce_add_ps(acc2);
+            let mut s3 = _mm512_reduce_add_ps(acc3);
+            while i < n {
+                let q = *q_ptr.add(i);
+                let sc = *s_ptr.add(i);
+                let d0 = q - (*c0.add(i) as f32) * sc;
+                let d1 = q - (*c1.add(i) as f32) * sc;
+                let d2 = q - (*c2.add(i) as f32) * sc;
+                let d3 = q - (*c3.add(i) as f32) * sc;
+                s0 += d0 * d0;
+                s1 += d1 * d1;
+                s2 += d2 * d2;
+                s3 += d3 * d3;
+                i += 1;
+            }
+            for (lane, dist_sq) in [s0, s1, s2, s3].into_iter().enumerate() {
+                if dist_sq <= sq_thresh {
+                    let dist = dist_sq.max(0.0).sqrt();
+                    if dist.is_finite() && dist < threshold {
+                        threshold = on_hit(local_id + lane, dist);
+                        sq_thresh = sq8_l2_sq_thresh(threshold);
+                    }
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let c = base_ptr.add(local_id * code_len);
+            let mut acc = _mm512_setzero_ps();
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let qv = _mm512_loadu_ps(q_ptr.add(i));
+                let sv = _mm512_loadu_ps(s_ptr.add(i));
+                let v = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                    c.add(i) as *const __m128i
+                )));
+                let d = _mm512_fnmadd_ps(v, sv, qv);
+                acc = _mm512_fmadd_ps(d, d, acc);
+                i += 16;
+            }
+            let mut dist_sq = _mm512_reduce_add_ps(acc);
+            while i < n {
+                let d = *q_ptr.add(i) - (*c.add(i) as f32) * *s_ptr.add(i);
+                dist_sq += d * d;
+                i += 1;
+            }
+            if dist_sq <= sq_thresh {
+                let dist = dist_sq.max(0.0).sqrt();
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id, dist);
+                    sq_thresh = sq8_l2_sq_thresh(threshold);
+                }
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched AVX-512F dot/norm scan over contiguous SQ8 codes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_dot_norm_sq8_avx512<F>(
+    query: &[f32],
+    inv_scales: &[f32],
+    offsets: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    n: usize,
+    q_norm_sq: f32,
+    is_ip: bool,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = query.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let o_ptr = offsets.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(code_len) as *const i8, _MM_HINT_T0);
+                if code_len > 64 {
+                    _mm_prefetch(pf.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 64) as *const i8, _MM_HINT_T0);
+                }
+                if code_len > 128 {
+                    _mm_prefetch(pf.add(128) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 128) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut dot0 = _mm512_setzero_ps();
+            let mut dot1 = _mm512_setzero_ps();
+            let mut dot2 = _mm512_setzero_ps();
+            let mut dot3 = _mm512_setzero_ps();
+            let mut norm0 = _mm512_setzero_ps();
+            let mut norm1 = _mm512_setzero_ps();
+            let mut norm2 = _mm512_setzero_ps();
+            let mut norm3 = _mm512_setzero_ps();
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let qv = _mm512_loadu_ps(q_ptr.add(i));
+                let sv = _mm512_loadu_ps(s_ptr.add(i));
+                let ov = _mm512_loadu_ps(o_ptr.add(i));
+
+                let dec0 = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c0.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    ov,
+                );
+                dot0 = _mm512_fmadd_ps(qv, dec0, dot0);
+                norm0 = _mm512_fmadd_ps(dec0, dec0, norm0);
+
+                let dec1 = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c1.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    ov,
+                );
+                dot1 = _mm512_fmadd_ps(qv, dec1, dot1);
+                norm1 = _mm512_fmadd_ps(dec1, dec1, norm1);
+
+                let dec2 = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c2.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    ov,
+                );
+                dot2 = _mm512_fmadd_ps(qv, dec2, dot2);
+                norm2 = _mm512_fmadd_ps(dec2, dec2, norm2);
+
+                let dec3 = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c3.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    ov,
+                );
+                dot3 = _mm512_fmadd_ps(qv, dec3, dot3);
+                norm3 = _mm512_fmadd_ps(dec3, dec3, norm3);
+
+                i += 16;
+            }
+            let mut dots = [
+                _mm512_reduce_add_ps(dot0),
+                _mm512_reduce_add_ps(dot1),
+                _mm512_reduce_add_ps(dot2),
+                _mm512_reduce_add_ps(dot3),
+            ];
+            let mut norms = [
+                _mm512_reduce_add_ps(norm0),
+                _mm512_reduce_add_ps(norm1),
+                _mm512_reduce_add_ps(norm2),
+                _mm512_reduce_add_ps(norm3),
+            ];
+            while i < n {
+                let q = *q_ptr.add(i);
+                let sc = *s_ptr.add(i);
+                let off = *o_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    let dec = (*cp.add(i) as f32) * sc + off;
+                    dots[lane] += q * dec;
+                    norms[lane] += dec * dec;
+                }
+                i += 1;
+            }
+            for lane in 0..4 {
+                let dist = sq8_cosine_or_ip(is_ip, dots[lane], q_norm_sq, norms[lane]);
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist);
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let c = base_ptr.add(local_id * code_len);
+            let mut dot_acc = _mm512_setzero_ps();
+            let mut norm_acc = _mm512_setzero_ps();
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let qv = _mm512_loadu_ps(q_ptr.add(i));
+                let sv = _mm512_loadu_ps(s_ptr.add(i));
+                let ov = _mm512_loadu_ps(o_ptr.add(i));
+                let dec = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    ov,
+                );
+                dot_acc = _mm512_fmadd_ps(qv, dec, dot_acc);
+                norm_acc = _mm512_fmadd_ps(dec, dec, norm_acc);
+                i += 16;
+            }
+            let mut dot = _mm512_reduce_add_ps(dot_acc);
+            let mut v_norm_sq = _mm512_reduce_add_ps(norm_acc);
+            while i < n {
+                let dec = (*c.add(i) as f32) * *s_ptr.add(i) + *o_ptr.add(i);
+                dot += *q_ptr.add(i) * dec;
+                v_norm_sq += dec * dec;
+                i += 1;
+            }
+            let dist = sq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched AVX-512F L1 scan over contiguous SQ8 codes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn scan_l1_sq8_avx512<F>(
+    q_shifted: &[f32],
+    inv_scales: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    n: usize,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::x86_64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let sign_mask = _mm512_set1_epi32(i32::MIN);
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pf.add(code_len) as *const i8, _MM_HINT_T0);
+                if code_len > 64 {
+                    _mm_prefetch(pf.add(64) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 64) as *const i8, _MM_HINT_T0);
+                }
+                if code_len > 128 {
+                    _mm_prefetch(pf.add(128) as *const i8, _MM_HINT_T0);
+                    _mm_prefetch(pf.add(code_len + 128) as *const i8, _MM_HINT_T0);
+                }
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut acc0 = _mm512_setzero_ps();
+            let mut acc1 = _mm512_setzero_ps();
+            let mut acc2 = _mm512_setzero_ps();
+            let mut acc3 = _mm512_setzero_ps();
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let qv = _mm512_loadu_ps(q_ptr.add(i));
+                let sv = _mm512_loadu_ps(s_ptr.add(i));
+
+                let d0 = _mm512_fnmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c0.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    qv,
+                );
+                acc0 = _mm512_add_ps(
+                    acc0,
+                    _mm512_castsi512_ps(_mm512_andnot_epi32(sign_mask, _mm512_castps_si512(d0))),
+                );
+
+                let d1 = _mm512_fnmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c1.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    qv,
+                );
+                acc1 = _mm512_add_ps(
+                    acc1,
+                    _mm512_castsi512_ps(_mm512_andnot_epi32(sign_mask, _mm512_castps_si512(d1))),
+                );
+
+                let d2 = _mm512_fnmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c2.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    qv,
+                );
+                acc2 = _mm512_add_ps(
+                    acc2,
+                    _mm512_castsi512_ps(_mm512_andnot_epi32(sign_mask, _mm512_castps_si512(d2))),
+                );
+
+                let d3 = _mm512_fnmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c3.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    qv,
+                );
+                acc3 = _mm512_add_ps(
+                    acc3,
+                    _mm512_castsi512_ps(_mm512_andnot_epi32(sign_mask, _mm512_castps_si512(d3))),
+                );
+
+                i += 16;
+            }
+            let mut sums = [
+                _mm512_reduce_add_ps(acc0),
+                _mm512_reduce_add_ps(acc1),
+                _mm512_reduce_add_ps(acc2),
+                _mm512_reduce_add_ps(acc3),
+            ];
+            while i < n {
+                let q = *q_ptr.add(i);
+                let sc = *s_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    sums[lane] += (q - (*cp.add(i) as f32) * sc).abs();
+                }
+                i += 1;
+            }
+            for (lane, dist) in sums.into_iter().enumerate() {
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist.max(0.0));
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let c = base_ptr.add(local_id * code_len);
+            let mut acc = _mm512_setzero_ps();
+            let mut i = 0usize;
+            while i + 16 <= n {
+                let qv = _mm512_loadu_ps(q_ptr.add(i));
+                let sv = _mm512_loadu_ps(s_ptr.add(i));
+                let d = _mm512_fnmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                        c.add(i) as *const __m128i
+                    ))),
+                    sv,
+                    qv,
+                );
+                acc = _mm512_add_ps(
+                    acc,
+                    _mm512_castsi512_ps(_mm512_andnot_epi32(sign_mask, _mm512_castps_si512(d))),
+                );
+                i += 16;
+            }
+            let mut dist = _mm512_reduce_add_ps(acc);
+            while i < n {
+                dist += (*q_ptr.add(i) - (*c.add(i) as f32) * *s_ptr.add(i)).abs();
+                i += 1;
+            }
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist.max(0.0));
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// Software prefetch helper for ARM64 NEON SQ8 scans.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn prefetch_sq8_neon(ptr: *const u8, code_len: usize) {
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, readonly, preserves_flags)
+        );
+        if code_len > 64 {
+            core::arch::asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) ptr.add(64),
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+    }
+}
+
+/// 4-candidate batched ARM64 NEON L2 scan over contiguous SQ8 codes.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scan_l2_sq8_neon<F>(
+    q_shifted: &[f32],
+    inv_scales: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    n: usize,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::aarch64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let mut threshold = initial_threshold;
+        let mut sq_thresh = sq8_l2_sq_thresh(threshold);
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                prefetch_sq8_neon(pf, code_len);
+                prefetch_sq8_neon(pf.add(code_len), code_len);
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let q0 = vld1q_f32(q_ptr.add(i));
+                let q1 = vld1q_f32(q_ptr.add(i + 4));
+                let s0 = vld1q_f32(s_ptr.add(i));
+                let s1 = vld1q_f32(s_ptr.add(i + 4));
+                macro_rules! l2_cand {
+                    ($c:expr, $acc:expr) => {{
+                        let c16 = vmovl_u8(vld1_u8($c.add(i)));
+                        let d0 = vfmsq_f32(q0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16))), s0);
+                        let d1 = vfmsq_f32(q1, vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16))), s1);
+                        $acc = vfmaq_f32($acc, d0, d0);
+                        $acc = vfmaq_f32($acc, d1, d1);
+                    }};
+                }
+                l2_cand!(c0, acc0);
+                l2_cand!(c1, acc1);
+                l2_cand!(c2, acc2);
+                l2_cand!(c3, acc3);
+                i += 8;
+            }
+            let mut sums = [
+                vaddvq_f32(acc0),
+                vaddvq_f32(acc1),
+                vaddvq_f32(acc2),
+                vaddvq_f32(acc3),
+            ];
+            while i < n {
+                let q = *q_ptr.add(i);
+                let sc = *s_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    let d = q - (*cp.add(i) as f32) * sc;
+                    sums[lane] += d * d;
+                }
+                i += 1;
+            }
+            for (lane, dist_sq) in sums.into_iter().enumerate() {
+                if dist_sq <= sq_thresh {
+                    let dist = dist_sq.max(0.0).sqrt();
+                    if dist.is_finite() && dist < threshold {
+                        threshold = on_hit(local_id + lane, dist);
+                        sq_thresh = sq8_l2_sq_thresh(threshold);
+                    }
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let code = codes.get_unchecked(local_id * code_len..local_id * code_len + n);
+            let dist_sq = sq8_l2_sq_neon(q_shifted, inv_scales, code);
+            if dist_sq <= sq_thresh {
+                let dist = dist_sq.max(0.0).sqrt();
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id, dist);
+                    sq_thresh = sq8_l2_sq_thresh(threshold);
+                }
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched ARM64 NEON dot/norm scan over contiguous SQ8 codes.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_dot_norm_sq8_neon<F>(
+    query: &[f32],
+    inv_scales: &[f32],
+    offsets: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    n: usize,
+    q_norm_sq: f32,
+    is_ip: bool,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::aarch64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = query.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let o_ptr = offsets.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                prefetch_sq8_neon(pf, code_len);
+                prefetch_sq8_neon(pf.add(code_len), code_len);
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut dot0 = vdupq_n_f32(0.0);
+            let mut dot1 = vdupq_n_f32(0.0);
+            let mut dot2 = vdupq_n_f32(0.0);
+            let mut dot3 = vdupq_n_f32(0.0);
+            let mut norm0 = vdupq_n_f32(0.0);
+            let mut norm1 = vdupq_n_f32(0.0);
+            let mut norm2 = vdupq_n_f32(0.0);
+            let mut norm3 = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let q0 = vld1q_f32(q_ptr.add(i));
+                let q1 = vld1q_f32(q_ptr.add(i + 4));
+                let s0 = vld1q_f32(s_ptr.add(i));
+                let s1 = vld1q_f32(s_ptr.add(i + 4));
+                let o0 = vld1q_f32(o_ptr.add(i));
+                let o1 = vld1q_f32(o_ptr.add(i + 4));
+                macro_rules! dn_cand {
+                    ($c:expr, $dot:expr, $norm:expr) => {{
+                        let c16 = vmovl_u8(vld1_u8($c.add(i)));
+                        let dec0 = vfmaq_f32(o0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16))), s0);
+                        let dec1 = vfmaq_f32(o1, vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16))), s1);
+                        $dot = vfmaq_f32($dot, q0, dec0);
+                        $dot = vfmaq_f32($dot, q1, dec1);
+                        $norm = vfmaq_f32($norm, dec0, dec0);
+                        $norm = vfmaq_f32($norm, dec1, dec1);
+                    }};
+                }
+                dn_cand!(c0, dot0, norm0);
+                dn_cand!(c1, dot1, norm1);
+                dn_cand!(c2, dot2, norm2);
+                dn_cand!(c3, dot3, norm3);
+                i += 8;
+            }
+            let mut dots = [
+                vaddvq_f32(dot0),
+                vaddvq_f32(dot1),
+                vaddvq_f32(dot2),
+                vaddvq_f32(dot3),
+            ];
+            let mut norms = [
+                vaddvq_f32(norm0),
+                vaddvq_f32(norm1),
+                vaddvq_f32(norm2),
+                vaddvq_f32(norm3),
+            ];
+            while i < n {
+                let q = *q_ptr.add(i);
+                let sc = *s_ptr.add(i);
+                let off = *o_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    let dec = (*cp.add(i) as f32) * sc + off;
+                    dots[lane] += q * dec;
+                    norms[lane] += dec * dec;
+                }
+                i += 1;
+            }
+            for lane in 0..4 {
+                let dist = sq8_cosine_or_ip(is_ip, dots[lane], q_norm_sq, norms[lane]);
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist);
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let code = codes.get_unchecked(local_id * code_len..local_id * code_len + n);
+            let (dot, v_norm_sq) = sq8_dot_norm_neon(query, inv_scales, offsets, code);
+            let dist = sq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist);
+            }
+            local_id += 1;
+        }
+    }
+}
+
+/// 4-candidate batched ARM64 NEON L1 scan over contiguous SQ8 codes.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn scan_l1_sq8_neon<F>(
+    q_shifted: &[f32],
+    inv_scales: &[f32],
+    codes: &[u8],
+    code_len: usize,
+    n: usize,
+    initial_threshold: f32,
+    on_hit: &mut F,
+) where
+    F: FnMut(usize, f32) -> f32,
+{
+    unsafe {
+        use std::arch::aarch64::*;
+        let num_vecs = codes.len() / code_len;
+        let q_ptr = q_shifted.as_ptr();
+        let s_ptr = inv_scales.as_ptr();
+        let base_ptr = codes.as_ptr();
+        let mut threshold = initial_threshold;
+        let mut local_id = 0usize;
+
+        while local_id + 4 <= num_vecs {
+            if local_id + 12 <= num_vecs {
+                let pf = base_ptr.add((local_id + 8) * code_len);
+                prefetch_sq8_neon(pf, code_len);
+                prefetch_sq8_neon(pf.add(code_len), code_len);
+            }
+            let c0 = base_ptr.add(local_id * code_len);
+            let c1 = c0.add(code_len);
+            let c2 = c1.add(code_len);
+            let c3 = c2.add(code_len);
+
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let mut i = 0usize;
+            while i + 8 <= n {
+                let q0 = vld1q_f32(q_ptr.add(i));
+                let q1 = vld1q_f32(q_ptr.add(i + 4));
+                let s0 = vld1q_f32(s_ptr.add(i));
+                let s1 = vld1q_f32(s_ptr.add(i + 4));
+                macro_rules! l1_cand {
+                    ($c:expr, $acc:expr) => {{
+                        let c16 = vmovl_u8(vld1_u8($c.add(i)));
+                        let d0 = vfmsq_f32(q0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16))), s0);
+                        let d1 = vfmsq_f32(q1, vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16))), s1);
+                        $acc = vaddq_f32($acc, vabsq_f32(d0));
+                        $acc = vaddq_f32($acc, vabsq_f32(d1));
+                    }};
+                }
+                l1_cand!(c0, acc0);
+                l1_cand!(c1, acc1);
+                l1_cand!(c2, acc2);
+                l1_cand!(c3, acc3);
+                i += 8;
+            }
+            let mut sums = [
+                vaddvq_f32(acc0),
+                vaddvq_f32(acc1),
+                vaddvq_f32(acc2),
+                vaddvq_f32(acc3),
+            ];
+            while i < n {
+                let q = *q_ptr.add(i);
+                let sc = *s_ptr.add(i);
+                for (lane, cp) in [c0, c1, c2, c3].into_iter().enumerate() {
+                    sums[lane] += (q - (*cp.add(i) as f32) * sc).abs();
+                }
+                i += 1;
+            }
+            for (lane, dist) in sums.into_iter().enumerate() {
+                if dist.is_finite() && dist < threshold {
+                    threshold = on_hit(local_id + lane, dist.max(0.0));
+                }
+            }
+            local_id += 4;
+        }
+        while local_id < num_vecs {
+            let code = codes.get_unchecked(local_id * code_len..local_id * code_len + n);
+            let dist = sq8_l1_neon(q_shifted, inv_scales, code);
+            if dist.is_finite() && dist < threshold {
+                threshold = on_hit(local_id, dist.max(0.0));
+            }
+            local_id += 1;
+        }
     }
 }
 
@@ -466,7 +1649,8 @@ unsafe fn sq8_l1_neon(q_shifted: &[f32], inv_scales: &[f32], code: &[u8]) -> f32
 impl<'a> PreparedSqQuery<'a> {
     /// Evaluate calibrated asymmetric distance against a stored SQ8 code.
     /// Dispatches to AVX2+FMA on x86_64 and NEON on aarch64 so per-segment HNSW
-    /// traversal gets full SIMD parity. Guaranteed finite and non-negative.
+    /// traversal gets full SIMD parity. Guaranteed finite (and non-negative
+    /// for all metrics except `InnerProduct`, which returns `-dot` for MIPS).
     #[inline]
     pub fn distance(&self, encoded: &[u8]) -> f32 {
         let n = self
@@ -643,7 +1827,11 @@ impl<'a> PreparedSqQuery<'a> {
         };
 
         if dist.is_finite() {
-            dist.max(0.0)
+            if self.metric == VectorMetric::InnerProduct {
+                dist
+            } else {
+                dist.max(0.0)
+            }
         } else {
             f32::MAX
         }
@@ -676,6 +1864,9 @@ impl<'a> PreparedSqQuery<'a> {
             return;
         }
 
+        #[cfg(target_arch = "aarch64")]
+        let threshold = initial_threshold;
+        #[cfg(not(target_arch = "aarch64"))]
         let mut threshold = initial_threshold;
 
         #[cfg(target_arch = "aarch64")]
@@ -683,57 +1874,48 @@ impl<'a> PreparedSqQuery<'a> {
             let inv_scales = &self.encoder.inv_scales[..n];
             match self.metric {
                 VectorMetric::Cosine | VectorMetric::InnerProduct => {
-                    let query = &self.query[..n];
-                    let offsets = &self.encoder.offsets[..n];
-                    for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                        // SAFETY: NEON is mandatory baseline on aarch64.
-                        let (dot, v_norm_sq) =
-                            unsafe { sq8_dot_norm_neon(query, inv_scales, offsets, &code[..n]) };
-                        let dist = if self.metric == VectorMetric::InnerProduct {
-                            -dot
-                        } else {
-                            let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                            if denom > 1e-12 {
-                                (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
-                            } else {
-                                1.0
-                            }
-                        };
-                        if dist.is_finite() && dist < threshold {
-                            threshold = on_hit(local_id, dist);
-                        }
+                    // SAFETY: NEON is mandatory baseline on aarch64 and `n <= code_len`.
+                    unsafe {
+                        scan_dot_norm_sq8_neon(
+                            &self.query[..n],
+                            inv_scales,
+                            &self.encoder.offsets[..n],
+                            codes,
+                            code_len,
+                            n,
+                            self.q_norm_sq,
+                            self.metric == VectorMetric::InnerProduct,
+                            threshold,
+                            &mut on_hit,
+                        );
                     }
                 }
                 VectorMetric::L1 => {
-                    let q_shifted = &self.q_shifted[..n];
-                    for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                        // SAFETY: NEON is mandatory baseline on aarch64.
-                        let dist = unsafe { sq8_l1_neon(q_shifted, inv_scales, &code[..n]) };
-                        if dist.is_finite() && dist < threshold {
-                            threshold = on_hit(local_id, dist.max(0.0));
-                        }
+                    // SAFETY: NEON is mandatory baseline on aarch64 and `n <= code_len`.
+                    unsafe {
+                        scan_l1_sq8_neon(
+                            &self.q_shifted[..n],
+                            inv_scales,
+                            codes,
+                            code_len,
+                            n,
+                            threshold,
+                            &mut on_hit,
+                        );
                     }
                 }
                 _ => {
-                    let q_shifted = &self.q_shifted[..n];
-                    let to_sq_thresh = |t: f32| -> f32 {
-                        if !t.is_finite() {
-                            f32::INFINITY
-                        } else {
-                            t * t * (1.0 + 1e-4) + 1e-6
-                        }
-                    };
-                    let mut sq_thresh = to_sq_thresh(threshold);
-                    for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                        // SAFETY: NEON is mandatory baseline on aarch64.
-                        let dist_sq = unsafe { sq8_l2_sq_neon(q_shifted, inv_scales, &code[..n]) };
-                        if dist_sq <= sq_thresh {
-                            let dist = dist_sq.max(0.0).sqrt();
-                            if dist.is_finite() && dist < threshold {
-                                threshold = on_hit(local_id, dist);
-                                sq_thresh = to_sq_thresh(threshold);
-                            }
-                        }
+                    // SAFETY: NEON is mandatory baseline on aarch64 and `n <= code_len`.
+                    unsafe {
+                        scan_l2_sq8_neon(
+                            &self.q_shifted[..n],
+                            inv_scales,
+                            codes,
+                            code_len,
+                            n,
+                            threshold,
+                            &mut on_hit,
+                        );
                     }
                 }
             }
@@ -742,76 +1924,107 @@ impl<'a> PreparedSqQuery<'a> {
         #[cfg(not(target_arch = "aarch64"))]
         {
             #[cfg(target_arch = "x86_64")]
-            let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
-            #[cfg(not(target_arch = "x86_64"))]
-            let use_avx2 = false;
-
-            if use_avx2 {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    let inv_scales = &self.encoder.inv_scales[..n];
+            {
+                let inv_scales = &self.encoder.inv_scales[..n];
+                if is_x86_feature_detected!("avx512f") {
                     match self.metric {
                         VectorMetric::Cosine | VectorMetric::InnerProduct => {
-                            let query = &self.query[..n];
-                            let offsets = &self.encoder.offsets[..n];
-                            for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                                // SAFETY: `avx2` and `fma` were verified above.
-                                let (dot, v_norm_sq) = unsafe {
-                                    sq8_dot_norm_avx2(query, inv_scales, offsets, &code[..n])
-                                };
-                                let dist = if self.metric == VectorMetric::InnerProduct {
-                                    -dot
-                                } else {
-                                    let denom = (self.q_norm_sq * v_norm_sq).sqrt();
-                                    if denom > 1e-12 {
-                                        (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
-                                    } else {
-                                        1.0
-                                    }
-                                };
-                                if dist.is_finite() && dist < threshold {
-                                    threshold = on_hit(local_id, dist);
-                                }
+                            // SAFETY: `avx512f` verified above and `n <= code_len`.
+                            unsafe {
+                                scan_dot_norm_sq8_avx512(
+                                    &self.query[..n],
+                                    inv_scales,
+                                    &self.encoder.offsets[..n],
+                                    codes,
+                                    code_len,
+                                    n,
+                                    self.q_norm_sq,
+                                    self.metric == VectorMetric::InnerProduct,
+                                    threshold,
+                                    &mut on_hit,
+                                );
                             }
-                            return;
                         }
                         VectorMetric::L1 => {
-                            let q_shifted = &self.q_shifted[..n];
-                            for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                                // SAFETY: `avx2` and `fma` were verified above.
-                                let dist =
-                                    unsafe { sq8_l1_avx2(q_shifted, inv_scales, &code[..n]) };
-                                if dist.is_finite() && dist < threshold {
-                                    threshold = on_hit(local_id, dist.max(0.0));
-                                }
+                            // SAFETY: `avx512f` verified above and `n <= code_len`.
+                            unsafe {
+                                scan_l1_sq8_avx512(
+                                    &self.q_shifted[..n],
+                                    inv_scales,
+                                    codes,
+                                    code_len,
+                                    n,
+                                    threshold,
+                                    &mut on_hit,
+                                );
                             }
-                            return;
                         }
                         _ => {
-                            let q_shifted = &self.q_shifted[..n];
-                            let to_sq_thresh = |t: f32| -> f32 {
-                                if !t.is_finite() {
-                                    f32::INFINITY
-                                } else {
-                                    t * t * (1.0 + 1e-4) + 1e-6
-                                }
-                            };
-                            let mut sq_thresh = to_sq_thresh(threshold);
-                            for (local_id, code) in codes.chunks_exact(code_len).enumerate() {
-                                // SAFETY: `avx2` and `fma` were verified above.
-                                let dist_sq =
-                                    unsafe { sq8_l2_sq_avx2(q_shifted, inv_scales, &code[..n]) };
-                                if dist_sq <= sq_thresh {
-                                    let dist = dist_sq.max(0.0).sqrt();
-                                    if dist.is_finite() && dist < threshold {
-                                        threshold = on_hit(local_id, dist);
-                                        sq_thresh = to_sq_thresh(threshold);
-                                    }
-                                }
+                            // SAFETY: `avx512f` verified above and `n <= code_len`.
+                            unsafe {
+                                scan_l2_sq8_avx512(
+                                    &self.q_shifted[..n],
+                                    inv_scales,
+                                    codes,
+                                    code_len,
+                                    n,
+                                    threshold,
+                                    &mut on_hit,
+                                );
                             }
-                            return;
                         }
                     }
+                    return;
+                }
+                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                    match self.metric {
+                        VectorMetric::Cosine | VectorMetric::InnerProduct => {
+                            // SAFETY: `avx2` + `fma` verified above and `n <= code_len`.
+                            unsafe {
+                                scan_dot_norm_sq8_avx2(
+                                    &self.query[..n],
+                                    inv_scales,
+                                    &self.encoder.offsets[..n],
+                                    codes,
+                                    code_len,
+                                    n,
+                                    self.q_norm_sq,
+                                    self.metric == VectorMetric::InnerProduct,
+                                    threshold,
+                                    &mut on_hit,
+                                );
+                            }
+                        }
+                        VectorMetric::L1 => {
+                            // SAFETY: `avx2` + `fma` verified above and `n <= code_len`.
+                            unsafe {
+                                scan_l1_sq8_avx2(
+                                    &self.q_shifted[..n],
+                                    inv_scales,
+                                    codes,
+                                    code_len,
+                                    n,
+                                    threshold,
+                                    &mut on_hit,
+                                );
+                            }
+                        }
+                        _ => {
+                            // SAFETY: `avx2` + `fma` verified above and `n <= code_len`.
+                            unsafe {
+                                scan_l2_sq8_avx2(
+                                    &self.q_shifted[..n],
+                                    inv_scales,
+                                    codes,
+                                    code_len,
+                                    n,
+                                    threshold,
+                                    &mut on_hit,
+                                );
+                            }
+                        }
+                    }
+                    return;
                 }
             }
 
@@ -1070,6 +2283,51 @@ mod tests {
                     f32::INFINITY
                 });
                 assert_eq!(scanned.len(), vectors.len());
+                for (id, dist) in scanned {
+                    let ref_dist = prep.distance(&encoded[id]);
+                    assert!(
+                        (dist - ref_dist).abs() < 1e-3,
+                        "metric={metric:?} dim={dim} id={id}: scan {dist} != ref {ref_dist}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sq8_batched_scan_covers_tails_and_all_metrics() {
+        for dim in [15usize, 16, 17, 64, 128, 131] {
+            let mut rng_state: u64 = 0x1234_5678 + dim as u64;
+            let mut rand_f32 = || {
+                rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((rng_state >> 33) as f32 / (1u32 << 31) as f32) * 8.0 - 4.0
+            };
+            // 7 vectors exercises the 4-candidate batched path and 3-vector tail.
+            let vectors: Vec<Vec<f32>> = (0..7)
+                .map(|_| (0..dim).map(|_| rand_f32()).collect())
+                .collect();
+            let q = vectors[3].clone();
+
+            for metric in [
+                VectorMetric::L2,
+                VectorMetric::Cosine,
+                VectorMetric::InnerProduct,
+                VectorMetric::L1,
+            ] {
+                let enc = SqEncoder::train(&vectors, 8, metric).unwrap();
+                let encoded: Vec<Vec<u8>> = vectors.iter().map(|v| enc.encode(v)).collect();
+                let code_len = encoded[0].len();
+                let mut flat = Vec::with_capacity(encoded.len() * code_len);
+                for c in &encoded {
+                    flat.extend_from_slice(c);
+                }
+                let prep = enc.prepare_query(&q, metric);
+                let mut scanned = Vec::new();
+                prep.scan_codes(&flat, code_len, f32::INFINITY, |id, dist| {
+                    scanned.push((id, dist));
+                    f32::INFINITY
+                });
+                assert_eq!(scanned.len(), vectors.len(), "metric={metric:?} dim={dim}");
                 for (id, dist) in scanned {
                     let ref_dist = prep.distance(&encoded[id]);
                     assert!(

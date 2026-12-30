@@ -7,7 +7,7 @@ BenoDB provides a high-performance Python API for batch vector distance computat
 > [!NOTE]
 > **Table Vector Search vs. Standalone Kernels:**
 > - For **Table Vector Search via SQL** (using standard PostgreSQL pgvector operators `<=>`, `<->`, `<#>` in DataFusion), see the [pgvector SQL Guide](PGVECTOR_SQL_GUIDE.md).
-> - For **Table Vector Search via Python** (`table.vector_search()`, `table.hybrid_search()`), see the [2-Minute Quickstart](QUICKSTART.md) and [Python Client Guide](https://benolabsai.com/docs/integrations/python.html).
+> - For **Table Vector Search via Python** (`table.vector_search()`, `table.hybrid_search()`), see the [2-Minute Quickstart](QUICKSTART.md) and [Python Client Guide](https://www.benolabsai.com/docs/integrations/python.html).
 > - For **Index Configuration & Quantizers** (HNSW, TurboQuant TQ8/TQ4, SQ8, IVF), see [Configuration Reference](CONFIGURATION.md).
 > - This document specifically details the **standalone, in-memory batch vector distance kernels** on CPU/GPU.
 
@@ -999,7 +999,7 @@ cargo run -p benodb-search --bin bdb-search
 | `GET` | `/metrics` | Prometheus metrics scrape endpoint. |
 
 > [!NOTE]
-> **Data Lake Catalog Synchronization**: Every search index created via `PUT /{index}` or auto-created on ingest is stored as an Apache Iceberg table. When an external catalog is configured (e.g., **Apache Polaris**, Project Nessie, AWS Glue, Hive Metastore, Unity Catalog), document ingestion via `_bulk` and `_doc` commits snapshots to the catalog via Iceberg atomic compare-and-swap. (Integration against **Apache Polaris** is tested in CI; live **Snowflake** Enterprise accounts remain untested — see [`docs/integrations/SNOWFLAKE.md`](https://benolabsai.com/docs/integrations/snowflake.html).)
+> **Data Lake Catalog Synchronization**: Every search index created via `PUT /{index}` or auto-created on ingest is stored as an Apache Iceberg table. When an external catalog is configured (e.g., **Apache Polaris**, Project Nessie, AWS Glue, Hive Metastore, Unity Catalog), document ingestion via `_bulk` and `_doc` commits snapshots to the catalog via Iceberg atomic compare-and-swap. (Integration against **Apache Polaris** is tested in CI; live **Snowflake** Enterprise accounts remain untested — see [`docs/integrations/SNOWFLAKE.md`](https://www.benolabsai.com/docs/integrations/snowflake.html).)
 
 
 ### Qdrant Vector Endpoints (Port 6333)

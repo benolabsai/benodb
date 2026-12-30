@@ -416,8 +416,7 @@ pub struct Table {
 ///   successful commit.
 /// - [`WalDurability::Async`] — a write returns once the batch is handed to the
 ///   WAL worker channel; the worker syncs on a batch/interval boundary
-///   (`BDB_WAL_SYNC_BATCH_SIZE` / `BDB_WAL_SYNC_INTERVAL_MS`,
-///   default 10 batches / 100 ms). Higher throughput, but writes inside that
+///   (default 10 batches / 100 ms). Higher throughput, but writes inside that
 ///   un-synced window can be lost on process failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum WalDurability {

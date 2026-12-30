@@ -18,14 +18,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 231.9171,
-        "measured_at": "2026-12-14T00:17:06Z",
-        "random_gather_ns_per_access": 6.3088,
-        "triad_gbs": 14.6159
+        "matmul_gflops": 90.7962,
+        "measured_at": "2026-12-28T16:58:07Z",
+        "random_gather_ns_per_access": 6.676,
+        "triad_gbs": 15.6265
       },
-      "captured_at": "2026-12-14T00:17:06Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:58:07Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "filters": {
       "artifacts": [
@@ -34,14 +34,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 281.1993,
-        "measured_at": "2026-12-13T23:15:36Z",
-        "random_gather_ns_per_access": 7.4349,
-        "triad_gbs": 15.1634
+        "matmul_gflops": 288.0303,
+        "measured_at": "2026-12-28T16:58:08Z",
+        "random_gather_ns_per_access": 6.2698,
+        "triad_gbs": 15.8185
       },
-      "captured_at": "2026-12-13T23:15:36Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:58:08Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "gpu_cdist": {
       "artifacts": [
@@ -49,14 +49,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 282.2887,
-        "measured_at": "2026-12-13T22:21:49Z",
-        "random_gather_ns_per_access": 7.1115,
-        "triad_gbs": 15.8167
+        "matmul_gflops": 235.3865,
+        "measured_at": "2026-12-28T16:58:09Z",
+        "random_gather_ns_per_access": 6.4324,
+        "triad_gbs": 15.6337
       },
-      "captured_at": "2026-12-13T22:21:49Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:58:09Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "graph": {
       "artifacts": [
@@ -69,14 +69,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 248.3121,
-        "measured_at": "2026-12-13T23:15:29Z",
-        "random_gather_ns_per_access": 6.6369,
-        "triad_gbs": 15.2451
+        "matmul_gflops": 254.8096,
+        "measured_at": "2026-12-28T16:58:10Z",
+        "random_gather_ns_per_access": 6.5486,
+        "triad_gbs": 15.6913
       },
-      "captured_at": "2026-12-13T23:15:29Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:58:10Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "production": {
       "artifacts": [
@@ -91,14 +91,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 93.3266,
-        "measured_at": "2026-12-13T23:18:38Z",
-        "random_gather_ns_per_access": 6.6548,
-        "triad_gbs": 15.1218
+        "matmul_gflops": 167.4061,
+        "measured_at": "2026-12-29T03:22:05Z",
+        "random_gather_ns_per_access": 7.1916,
+        "triad_gbs": 13.556
       },
-      "captured_at": "2026-12-13T23:18:38Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-29T03:22:05Z",
+      "note": "v0.21.0 sweep + arrow_hnsw fix, 3-repeat medians",
+      "session": "2c5e4a5f9ffc"
     },
     "sql": {
       "artifacts": [
@@ -106,14 +106,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 80.5958,
-        "measured_at": "2026-12-13T23:15:31Z",
-        "random_gather_ns_per_access": 6.9467,
-        "triad_gbs": 11.875
+        "matmul_gflops": 165.3216,
+        "measured_at": "2026-12-28T16:58:11Z",
+        "random_gather_ns_per_access": 6.4991,
+        "triad_gbs": 15.9307
       },
-      "captured_at": "2026-12-13T23:15:31Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-28T16:58:11Z",
+      "note": "v0.21.0 release sweep 2026-12-28",
+      "session": "2c5e4a5f9ffc"
     },
     "vector_ann": {
       "artifacts": [
@@ -168,14 +168,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 222.7451,
-        "measured_at": "2026-12-13T23:31:17Z",
-        "random_gather_ns_per_access": 6.3636,
-        "triad_gbs": 16.0086
+        "matmul_gflops": 39.053,
+        "measured_at": "2026-12-29T03:22:04Z",
+        "random_gather_ns_per_access": 7.146,
+        "triad_gbs": 13.9601
       },
-      "captured_at": "2026-12-13T23:31:17Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-29T03:22:04Z",
+      "note": "v0.21.0 sweep + arrow_hnsw fix, 3-repeat medians",
+      "session": "2c5e4a5f9ffc"
     },
     "vector_matrix": {
       "artifacts": [
@@ -350,14 +350,14 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 79.5777,
-        "measured_at": "2026-12-14T00:07:45Z",
-        "random_gather_ns_per_access": 6.5335,
-        "triad_gbs": 15.3935
+        "matmul_gflops": 164.027,
+        "measured_at": "2026-12-29T03:22:02Z",
+        "random_gather_ns_per_access": 7.5402,
+        "triad_gbs": 13.4365
       },
-      "captured_at": "2026-12-14T00:07:45Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-29T03:22:02Z",
+      "note": "v0.21.0 sweep + arrow_hnsw fix, 3-repeat medians",
+      "session": "2c5e4a5f9ffc"
     },
     "vector_row": {
       "artifacts": [
@@ -557,17 +557,195 @@
       ],
       "calibration": {
         "available": true,
-        "matmul_gflops": 248.8513,
-        "measured_at": "2026-12-14T00:16:11Z",
-        "random_gather_ns_per_access": 6.5952,
-        "triad_gbs": 16.1502
+        "matmul_gflops": 79.1133,
+        "measured_at": "2026-12-29T03:22:03Z",
+        "random_gather_ns_per_access": 8.9153,
+        "triad_gbs": 15.9657
       },
-      "captured_at": "2026-12-14T00:16:11Z",
-      "note": null,
-      "session": "6df9c59b5d29"
+      "captured_at": "2026-12-29T03:22:03Z",
+      "note": "v0.21.0 sweep + arrow_hnsw fix, 3-repeat medians",
+      "session": "2c5e4a5f9ffc"
     }
   },
   "sessions": {
+    "2c5e4a5f9ffc": {
+      "calibrations": [
+        {
+          "available": true,
+          "matmul_gflops": 90.7962,
+          "measured_at": "2026-12-28T16:58:07Z",
+          "random_gather_ns_per_access": 6.676,
+          "triad_gbs": 15.6265
+        },
+        {
+          "available": true,
+          "matmul_gflops": 288.0303,
+          "measured_at": "2026-12-28T16:58:08Z",
+          "random_gather_ns_per_access": 6.2698,
+          "triad_gbs": 15.8185
+        },
+        {
+          "available": true,
+          "matmul_gflops": 235.3865,
+          "measured_at": "2026-12-28T16:58:09Z",
+          "random_gather_ns_per_access": 6.4324,
+          "triad_gbs": 15.6337
+        },
+        {
+          "available": true,
+          "matmul_gflops": 254.8096,
+          "measured_at": "2026-12-28T16:58:10Z",
+          "random_gather_ns_per_access": 6.5486,
+          "triad_gbs": 15.6913
+        },
+        {
+          "available": true,
+          "matmul_gflops": 279.719,
+          "measured_at": "2026-12-28T16:58:10Z",
+          "random_gather_ns_per_access": 6.3953,
+          "triad_gbs": 15.6351
+        },
+        {
+          "available": true,
+          "matmul_gflops": 165.3216,
+          "measured_at": "2026-12-28T16:58:11Z",
+          "random_gather_ns_per_access": 6.4991,
+          "triad_gbs": 15.9307
+        },
+        {
+          "available": true,
+          "matmul_gflops": 182.1326,
+          "measured_at": "2026-12-28T16:58:12Z",
+          "random_gather_ns_per_access": 6.8349,
+          "triad_gbs": 15.3026
+        },
+        {
+          "available": true,
+          "matmul_gflops": 280.9736,
+          "measured_at": "2026-12-28T16:58:13Z",
+          "random_gather_ns_per_access": 6.215,
+          "triad_gbs": 15.7483
+        },
+        {
+          "available": true,
+          "matmul_gflops": 79.5673,
+          "measured_at": "2026-12-28T16:58:13Z",
+          "random_gather_ns_per_access": 6.4118,
+          "triad_gbs": 12.8333
+        },
+        {
+          "available": true,
+          "matmul_gflops": 178.3444,
+          "measured_at": "2026-12-29T02:59:50Z",
+          "random_gather_ns_per_access": 8.2011,
+          "triad_gbs": 13.3471
+        },
+        {
+          "available": true,
+          "matmul_gflops": 285.2033,
+          "measured_at": "2026-12-29T02:59:50Z",
+          "random_gather_ns_per_access": 6.854,
+          "triad_gbs": 14.9164
+        },
+        {
+          "available": true,
+          "matmul_gflops": 237.2474,
+          "measured_at": "2026-12-29T02:59:51Z",
+          "random_gather_ns_per_access": 6.3827,
+          "triad_gbs": 14.7228
+        },
+        {
+          "available": true,
+          "matmul_gflops": 229.2366,
+          "measured_at": "2026-12-29T02:59:52Z",
+          "random_gather_ns_per_access": 6.5231,
+          "triad_gbs": 15.0928
+        },
+        {
+          "available": true,
+          "matmul_gflops": 164.027,
+          "measured_at": "2026-12-29T03:22:02Z",
+          "random_gather_ns_per_access": 7.5402,
+          "triad_gbs": 13.4365
+        },
+        {
+          "available": true,
+          "matmul_gflops": 79.1133,
+          "measured_at": "2026-12-29T03:22:03Z",
+          "random_gather_ns_per_access": 8.9153,
+          "triad_gbs": 15.9657
+        },
+        {
+          "available": true,
+          "matmul_gflops": 39.053,
+          "measured_at": "2026-12-29T03:22:04Z",
+          "random_gather_ns_per_access": 7.146,
+          "triad_gbs": 13.9601
+        },
+        {
+          "available": true,
+          "matmul_gflops": 167.4061,
+          "measured_at": "2026-12-29T03:22:05Z",
+          "random_gather_ns_per_access": 7.1916,
+          "triad_gbs": 13.556
+        },
+        {
+          "available": true,
+          "matmul_gflops": 168.8677,
+          "measured_at": "2026-12-29T15:30:09Z",
+          "random_gather_ns_per_access": 7.9557,
+          "triad_gbs": 12.1866
+        },
+        {
+          "available": true,
+          "matmul_gflops": 152.224,
+          "measured_at": "2026-12-29T15:30:10Z",
+          "random_gather_ns_per_access": 10.0806,
+          "triad_gbs": 12.5803
+        },
+        {
+          "available": true,
+          "matmul_gflops": 179.0774,
+          "measured_at": "2026-12-29T15:30:10Z",
+          "random_gather_ns_per_access": 7.9764,
+          "triad_gbs": 14.9091
+        }
+      ],
+      "fingerprint": {
+        "cpu_cores": 32,
+        "cpu_freq_limits": {
+          "boost_disabled": false,
+          "driver": "amd-pstate-epp",
+          "hw_max_khz": 4981510,
+          "hw_min_khz": 570173,
+          "policy_max_khz": 4981510,
+          "policy_min_khz": 1740528
+        },
+        "cpu_model": "AMD Ryzen 9 5900XT 16-Core Processor",
+        "dimm_config": null,
+        "engine_version": "0.21.0",
+        "governor": "powersave",
+        "hostname": "desktop",
+        "kernel": "7.0.0-48-generic",
+        "mem_total_bytes": 130400063488,
+        "package_power_limits": null,
+        "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4"
+      },
+      "first_seen": "2026-12-28T16:55:27Z",
+      "last_seen": "2026-12-29T03:22:05Z",
+      "sections": [
+        "beir",
+        "filters",
+        "gpu_cdist",
+        "graph",
+        "production",
+        "sql",
+        "vector_ann",
+        "vector_matrix",
+        "vector_row"
+      ]
+    },
     "6df9c59b5d29": {
       "calibrations": [
         {

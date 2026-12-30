@@ -21,31 +21,34 @@
   },
   "queries": 500,
   "k": 10,
-  "build_s": 0.556,
+  "build_s": 0.625,
   "index_mb": 10.97,
-  "recall_at_k": 0.9758,
-  "pure_index_qps": 8412.7,
+  "recall_at_k": 0.9766,
+  "pure_index_qps": 8750.8,
   "refine_factor": 1,
-  "pure_p50_ms": 0.121,
-  "pure_p99_ms": 0.151,
-  "full_row_qps": 6123.1,
-  "full_p50_ms": 0.166,
-  "full_p99_ms": 0.204,
-  "qps": 6123.1,
-  "p50_ms": 0.166,
-  "p99_ms": 0.204,
+  "pure_p50_ms": 0.116,
+  "pure_p99_ms": 0.17,
+  "full_row_qps": 6310.1,
+  "full_p50_ms": 0.159,
+  "full_p99_ms": 0.211,
+  "qps": 6310.1,
+  "p50_ms": 0.159,
+  "p99_ms": 0.211,
   "env": {
     "cpu_model": "AMD Ryzen 9 5900XT 16-Core Processor",
     "cores": 8.0,
     "ram_gb": 16.0,
     "host_cores": 32,
     "host_ram_gb": 121.4,
-    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.41",
+    "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.41",
     "python": "3.12.16",
     "containerized": true,
-    "gpus": [
-      "NVIDIA GeForce RTX 5070 Ti, 16303 MiB",
-      "NVIDIA GeForce RTX 5070 Ti, 16303 MiB"
-    ]
-  }
+    "gpus": []
+  },
+  "repeats": 3,
+  "pure_index_qps_runs": [
+    8750.8,
+    8750.8,
+    8750.8
+  ]
 }

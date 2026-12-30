@@ -20,7 +20,7 @@ If another client successfully committed `v101.json` while the first client was 
 - The first client's write operation will fail with an `AlreadyExists` or conflict error.
 - BenoDB automatically **retries** the commit inside the `ManifestManager` / `TableMetadata` CAS loops (and up to 64 attempts on strict V3 row-lineage OCC conflicts, cleaning up obsolete staged Parquet files before retrying).
 - In each retry, the client re-reads the *new* latest version, merges its changes again, and attempts to commit the *next* version (e.g., `v102`).
-- Randomized backoff is used between retries to reduce contention. For concurrent writes buffered inside a single handle, commits transition explicitly through `PendingCommit` (`Staging -> ManifestCommitted -> IcebergPublished`); see [ADR-008](https://benolabsai.com/docs/guides/adr_008.html).
+- Randomized backoff is used between retries to reduce contention. For concurrent writes buffered inside a single handle, commits transition explicitly through `PendingCommit` (`Staging -> ManifestCommitted -> IcebergPublished`); see [ADR-008](https://www.benolabsai.com/docs/guides/adr_008.html).
 
 ## Distributed Locking (`FileBasedLock`) & Coordinated Ingest
 
@@ -48,18 +48,21 @@ deletes the lock file, so released leases do not accumulate as stale `pk_commit_
 
 ## Write-Ahead Log (WAL) Durability Modes
 
-> **Remote tables require a persistent local WAL.** For `s3://`, `gs://`, and
-> `az://` URIs, set `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) to durable
-> local storage. The default `/tmp/benostream_wal` is per-node and lost on
-> restart, which breaks the `WalDurability::Sync` RPO = 0 guarantee. Details in
-> [`RECOVERY_RUNBOOK.md`](RECOVERY_RUNBOOK.md) and
-> [`RELEASING.md`](RELEASING.md#durability-prerequisite-read-this-before-deploying).
+> **Remote tables mirror the WAL to the table's bucket.** For `s3://`, `gs://`,
+> `az://`, and `abfs://` URIs, every batch is uploaded to immutable
+> `<table>/_wal/<segment>/part-<seq>.arrow` objects before `WalDurability::Sync`
+> acknowledges it, and startup restores any segment present in the bucket but
+> absent from local staging (failing closed if remote recovery fails).
+> `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) selects local staging only
+> — affecting restart re-download volume and local I/O, not durability. Details
+> in [`RECOVERY_RUNBOOK.md`](RECOVERY_RUNBOOK.md) and
+> [`RELEASING.md`](RELEASING.md#durability-model-read-this-before-deploying).
 
-BenoDB writes each incoming batch as a transaction-tagged Arrow IPC record (`benodb:tx_id`, `benodb:seq`) into rotated WAL segment files (`log_<timestamp>_<pid>_<seq>.arrow` under `BDB_WAL_DIR` or `{table_uri}/_wal`). Before committing a snapshot, the active segment is flushed and sealed via `rotate_async()` so concurrent writes open a fresh segment, and `prune_committed_segments()` removes sealed segments only once every transaction ID in that file appears in the durable manifest (`benodb.committed_wal_tx`). If a sealed segment remains unpruned across commits, its committed TX IDs remain pinned in `benodb.committed_wal_tx` and older evicted TX IDs roll into `_manifest/wal_tx_archive_*.json` (`benodb.wal_tx_archive`).
+BenoDB writes each incoming batch as a transaction-tagged Arrow IPC record (`benodb:tx_id`, `benodb:seq`) into rotated WAL segment files (`log_<timestamp>_<pid>_<seq>.arrow` under `<table>/_wal/` for local tables, or local staging mirrored to `<table>/_wal/<segment>/part-<seq>.arrow` for object-store tables). Before committing a snapshot, the active segment is flushed and sealed via `rotate_async()` so concurrent writes open a fresh segment, and `prune_committed_segments()` removes sealed segments (and their remote parts) only once every transaction ID in that file appears in the durable manifest (`benodb.committed_wal_tx`). If a sealed segment remains unpruned across commits, its committed TX IDs remain pinned in `benodb.committed_wal_tx` and older evicted TX IDs roll into `_manifest/wal_tx_archive_*.json` (`benodb.wal_tx_archive`).
 
 Two `WalDurability` policies are supported via `BDB_WAL_DURABILITY` or `TableBuilder::with_durability(...)`:
 - **`sync` (Default, `WalDurability::Sync`)**: Runs `fdatasync` (`File::sync_data`, falling back to `File::sync_all`) on the WAL segment before acknowledging the write to the caller (`RPO = 0` for acknowledged writes). Failed syncs propagate as write errors rather than false acknowledgements.
-- **`async` (`WalDurability::Async`)**: Enqueues batches to the dedicated WAL worker channel and returns without waiting for disk sync. The worker flushes and syncs on either `BDB_WAL_SYNC_BATCH_SIZE` (`10` batches) or `BDB_WAL_SYNC_INTERVAL_MS` (`100` ms). Individual segments compact automatically above `BDB_WAL_COMPACT_MB` (`1024` MiB).
+- **`async` (`WalDurability::Async`)**: Enqueues batches to the dedicated WAL worker channel and returns without waiting for disk sync. The worker flushes and syncs every `10` batches or `100` ms. Individual segments compact automatically above `1024` MiB.
 
 ## Read Isolation
 
@@ -115,16 +118,16 @@ file paths).
 
 BenoDB decouples I/O stream concurrency from CPU compute parallelism:
 
-1. **I/O Pipeline (`BDB_MAX_CONCURRENCY`)**: Tokio asynchronously pulls up to $N$ Parquet segments concurrently via non-blocking streams (`buffer_unordered`). Non-blocking tasks spend the majority of their time awaiting network packets or NVMe block reads without consuming CPU cores.
+1. **I/O Pipeline (auto-sized)**: Tokio asynchronously pulls Parquet segments concurrently via non-blocking streams (`buffer_unordered`), bounded automatically by `auto_detect_parallel_readers` (`core::query`). Non-blocking tasks spend the majority of their time awaiting network packets or NVMe block reads without consuming CPU cores.
 2. **Compute Pipeline (`RAYON_NUM_THREADS`)**: As segment buffers arrive in memory, Rayon parallelizes CPU-intensive SIMD distance metrics, HNSW graph deserialization, and scalar filters across dedicated OS worker threads.
 
 ### Sizing & Tuning Matrix
 
-| Deployment Profile | Machine Specs | `RAYON_NUM_THREADS` (Compute) | `BDB_MAX_CONCURRENCY` (I/O) | Focus |
-|:---|:---|:---|:---|:---|
-| **Benchmark / Container** | 4 Cores, 4 GB RAM | `2` – `4` | `4` – `8` | Low memory footprint, zero cache thrashing. |
-| **Production Server** | 16 Cores, 32 GB RAM | `8` – `14` | `16` – `32` | High-throughput mixed analytics and hybrid search. |
-| **Cloud Object Store (S3/GCS)** | 8 Cores, 32 GB RAM | `6` | `32` – `48` | High I/O concurrency to hide cloud network latency. |
+| Deployment Profile | Machine Specs | `RAYON_NUM_THREADS` (Compute) | Focus |
+|:---|:---|:---|:---|
+| **Benchmark / Container** | 4 Cores, 4 GB RAM | `2` – `4` | Low memory footprint, zero cache thrashing. |
+| **Production Server** | 16 Cores, 32 GB RAM | `8` – `14` | High-throughput mixed analytics and hybrid search. |
+| **Cloud Object Store (S3/GCS)** | 8 Cores, 32 GB RAM | `6` | Leaves headroom for Tokio async I/O to hide cloud network latency. |
 
 ## Embedded Thread-Safety Contract
 

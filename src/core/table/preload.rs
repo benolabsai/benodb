@@ -66,13 +66,10 @@ impl Default for PreloadOptions {
 }
 
 impl PreloadOptions {
-    /// Budget derived from `BDB_CACHE_GB` (default 1 GiB), leaving the
-    /// disk cache to absorb the overflow.
+    /// Budget derived from `BDB_CACHE_GB` (or the memory-scaled default),
+    /// leaving the disk cache to absorb the overflow.
     pub fn from_env() -> Self {
-        let cache_gb: u64 = std::env::var("BDB_CACHE_GB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1);
+        let cache_gb = crate::core::resources::cache_gb_from_env();
         Self {
             max_memory_bytes: cache_gb * 1024 * 1024 * 1024,
             ..Self::default()
@@ -498,7 +495,7 @@ impl Table {
                     _ => requested,
                 };
                 let probes_to_run = requested.min(budget_clusters);
-                let search_mode = crate::core::index::cluster_index::configured_search_mode();
+                let search_mode = crate::core::index::cluster_index::ClusterSearchMode::Auto;
                 for step in 0..probes_to_run {
                     if let Some(centroid) = ci.centroids.get(step * stride) {
                         if ci
@@ -831,20 +828,23 @@ impl Table {
             return Ok(None);
         }
 
+        let cache_kib = self.get_cluster_cache_kib();
         let index = if !entry.shard_files.is_empty() {
-            crate::core::index::ClusterIndex::load_sharded(
+            crate::core::index::ClusterIndex::load_sharded_with_cache_kib(
                 self.store.clone(),
                 &entry.shard_files,
                 column,
                 version,
+                cache_kib,
             )
             .await?
         } else {
-            crate::core::index::ClusterIndex::load(
+            crate::core::index::ClusterIndex::load_with_cache_kib(
                 self.store.clone(),
                 &entry.file_path,
                 column,
                 version,
+                cache_kib,
             )
             .await?
         };

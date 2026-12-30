@@ -787,6 +787,7 @@ impl HybridReader {
                     use_mmap,
                     target_clusters,
                     probes,
+                    1, // single segment/chunk index
                 )
                 .await
             {
@@ -801,6 +802,9 @@ impl HybridReader {
             // Search ALL chunks for the preferred algorithm in parallel,
             // then merge the top-k results by row_id (chunks have
             // non-overlapping row_id ranges due to the build offset).
+            // The per-query latency budget is shared across these chunk
+            // indexes, so the derived probe count is divided by this count.
+            let n_chunks = chunk_indices.len().max(1);
             let query_c = query.clone();
             let tc_owned = target_clusters.map(|tc| tc.to_vec());
             let live_ref = &live_bitmap;
@@ -821,6 +825,7 @@ impl HybridReader {
                             use_mmap,
                             tc.as_deref(),
                             probes,
+                            n_chunks,
                         )
                         .await
                     }
@@ -2915,6 +2920,7 @@ impl HybridReader {
         Ok(rescored)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn search_hnsw_ivf(
         &self,
         idx_info: &crate::core::manifest::IndexFile,
@@ -2926,6 +2932,7 @@ impl HybridReader {
         use_mmap: bool,
         target_clusters: Option<&[usize]>,
         probes: Option<usize>,
+        segments_in_query: usize,
     ) -> Result<Vec<(usize, f32)>> {
         let idx_path_str = self.resolve_index_path(&idx_info.file_path);
 
@@ -2971,21 +2978,46 @@ impl HybridReader {
         let allowed_bm_clone = allowed_bitmap.clone();
         let hnsw_ivf_clone = hnsw_ivf.clone();
 
+        // Probe count: an explicit `probes` filter wins; otherwise derive it
+        // from the latency budget and the resolved hardware profile (R1 in
+        // plans/hardware_profile_auto_scaling.md). The old ef-gated ladder
+        // (`32 / 16 / 20 / 10`) ignored the index shape and the machine: at 1M
+        // rows it probed 32 cluster graphs, 3.3x the cost of the measured
+        // optimum for 0.45 recall points.
+        let explicit_probes = probes.is_some();
         let n_probe = probes.unwrap_or_else(|| {
+            let rows = self.config.record_count.unwrap_or(0) as usize;
+            let derived = crate::core::resources::derived_probes_for_index(
+                hnsw_ivf.n_lists(),
+                rows,
+                &idx_info.algorithm,
+                hnsw_ivf.dim(),
+                segments_in_query,
+            );
+            // A filtered query visits fewer live rows per cluster, so it can
+            // afford the wider beam the filter path was tuned for.
             if allowed_bitmap.is_some() {
-                20
-            } else if let Some(ef) = ef_search {
-                if ef >= 100 { 32 } else { 16 }
+                derived.max(20).min(hnsw_ivf.n_lists().max(1))
             } else {
-                10
+                derived
             }
         });
+        let (n_probe, adaptive_max) = if explicit_probes {
+            (n_probe, None)
+        } else {
+            let min_p = crate::core::resources::adaptive_min_probes(n_probe, hnsw_ivf.n_lists());
+            let max_p = crate::core::resources::adaptive_max_probes(hnsw_ivf.n_lists(), min_p);
+            (min_p, (max_p > min_p).then_some(max_p))
+        };
         tracing::debug!(
-            "search_hnsw_ivf allowed_bitmap is_some={}, n_probe={}",
+            "search_hnsw_ivf allowed_bitmap_is_some={}, n_probe={}, adaptive_max={:?}, n_lists={}",
             allowed_bitmap.is_some(),
-            n_probe
+            n_probe,
+            adaptive_max,
+            hnsw_ivf.n_lists()
         );
 
+        let adaptive_factor = crate::core::resources::adaptive_probe_factor_for_dim(hnsw_ivf.dim());
         let target_clusters_owned = target_clusters.map(|tc| tc.to_vec());
         if hnsw_ivf.is_remote_lazy() {
             let ids_to_hydrate: Vec<usize> = if let Some(ref tc) = target_clusters_owned {
@@ -2994,7 +3026,16 @@ impl HybridReader {
                 match &query {
                     crate::core::index::VectorValue::Float32(v)
                     | crate::core::index::VectorValue::Float16(v) => {
-                        hnsw_ivf.coarse_search_clusters(v, n_probe)
+                        if let Some(max_p) = adaptive_max {
+                            hnsw_ivf.coarse_search_clusters_adaptive(
+                                v,
+                                n_probe,
+                                max_p,
+                                adaptive_factor,
+                            )
+                        } else {
+                            hnsw_ivf.coarse_search_clusters(v, n_probe)
+                        }
                     }
                     _ => Vec::new(),
                 }
@@ -3007,6 +3048,16 @@ impl HybridReader {
                     &query_clone,
                     k,
                     tc,
+                    allowed_bm_clone.as_ref(),
+                    ef_search,
+                )
+            } else if let Some(max_p) = adaptive_max {
+                hnsw_ivf_clone.search_adaptive(
+                    &query_clone,
+                    k,
+                    n_probe,
+                    max_p,
+                    adaptive_factor,
                     allowed_bm_clone.as_ref(),
                     ef_search,
                 )

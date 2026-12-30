@@ -14,7 +14,6 @@
 //! The counters are process wide atomics, reset by the benchmark harness before
 //! each pass through `bdb.reset_reader_stats()`.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Segment reads that reached the candidate read path.
@@ -81,8 +80,8 @@ pub static CLUSTER_CODES_FILLS: AtomicU64 = AtomicU64::new(0);
 pub static CLUSTER_CODES_FILL_SKIPS: AtomicU64 = AtomicU64::new(0);
 /// Bytes of a probed codes span that `mincore` reported as already resident.
 ///
-/// Behind `BDB_INDEX_RESIDENCY_PROBE=1`, because it costs one syscall per probed
-/// cluster. Paired with [`CLUSTER_SPAN_FAULT_BYTES`], it says how much of the
+/// Disabled by default because it costs one syscall per probed cluster. Paired
+/// with [`CLUSTER_SPAN_FAULT_BYTES`], it says how much of the
 /// codes a query must actually fetch: resident bytes need no I/O at all, and the
 /// fault bytes are the demand a streaming reader would issue as large reads
 /// instead of letting them arrive as 4 KiB page faults.
@@ -91,8 +90,8 @@ pub static CLUSTER_SPAN_RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static CLUSTER_SPAN_FAULT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Codes blobs warmed with explicit sequential reads instead of single page faults.
 ///
-/// Controlled by `BDB_CLUSTER_STREAMING` (enabled by default; set `0` to
-/// disable). On a device that serves 4 KiB requests at about 20,000 IOPS, one
+/// Always enabled on Unix. On a device that serves 4 KiB requests at about
+/// 20,000 IOPS, one
 /// coalesced read replaces `len / 4096` faults and takes the request size from
 /// a page to megabytes, which is the whole point.
 pub static CLUSTER_STREAM_READS: AtomicU64 = AtomicU64::new(0);
@@ -237,17 +236,9 @@ impl ReaderCounters {
 
 /// Whether the reader is allowed to build a page skipping `RowSelection`.
 ///
-/// `BDB_READER_SKIP=0` forces a full selection, which is the control arm for
-/// the rerank I/O ablation: same quantizer, same projection, same candidate
-/// count, but every row group read to the end. Read once per process so a run
-/// cannot drift between arms mid pass.
+/// Whether reader-side row-group skipping is enabled (always `true`).
 pub fn skip_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("BDB_READER_SKIP")
-            .map(|value| value.trim() != "0")
-            .unwrap_or(true)
-    })
+    true
 }
 
 #[cfg(test)]
