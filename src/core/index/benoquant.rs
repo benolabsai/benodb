@@ -4515,8 +4515,6 @@ unsafe fn dot_norm_f32_u4_neon(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
 pub(crate) unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::*;
     let lo = _mm256_castps256_ps128(v);

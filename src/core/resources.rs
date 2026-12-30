@@ -679,7 +679,7 @@ pub fn parse_pcie_gen(raw: &str) -> Option<u8> {
 pub fn storage_generation() -> u8 {
     #[cfg(target_os = "linux")]
     {
-        return storage_generation_in(std::path::Path::new("/sys/bus/pci/devices"));
+        storage_generation_in(std::path::Path::new("/sys/bus/pci/devices"))
     }
     // macOS and Windows do not expose the PCIe link over a filesystem path; 0
     // means "unknown", which the storage rules treat conservatively.
@@ -731,8 +731,7 @@ pub fn measure_stream_gbs() -> Option<f32> {
     let buf = vec![1.0f32; bytes / 4];
     let pass = |data: &[f32]| -> f32 {
         let mut acc = [0.0f32; 4];
-        let chunks = data.chunks_exact(4);
-        let rem = chunks.remainder();
+        let (chunks, rem) = data.as_chunks::<4>();
         for c in chunks {
             acc[0] += c[0];
             acc[1] += c[1];
