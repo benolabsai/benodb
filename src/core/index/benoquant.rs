@@ -662,11 +662,7 @@ const FASTSCAN_HIGH_DIM_SIGMA_MIN_DIM: usize = 256;
 const FASTSCAN_HIGH_DIM_SIGMA: f32 = 6.0;
 
 impl FastScanU4Prepared {
-    fn build(
-        rotated_query: &[f32],
-        levels: &[f32],
-        calibration: Option<(&[f32], &[f32])>,
-    ) -> Self {
+    fn build(rotated_query: &[f32], levels: &[f32], calibration: Option<(&[f32], &[f32])>) -> Self {
         let n = rotated_query.len();
         let packed_len = n.div_ceil(2);
         let padded_bytes = packed_len.div_ceil(64).max(1) * 64;
@@ -734,8 +730,7 @@ impl FastScanU4Prepared {
             }
         }
         let qs_l_min_sum = (l_min as f64 * qs_hat_sum) as f32;
-        let err_dot =
-            ((l_max_abs as f64) * qs_err_sum + l_err_max * qs_hat_abs_sum) as f32;
+        let err_dot = ((l_max_abs as f64) * qs_err_sum + l_err_max * qs_hat_abs_sum) as f32;
 
         let (
             s2e_u8,
@@ -793,7 +788,8 @@ impl FastScanU4Prepared {
                 sb_err_sum += sb_diff.abs();
                 let sb_t1 = (l_max_abs as f64) * sb_diff;
                 let sb_t2 = l_err_max * (sb_hat as f64);
-                var_quad_sum += (s2_t1 * s2_t1 + s2_t2 * s2_t2 + sb_t1 * sb_t1 + sb_t2 * sb_t2) / 3.0;
+                var_quad_sum +=
+                    (s2_t1 * s2_t1 + s2_t2 * s2_t2 + sb_t1 * sb_t1 + sb_t2 * sb_t2) / 3.0;
 
                 if i & 1 == 0 {
                     s2e[i >> 1] = s2q;
@@ -1075,7 +1071,7 @@ unsafe fn scan_dot_norm_u8_codes_avx512<F>(
 
                 let d0 = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c0.add(i) as *const __m128i,
+                        c0.add(i) as *const __m128i
                     ))),
                     scale_v,
                     off_v,
@@ -1085,7 +1081,7 @@ unsafe fn scan_dot_norm_u8_codes_avx512<F>(
 
                 let d1 = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c1.add(i) as *const __m128i,
+                        c1.add(i) as *const __m128i
                     ))),
                     scale_v,
                     off_v,
@@ -1095,7 +1091,7 @@ unsafe fn scan_dot_norm_u8_codes_avx512<F>(
 
                 let d2 = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c2.add(i) as *const __m128i,
+                        c2.add(i) as *const __m128i
                     ))),
                     scale_v,
                     off_v,
@@ -1105,7 +1101,7 @@ unsafe fn scan_dot_norm_u8_codes_avx512<F>(
 
                 let d3 = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c3.add(i) as *const __m128i,
+                        c3.add(i) as *const __m128i
                     ))),
                     scale_v,
                     off_v,
@@ -1153,7 +1149,7 @@ unsafe fn scan_dot_norm_u8_codes_avx512<F>(
                 let qv = _mm512_loadu_ps(q_ptr.add(i));
                 let dec = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c.add(i) as *const __m128i,
+                        c.add(i) as *const __m128i
                     ))),
                     scale_v,
                     off_v,
@@ -1237,7 +1233,7 @@ unsafe fn scan_dot_norm_u8_codes_avx2<F>(
 
                 let d0 = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c0.add(i) as *const __m128i,
+                        c0.add(i) as *const __m128i
                     ))),
                     scale_v,
                     off_v,
@@ -1247,7 +1243,7 @@ unsafe fn scan_dot_norm_u8_codes_avx2<F>(
 
                 let d1 = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c1.add(i) as *const __m128i,
+                        c1.add(i) as *const __m128i
                     ))),
                     scale_v,
                     off_v,
@@ -1257,7 +1253,7 @@ unsafe fn scan_dot_norm_u8_codes_avx2<F>(
 
                 let d2 = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c2.add(i) as *const __m128i,
+                        c2.add(i) as *const __m128i
                     ))),
                     scale_v,
                     off_v,
@@ -1267,7 +1263,7 @@ unsafe fn scan_dot_norm_u8_codes_avx2<F>(
 
                 let d3 = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c3.add(i) as *const __m128i,
+                        c3.add(i) as *const __m128i
                     ))),
                     scale_v,
                     off_v,
@@ -1385,11 +1381,8 @@ unsafe fn scan_dot_norm_u8_codes_neon<F>(
                         let c16 = vmovl_u8(vld1_u8($c.add(i)));
                         let dec0 =
                             vfmaq_f32(off_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(c16))), scale_v);
-                        let dec1 = vfmaq_f32(
-                            off_v,
-                            vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16))),
-                            scale_v,
-                        );
+                        let dec1 =
+                            vfmaq_f32(off_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(c16))), scale_v);
                         $dot = vfmaq_f32($dot, q0, dec0);
                         $dot = vfmaq_f32($dot, q1, dec1);
                         $norm = vfmaq_f32($norm, dec0, dec0);
@@ -1500,25 +1493,25 @@ unsafe fn scan_l2_u8_codes_avx512<F>(
                 let qv = _mm512_loadu_ps(q_ptr.add(i));
 
                 let v0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c0.add(i) as *const __m128i,
+                    c0.add(i) as *const __m128i
                 )));
                 let d0 = _mm512_sub_ps(qv, v0);
                 acc0 = _mm512_fmadd_ps(d0, d0, acc0);
 
                 let v1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c1.add(i) as *const __m128i,
+                    c1.add(i) as *const __m128i
                 )));
                 let d1 = _mm512_sub_ps(qv, v1);
                 acc1 = _mm512_fmadd_ps(d1, d1, acc1);
 
                 let v2 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c2.add(i) as *const __m128i,
+                    c2.add(i) as *const __m128i
                 )));
                 let d2 = _mm512_sub_ps(qv, v2);
                 acc2 = _mm512_fmadd_ps(d2, d2, acc2);
 
                 let v3 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c3.add(i) as *const __m128i,
+                    c3.add(i) as *const __m128i
                 )));
                 let d3 = _mm512_sub_ps(qv, v3);
                 acc3 = _mm512_fmadd_ps(d3, d3, acc3);
@@ -1563,7 +1556,7 @@ unsafe fn scan_l2_u8_codes_avx512<F>(
             while i + 16 <= count {
                 let qv = _mm512_loadu_ps(q_ptr.add(i));
                 let v = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c.add(i) as *const __m128i,
+                    c.add(i) as *const __m128i
                 )));
                 let d = _mm512_sub_ps(qv, v);
                 acc = _mm512_fmadd_ps(d, d, acc);
@@ -1671,25 +1664,25 @@ unsafe fn scan_l2_u8_scaled_codes_avx512<F>(
                 let qv = _mm512_loadu_ps(q_ptr.add(i));
 
                 let r0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    p0_ptr.add(i) as *const __m128i,
+                    p0_ptr.add(i) as *const __m128i
                 )));
                 let d0 = _mm512_sub_ps(qv, _mm512_fmadd_ps(r0, step0_v, base0_v));
                 acc0 = _mm512_fmadd_ps(d0, d0, acc0);
 
                 let r1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    p1_ptr.add(i) as *const __m128i,
+                    p1_ptr.add(i) as *const __m128i
                 )));
                 let d1 = _mm512_sub_ps(qv, _mm512_fmadd_ps(r1, step1_v, base1_v));
                 acc1 = _mm512_fmadd_ps(d1, d1, acc1);
 
                 let r2 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    p2_ptr.add(i) as *const __m128i,
+                    p2_ptr.add(i) as *const __m128i
                 )));
                 let d2 = _mm512_sub_ps(qv, _mm512_fmadd_ps(r2, step2_v, base2_v));
                 acc2 = _mm512_fmadd_ps(d2, d2, acc2);
 
                 let r3 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    p3_ptr.add(i) as *const __m128i,
+                    p3_ptr.add(i) as *const __m128i
                 )));
                 let d3 = _mm512_sub_ps(qv, _mm512_fmadd_ps(r3, step3_v, base3_v));
                 acc3 = _mm512_fmadd_ps(d3, d3, acc3);
@@ -1740,7 +1733,7 @@ unsafe fn scan_l2_u8_scaled_codes_avx512<F>(
             while i + 16 <= count {
                 let qv = _mm512_loadu_ps(q_ptr.add(i));
                 let r = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    p_ptr.add(i) as *const __m128i,
+                    p_ptr.add(i) as *const __m128i
                 )));
                 let d = _mm512_sub_ps(qv, _mm512_fmadd_ps(r, step_v, base_v));
                 acc = _mm512_fmadd_ps(d, d, acc);
@@ -1819,25 +1812,25 @@ unsafe fn scan_l2_u8_codes_avx2<F>(
                 let qv = _mm256_loadu_ps(q_ptr.add(i));
 
                 let v0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    c0.add(i) as *const __m128i,
+                    c0.add(i) as *const __m128i
                 )));
                 let d0 = _mm256_sub_ps(qv, v0);
                 acc0 = _mm256_fmadd_ps(d0, d0, acc0);
 
                 let v1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    c1.add(i) as *const __m128i,
+                    c1.add(i) as *const __m128i
                 )));
                 let d1 = _mm256_sub_ps(qv, v1);
                 acc1 = _mm256_fmadd_ps(d1, d1, acc1);
 
                 let v2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    c2.add(i) as *const __m128i,
+                    c2.add(i) as *const __m128i
                 )));
                 let d2 = _mm256_sub_ps(qv, v2);
                 acc2 = _mm256_fmadd_ps(d2, d2, acc2);
 
                 let v3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    c3.add(i) as *const __m128i,
+                    c3.add(i) as *const __m128i
                 )));
                 let d3 = _mm256_sub_ps(qv, v3);
                 acc3 = _mm256_fmadd_ps(d3, d3, acc3);
@@ -1971,25 +1964,25 @@ unsafe fn scan_l2_u8_scaled_codes_avx2<F>(
                 let qv = _mm256_loadu_ps(q_ptr.add(i));
 
                 let r0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    p0_ptr.add(i) as *const __m128i,
+                    p0_ptr.add(i) as *const __m128i
                 )));
                 let d0 = _mm256_sub_ps(qv, _mm256_fmadd_ps(r0, step0_v, base0_v));
                 acc0 = _mm256_fmadd_ps(d0, d0, acc0);
 
                 let r1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    p1_ptr.add(i) as *const __m128i,
+                    p1_ptr.add(i) as *const __m128i
                 )));
                 let d1 = _mm256_sub_ps(qv, _mm256_fmadd_ps(r1, step1_v, base1_v));
                 acc1 = _mm256_fmadd_ps(d1, d1, acc1);
 
                 let r2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    p2_ptr.add(i) as *const __m128i,
+                    p2_ptr.add(i) as *const __m128i
                 )));
                 let d2 = _mm256_sub_ps(qv, _mm256_fmadd_ps(r2, step2_v, base2_v));
                 acc2 = _mm256_fmadd_ps(d2, d2, acc2);
 
                 let r3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    p3_ptr.add(i) as *const __m128i,
+                    p3_ptr.add(i) as *const __m128i
                 )));
                 let d3 = _mm256_sub_ps(qv, _mm256_fmadd_ps(r3, step3_v, base3_v));
                 acc3 = _mm256_fmadd_ps(d3, d3, acc3);
@@ -2494,8 +2487,11 @@ unsafe fn scan_l2_u8_scaled_codes_neon<F>(
 
                 let w0 = vmovl_u8(vld1_u8(p0_ptr.add(i)));
                 let dec0a = vfmaq_f32(base0_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(w0))), step0_v);
-                let dec0b =
-                    vfmaq_f32(base0_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(w0))), step0_v);
+                let dec0b = vfmaq_f32(
+                    base0_v,
+                    vcvtq_f32_u32(vmovl_u16(vget_high_u16(w0))),
+                    step0_v,
+                );
                 let d0a = vsubq_f32(q0, dec0a);
                 let d0b = vsubq_f32(q1, dec0b);
                 acc0 = vfmaq_f32(acc0, d0a, d0a);
@@ -2503,8 +2499,11 @@ unsafe fn scan_l2_u8_scaled_codes_neon<F>(
 
                 let w1 = vmovl_u8(vld1_u8(p1_ptr.add(i)));
                 let dec1a = vfmaq_f32(base1_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(w1))), step1_v);
-                let dec1b =
-                    vfmaq_f32(base1_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(w1))), step1_v);
+                let dec1b = vfmaq_f32(
+                    base1_v,
+                    vcvtq_f32_u32(vmovl_u16(vget_high_u16(w1))),
+                    step1_v,
+                );
                 let d1a = vsubq_f32(q0, dec1a);
                 let d1b = vsubq_f32(q1, dec1b);
                 acc1 = vfmaq_f32(acc1, d1a, d1a);
@@ -2512,8 +2511,11 @@ unsafe fn scan_l2_u8_scaled_codes_neon<F>(
 
                 let w2 = vmovl_u8(vld1_u8(p2_ptr.add(i)));
                 let dec2a = vfmaq_f32(base2_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(w2))), step2_v);
-                let dec2b =
-                    vfmaq_f32(base2_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(w2))), step2_v);
+                let dec2b = vfmaq_f32(
+                    base2_v,
+                    vcvtq_f32_u32(vmovl_u16(vget_high_u16(w2))),
+                    step2_v,
+                );
                 let d2a = vsubq_f32(q0, dec2a);
                 let d2b = vsubq_f32(q1, dec2b);
                 acc2 = vfmaq_f32(acc2, d2a, d2a);
@@ -2521,8 +2523,11 @@ unsafe fn scan_l2_u8_scaled_codes_neon<F>(
 
                 let w3 = vmovl_u8(vld1_u8(p3_ptr.add(i)));
                 let dec3a = vfmaq_f32(base3_v, vcvtq_f32_u32(vmovl_u16(vget_low_u16(w3))), step3_v);
-                let dec3b =
-                    vfmaq_f32(base3_v, vcvtq_f32_u32(vmovl_u16(vget_high_u16(w3))), step3_v);
+                let dec3b = vfmaq_f32(
+                    base3_v,
+                    vcvtq_f32_u32(vmovl_u16(vget_high_u16(w3))),
+                    step3_v,
+                );
                 let d3a = vsubq_f32(q0, dec3a);
                 let d3b = vsubq_f32(q1, dec3b);
                 acc3 = vfmaq_f32(acc3, d3a, d3a);
@@ -2731,7 +2736,8 @@ unsafe fn scan_l2_u4_levels_fastscan_dotprod<F>(
                 let norm_sq = (int_norms[lane] as f32) * fast.l2_step + const_l2_min;
                 let approx_sq = q_norm_sq - 2.0 * alpha * dot + alpha * alpha * norm_sq;
                 if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
-                    let raw_sq = l2_sq_f32_u4_levels_scalar(rotated_query, nbs[lane], levels, alpha);
+                    let raw_sq =
+                        l2_sq_f32_u4_levels_scalar(rotated_query, nbs[lane], levels, alpha);
                     if raw_sq <= raw_sq_threshold {
                         let dist = (raw_sq * inv_n).max(0.0).sqrt();
                         if dist.is_finite() && dist < threshold {
@@ -3016,8 +3022,9 @@ unsafe fn scan_l2_u4_calibrated_fastscan_dotprod<F>(
             for lane in 0..4 {
                 let alpha = alphas[lane];
                 let lin = (int_dots[lane] as f32) * dot_scale + lin_const;
-                let quad =
-                    (int_s2s[lane] as f32) * s2_scale + (int_sbs[lane] as f32) * sb_scale + quad_const;
+                let quad = (int_s2s[lane] as f32) * s2_scale
+                    + (int_sbs[lane] as f32) * sb_scale
+                    + quad_const;
                 let approx_sq = q_norm_sq - 2.0 * alpha * lin + alpha * alpha * quad;
                 if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
                     let raw_sq = l2_sq_f32_u4_calibrated_scalar(
@@ -3255,7 +3262,8 @@ unsafe fn scan_l2_u4_levels_fastscan_neon<F>(
                 let norm_sq = (int_norms[lane] as f32) * fast.l2_step + const_l2_min;
                 let approx_sq = q_norm_sq - 2.0 * alpha * dot + alpha * alpha * norm_sq;
                 if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
-                    let raw_sq = l2_sq_f32_u4_levels_scalar(rotated_query, nbs[lane], levels, alpha);
+                    let raw_sq =
+                        l2_sq_f32_u4_levels_scalar(rotated_query, nbs[lane], levels, alpha);
                     if raw_sq <= raw_sq_threshold {
                         let dist = (raw_sq * inv_n).max(0.0).sqrt();
                         if dist.is_finite() && dist < threshold {
@@ -3534,8 +3542,9 @@ unsafe fn scan_l2_u4_calibrated_fastscan_neon<F>(
             for lane in 0..4 {
                 let alpha = alphas[lane];
                 let lin = (int_dots[lane] as f32) * dot_scale + lin_const;
-                let quad =
-                    (int_s2s[lane] as f32) * s2_scale + (int_sbs[lane] as f32) * sb_scale + quad_const;
+                let quad = (int_s2s[lane] as f32) * s2_scale
+                    + (int_sbs[lane] as f32) * sb_scale
+                    + quad_const;
                 let approx_sq = q_norm_sq - 2.0 * alpha * lin + alpha * alpha * quad;
                 if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
                     let raw_sq = l2_sq_f32_u4_calibrated_scalar(
@@ -3682,7 +3691,9 @@ unsafe fn scan_l2_u4_levels_codes_neon<F>(
         const REP0: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
         const REP1: [u8; 16] = [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7];
         const REP2: [u8; 16] = [8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11];
-        const REP3: [u8; 16] = [12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15];
+        const REP3: [u8; 16] = [
+            12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+        ];
         const BYTE_OFF: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
         let rep0 = vld1q_u8(REP0.as_ptr());
         let rep1 = vld1q_u8(REP1.as_ptr());
@@ -3845,7 +3856,9 @@ unsafe fn scan_l2_u4_calibrated_codes_neon<F>(
         const REP0: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
         const REP1: [u8; 16] = [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7];
         const REP2: [u8; 16] = [8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11];
-        const REP3: [u8; 16] = [12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15];
+        const REP3: [u8; 16] = [
+            12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+        ];
         const BYTE_OFF: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
         let rep0 = vld1q_u8(REP0.as_ptr());
         let rep1 = vld1q_u8(REP1.as_ptr());
@@ -4147,7 +4160,12 @@ unsafe fn scan_dot_norm_u4_codes_neon<F>(
                 packed_len,
                 encoder_dim,
             );
-            let steps = [a0 * inv_scale, a1 * inv_scale, a2 * inv_scale, a3 * inv_scale];
+            let steps = [
+                a0 * inv_scale,
+                a1 * inv_scale,
+                a2 * inv_scale,
+                a3 * inv_scale,
+            ];
             let bases = [a0 * offset, a1 * offset, a2 * offset, a3 * offset];
             let sv0 = vdupq_n_f32(steps[0]);
             let bv0 = vdupq_n_f32(bases[0]);
@@ -4185,12 +4203,10 @@ unsafe fn scan_dot_norm_u4_codes_neon<F>(
                         let hi = vshr_n_u8::<4>(packed);
                         let f16 = vmovl_u8(vzip1_u8(lo, hi));
                         let n16 = vmovl_u8(vzip2_u8(lo, hi));
-                        let dec0 =
-                            vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16))), $sv);
+                        let dec0 = vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_low_u16(f16))), $sv);
                         let dec1 =
                             vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_high_u16(f16))), $sv);
-                        let dec2 =
-                            vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16))), $sv);
+                        let dec2 = vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_low_u16(n16))), $sv);
                         let dec3 =
                             vfmaq_f32($bv, vcvtq_f32_u32(vmovl_u16(vget_high_u16(n16))), $sv);
                         $dot = vfmaq_f32($dot, q0, dec0);
@@ -4257,8 +4273,12 @@ unsafe fn scan_dot_norm_u4_codes_neon<F>(
                 packed_len,
                 encoder_dim,
             );
-            let (dot, v_norm_sq) =
-                dot_norm_f32_u4_neon(rotated_query, nibble_bytes, alpha * inv_scale, alpha * offset);
+            let (dot, v_norm_sq) = dot_norm_f32_u4_neon(
+                rotated_query,
+                nibble_bytes,
+                alpha * inv_scale,
+                alpha * offset,
+            );
             let dist = tq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
             if dist.is_finite() && dist < threshold {
                 threshold = on_hit(local_id, dist);
@@ -4328,7 +4348,12 @@ unsafe fn scan_dot_norm_u4_codes_avx2<F>(
                 packed_len,
                 encoder_dim,
             );
-            let steps = [a0 * inv_scale, a1 * inv_scale, a2 * inv_scale, a3 * inv_scale];
+            let steps = [
+                a0 * inv_scale,
+                a1 * inv_scale,
+                a2 * inv_scale,
+                a3 * inv_scale,
+            ];
             let bases = [a0 * offset, a1 * offset, a2 * offset, a3 * offset];
             let sv0 = _mm256_set1_ps(steps[0]);
             let bv0 = _mm256_set1_ps(bases[0]);
@@ -4388,8 +4413,18 @@ unsafe fn scan_dot_norm_u4_codes_avx2<F>(
                 byte_i += 8;
                 dim_i += 16;
             }
-            let mut dots = [hsum256_ps(d0), hsum256_ps(d1), hsum256_ps(d2), hsum256_ps(d3)];
-            let mut norms = [hsum256_ps(m0), hsum256_ps(m1), hsum256_ps(m2), hsum256_ps(m3)];
+            let mut dots = [
+                hsum256_ps(d0),
+                hsum256_ps(d1),
+                hsum256_ps(d2),
+                hsum256_ps(d3),
+            ];
+            let mut norms = [
+                hsum256_ps(m0),
+                hsum256_ps(m1),
+                hsum256_ps(m2),
+                hsum256_ps(m3),
+            ];
             while dim_i < n && byte_i < packed_len {
                 let q_lo = *q_ptr.add(dim_i);
                 for lane in 0..4 {
@@ -4425,8 +4460,12 @@ unsafe fn scan_dot_norm_u4_codes_avx2<F>(
                 packed_len,
                 encoder_dim,
             );
-            let (dot, v_norm_sq) =
-                dot_norm_f32_u4_avx2(rotated_query, nibble_bytes, alpha * inv_scale, alpha * offset);
+            let (dot, v_norm_sq) = dot_norm_f32_u4_avx2(
+                rotated_query,
+                nibble_bytes,
+                alpha * inv_scale,
+                alpha * offset,
+            );
             let dist = tq8_cosine_or_ip(is_ip, dot, q_norm_sq, v_norm_sq);
             if dist.is_finite() && dist < threshold {
                 threshold = on_hit(local_id, dist);
@@ -5047,12 +5086,10 @@ unsafe fn scan_l2_u4_levels_fastscan_avx512<F>(
         let n = rotated_query.len().min(packed_len.saturating_mul(2));
         let full64 = (packed_len / 64) * 64;
 
-        let l_lut = _mm512_broadcast_i32x4(_mm_loadu_si128(
-            fast.levels_u8.as_ptr() as *const __m128i
-        ));
-        let l2_lut = _mm512_broadcast_i32x4(_mm_loadu_si128(
-            fast.levels_sq_u8.as_ptr() as *const __m128i
-        ));
+        let l_lut =
+            _mm512_broadcast_i32x4(_mm_loadu_si128(fast.levels_u8.as_ptr() as *const __m128i));
+        let l2_lut =
+            _mm512_broadcast_i32x4(_mm_loadu_si128(fast.levels_sq_u8.as_ptr() as *const __m128i));
         let mask_0f = _mm512_set1_epi8(0x0F);
         let zero = _mm512_setzero_si512();
 
@@ -5202,10 +5239,8 @@ unsafe fn scan_l2_u4_levels_fastscan_avx512<F>(
                 let hi = _mm512_and_si512(_mm512_srli_epi16(pk, 4), mask_0f);
                 let vl = _mm512_shuffle_epi8(l_lut, lo);
                 let vh = _mm512_shuffle_epi8(l_lut, hi);
-                dot_acc =
-                    _mm512_dpbusd_epi32(dot_acc, vl, _mm512_loadu_si512(qe_ptr.add(idx)));
-                dot_acc =
-                    _mm512_dpbusd_epi32(dot_acc, vh, _mm512_loadu_si512(qo_ptr.add(idx)));
+                dot_acc = _mm512_dpbusd_epi32(dot_acc, vl, _mm512_loadu_si512(qe_ptr.add(idx)));
+                dot_acc = _mm512_dpbusd_epi32(dot_acc, vh, _mm512_loadu_si512(qo_ptr.add(idx)));
                 norm_acc = _mm512_add_epi64(
                     norm_acc,
                     _mm512_sad_epu8(_mm512_shuffle_epi8(l2_lut, lo), zero),
@@ -5281,12 +5316,10 @@ unsafe fn scan_l2_u4_calibrated_fastscan_avx512<F>(
         let n = rotated_query.len().min(packed_len.saturating_mul(2));
         let full64 = (packed_len / 64) * 64;
 
-        let l_lut = _mm512_broadcast_i32x4(_mm_loadu_si128(
-            fast.levels_u8.as_ptr() as *const __m128i
-        ));
-        let l2_lut = _mm512_broadcast_i32x4(_mm_loadu_si128(
-            fast.levels_sq_u8.as_ptr() as *const __m128i
-        ));
+        let l_lut =
+            _mm512_broadcast_i32x4(_mm_loadu_si128(fast.levels_u8.as_ptr() as *const __m128i));
+        let l2_lut =
+            _mm512_broadcast_i32x4(_mm_loadu_si128(fast.levels_sq_u8.as_ptr() as *const __m128i));
         let mask_0f = _mm512_set1_epi8(0x0F);
 
         let qe_ptr = fast.qe_i8.as_ptr() as *const __m512i;
@@ -5440,8 +5473,9 @@ unsafe fn scan_l2_u4_calibrated_fastscan_avx512<F>(
             for lane in 0..4 {
                 let alpha = alphas[lane];
                 let lin = (int_dots[lane] as f32) * dot_scale + lin_const;
-                let quad =
-                    (int_s2s[lane] as f32) * s2_scale + (int_sbs[lane] as f32) * sb_scale + quad_const;
+                let quad = (int_s2s[lane] as f32) * s2_scale
+                    + (int_sbs[lane] as f32) * sb_scale
+                    + quad_const;
                 let approx_sq = q_norm_sq - 2.0 * alpha * lin + alpha * alpha * quad;
                 if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
                     let raw_sq = l2_sq_f32_u4_calibrated_avx2(
@@ -5489,18 +5523,12 @@ unsafe fn scan_l2_u4_calibrated_fastscan_avx512<F>(
                 let vl2 = _mm512_shuffle_epi8(l2_lut, lo);
                 let vh2 = _mm512_shuffle_epi8(l2_lut, hi);
 
-                dot_acc =
-                    _mm512_dpbusd_epi32(dot_acc, vl, _mm512_loadu_si512(qe_ptr.add(idx)));
-                dot_acc =
-                    _mm512_dpbusd_epi32(dot_acc, vh, _mm512_loadu_si512(qo_ptr.add(idx)));
-                s2_acc =
-                    _mm512_dpbusd_epi32(s2_acc, vl2, _mm512_loadu_si512(s2e_ptr.add(idx)));
-                s2_acc =
-                    _mm512_dpbusd_epi32(s2_acc, vh2, _mm512_loadu_si512(s2o_ptr.add(idx)));
-                sb_acc =
-                    _mm512_dpbusd_epi32(sb_acc, vl, _mm512_loadu_si512(sbe_ptr.add(idx)));
-                sb_acc =
-                    _mm512_dpbusd_epi32(sb_acc, vh, _mm512_loadu_si512(sbo_ptr.add(idx)));
+                dot_acc = _mm512_dpbusd_epi32(dot_acc, vl, _mm512_loadu_si512(qe_ptr.add(idx)));
+                dot_acc = _mm512_dpbusd_epi32(dot_acc, vh, _mm512_loadu_si512(qo_ptr.add(idx)));
+                s2_acc = _mm512_dpbusd_epi32(s2_acc, vl2, _mm512_loadu_si512(s2e_ptr.add(idx)));
+                s2_acc = _mm512_dpbusd_epi32(s2_acc, vh2, _mm512_loadu_si512(s2o_ptr.add(idx)));
+                sb_acc = _mm512_dpbusd_epi32(sb_acc, vl, _mm512_loadu_si512(sbe_ptr.add(idx)));
+                sb_acc = _mm512_dpbusd_epi32(sb_acc, vh, _mm512_loadu_si512(sbo_ptr.add(idx)));
                 b += 64;
             }
 
@@ -5805,9 +5833,8 @@ unsafe fn scan_l2_u4_calibrated_fastscan_avx2<F>(
         let n = rotated_query.len().min(packed_len.saturating_mul(2));
         let full_bytes = (packed_len / 32) * 32;
 
-        let l_lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(
-            fast.levels_u8.as_ptr() as *const __m128i
-        ));
+        let l_lut =
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(fast.levels_u8.as_ptr() as *const __m128i));
         let l2_lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(
             fast.levels_sq_u8.as_ptr() as *const __m128i
         ));
@@ -5871,31 +5898,67 @@ unsafe fn scan_l2_u4_calibrated_fastscan_avx2<F>(
                 let sbe = _mm256_loadu_si256(sbe_ptr.add(idx));
                 let vl0 = _mm256_shuffle_epi8(l_lut, lo0);
                 let vl1 = _mm256_shuffle_epi8(l_lut, lo1);
-                dot0 = _mm256_add_epi32(dot0, _mm256_madd_epi16(_mm256_maddubs_epi16(vl0, qe), ones_i16));
-                dot1 = _mm256_add_epi32(dot1, _mm256_madd_epi16(_mm256_maddubs_epi16(vl1, qe), ones_i16));
-                sb0 = _mm256_add_epi32(sb0, _mm256_madd_epi16(_mm256_maddubs_epi16(vl0, sbe), ones_i16));
-                sb1 = _mm256_add_epi32(sb1, _mm256_madd_epi16(_mm256_maddubs_epi16(vl1, sbe), ones_i16));
+                dot0 = _mm256_add_epi32(
+                    dot0,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vl0, qe), ones_i16),
+                );
+                dot1 = _mm256_add_epi32(
+                    dot1,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vl1, qe), ones_i16),
+                );
+                sb0 = _mm256_add_epi32(
+                    sb0,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vl0, sbe), ones_i16),
+                );
+                sb1 = _mm256_add_epi32(
+                    sb1,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vl1, sbe), ones_i16),
+                );
 
                 let s2e = _mm256_loadu_si256(s2e_ptr.add(idx));
                 let vl20 = _mm256_shuffle_epi8(l2_lut, lo0);
                 let vl21 = _mm256_shuffle_epi8(l2_lut, lo1);
-                s20 = _mm256_add_epi32(s20, _mm256_madd_epi16(_mm256_maddubs_epi16(vl20, s2e), ones_i16));
-                s21 = _mm256_add_epi32(s21, _mm256_madd_epi16(_mm256_maddubs_epi16(vl21, s2e), ones_i16));
+                s20 = _mm256_add_epi32(
+                    s20,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vl20, s2e), ones_i16),
+                );
+                s21 = _mm256_add_epi32(
+                    s21,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vl21, s2e), ones_i16),
+                );
 
                 let qo = _mm256_loadu_si256(qo_ptr.add(idx));
                 let sbo = _mm256_loadu_si256(sbo_ptr.add(idx));
                 let vh0 = _mm256_shuffle_epi8(l_lut, hi0);
                 let vh1 = _mm256_shuffle_epi8(l_lut, hi1);
-                dot0 = _mm256_add_epi32(dot0, _mm256_madd_epi16(_mm256_maddubs_epi16(vh0, qo), ones_i16));
-                dot1 = _mm256_add_epi32(dot1, _mm256_madd_epi16(_mm256_maddubs_epi16(vh1, qo), ones_i16));
-                sb0 = _mm256_add_epi32(sb0, _mm256_madd_epi16(_mm256_maddubs_epi16(vh0, sbo), ones_i16));
-                sb1 = _mm256_add_epi32(sb1, _mm256_madd_epi16(_mm256_maddubs_epi16(vh1, sbo), ones_i16));
+                dot0 = _mm256_add_epi32(
+                    dot0,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vh0, qo), ones_i16),
+                );
+                dot1 = _mm256_add_epi32(
+                    dot1,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vh1, qo), ones_i16),
+                );
+                sb0 = _mm256_add_epi32(
+                    sb0,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vh0, sbo), ones_i16),
+                );
+                sb1 = _mm256_add_epi32(
+                    sb1,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vh1, sbo), ones_i16),
+                );
 
                 let s2o = _mm256_loadu_si256(s2o_ptr.add(idx));
                 let vh20 = _mm256_shuffle_epi8(l2_lut, hi0);
                 let vh21 = _mm256_shuffle_epi8(l2_lut, hi1);
-                s20 = _mm256_add_epi32(s20, _mm256_madd_epi16(_mm256_maddubs_epi16(vh20, s2o), ones_i16));
-                s21 = _mm256_add_epi32(s21, _mm256_madd_epi16(_mm256_maddubs_epi16(vh21, s2o), ones_i16));
+                s20 = _mm256_add_epi32(
+                    s20,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vh20, s2o), ones_i16),
+                );
+                s21 = _mm256_add_epi32(
+                    s21,
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(vh21, s2o), ones_i16),
+                );
                 b += 32;
             }
 
@@ -5948,8 +6011,9 @@ unsafe fn scan_l2_u4_calibrated_fastscan_avx2<F>(
             for lane in 0..2 {
                 let alpha = alphas[lane];
                 let lin = (int_dots[lane] as f32) * dot_scale + lin_const;
-                let quad =
-                    (int_s2s[lane] as f32) * s2_scale + (int_sbs[lane] as f32) * sb_scale + quad_const;
+                let quad = (int_s2s[lane] as f32) * s2_scale
+                    + (int_sbs[lane] as f32) * sb_scale
+                    + quad_const;
                 let approx_sq = q_norm_sq - 2.0 * alpha * lin + alpha * alpha * quad;
                 if approx_sq <= raw_sq_threshold + fast.exact_margin(alpha) {
                     let raw_sq = l2_sq_f32_u4_calibrated_avx2(
@@ -6250,7 +6314,11 @@ unsafe fn scan_l2_u4_calibrated_codes_avx2<F>(
 {
     unsafe {
         use std::arch::x86_64::*;
-        let n = rotated_query.len().min(packed_len.saturating_mul(2)).min(shift.len()).min(scale.len());
+        let n = rotated_query
+            .len()
+            .min(packed_len.saturating_mul(2))
+            .min(shift.len())
+            .min(scale.len());
         let levels_lo = _mm256_loadu_ps(levels.as_ptr());
         let levels_hi = _mm256_loadu_ps(levels.as_ptr().add(8));
         let seven = _mm256_set1_epi32(7);
@@ -9364,9 +9432,15 @@ mod tests {
         let levels: Vec<f32> = (0..16).map(|i| -1.5 + (i as f32) * 0.2).collect();
 
         for dim in [15usize, 16, 17, 128, 131] {
-            let q: Vec<f32> = (0..dim).map(|_| ((next() % 200) as f32 - 100.0) * 0.05).collect();
-            let shift: Vec<f32> = (0..dim).map(|_| ((next() % 50) as f32 - 25.0) * 0.01).collect();
-            let scale: Vec<f32> = (0..dim).map(|_| 0.5 + ((next() % 100) as f32) * 0.01).collect();
+            let q: Vec<f32> = (0..dim)
+                .map(|_| ((next() % 200) as f32 - 100.0) * 0.05)
+                .collect();
+            let shift: Vec<f32> = (0..dim)
+                .map(|_| ((next() % 50) as f32 - 25.0) * 0.01)
+                .collect();
+            let scale: Vec<f32> = (0..dim)
+                .map(|_| 0.5 + ((next() % 100) as f32) * 0.01)
+                .collect();
 
             // 1. Uniform TQ8 L2 (odd candidate count exercises batch-4 + tail).
             let n_vecs = 7usize;
@@ -9390,7 +9464,10 @@ mod tests {
                     .sum::<f32>()
                     .max(0.0)
                     .sqrt();
-                assert!((d - exp).abs() <= exp * 1e-4 + 1e-4, "u8 dim={dim} id={id}: {d} != {exp}");
+                assert!(
+                    (d - exp).abs() <= exp * 1e-4 + 1e-4,
+                    "u8 dim={dim} id={id}: {d} != {exp}"
+                );
             }
 
             // 2. Scaled TQ8 L2.
@@ -9472,8 +9549,14 @@ mod tests {
             }
             assert_eq!(got_u4.len(), n_vecs);
             for (id, d) in got_u4 {
-                let (nb, a) = split_u4_code(&u4_codes[id * u4_stride..(id + 1) * u4_stride], packed_len, dim);
-                let exp = l2_sq_f32_u4_levels_scalar(&q, nb, &levels, a).max(0.0).sqrt();
+                let (nb, a) = split_u4_code(
+                    &u4_codes[id * u4_stride..(id + 1) * u4_stride],
+                    packed_len,
+                    dim,
+                );
+                let exp = l2_sq_f32_u4_levels_scalar(&q, nb, &levels, a)
+                    .max(0.0)
+                    .sqrt();
                 assert!(
                     (d - exp).abs() <= exp * 1e-4 + 1e-4,
                     "u4_levels dim={dim} id={id}: {d} != {exp}"
@@ -9501,7 +9584,11 @@ mod tests {
             }
             assert_eq!(got_u4c.len(), n_vecs);
             for (id, d) in got_u4c {
-                let (nb, a) = split_u4_code(&u4_codes[id * u4_stride..(id + 1) * u4_stride], packed_len, dim);
+                let (nb, a) = split_u4_code(
+                    &u4_codes[id * u4_stride..(id + 1) * u4_stride],
+                    packed_len,
+                    dim,
+                );
                 let exp = l2_sq_f32_u4_calibrated_scalar(&q, nb, &levels, a, &shift, &scale)
                     .max(0.0)
                     .sqrt();
@@ -9527,10 +9614,16 @@ mod tests {
         let has_dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
 
         for dim in [15usize, 16, 17, 128, 131] {
-            let q: Vec<f32> = (0..dim).map(|_| ((next() % 200) as f32 - 100.0) * 0.05).collect();
+            let q: Vec<f32> = (0..dim)
+                .map(|_| ((next() % 200) as f32 - 100.0) * 0.05)
+                .collect();
             let q_norm_sq: f32 = q.iter().map(|&x| x * x).sum();
-            let shift: Vec<f32> = (0..dim).map(|_| ((next() % 50) as f32 - 25.0) * 0.01).collect();
-            let scale: Vec<f32> = (0..dim).map(|_| 0.5 + ((next() % 100) as f32) * 0.01).collect();
+            let shift: Vec<f32> = (0..dim)
+                .map(|_| ((next() % 50) as f32 - 25.0) * 0.01)
+                .collect();
+            let scale: Vec<f32> = (0..dim)
+                .map(|_| 0.5 + ((next() % 100) as f32) * 0.01)
+                .collect();
 
             // 7 vectors exercises the 4-candidate batched path and 3-vector tail.
             let n_vecs = 7usize;
@@ -9552,8 +9645,16 @@ mod tests {
             let mut exp_levels = Vec::with_capacity(n_vecs);
             let mut exp_cal = Vec::with_capacity(n_vecs);
             for v in 0..n_vecs {
-                let (nb, a) = split_u4_code(&u4_codes[v * u4_stride..(v + 1) * u4_stride], packed_len, dim);
-                exp_levels.push(l2_sq_f32_u4_levels_scalar(&q, nb, &levels, a).max(0.0).sqrt());
+                let (nb, a) = split_u4_code(
+                    &u4_codes[v * u4_stride..(v + 1) * u4_stride],
+                    packed_len,
+                    dim,
+                );
+                exp_levels.push(
+                    l2_sq_f32_u4_levels_scalar(&q, nb, &levels, a)
+                        .max(0.0)
+                        .sqrt(),
+                );
                 exp_cal.push(
                     l2_sq_f32_u4_calibrated_scalar(&q, nb, &levels, a, &shift, &scale)
                         .max(0.0)
@@ -9564,7 +9665,10 @@ mod tests {
             let check_hits = |label: &str, got: &[(usize, f32)], exp: &[f32]| {
                 for &(id, d) in got {
                     let e = exp[id];
-                    assert!((d - e).abs() <= e * 1e-4 + 1e-4, "{label} dim={dim} id={id}: {d} != {e}");
+                    assert!(
+                        (d - e).abs() <= e * 1e-4 + 1e-4,
+                        "{label} dim={dim} id={id}: {d} != {e}"
+                    );
                 }
                 assert_eq!(got.len(), n_vecs, "{label} dim={dim}: expected all hits");
             };
@@ -9673,10 +9777,16 @@ mod tests {
         let levels: Vec<f32> = (0..16).map(|i| -1.5 + (i as f32) * 0.2).collect();
 
         for dim in [15usize, 16, 17, 64, 128, 131] {
-            let q: Vec<f32> = (0..dim).map(|_| ((next() % 200) as f32 - 100.0) * 0.05).collect();
+            let q: Vec<f32> = (0..dim)
+                .map(|_| ((next() % 200) as f32 - 100.0) * 0.05)
+                .collect();
             let q_norm_sq: f32 = q.iter().map(|&x| x * x).sum();
-            let shift: Vec<f32> = (0..dim).map(|_| ((next() % 50) as f32 - 25.0) * 0.01).collect();
-            let scale: Vec<f32> = (0..dim).map(|_| 0.5 + ((next() % 100) as f32) * 0.01).collect();
+            let shift: Vec<f32> = (0..dim)
+                .map(|_| ((next() % 50) as f32 - 25.0) * 0.01)
+                .collect();
+            let scale: Vec<f32> = (0..dim)
+                .map(|_| 0.5 + ((next() % 100) as f32) * 0.01)
+                .collect();
 
             let n_vecs = 7usize;
             let packed_len = dim.div_ceil(2);
@@ -9714,10 +9824,18 @@ mod tests {
             }
             assert_eq!(got_l.len(), n_vecs, "avx2_levels dim={dim}");
             for (id, d) in got_l {
-                let (nb, a) =
-                    split_u4_code(&u4_codes[id * u4_stride..(id + 1) * u4_stride], packed_len, dim);
-                let exp = l2_sq_f32_u4_levels_scalar(&q, nb, &levels, a).max(0.0).sqrt();
-                assert!((d - exp).abs() <= exp * 1e-4 + 1e-4, "avx2_levels dim={dim} id={id}: {d} != {exp}");
+                let (nb, a) = split_u4_code(
+                    &u4_codes[id * u4_stride..(id + 1) * u4_stride],
+                    packed_len,
+                    dim,
+                );
+                let exp = l2_sq_f32_u4_levels_scalar(&q, nb, &levels, a)
+                    .max(0.0)
+                    .sqrt();
+                assert!(
+                    (d - exp).abs() <= exp * 1e-4 + 1e-4,
+                    "avx2_levels dim={dim} id={id}: {d} != {exp}"
+                );
             }
 
             let mut got_c = Vec::new();
@@ -9742,12 +9860,18 @@ mod tests {
             }
             assert_eq!(got_c.len(), n_vecs, "avx2_cal dim={dim}");
             for (id, d) in got_c {
-                let (nb, a) =
-                    split_u4_code(&u4_codes[id * u4_stride..(id + 1) * u4_stride], packed_len, dim);
+                let (nb, a) = split_u4_code(
+                    &u4_codes[id * u4_stride..(id + 1) * u4_stride],
+                    packed_len,
+                    dim,
+                );
                 let exp = l2_sq_f32_u4_calibrated_scalar(&q, nb, &levels, a, &shift, &scale)
                     .max(0.0)
                     .sqrt();
-                assert!((d - exp).abs() <= exp * 1e-4 + 1e-4, "avx2_cal dim={dim} id={id}: {d} != {exp}");
+                assert!(
+                    (d - exp).abs() <= exp * 1e-4 + 1e-4,
+                    "avx2_cal dim={dim} id={id}: {d} != {exp}"
+                );
             }
         }
     }
@@ -9843,7 +9967,11 @@ mod tests {
                     let mut v_norm_sq = 0.0f32;
                     for j in 0..prep.rotated_query.len().min(nb.len() * 2) {
                         let b = nb[j / 2];
-                        let qv = if j % 2 == 0 { b & 0x0F } else { (b >> 4) & 0x0F };
+                        let qv = if j % 2 == 0 {
+                            b & 0x0F
+                        } else {
+                            (b >> 4) & 0x0F
+                        };
                         let dec = (qv as f32) * step + base;
                         dot += prep.rotated_query[j] * dec;
                         v_norm_sq += dec * dec;

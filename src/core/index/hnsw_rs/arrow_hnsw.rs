@@ -403,25 +403,20 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
 
         // Detect uniform fixed-width non-null vectors so hot lookups avoid
         // repeated `BinaryArray` offset loads and bounds slicing.
-        let (vec_base_offset, vec_stride) = if vector_array.null_count() == 0
-            && !vector_array.is_empty()
-        {
-            let offsets = vector_array.value_offsets();
-            let base = offsets[0] as usize;
-            let stride = vector_array.value(0).len();
-            let uniform = stride > 0
-                && offsets.windows(2).all(|w| (w[1] - w[0]) as usize == stride)
-                && base
-                    .checked_add(vector_array.len().saturating_mul(stride))
-                    .is_some_and(|end| end <= vector_array.value_data().len());
-            if uniform {
-                (base, stride)
+        let (vec_base_offset, vec_stride) =
+            if vector_array.null_count() == 0 && !vector_array.is_empty() {
+                let offsets = vector_array.value_offsets();
+                let base = offsets[0] as usize;
+                let stride = vector_array.value(0).len();
+                let uniform = stride > 0
+                    && offsets.windows(2).all(|w| (w[1] - w[0]) as usize == stride)
+                    && base
+                        .checked_add(vector_array.len().saturating_mul(stride))
+                        .is_some_and(|end| end <= vector_array.value_data().len());
+                if uniform { (base, stride) } else { (0, 0) }
             } else {
                 (0, 0)
-            }
-        } else {
-            (0, 0)
-        };
+            };
 
         // Assume all vectors have the same dimension
         let dimension = if vector_array.len() > 0 {
@@ -555,7 +550,8 @@ impl<T: ArrowType, D: Distance<T>> ArrowHnsw<T, D> {
             }
 
             // Min-heap for candidates (using negative distance).
-            let mut candidate_points = std::collections::BinaryHeap::with_capacity(ef.saturating_add(1));
+            let mut candidate_points =
+                std::collections::BinaryHeap::with_capacity(ef.saturating_add(1));
             candidate_points.push(Candidate {
                 idx: entry_point as u32,
                 dist: -dist_to_entry,

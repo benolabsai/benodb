@@ -240,25 +240,25 @@ unsafe fn scan_l2_sq8_avx2<F>(
                 let sv = _mm256_loadu_ps(s_ptr.add(i));
 
                 let v0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    c0.add(i) as *const __m128i,
+                    c0.add(i) as *const __m128i
                 )));
                 let d0 = _mm256_fnmadd_ps(v0, sv, qv);
                 acc0 = _mm256_fmadd_ps(d0, d0, acc0);
 
                 let v1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    c1.add(i) as *const __m128i,
+                    c1.add(i) as *const __m128i
                 )));
                 let d1 = _mm256_fnmadd_ps(v1, sv, qv);
                 acc1 = _mm256_fmadd_ps(d1, d1, acc1);
 
                 let v2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    c2.add(i) as *const __m128i,
+                    c2.add(i) as *const __m128i
                 )));
                 let d2 = _mm256_fnmadd_ps(v2, sv, qv);
                 acc2 = _mm256_fmadd_ps(d2, d2, acc2);
 
                 let v3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                    c3.add(i) as *const __m128i,
+                    c3.add(i) as *const __m128i
                 )));
                 let d3 = _mm256_fnmadd_ps(v3, sv, qv);
                 acc3 = _mm256_fmadd_ps(d3, d3, acc3);
@@ -367,7 +367,7 @@ unsafe fn scan_dot_norm_sq8_avx2<F>(
 
                 let dec0 = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c0.add(i) as *const __m128i,
+                        c0.add(i) as *const __m128i
                     ))),
                     sv,
                     ov,
@@ -377,7 +377,7 @@ unsafe fn scan_dot_norm_sq8_avx2<F>(
 
                 let dec1 = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c1.add(i) as *const __m128i,
+                        c1.add(i) as *const __m128i
                     ))),
                     sv,
                     ov,
@@ -387,7 +387,7 @@ unsafe fn scan_dot_norm_sq8_avx2<F>(
 
                 let dec2 = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c2.add(i) as *const __m128i,
+                        c2.add(i) as *const __m128i
                     ))),
                     sv,
                     ov,
@@ -397,7 +397,7 @@ unsafe fn scan_dot_norm_sq8_avx2<F>(
 
                 let dec3 = _mm256_fmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c3.add(i) as *const __m128i,
+                        c3.add(i) as *const __m128i
                     ))),
                     sv,
                     ov,
@@ -500,7 +500,7 @@ unsafe fn scan_l1_sq8_avx2<F>(
 
                 let d0 = _mm256_fnmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c0.add(i) as *const __m128i,
+                        c0.add(i) as *const __m128i
                     ))),
                     sv,
                     qv,
@@ -509,7 +509,7 @@ unsafe fn scan_l1_sq8_avx2<F>(
 
                 let d1 = _mm256_fnmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c1.add(i) as *const __m128i,
+                        c1.add(i) as *const __m128i
                     ))),
                     sv,
                     qv,
@@ -518,7 +518,7 @@ unsafe fn scan_l1_sq8_avx2<F>(
 
                 let d2 = _mm256_fnmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c2.add(i) as *const __m128i,
+                        c2.add(i) as *const __m128i
                     ))),
                     sv,
                     qv,
@@ -527,7 +527,7 @@ unsafe fn scan_l1_sq8_avx2<F>(
 
                 let d3 = _mm256_fnmadd_ps(
                     _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(
-                        c3.add(i) as *const __m128i,
+                        c3.add(i) as *const __m128i
                     ))),
                     sv,
                     qv,
@@ -621,25 +621,25 @@ unsafe fn scan_l2_sq8_avx512<F>(
                 let sv = _mm512_loadu_ps(s_ptr.add(i));
 
                 let v0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c0.add(i) as *const __m128i,
+                    c0.add(i) as *const __m128i
                 )));
                 let d0 = _mm512_fnmadd_ps(v0, sv, qv);
                 acc0 = _mm512_fmadd_ps(d0, d0, acc0);
 
                 let v1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c1.add(i) as *const __m128i,
+                    c1.add(i) as *const __m128i
                 )));
                 let d1 = _mm512_fnmadd_ps(v1, sv, qv);
                 acc1 = _mm512_fmadd_ps(d1, d1, acc1);
 
                 let v2 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c2.add(i) as *const __m128i,
+                    c2.add(i) as *const __m128i
                 )));
                 let d2 = _mm512_fnmadd_ps(v2, sv, qv);
                 acc2 = _mm512_fmadd_ps(d2, d2, acc2);
 
                 let v3 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c3.add(i) as *const __m128i,
+                    c3.add(i) as *const __m128i
                 )));
                 let d3 = _mm512_fnmadd_ps(v3, sv, qv);
                 acc3 = _mm512_fmadd_ps(d3, d3, acc3);
@@ -682,7 +682,7 @@ unsafe fn scan_l2_sq8_avx512<F>(
                 let qv = _mm512_loadu_ps(q_ptr.add(i));
                 let sv = _mm512_loadu_ps(s_ptr.add(i));
                 let v = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                    c.add(i) as *const __m128i,
+                    c.add(i) as *const __m128i
                 )));
                 let d = _mm512_fnmadd_ps(v, sv, qv);
                 acc = _mm512_fmadd_ps(d, d, acc);
@@ -769,7 +769,7 @@ unsafe fn scan_dot_norm_sq8_avx512<F>(
 
                 let dec0 = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c0.add(i) as *const __m128i,
+                        c0.add(i) as *const __m128i
                     ))),
                     sv,
                     ov,
@@ -779,7 +779,7 @@ unsafe fn scan_dot_norm_sq8_avx512<F>(
 
                 let dec1 = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c1.add(i) as *const __m128i,
+                        c1.add(i) as *const __m128i
                     ))),
                     sv,
                     ov,
@@ -789,7 +789,7 @@ unsafe fn scan_dot_norm_sq8_avx512<F>(
 
                 let dec2 = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c2.add(i) as *const __m128i,
+                        c2.add(i) as *const __m128i
                     ))),
                     sv,
                     ov,
@@ -799,7 +799,7 @@ unsafe fn scan_dot_norm_sq8_avx512<F>(
 
                 let dec3 = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c3.add(i) as *const __m128i,
+                        c3.add(i) as *const __m128i
                     ))),
                     sv,
                     ov,
@@ -851,7 +851,7 @@ unsafe fn scan_dot_norm_sq8_avx512<F>(
                 let ov = _mm512_loadu_ps(o_ptr.add(i));
                 let dec = _mm512_fmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c.add(i) as *const __m128i,
+                        c.add(i) as *const __m128i
                     ))),
                     sv,
                     ov,
@@ -931,7 +931,7 @@ unsafe fn scan_l1_sq8_avx512<F>(
 
                 let d0 = _mm512_fnmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c0.add(i) as *const __m128i,
+                        c0.add(i) as *const __m128i
                     ))),
                     sv,
                     qv,
@@ -943,7 +943,7 @@ unsafe fn scan_l1_sq8_avx512<F>(
 
                 let d1 = _mm512_fnmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c1.add(i) as *const __m128i,
+                        c1.add(i) as *const __m128i
                     ))),
                     sv,
                     qv,
@@ -955,7 +955,7 @@ unsafe fn scan_l1_sq8_avx512<F>(
 
                 let d2 = _mm512_fnmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c2.add(i) as *const __m128i,
+                        c2.add(i) as *const __m128i
                     ))),
                     sv,
                     qv,
@@ -967,7 +967,7 @@ unsafe fn scan_l1_sq8_avx512<F>(
 
                 let d3 = _mm512_fnmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c3.add(i) as *const __m128i,
+                        c3.add(i) as *const __m128i
                     ))),
                     sv,
                     qv,
@@ -1009,7 +1009,7 @@ unsafe fn scan_l1_sq8_avx512<F>(
                 let sv = _mm512_loadu_ps(s_ptr.add(i));
                 let d = _mm512_fnmadd_ps(
                     _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-                        c.add(i) as *const __m128i,
+                        c.add(i) as *const __m128i
                     ))),
                     sv,
                     qv,
@@ -1864,6 +1864,9 @@ impl<'a> PreparedSqQuery<'a> {
             return;
         }
 
+        #[cfg(target_arch = "aarch64")]
+        let threshold = initial_threshold;
+        #[cfg(not(target_arch = "aarch64"))]
         let mut threshold = initial_threshold;
 
         #[cfg(target_arch = "aarch64")]

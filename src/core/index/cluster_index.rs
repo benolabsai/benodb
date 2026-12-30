@@ -135,13 +135,19 @@ impl CentroidGraph {
             let hi = (i + local_radius + 1).min(n);
             for j in lo..hi {
                 if j != i {
-                    cand.push((j as u32, metric_distance(metric, &centroids[i], &centroids[j])));
+                    cand.push((
+                        j as u32,
+                        metric_distance(metric, &centroids[i], &centroids[j]),
+                    ));
                 }
             }
             let mut s = (i * 2654435761usize) % stride;
             while s < n {
                 if s != i && !(lo..hi).contains(&s) {
-                    cand.push((s as u32, metric_distance(metric, &centroids[i], &centroids[s])));
+                    cand.push((
+                        s as u32,
+                        metric_distance(metric, &centroids[i], &centroids[s]),
+                    ));
                 }
                 s += stride;
             }
@@ -187,7 +193,9 @@ impl CentroidGraph {
         }
         impl Ord for OrdNode {
             fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.1.total_cmp(&other.1).then_with(|| self.0.cmp(&other.0))
+                self.1
+                    .total_cmp(&other.1)
+                    .then_with(|| self.0.cmp(&other.0))
             }
         }
 
@@ -364,7 +372,8 @@ impl GlobalGraphOverlay {
         let read_vec = |buf: &[u8], pos: &mut usize, count: usize| -> Vec<u32> {
             let mut v = Vec::with_capacity(count);
             for _ in 0..count {
-                let val = u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+                let val =
+                    u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
                 v.push(val);
                 *pos += 4;
             }
@@ -3049,11 +3058,7 @@ impl ClusterIndex {
         self.search_with_options(query, k, n_probe, ef_search, mode, true, active_filter)
     }
 
-    fn row_mask_for(
-        &self,
-        fingerprint: u128,
-        is_allow: bool,
-    ) -> Arc<ClusterDeleteMask> {
+    fn row_mask_for(&self, fingerprint: u128, is_allow: bool) -> Arc<ClusterDeleteMask> {
         let (mutex, cap) = if is_allow {
             (&self.allow_mask_cache, ALLOW_MASK_CACHE_CAP)
         } else {
@@ -3162,7 +3167,8 @@ impl ClusterIndex {
             return false;
         }
         let codes_bytes = self.total_codes_bytes();
-        let adj_bytes = estimate_global_graph_bytes(self.record_count.max(0) as u64, GLOBAL_GRAPH_DEGREE);
+        let adj_bytes =
+            estimate_global_graph_bytes(self.record_count.max(0) as u64, GLOBAL_GRAPH_DEGREE);
         codes_bytes.saturating_add(adj_bytes) <= budget_bytes
     }
 
@@ -3224,7 +3230,8 @@ impl ClusterIndex {
         offsets.push(0);
 
         // Precompute nearby cluster ranges for cross-cluster navigation bridges.
-        let mut cluster_starts: HashMap<usize, (usize, usize)> = HashMap::with_capacity(cluster_offsets.len());
+        let mut cluster_starts: HashMap<usize, (usize, usize)> =
+            HashMap::with_capacity(cluster_offsets.len());
         for &(cid, st, cnt) in &cluster_offsets {
             cluster_starts.insert(cid, (st, cnt));
         }
@@ -3248,7 +3255,10 @@ impl ClusterIndex {
                     while j < cnt {
                         let nb_gid = st + j;
                         if nb_gid != gid {
-                            cand.push((nb_gid as u32, metric_distance(self.metric, v, &decoded_vecs[nb_gid])));
+                            cand.push((
+                                nb_gid as u32,
+                                metric_distance(self.metric, v, &decoded_vecs[nb_gid]),
+                            ));
                         }
                         j += step;
                     }
@@ -3348,7 +3358,9 @@ impl ClusterIndex {
         }
         impl Ord for BeamNode {
             fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.1.total_cmp(&other.1).then_with(|| self.0.cmp(&other.0))
+                self.1
+                    .total_cmp(&other.1)
+                    .then_with(|| self.0.cmp(&other.0))
             }
         }
 
@@ -3560,9 +3572,7 @@ impl ClusterIndex {
                         (Some(ClusterRowFilter::Exclude(_)), Some(bm)) => {
                             ClusterLocalMask::Exclude(bm)
                         }
-                        (Some(ClusterRowFilter::Allow(_)), Some(bm)) => {
-                            ClusterLocalMask::Allow(bm)
-                        }
+                        (Some(ClusterRowFilter::Allow(_)), Some(bm)) => ClusterLocalMask::Allow(bm),
                         _ => ClusterLocalMask::None,
                     };
                     if !self.score_probed_cluster_with_options(
@@ -3587,7 +3597,9 @@ impl ClusterIndex {
                     if prefer_codes
                         && !selective_meta
                         && row_filter.is_none()
-                        && !self.cache.contains_key(&ClusterCacheKey::Graph(*cluster_id))
+                        && !self
+                            .cache
+                            .contains_key(&ClusterCacheKey::Graph(*cluster_id))
                     {
                         let _ = self.get_node_meta_with_options(*cluster_id, opts.streaming);
                     }
@@ -3668,15 +3680,8 @@ impl ClusterIndex {
         n_probe: usize,
         ef_search: Option<usize>,
     ) -> Result<Vec<ScoredResult>> {
-        self.search_async_with_mode(
-            store,
-            query,
-            k,
-            n_probe,
-            ef_search,
-            ClusterSearchMode::Auto,
-        )
-        .await
+        self.search_async_with_mode(store, query, k, n_probe, ef_search, ClusterSearchMode::Auto)
+            .await
     }
 
     /// Async search with an explicit [`ClusterSearchMode`].
@@ -3817,7 +3822,8 @@ impl ClusterIndex {
         let ef = ef_search.unwrap_or_else(|| crate::core::resources::default_ef_search(k, false));
         let cluster_k = (k * 4).max(ef.min(k * 8));
         let prefer_codes = !matches!(mode, ClusterSearchMode::Graph);
-        let row_mask = active_filter.map(|f| self.row_mask_for(f.set().fingerprint(), f.is_allow()));
+        let row_mask =
+            active_filter.map(|f| self.row_mask_for(f.set().fingerprint(), f.is_allow()));
 
         let mut codes_heap: BinaryHeap<TopKCandidate> = BinaryHeap::with_capacity(k + 1);
         let mut graph_candidates: Vec<ScoredResult> = Vec::new();
@@ -3891,9 +3897,7 @@ impl ClusterIndex {
                         (Some(ClusterRowFilter::Exclude(_)), Some(bm)) => {
                             ClusterLocalMask::Exclude(bm)
                         }
-                        (Some(ClusterRowFilter::Allow(_)), Some(bm)) => {
-                            ClusterLocalMask::Allow(bm)
-                        }
+                        (Some(ClusterRowFilter::Allow(_)), Some(bm)) => ClusterLocalMask::Allow(bm),
                         _ => ClusterLocalMask::None,
                     };
                     if !self.score_probed_cluster(
@@ -4206,11 +4210,7 @@ impl ClusterIndex {
                             {
                                 return heap_threshold(heap, k);
                             }
-                            push_top_k(
-                                heap,
-                                k,
-                                TopKCandidate::new(dist, cluster_id, local_id),
-                            )
+                            push_top_k(heap, k, TopKCandidate::new(dist, cluster_id, local_id))
                         });
                     }
                     ClusterLocalMask::Allow(allowed) => {
@@ -4227,11 +4227,7 @@ impl ClusterIndex {
                     }
                     ClusterLocalMask::None => {
                         pq.scan_codes(data, code_len, initial_thresh, |local_id, dist| {
-                            push_top_k(
-                                heap,
-                                k,
-                                TopKCandidate::new(dist, cluster_id, local_id),
-                            )
+                            push_top_k(heap, k, TopKCandidate::new(dist, cluster_id, local_id))
                         });
                     }
                 }
@@ -4263,7 +4259,8 @@ impl ClusterIndex {
                             while let Some(id) = cur {
                                 if let Some(pf_id) = nxt {
                                     let pf_start = (pf_id as usize).saturating_mul(code_len);
-                                    if let Some(pf_slice) = data.get(pf_start..pf_start + code_len) {
+                                    if let Some(pf_slice) = data.get(pf_start..pf_start + code_len)
+                                    {
                                         prefetch_code_bytes(pf_slice);
                                     }
                                 }
@@ -4501,11 +4498,8 @@ impl ClusterIndex {
                     } else {
                         let dist = metric_distance(self.metric, query, f32_scratch);
                         if dist < threshold {
-                            threshold = push_top_k(
-                                heap,
-                                k,
-                                TopKCandidate::new(dist, cluster_id, local_id),
-                            );
+                            threshold =
+                                push_top_k(heap, k, TopKCandidate::new(dist, cluster_id, local_id));
                         }
                     }
                 }
@@ -5500,7 +5494,14 @@ impl ClusterIndex {
             if let CachedClusterEntry::Codes(ref c) = entry
                 && let Some((shard_idx, off)) = c.file_origin
             {
-                self.ensure_codes_resident(&c.bytes, shard_idx, off, false, streaming, residency_probe);
+                self.ensure_codes_resident(
+                    &c.bytes,
+                    shard_idx,
+                    off,
+                    false,
+                    streaming,
+                    residency_probe,
+                );
             }
         } else {
             stats::CLUSTER_CODES_FILLS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -7488,7 +7489,15 @@ mod tests {
         )
         .unwrap();
         let eager_res = eager_idx
-            .search_with_options(&query, 2, 6, Some(64), ClusterSearchMode::Codes, false, None)
+            .search_with_options(
+                &query,
+                2,
+                6,
+                Some(64),
+                ClusterSearchMode::Codes,
+                false,
+                None,
+            )
             .unwrap();
         assert_eq!(eager_res.len(), 2);
         let eager_meta_count = (0..8usize)
@@ -7648,7 +7657,10 @@ mod tests {
         assert_eq!(auto_cluster_count(100_000_000), 5_000);
         assert_eq!(auto_cluster_count(1_000_000_000), 15_811);
         assert_eq!(auto_cluster_count(10_000_000_000), 50_000);
-        assert_eq!(auto_cluster_count(20_000_000_000), DEFAULT_CLUSTER_MAX_COUNT);
+        assert_eq!(
+            auto_cluster_count(20_000_000_000),
+            DEFAULT_CLUSTER_MAX_COUNT
+        );
     }
 
     #[test]
@@ -8077,14 +8089,19 @@ mod tests {
         let query = vec![0.0f32; dim];
 
         // Empty `Allow` returns zero hits immediately.
-        let empty = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(
-            HashMap::new(),
-            10,
-        ));
+        let empty =
+            ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(HashMap::new(), 10));
         assert!(
-            idx.search_with_mode_and_filter(&query, 3, 2, None, ClusterSearchMode::Auto, Some(&empty))
-                .unwrap()
-                .is_empty()
+            idx.search_with_mode_and_filter(
+                &query,
+                3,
+                2,
+                None,
+                ClusterSearchMode::Auto,
+                Some(&empty)
+            )
+            .unwrap()
+            .is_empty()
         );
 
         // Sparse `Allow` (<= 25%): only rows 22 and 25 in the *outer* cluster (seg1).
@@ -8094,7 +8111,8 @@ mod tests {
         sparse_bm.insert(25);
         let mut sparse_map = HashMap::new();
         sparse_map.insert(1u32, sparse_bm);
-        let sparse = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(sparse_map, 11));
+        let sparse =
+            ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(sparse_map, 11));
         let sparse_hits = idx
             .search_with_mode_and_filter(&query, 2, 1, None, ClusterSearchMode::Auto, Some(&sparse))
             .unwrap();
@@ -8149,7 +8167,8 @@ mod tests {
         sparse_bm.insert(95);
         let mut sparse_map = HashMap::new();
         sparse_map.insert(0u32, sparse_bm);
-        let sparse = ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(sparse_map, 21));
+        let sparse =
+            ClusterRowFilter::Allow(ClusterDeleteSet::from_segment_bitmaps(sparse_map, 21));
         let sparse_hits = idx
             .search_with_mode_and_filter(&query, 3, 2, None, ClusterSearchMode::Auto, Some(&sparse))
             .unwrap();

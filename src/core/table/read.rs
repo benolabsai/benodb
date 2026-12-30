@@ -216,10 +216,7 @@ fn derived_router_probes(
         .map(|idx| idx.algorithm.as_str())
         .unwrap_or("hnsw_f32");
     let derived = crate::core::resources::derived_probes_for_index(
-        n_lists,
-        rows,
-        algorithm,
-        router.dim,
+        n_lists, rows, algorithm, router.dim,
         1, // router allocates one global probe budget across all routed segments
     );
     if filtered {
@@ -327,7 +324,15 @@ fn search_memory_buffer_batches(
     columns: Option<&[&str]>,
     table_schema: &arrow::datatypes::SchemaRef,
 ) -> Result<Option<RecordBatch>> {
-    search_memory_buffer_batches_inner(batches, mem_idx, vs_params_list, expr, columns, table_schema, None)
+    search_memory_buffer_batches_inner(
+        batches,
+        mem_idx,
+        vs_params_list,
+        expr,
+        columns,
+        table_schema,
+        None,
+    )
 }
 
 fn search_memory_buffer_batches_with_metric(
@@ -399,7 +404,9 @@ fn search_memory_buffer_batches_inner(
     let mut memory_hits = Vec::new();
     for vs_params in vs_params_list {
         let hits = match metric {
-            Some(m) => mem_idx.search_with_metric(&vs_params.query, vs_params.k, m, filter_bitmap.as_ref()),
+            Some(m) => {
+                mem_idx.search_with_metric(&vs_params.query, vs_params.k, m, filter_bitmap.as_ref())
+            }
             None => mem_idx.search(&vs_params.query, vs_params.k, filter_bitmap.as_ref()),
         };
         memory_hits.extend(hits);
@@ -891,8 +898,7 @@ impl Table {
             // `{seg}.{col}.tq8.cluster_*.hnsw.graph`, so a `{seg}.{col}.cluster_*`
             // glob silently misses them and misreports a full scan.
             let mut access_mode = "Brute Force Scan (No Index)";
-            let cluster_deletes_ok =
-                cluster_index_deletes_supported(&manifest, &all_entries);
+            let cluster_deletes_ok = cluster_index_deletes_supported(&manifest, &all_entries);
             let current_segments = super::preload::bare_segment_ids(&all_entries);
             let algo_label = |alg: &str| match alg.strip_prefix("cluster_").unwrap_or(alg) {
                 "tq8" | "hnsw_tq8" => "HNSW-TQ8 Cluster Index",
@@ -1308,8 +1314,9 @@ impl Table {
                                     hits = merged.num_rows(),
                                     "cluster_index: served query from the table-level artifact + write buffer"
                                 );
-                                return Ok(futures::stream::iter(std::iter::once(Ok(merged)))
-                                    .boxed());
+                                return Ok(
+                                    futures::stream::iter(std::iter::once(Ok(merged))).boxed()
+                                );
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -2354,7 +2361,8 @@ impl Table {
             let base_uri = base_uri.clone();
             let schema_cloned = schema_cloned.clone();
             async move {
-                let seg_id = crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
+                let seg_id =
+                    crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
                 let rel_parquet =
                     crate::core::segment::relativize_against(&base_uri, &entry.file_path);
                 let rel_parent = rel_parquet
@@ -2427,13 +2435,13 @@ impl Table {
                 .await?
             {
                 ClusterDeleteResolution::None => Ok(ClusterRowFilterResolution::None),
-                ClusterDeleteResolution::PositionDeletes(set) => Ok(
-                    ClusterRowFilterResolution::Filter(Arc::new(
+                ClusterDeleteResolution::PositionDeletes(set) => {
+                    Ok(ClusterRowFilterResolution::Filter(Arc::new(
                         crate::core::index::cluster_index::ClusterRowFilter::Exclude(
                             set.as_ref().clone(),
                         ),
-                    )),
-                ),
+                    )))
+                }
                 ClusterDeleteResolution::UnsupportedFallback => {
                     Ok(ClusterRowFilterResolution::UnsupportedFallback)
                 }
@@ -2544,7 +2552,8 @@ impl Table {
             let schema_cloned = schema_cloned.clone();
             let expr_owned = expr_owned.clone();
             async move {
-                let seg_id = crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
+                let seg_id =
+                    crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
                 let rel_parquet =
                     crate::core::segment::relativize_against(&base_uri, &entry.file_path);
                 let rel_parent = rel_parquet
@@ -3686,26 +3695,41 @@ mod cluster_delete_gate_tests {
         };
 
         // Clean table.
-        assert!(cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
 
         // Attached position delete + DV.
         manifest.delete_files = vec![pos.clone(), dv.clone()];
         entry.delete_files = vec![pos.clone(), dv];
-        assert!(cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
 
         // Unlinked manifest position delete falls back.
         let orphan = make_df("orphan.parquet", DeleteContent::Position);
         manifest.delete_files.push(orphan);
-        assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(!cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
 
         // Equality delete falls back (both manifest and entry).
         manifest.delete_files = vec![eq.clone()];
         entry.delete_files = vec![pos];
-        assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(!cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
 
         manifest.delete_files.clear();
         entry.delete_files = vec![eq];
-        assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(!cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
     }
 
     #[test]
@@ -3738,8 +3762,8 @@ mod cluster_delete_gate_tests {
         )
         .unwrap();
 
-        let merged = merge_cluster_and_buffer_batches(vec![base, buffer], None, &table_schema, 3)
-            .unwrap();
+        let merged =
+            merge_cluster_and_buffer_batches(vec![base, buffer], None, &table_schema, 3).unwrap();
         assert_eq!(merged.num_rows(), 3);
         let ids = merged
             .column_by_name("id")
@@ -3784,8 +3808,7 @@ mod cluster_delete_gate_tests {
         let router = TableVectorRouter::new(dim, VectorMetric::L2, records);
         let all_allowed: HashSet<String> = (0..10).map(|s| format!("seg_{s}")).collect();
 
-        let unfiltered =
-            derived_router_probes(&entries, "embedding", &router, &all_allowed, false);
+        let unfiltered = derived_router_probes(&entries, "embedding", &router, &all_allowed, false);
         assert!(
             (2..=32).contains(&unfiltered),
             "expected bounded router probes, got {unfiltered}"
