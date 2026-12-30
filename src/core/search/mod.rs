@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub use rrf::{FusedResult, HybridProvenance, ReciprocalRankFusion, ScoredResult};
+pub use rrf::{FusedResult, HybridProvenance, ReciprocalRankFusion, ScoredResult, validate_rrf_k};
 
 /// Default RRF smoothing constant when the caller does not override it.
 pub const DEFAULT_RRF_K: f32 = 60.0;
@@ -19,10 +19,13 @@ pub const DEFAULT_RRF_K: f32 = 60.0;
 /// Configuration for a hybrid retrieval call.
 ///
 /// * `rrf_k` — RRF smoothing constant; `None` resolves to [`DEFAULT_RRF_K`].
-/// * `dense_k` — candidate count requested from the dense arm. When `Some`,
-///   it overrides the k carried by the vector search parameters.
-/// * `bm25_k` — number of BM25 hits that enter RRF. `None` defaults to
-///   `2 * limit`.
+///   Explicit values must be finite and greater than zero.
+/// * `dense_k` — candidate count requested from the dense arm; `None`
+///   defaults to `2 * limit` (saturating), matching the BM25 arm.
+/// * `bm25_k` — number of BM25 hits that enter RRF; `None` defaults to
+///   `2 * limit` (saturating). This cap is applied by the hybrid coordinator
+///   only; the keyword-only `KeywordSearchParams` / `keyword_search_index`
+///   path keeps its existing limit behavior (follow-up).
 #[derive(Debug, Clone, Default)]
 pub struct HybridSearchConfig {
     pub rrf_k: Option<f32>,
@@ -31,9 +34,9 @@ pub struct HybridSearchConfig {
 }
 
 impl HybridSearchConfig {
-    /// The effective RRF smoothing constant.
-    pub fn resolved_rrf_k(&self) -> f32 {
-        self.rrf_k.unwrap_or(DEFAULT_RRF_K)
+    /// Resolve and validate the effective RRF smoothing constant.
+    pub fn resolved_rrf_k(&self) -> Result<f32> {
+        validate_rrf_k(self.rrf_k.unwrap_or(DEFAULT_RRF_K))
     }
 }
 
@@ -174,6 +177,7 @@ impl HybridSearchCoordinator {
         limit: usize,
         config: &HybridSearchConfig,
     ) -> Result<HybridSearchOutcome> {
+        let rrf_k = config.resolved_rrf_k()?;
         let dense_requested = vector_params.is_some();
         let bm25_requested = keyword_params.is_some();
         if !dense_requested && !bm25_requested {
@@ -186,15 +190,13 @@ impl HybridSearchCoordinator {
             .load_latest_full_arc_pruned(filter)
             .await?;
 
-        let dense_cap = config
-            .dense_k
-            .or_else(|| vector_params.as_ref().map(|p| p.k));
-        let bm25_cap = config.bm25_k.unwrap_or_else(|| limit.saturating_mul(2));
+        // Symmetric candidate caps: both arms over-fetch the same default
+        // (`2 * limit`, saturating), independent of the tiny `vp.k` a caller
+        // may have used before hybrid fusion.
+        let (dense_cap, bm25_cap) = resolved_arm_caps(limit, config);
 
         let dense_handle = vector_params.map(|mut vp| {
-            if let Some(k) = config.dense_k {
-                vp.k = k;
-            }
+            vp.k = dense_cap;
             let table_clone = table.clone();
             let vector_filter = filter.cloned();
             let arm_manifest = Arc::clone(&manifest);
@@ -237,9 +239,7 @@ impl HybridSearchCoordinator {
             Some(handle) => join_arm(handle, "dense").await,
             None => (ArmOutcome::skipped(), Vec::new()),
         };
-        if let Some(cap) = dense_cap {
-            dense_rows.truncate(cap);
-        }
+        dense_rows.truncate(dense_cap);
         let dense_outcome = record_candidate_count(dense_outcome, dense_rows.len());
 
         let (bm25_outcome, mut bm25_rows) = match bm25_handle {
@@ -269,9 +269,10 @@ impl HybridSearchCoordinator {
             return Err(anyhow::anyhow!("hybrid search failed ({detail})"));
         }
 
-        let fused = match config.rrf_k {
-            Some(k) => ReciprocalRankFusion::new(k).fuse_hybrid(&dense_rows, &bm25_rows, limit),
-            None => self.rrf.fuse_hybrid(&dense_rows, &bm25_rows, limit),
+        let fused = if config.rrf_k.is_some() {
+            ReciprocalRankFusion::new(rrf_k).fuse_hybrid(&dense_rows, &bm25_rows, limit)
+        } else {
+            self.rrf.fuse_hybrid(&dense_rows, &bm25_rows, limit)
         };
 
         Ok(HybridSearchOutcome {
@@ -286,6 +287,14 @@ impl HybridSearchCoordinator {
             all_entries,
         })
     }
+}
+
+fn resolved_arm_caps(limit: usize, config: &HybridSearchConfig) -> (usize, usize) {
+    let default_cap = limit.saturating_mul(2);
+    (
+        config.dense_k.unwrap_or(default_cap),
+        config.bm25_k.unwrap_or(default_cap),
+    )
 }
 
 fn record_candidate_count(outcome: ArmOutcome, count: usize) -> ArmOutcome {
@@ -378,5 +387,50 @@ impl KeywordSearchParams {
             k1: self.k1,
             b: self.b,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rrf_k_resolution_rejects_invalid_values() {
+        assert_eq!(
+            HybridSearchConfig::default()
+                .resolved_rrf_k()
+                .expect("default k"),
+            DEFAULT_RRF_K
+        );
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let cfg = HybridSearchConfig {
+                rrf_k: Some(bad),
+                ..Default::default()
+            };
+            assert!(cfg.resolved_rrf_k().is_err(), "k={bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn arm_caps_default_symmetrically_and_saturate() {
+        let cfg = HybridSearchConfig::default();
+        assert_eq!(resolved_arm_caps(10, &cfg), (20, 20));
+        assert_eq!(
+            resolved_arm_caps(usize::MAX, &cfg),
+            (usize::MAX, usize::MAX)
+        );
+
+        let explicit = HybridSearchConfig {
+            dense_k: Some(7),
+            bm25_k: Some(9),
+            ..Default::default()
+        };
+        assert_eq!(resolved_arm_caps(10, &explicit), (7, 9));
+
+        let dense_only = HybridSearchConfig {
+            dense_k: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(resolved_arm_caps(10, &dense_only), (3, 20));
     }
 }

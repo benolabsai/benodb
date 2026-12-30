@@ -3079,11 +3079,17 @@ class Table:
         Returns:
             pandas.DataFrame of top results in fused rank order (sorted by
             `rrf_score` descending, deterministic tie-break). Besides the
-            table's columns, every row carries `rrf_score`, `dense_score`,
-            `dense_rank` (1-indexed; null when the dense arm did not return
-            the row), `bm25_score`, `bm25_rank` (1-indexed; null when the
-            BM25 arm did not return the row), and `provenance`
-            ("dense+bm25", "dense", or "bm25").
+            table's columns, every row carries these reserved trailing
+            columns: `rrf_score` (higher-better), `dense_score` (native
+            distance, lower-better), `dense_rank` (1-indexed; null when the
+            dense arm did not return the row), `bm25_score` (higher-better),
+            `bm25_rank` (1-indexed; null when the BM25 arm did not return the
+            row), and `provenance` ("dense+bm25", "dense", or "bm25").
+            `rrf_k` must be finite and greater than 0. A residual `filter`
+            is applied after fusion and hydration, so fewer than `k` rows may
+            be returned even when more matching rows exist. Snapshot pinning
+            is deterministic per query; segment and row ids can change after
+            compaction.
         """
         df = self._inner.hybrid_search(
             text_column,
@@ -4819,7 +4825,11 @@ class Session:
         query_vector: Optional[List[float]] = None,
         rrf_k: int = 60,
     ) -> Any:
-        """Hybrid BM25 + dense vector search with Reciprocal Rank Fusion. Returns a pandas DataFrame."""
+        """Legacy hybrid helper: forwards only `k` and `rrf_k` to `Table.hybrid_search`.
+
+        For `dense_k`/`bm25_k` control or the full reserved metadata schema,
+        call `Table.hybrid_search` directly.
+        """
         import pandas as pd
         # Fetch registered table provider from the session
         tbl_obj = self.sql(f"SELECT * FROM {_escape_sql_string(table)} LIMIT 0")

@@ -2953,7 +2953,12 @@ impl McpServer {
                             }));
                         }
 
-                        // 3. Merge with RRF
+                        // 3. Legacy client-side inline RRF. This MCP surface
+                        // still merges rows from separate keyword/vector calls
+                        // instead of the core hybrid path, so core rrf_k
+                        // validation and symmetric candidate caps do not apply
+                        // here. Use Table/SQL hybrid_search for the canonical
+                        // engine path.
                         let doc_key = |val: &Value| -> String {
                             if let Some(id) = val.get("id").and_then(|v| {
                                 v.as_str()

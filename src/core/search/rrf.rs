@@ -50,8 +50,10 @@ impl std::fmt::Display for HybridProvenance {
 ///
 /// Rank columns (`dense_rank`, `bm25_rank`) are **1-indexed**: rank 1 is the
 /// arm's best hit. They are `None` when that arm did not return the row.
-/// `dense_score` and `bm25_score` are the arm's native scores (distance for
-/// dense, BM25 relevance for keyword) and are `None` for an absent arm.
+/// `dense_score` and `bm25_score` are the arm's native scores and are `None`
+/// for an absent arm. Score directionality follows the arm: `rrf_score` and
+/// `bm25_score` are higher-better, while `dense_score` is a native distance
+/// (lower-better).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FusedResult {
     pub segment_id: String,
@@ -71,12 +73,29 @@ pub struct FusedResult {
     pub provenance: HybridProvenance,
 }
 
+/// Validate an RRF smoothing constant.
+///
+/// `k` must be finite and strictly positive. NaN, infinities, zero, and
+/// negative values would produce undefined or inverted rank contributions, so
+/// production entry points reject them before executing either arm.
+pub fn validate_rrf_k(k: f32) -> anyhow::Result<f32> {
+    if !k.is_finite() || k <= 0.0 {
+        anyhow::bail!("rrf_k must be a finite number greater than 0 (got {k})");
+    }
+    Ok(k)
+}
+
 /// Reciprocal Rank Fusion (RRF) implementation.
 ///
 /// For a row that appears in an arm at 1-indexed rank `r`, that arm contributes
 /// `1 / (k + r)`. The fused score sums the contributions of every arm in which
-/// the row appears. Equivalently, iterating the arm list with a 0-indexed
-/// position `i`, the contribution is `1 / (k + i + 1)`.
+/// the row appears. Ranks count accepted (non-duplicate) rows, so a row listed
+/// twice by an arm keeps its first occurrence and does not consume a rank or
+/// add a second contribution.
+///
+/// Pre-1.0 Rust API break: the old single-list `fuse` method has been removed;
+/// callers use [`Self::fuse_hybrid`], which returns provenance and per-arm
+/// scores/ranks alongside the fused score.
 pub struct ReciprocalRankFusion {
     k: f32,
 }
@@ -84,6 +103,15 @@ pub struct ReciprocalRankFusion {
 impl ReciprocalRankFusion {
     pub fn new(k: f32) -> Self {
         Self { k }
+    }
+
+    /// Construct an RRF instance after validating that `k` is finite and
+    /// greater than zero. Production paths validate through
+    /// [`HybridSearchConfig::resolved_rrf_k`](crate::core::search::HybridSearchConfig::resolved_rrf_k).
+    pub fn try_new(k: f32) -> anyhow::Result<Self> {
+        Ok(Self {
+            k: validate_rrf_k(k)?,
+        })
     }
 
     /// The smoothing constant `k` (default 60.0).
@@ -116,58 +144,66 @@ impl ReciprocalRankFusion {
         let mut accumulated: HashMap<(String, u32), usize> = HashMap::new();
         let mut results: Vec<FusedResult> = Vec::new();
 
-        for (index, result) in dense.iter().enumerate() {
-            let rank = index + 1;
-            let contribution = 1.0 / (self.k + rank as f32);
-            let slot = *accumulated
-                .entry((result.segment_id.clone(), result.row_id))
-                .or_insert_with(|| {
-                    results.push(FusedResult {
-                        segment_id: result.segment_id.clone(),
-                        row_id: result.row_id,
-                        rrf_score: 0.0,
-                        dense_score: None,
-                        dense_rank: None,
-                        bm25_score: None,
-                        bm25_rank: None,
-                        provenance: HybridProvenance::Dense,
-                    });
-                    results.len() - 1
-                });
-            let entry = &mut results[slot];
-            // A row can only occupy one rank in an arm; keep the first
-            // occurrence if an arm ever emits duplicates.
-            if entry.dense_rank.is_none() {
-                entry.rrf_score += contribution;
+        let mut dense_accepted: u32 = 0;
+        for result in dense {
+            let key = (result.segment_id.clone(), result.row_id);
+            if let Some(&slot) = accumulated.get(&key) {
+                if results[slot].dense_rank.is_some() {
+                    // Duplicate within the arm: keep the first occurrence, do
+                    // not add a second contribution or consume a rank.
+                    continue;
+                }
+                dense_accepted += 1;
+                let entry = &mut results[slot];
+                entry.rrf_score += 1.0 / (self.k + dense_accepted as f32);
                 entry.dense_score = Some(result.score);
-                entry.dense_rank = Some(rank as u32);
+                entry.dense_rank = Some(dense_accepted);
+                continue;
             }
+
+            dense_accepted += 1;
+            let slot = results.len();
+            accumulated.insert(key, slot);
+            results.push(FusedResult {
+                segment_id: result.segment_id.clone(),
+                row_id: result.row_id,
+                rrf_score: 1.0 / (self.k + dense_accepted as f32),
+                dense_score: Some(result.score),
+                dense_rank: Some(dense_accepted),
+                bm25_score: None,
+                bm25_rank: None,
+                provenance: HybridProvenance::Dense,
+            });
         }
 
-        for (index, result) in bm25.iter().enumerate() {
-            let rank = index + 1;
-            let contribution = 1.0 / (self.k + rank as f32);
-            let slot = *accumulated
-                .entry((result.segment_id.clone(), result.row_id))
-                .or_insert_with(|| {
-                    results.push(FusedResult {
-                        segment_id: result.segment_id.clone(),
-                        row_id: result.row_id,
-                        rrf_score: 0.0,
-                        dense_score: None,
-                        dense_rank: None,
-                        bm25_score: None,
-                        bm25_rank: None,
-                        provenance: HybridProvenance::Bm25,
-                    });
-                    results.len() - 1
-                });
-            let entry = &mut results[slot];
-            if entry.bm25_rank.is_none() {
-                entry.rrf_score += contribution;
+        let mut bm25_accepted: u32 = 0;
+        for result in bm25 {
+            let key = (result.segment_id.clone(), result.row_id);
+            if let Some(&slot) = accumulated.get(&key) {
+                if results[slot].bm25_rank.is_some() {
+                    continue;
+                }
+                bm25_accepted += 1;
+                let entry = &mut results[slot];
+                entry.rrf_score += 1.0 / (self.k + bm25_accepted as f32);
                 entry.bm25_score = Some(result.score);
-                entry.bm25_rank = Some(rank as u32);
+                entry.bm25_rank = Some(bm25_accepted);
+                continue;
             }
+
+            bm25_accepted += 1;
+            let slot = results.len();
+            accumulated.insert(key, slot);
+            results.push(FusedResult {
+                segment_id: result.segment_id.clone(),
+                row_id: result.row_id,
+                rrf_score: 1.0 / (self.k + bm25_accepted as f32),
+                dense_score: None,
+                dense_rank: None,
+                bm25_score: Some(result.score),
+                bm25_rank: Some(bm25_accepted),
+                provenance: HybridProvenance::Bm25,
+            });
         }
 
         for entry in &mut results {
@@ -295,6 +331,54 @@ mod tests {
         let rrf = ReciprocalRankFusion::new(10.0);
         let fused = rrf.fuse_hybrid(&[hit("s", 1, 0.0)], &[], 10);
         assert!((fused[0].rrf_score - 1.0 / 11.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn duplicate_arm_rows_keep_first_score_and_contiguous_ranks() {
+        let rrf = ReciprocalRankFusion::default();
+        // Row 1 appears twice in dense with different scores; row 2 repeats in
+        // BM25. Only first occurrences may count, and ranks must stay 1, 2, 3.
+        let dense = vec![
+            hit("s", 1, 0.1),
+            hit("s", 1, 0.9),
+            hit("s", 2, 0.2),
+            hit("s", 3, 0.3),
+        ];
+        let bm25 = vec![hit("s", 2, 9.0), hit("s", 2, 99.0), hit("s", 4, 4.0)];
+
+        let fused = rrf.fuse_hybrid(&dense, &bm25, 10);
+
+        let row = |id| fused.iter().find(|r| r.row_id == id).expect("row");
+        let row1 = row(1);
+        assert_eq!(row1.dense_rank, Some(1));
+        assert_eq!(row1.dense_score, Some(0.1));
+        assert_eq!(row1.bm25_rank, None);
+        assert!((row1.rrf_score - 1.0 / 61.0).abs() < 1e-6);
+
+        let row2 = row(2);
+        assert_eq!(row2.dense_rank, Some(2));
+        assert_eq!(row2.dense_score, Some(0.2));
+        assert_eq!(row2.bm25_rank, Some(1));
+        assert_eq!(row2.bm25_score, Some(9.0));
+        let expected = 1.0 / 62.0 + 1.0 / 61.0;
+        assert!((row2.rrf_score - expected).abs() < 1e-6);
+
+        let row3 = row(3);
+        assert_eq!(row3.dense_rank, Some(3));
+        assert!((row3.rrf_score - 1.0 / 63.0).abs() < 1e-6);
+
+        let row4 = row(4);
+        assert_eq!(row4.bm25_rank, Some(2));
+        assert_eq!(row4.bm25_score, Some(4.0));
+        assert!((row4.rrf_score - 1.0 / 62.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn invalid_k_is_rejected() {
+        for k in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(validate_rrf_k(k).is_err(), "k={k} should be rejected");
+        }
+        assert_eq!(validate_rrf_k(60.0).expect("valid k"), 60.0);
     }
 
     #[test]

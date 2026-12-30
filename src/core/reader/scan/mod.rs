@@ -1867,6 +1867,23 @@ impl HybridReader {
         matches: Vec<(u32, f32)>,
         columns: Option<&[&str]>,
     ) -> Result<RecordBatch> {
+        match self.read_rows_by_id_with_row_ids(matches, columns).await? {
+            Some((_, batch)) => Ok(batch),
+            None => Err(anyhow::anyhow!("No rows found for specified IDs")),
+        }
+    }
+
+    /// Like [`Self::read_rows_by_id`], but returns the physical row ids of the
+    /// rows that survived deletes/filters alongside the batch, in batch order.
+    ///
+    /// Callers that must rejoin hydrated rows with their original ranking keys
+    /// use these returned ids instead of score columns or value order. `Ok(None)`
+    /// means every requested row was deleted or filtered out.
+    pub(crate) async fn read_rows_by_id_with_row_ids(
+        &self,
+        matches: Vec<(u32, f32)>,
+        columns: Option<&[&str]>,
+    ) -> Result<Option<(Vec<u32>, RecordBatch)>> {
         // Honour the projection. This parameter used to be ignored (`_columns`),
         // so a vector search projecting two columns still read *every* column
         // of the row from Parquet. Build a projected schema and let the scan
@@ -1890,7 +1907,7 @@ impl HybridReader {
             None => None,
         };
 
-        self.read_rows_by_id_with_schema(matches, target_schema)
+        self.read_rows_by_id_with_schema_and_row_ids(matches, target_schema)
             .await
     }
 
@@ -1899,26 +1916,45 @@ impl HybridReader {
         matches: Vec<(u32, f32)>,
         target_schema: Option<arrow::datatypes::SchemaRef>,
     ) -> Result<RecordBatch> {
+        match self
+            .read_rows_by_id_with_schema_and_row_ids(matches, target_schema)
+            .await?
+        {
+            Some((_, batch)) => Ok(batch),
+            None => Err(anyhow::anyhow!("No rows found for specified IDs")),
+        }
+    }
+
+    async fn read_rows_by_id_with_schema_and_row_ids(
+        &self,
+        matches: Vec<(u32, f32)>,
+        target_schema: Option<arrow::datatypes::SchemaRef>,
+    ) -> Result<Option<(Vec<u32>, RecordBatch)>> {
         let matches_usize: Vec<(usize, f32)> = matches
             .into_iter()
             .map(|(id, s)| (id as usize, s))
             .collect();
-        let batches: Vec<(RecordBatch, Vec<f32>)> = self
-            .fetch_rows_with_distances(matches_usize, target_schema, None)
+        let mut batches = self
+            .fetch_rows_with_distances_with_ids(matches_usize, target_schema, None)
             .await?;
 
         if batches.is_empty() {
-            return Err(anyhow::anyhow!("No rows found for specified IDs"));
+            return Ok(None);
+        }
+        if batches.len() == 1 {
+            let (batch, _, row_ids) = batches.remove(0);
+            return Ok(Some((row_ids, batch)));
         }
 
-        // Merge batches if necessary
-        if batches.len() == 1 {
-            Ok(batches[0].0.clone())
-        } else {
-            let record_batches: Vec<RecordBatch> = batches.into_iter().map(|(b, _)| b).collect();
-            let schema = record_batches[0].schema();
-            Ok(arrow::compute::concat_batches(&schema, &record_batches)?)
+        let mut row_ids = Vec::new();
+        let mut record_batches = Vec::with_capacity(batches.len());
+        for (batch, _, ids) in batches {
+            row_ids.extend(ids);
+            record_batches.push(batch);
         }
+        let schema = record_batches[0].schema();
+        let batch = arrow::compute::concat_batches(&schema, &record_batches)?;
+        Ok(Some((row_ids, batch)))
     }
 
     /// Row groups that contain at least one id in `bitmap`, with each group's
@@ -1973,6 +2009,24 @@ impl HybridReader {
         target_schema: Option<arrow::datatypes::SchemaRef>,
         filter: Option<&FilterExpr>,
     ) -> Result<Vec<(RecordBatch, Vec<f32>)>> {
+        let batches = self
+            .fetch_rows_with_distances_with_ids(matches, target_schema, filter)
+            .await?;
+        Ok(batches
+            .into_iter()
+            .map(|(batch, distances, _)| (batch, distances))
+            .collect())
+    }
+
+    /// Fetch rows with their per-row distances and surviving physical row ids.
+    /// The id vector is aligned with the returned batch rows, including after
+    /// deletes and post-filtering, so ranking callers can join by identity.
+    pub(crate) async fn fetch_rows_with_distances_with_ids(
+        &self,
+        matches: Vec<(usize, f32)>,
+        target_schema: Option<arrow::datatypes::SchemaRef>,
+        filter: Option<&FilterExpr>,
+    ) -> Result<Vec<(RecordBatch, Vec<f32>, Vec<u32>)>> {
         if matches.is_empty() {
             return Ok(vec![]);
         }
@@ -2029,7 +2083,7 @@ impl HybridReader {
                 &arrow::record_batch::RecordBatchOptions::new()
                     .with_row_count(Some(batch_distances.len())),
             )?;
-            return Ok(vec![(final_batch, batch_distances)]);
+            return Ok(vec![(final_batch, batch_distances, row_ids)]);
         }
 
         // Fetch rows from the store that serves this segment's path: the
@@ -2090,7 +2144,7 @@ impl HybridReader {
             // Hit: Use take_record_batch to instantly grab rows
             if let Some(arc_batch) = cached_batch_opt {
                 let batch_rows = arc_batch.num_rows();
-                let row_ids: Vec<u32> = bitmap
+                let mut row_ids: Vec<u32> = bitmap
                     .iter()
                     .filter(|&id| (id as usize) < batch_rows)
                     .collect();
@@ -2115,12 +2169,15 @@ impl HybridReader {
                     let prev_rows = final_batch.num_rows();
                     final_batch = arrow::compute::filter_record_batch(&final_batch, &eq_keep)?;
                     let mut filtered_distances = Vec::with_capacity(final_batch.num_rows());
+                    let mut filtered_ids = Vec::with_capacity(final_batch.num_rows());
                     for i in 0..prev_rows {
                         if eq_keep.is_valid(i) && eq_keep.value(i) {
                             filtered_distances.push(batch_distances[i]);
+                            filtered_ids.push(row_ids[i]);
                         }
                     }
                     batch_distances = filtered_distances;
+                    row_ids = filtered_ids;
                     if final_batch.num_rows() == 0 {
                         return Ok(vec![]);
                     }
@@ -2145,12 +2202,15 @@ impl HybridReader {
                     final_batch = arrow::compute::filter_record_batch(&final_batch, &mask)?;
 
                     let mut filtered_distances = Vec::with_capacity(final_batch.num_rows());
+                    let mut filtered_ids = Vec::with_capacity(final_batch.num_rows());
                     for i in 0..prev_rows {
                         if mask.is_valid(i) && mask.value(i) {
                             filtered_distances.push(batch_distances[i]);
+                            filtered_ids.push(row_ids[i]);
                         }
                     }
                     batch_distances = filtered_distances;
+                    row_ids = filtered_ids;
                 }
 
                 if final_batch.num_rows() == 0 {
@@ -2215,7 +2275,7 @@ impl HybridReader {
                         .with_row_count(Some(batch_distances.len())),
                 )?;
 
-                return Ok(vec![(final_batch, batch_distances)]);
+                return Ok(vec![(final_batch, batch_distances, row_ids)]);
             }
         }
 
@@ -2302,10 +2362,12 @@ impl HybridReader {
 
             // Extract distances for this batch
             let mut batch_distances = Vec::with_capacity(rows_to_process);
+            let mut batch_row_ids = Vec::with_capacity(rows_to_process);
             for i in 0..rows_to_process {
                 let row_id = row_ids[current_offset + i];
                 let distance = row_distances.get(&row_id).copied().unwrap_or(f32::MAX);
                 batch_distances.push(distance);
+                batch_row_ids.push(row_id);
             }
 
             let mut final_batch = if rows_to_process < num_rows {
@@ -2322,12 +2384,15 @@ impl HybridReader {
                 let prev_rows = final_batch.num_rows();
                 final_batch = arrow::compute::filter_record_batch(&final_batch, &eq_keep)?;
                 let mut filtered_distances = Vec::with_capacity(final_batch.num_rows());
+                let mut filtered_ids = Vec::with_capacity(final_batch.num_rows());
                 for i in 0..prev_rows {
                     if eq_keep.is_valid(i) && eq_keep.value(i) {
                         filtered_distances.push(batch_distances[i]);
+                        filtered_ids.push(batch_row_ids[i]);
                     }
                 }
                 batch_distances = filtered_distances;
+                batch_row_ids = filtered_ids;
                 if final_batch.num_rows() == 0 {
                     continue;
                 }
@@ -2352,12 +2417,15 @@ impl HybridReader {
                 final_batch = arrow::compute::filter_record_batch(&final_batch, &mask)?;
 
                 let mut filtered_distances = Vec::with_capacity(final_batch.num_rows());
+                let mut filtered_ids = Vec::with_capacity(final_batch.num_rows());
                 for i in 0..prev_rows {
                     if mask.is_valid(i) && mask.value(i) {
                         filtered_distances.push(batch_distances[i]);
+                        filtered_ids.push(batch_row_ids[i]);
                     }
                 }
                 batch_distances = filtered_distances;
+                batch_row_ids = filtered_ids;
             }
 
             if final_batch.num_rows() == 0 {
@@ -2420,7 +2488,7 @@ impl HybridReader {
                     .with_row_count(Some(batch_distances.len())),
             )?;
 
-            results.push((final_batch, batch_distances));
+            results.push((final_batch, batch_distances, batch_row_ids));
         }
 
         Ok(results)

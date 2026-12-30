@@ -421,10 +421,15 @@ fn parse_request(body: &Value) -> Result<SearchRequest, BenoDbError> {
     if let Some(source) = obj.get("_source").or_else(|| obj.get("source")) {
         req.source = Some(parse_source(source)?);
     }
-    if let Some(k) = obj.get("rrf_k").and_then(Value::as_f64)
-        && k > 0.0
-    {
-        req.rrf_k = Some(k as f32);
+    if let Some(v) = obj.get("rrf_k").filter(|v| !v.is_null()) {
+        let k = v
+            .as_f64()
+            .ok_or_else(|| bad_request("rrf_k must be a finite number greater than 0"))?;
+        let kf = k as f32;
+        if !k.is_finite() || k <= 0.0 || !kf.is_finite() || kf <= 0.0 {
+            return Err(bad_request("rrf_k must be a finite number greater than 0"));
+        }
+        req.rrf_k = Some(kf);
     }
     if let Some(aggs) = obj.get("aggs").or_else(|| obj.get("aggregations")) {
         if !aggs.is_object() {
@@ -1919,22 +1924,29 @@ pub async fn search_core(
     let table = state.open_or_create(index, &None).await?;
 
     // RRF fusion constant: request-level `rrf_k` wins, then the
-    // `BDB_SEARCH_RRF_K` env var, then the core default (60).
+    // `BDB_SEARCH_RRF_K` env var, then the core default (60). Invalid env
+    // values are ignored; invalid request values were rejected above.
     let rrf_k = req.rrf_k.or_else(|| {
         std::env::var("BDB_SEARCH_RRF_K")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .filter(|k| *k > 0.0)
+            .filter(|k| k.is_finite() && *k > 0.0)
     });
 
     let mut hybrid_outcome: Option<HybridSearchOutcome> = None;
     let (batches, kind, knn_k) = match (&req.keyword, &req.vector, &req.phrase) {
         (Some(kp), Some(vp), _) => {
             // Hybrid: BM25 + HNSW fused with RRF. Multi-field matches use the
-            // first field for the keyword leg (v1); pure multi-field matches
-            // are OR-merged in the keyword-only path below. The core path
-            // applies the request filter during candidate generation, runs both
-            // arms against one pinned snapshot, and returns per-arm metadata.
+            // first field for the keyword leg (v1, legacy behavior); pure
+            // multi-field matches are OR-merged in the keyword-only path below.
+            // The core path applies the request filter during candidate
+            // generation, runs both arms against one pinned snapshot, and
+            // returns per-arm metadata.
+            //
+            // Fetch only the page window from+size, bounded at 1000, and let
+            // the core default both arm caps symmetrically to 2 * window
+            // (saturating). This avoids expanding a tiny knn k to 2000 candidates.
+            let hybrid_limit = req.from.saturating_add(req.size).clamp(1, 1000);
             let config = HybridSearchConfig {
                 rrf_k,
                 dense_k: None,
@@ -1944,7 +1956,7 @@ pub async fn search_core(
                 .hybrid_search_outcome_filtered(
                     Some(vp.clone()),
                     Some(kp[0].clone()),
-                    1000,
+                    hybrid_limit,
                     &config,
                     req.filter.as_deref(),
                 )
@@ -2620,6 +2632,25 @@ mod tests {
     use crate::state::AppState;
 
     use super::*;
+
+    #[test]
+    fn parse_request_rejects_invalid_rrf_k() {
+        for bad in [json!(0), json!(-1), json!("60"), json!(1e39)] {
+            let body = json!({"rrf_k": bad, "query": {"match_all": {}}});
+            let err = match parse_request(&body) {
+                Err(e) => e,
+                Ok(_) => panic!("invalid rrf_k {bad} must be rejected"),
+            };
+            assert!(
+                matches!(err, BenoDbError::SchemaIncompatible { .. }),
+                "unexpected error for rrf_k {bad}: {err:?}"
+            );
+        }
+        let ok = parse_request(&json!({"rrf_k": 12.5})).expect("valid rrf_k");
+        assert_eq!(ok.rrf_k, Some(12.5));
+        let absent = parse_request(&json!({"rrf_k": null})).expect("null rrf_k is absent");
+        assert_eq!(absent.rrf_k, None);
+    }
 
     #[tokio::test]
     async fn search_denied_for_ungoverned_schema() {

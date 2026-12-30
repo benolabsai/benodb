@@ -1,5 +1,6 @@
 import os
 import tempfile
+import pandas as pd
 import pyarrow as pa
 import pytest
 from benodb import Table, GraphRagResult
@@ -303,9 +304,9 @@ def test_hybrid_search_fusion(rag_doc_table):
     for _, row in results.iterrows():
         assert row["provenance"] in ("dense", "bm25", "dense+bm25")
         expected = 0.0
-        if row["dense_rank"] >= 1:
+        if pd.notna(row["dense_rank"]) and row["dense_rank"] >= 1:
             expected += 1.0 / (60.0 + row["dense_rank"])
-        if row["bm25_rank"] >= 1:
+        if pd.notna(row["bm25_rank"]) and row["bm25_rank"] >= 1:
             expected += 1.0 / (60.0 + row["bm25_rank"])
         assert abs(row["rrf_score"] - expected) < 1e-5
 
@@ -325,6 +326,16 @@ def test_hybrid_search_fusion(rag_doc_table):
         bm25_k=8,
     )
     assert 0 < len(narrowed) <= 2
+
+    with pytest.raises(RuntimeError):
+        rag_doc_table.hybrid_search(
+            text_column="content",
+            query_text="semiconductor",
+            vector_column="embedding",
+            query_vector=[0.0, 1.0, 0.0, 0.0],
+            k=2,
+            rrf_k=0,
+        )
 
 
 def test_hippo_rag_weighted_ppr(rag_edge_table):

@@ -405,6 +405,117 @@ async fn hybrid_search_rejects_malformed_filter_without_panicking() -> Result<()
 }
 
 #[tokio::test]
+async fn residual_filter_drops_rows_without_reordering_fused_results() -> Result<()> {
+    let _guard = SERIAL.lock().await;
+    let (_dir, table) = table_with_indexes().await?;
+    let dense = || VectorSearchParams::new("embedding", VectorValue::Float32(vec![1.0, 0.0]), 4);
+    let keyword = || KeywordSearchParams::new("title", "graph");
+
+    let unfiltered = table
+        .hybrid_search_outcome_filtered(
+            Some(dense()),
+            Some(keyword()),
+            3,
+            &HybridSearchConfig::default(),
+            None,
+        )
+        .await?;
+    let unfiltered_ids: Vec<i64> = unfiltered
+        .batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column_by_name("id")
+                .expect("id column")
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id is Int64");
+            (0..ids.len()).map(|i| ids.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(
+        unfiltered_ids.len() >= 2,
+        "fixture needs multiple fused rows"
+    );
+
+    let filtered = table
+        .hybrid_search_outcome_filtered(
+            Some(dense()),
+            Some(keyword()),
+            3,
+            &HybridSearchConfig::default(),
+            Some("id >= 2"),
+        )
+        .await?;
+    let filtered_ids: Vec<i64> = filtered
+        .batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column_by_name("id")
+                .expect("id column")
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id is Int64");
+            (0..ids.len()).map(|i| ids.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+    let expected: Vec<i64> = unfiltered_ids
+        .iter()
+        .copied()
+        .filter(|id| *id >= 2)
+        .collect();
+
+    assert_eq!(
+        filtered.outcome.results.len(),
+        unfiltered.outcome.results.len(),
+        "outcome.results stays the pre-filter fused candidate list"
+    );
+    assert!(
+        filtered_ids.len() < unfiltered_ids.len(),
+        "residual filter must drop at least one row"
+    );
+    assert_eq!(
+        filtered_ids, expected,
+        "surviving rows keep their original fused order after drops"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_rrf_k_is_rejected() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = format!("file://{}", dir.path().to_str().unwrap());
+    let table = Table::new_async(uri).await?;
+
+    for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let config = HybridSearchConfig {
+            rrf_k: Some(bad),
+            ..Default::default()
+        };
+        let result = table
+            .hybrid_search_outcome_filtered(
+                Some(VectorSearchParams::new(
+                    "embedding",
+                    VectorValue::Float32(vec![1.0, 0.0]),
+                    4,
+                )),
+                Some(KeywordSearchParams::new("title", "graph")),
+                3,
+                &config,
+                None,
+            )
+            .await;
+        let err = result.expect_err("invalid rrf_k must be an error");
+        assert!(
+            err.to_string().contains("rrf_k"),
+            "error should name rrf_k, got: {err}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn hybrid_search_with_zero_k_returns_nothing() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let uri = format!("file://{}", dir.path().to_str().unwrap());

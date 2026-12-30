@@ -1353,12 +1353,15 @@ impl PyTable {
 
     /// Hybrid search combining vector search and BM25 keyword search using Reciprocal Rank Fusion (RRF).
     ///
-    /// Besides the table's own columns, the returned rows carry `rrf_score`,
-    /// `dense_score`, `dense_rank` (1-indexed, null when the row was not in the
-    /// dense arm), `bm25_score`, `bm25_rank` (1-indexed, null when absent from
-    /// the keyword arm), and `provenance` ("dense+bm25", "dense", "bm25").
-    /// When one arm fails the surviving arm still returns rows scored with the
-    /// same RRF formula.
+    /// Besides the table's own columns, the returned rows carry reserved
+    /// trailing columns in this order: `rrf_score` (higher-better), `dense_score`
+    /// (native distance, lower-better), `dense_rank` (1-indexed, null when the
+    /// row was not in the dense arm), `bm25_score` (higher-better), `bm25_rank`
+    /// (1-indexed, null when absent from the keyword arm), and `provenance`
+    /// ("dense+bm25", "dense", "bm25"). When one arm fails the surviving arm
+    /// still returns rows scored with the same RRF formula. `rrf_k` must be
+    /// finite and greater than 0; invalid values raise an error. `dense_k` and
+    /// `bm25_k` each default to `2 * k` and are applied symmetrically.
     #[pyo3(signature = (text_column, query_text, vector_column, query_vector, k=10, rrf_k=60.0, filter=None, dense_k=None, bm25_k=None))]
     #[allow(clippy::too_many_arguments)]
     fn hybrid_search(
@@ -1380,7 +1383,9 @@ impl PyTable {
                     use crate::core::index::VectorValue;
                     use crate::core::planner::VectorSearchParams;
                     use crate::core::search::{HybridSearchConfig, KeywordSearchParams};
-                    let dense_candidates = dense_k.unwrap_or_else(|| k.saturating_mul(2));
+                    let default_cap = k.saturating_mul(2);
+                    let dense_candidates = dense_k.unwrap_or(default_cap);
+                    let bm25_candidates = bm25_k.unwrap_or(default_cap);
                     let dense_params = VectorSearchParams::new(
                         &vector_column,
                         VectorValue::Float32(query_vector),
@@ -1389,8 +1394,8 @@ impl PyTable {
                     let keyword_params = KeywordSearchParams::new(&text_column, &query_text);
                     let config = HybridSearchConfig {
                         rrf_k: Some(rrf_k),
-                        dense_k: None,
-                        bm25_k: Some(bm25_k.unwrap_or_else(|| k.saturating_mul(2))),
+                        dense_k: Some(dense_candidates),
+                        bm25_k: Some(bm25_candidates),
                     };
                     let rows = self
                         .table

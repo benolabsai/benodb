@@ -79,39 +79,18 @@ pub fn coalesce_record_batch_stream(
 ///
 /// `read_rows_by_id` addresses Parquet by row group and bitmap, so it returns
 /// rows in physical row-id order. A kNN or RRF result set hydrated through it
-/// would therefore come back sorted by file position rather than by relevance,
-/// and the per-segment grouping would add its own `HashMap` order on top. The
-/// appended `distance` column carries the score, which maps each hydrated row
-/// back to the rank the caller asked for. Rows that share a score keep their
-/// row-id order (the sort is stable), so the outcome is reproducible.
-fn reorder_by_rank(
-    batch: RecordBatch,
-    ranks_by_score: &HashMap<u32, Vec<usize>>,
-) -> Result<RecordBatch> {
-    let score_column = match batch
-        .column_by_name("distance")
-        .and_then(|col| col.as_any().downcast_ref::<Float32Array>())
-    {
-        Some(col) => col,
-        None => return Ok(batch),
-    };
-    // `read_rows_by_id` returns rows in ascending row-id order. For rows that
-    // share a score, the ranks in `ranks_by_score` were recorded in that same
-    // row-id order, so each occurrence consumes the next rank for its score.
-    // Keying only the first rank per score let tied rows collide and fall back
-    // to the raw row-id order instead of their requested rank.
-    let mut cursors: HashMap<u32, usize> = HashMap::new();
-    let mut rank_for_row: Vec<usize> = Vec::with_capacity(batch.num_rows());
-    for i in 0..batch.num_rows() {
-        let bits = score_column.value(i).to_bits();
-        let next = cursors.get(&bits).copied().unwrap_or(0);
-        let rank = ranks_by_score
-            .get(&bits)
-            .and_then(|ranks| ranks.get(next))
-            .copied()
-            .unwrap_or(usize::MAX);
-        cursors.insert(bits, next + 1);
-        rank_for_row.push(rank);
+/// would therefore come back sorted by file position rather than by relevance.
+/// `rank_for_row` is aligned with the returned batch rows and carries the
+/// caller's requested rank for each surviving row id; rows that were dropped
+/// (deleted or filtered out) simply have no entry. The sort is stable, so
+/// equal ranks retain batch order.
+fn reorder_by_ranks(batch: RecordBatch, rank_for_row: &[usize]) -> Result<RecordBatch> {
+    if rank_for_row.len() != batch.num_rows() {
+        anyhow::bail!(
+            "hydrated row rank map has {} entries for a {}-row batch",
+            rank_for_row.len(),
+            batch.num_rows()
+        );
     }
     let mut order: Vec<usize> = (0..batch.num_rows()).collect();
     order.sort_by_key(|&i| rank_for_row[i]);
@@ -1548,6 +1527,10 @@ impl Table {
                     .await?;
 
                 // Hydrate against the same snapshot the arms searched.
+                // Legacy shape: this smart-trigger path still goes through
+                // `fetch_results_by_id_with_entries` with the old score-only
+                // columns (no per-arm metadata), unlike
+                // `hybrid_search_outcome_filtered`.
                 let scored_results: Vec<ScoredResult> = outcome
                     .results
                     .iter()
@@ -3438,18 +3421,17 @@ impl Table {
         // follow rank order instead of `HashMap` iteration order.
         let mut by_segment: Vec<(String, Vec<(u32, f32)>)> = Vec::new();
         let mut segment_slots: HashMap<String, usize> = HashMap::new();
-        // Join key back to the rank. `read_rows_by_id` returns rows in row-id
-        // order because it addresses Parquet by row group and bitmap, so the
-        // score carried in the appended `distance` column is the only thing
-        // that ties a hydrated row back to its place in `results`. Every rank
-        // is retained per score (in row-id order within a segment) so tied
-        // scores keep their requested order instead of colliding on one rank.
-        let mut rank_by_score: HashMap<u32, Vec<usize>> = HashMap::new();
+        // Join rank back to the row by identity: `(segment_id, row_id)` maps to
+        // the first rank that requested that row. Hydration returns the
+        // surviving row ids, so tied scores cannot collide and dropped rows do
+        // not shift ranks.
+        let mut rank_by_row: HashMap<String, HashMap<u32, usize>> = HashMap::new();
         for (rank, r) in results.iter().enumerate() {
-            rank_by_score
-                .entry(r.score.to_bits())
+            rank_by_row
+                .entry(r.segment_id.clone())
                 .or_default()
-                .push(rank);
+                .entry(r.row_id)
+                .or_insert(rank);
             let slot = *segment_slots
                 .entry(r.segment_id.clone())
                 .or_insert_with(|| {
@@ -3474,12 +3456,12 @@ impl Table {
         // about 22 ms each, 176 ms of a 188 ms query, while the codes scan
         // itself costs 3 ms. `try_join_all` preserves the first-appearance
         // segment order, so the result stream stays deterministic.
-        let rank_by_score = std::sync::Arc::new(rank_by_score);
         let mut hydrate_futures = Vec::with_capacity(by_segment.len());
         for (seg_id, rows) in by_segment {
             if seg_id == "vector_path" {
                 continue;
             }
+            let rank_by_row = std::sync::Arc::new(rank_by_row.remove(&seg_id).unwrap_or_default());
 
             // Find segment in all entries by exact segment id or path equality
             let entry = all_entries
@@ -3495,16 +3477,31 @@ impl Table {
                 reader = reader.with_iceberg_schema(s.clone());
             }
 
-            // Convert fused row IDs and scores to RecordBatch, then restore the
-            // rank order the caller asked for.
-            let rank_by_score = std::sync::Arc::clone(&rank_by_score);
+            // Hydrate rows and restore the requested rank order by surviving
+            // physical row id. A segment whose rows were all deleted/filtered
+            // returns no batch and does not shift later ranks.
             hydrate_futures.push(async move {
-                let batch = reader.read_rows_by_id(rows, columns).await?;
-                reorder_by_rank(batch, &rank_by_score)
+                let Some((returned_ids, batch)) =
+                    reader.read_rows_by_id_with_row_ids(rows, columns).await?
+                else {
+                    return Ok::<Option<RecordBatch>, anyhow::Error>(None);
+                };
+                let mut rank_for_row = Vec::with_capacity(returned_ids.len());
+                for row_id in returned_ids {
+                    let rank = rank_by_row.get(&row_id).copied().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "hydration returned row {row_id} outside the requested result set"
+                        )
+                    })?;
+                    rank_for_row.push(rank);
+                }
+                let batch = reorder_by_ranks(batch, &rank_for_row)?;
+                Ok(Some(batch))
             });
         }
-        let hydrated: Vec<RecordBatch> = futures::future::try_join_all(hydrate_futures).await?;
-        final_batches.extend(hydrated);
+        let hydrated: Vec<Option<RecordBatch>> =
+            futures::future::try_join_all(hydrate_futures).await?;
+        final_batches.extend(hydrated.into_iter().flatten());
 
         Ok(final_batches)
     }
@@ -3581,17 +3578,29 @@ impl Table {
     /// Hybrid retrieval returning both hydrated row batches and the arm outcome
     /// metadata (status, latency, candidate counts, snapshot version).
     ///
-    /// The batches carry these trailing columns after the table's own columns:
-    /// `rrf_score` (Float32), `dense_score` (Float32, nullable),
+    /// The batches carry these reserved trailing columns in this order after
+    /// the table's own columns: `rrf_score` (Float32, higher-better),
+    /// `dense_score` (Float32, nullable, native distance, lower-better),
     /// `dense_rank` (UInt32, nullable, 1-indexed), `bm25_score` (Float32,
-    /// nullable), `bm25_rank` (UInt32, nullable, 1-indexed), and `provenance`
-    /// (Utf8, `"dense+bm25" | "dense" | "bm25"`). Rows are returned in fused
-    /// rank order, with ties broken by `(segment_id, row_id)`.
+    /// nullable, higher-better), `bm25_rank` (UInt32, nullable, 1-indexed),
+    /// and `provenance` (Utf8, `"dense+bm25" | "dense" | "bm25"`). Rows are
+    /// returned in fused rank order, with ties broken by
+    /// `(segment_id, row_id)`.
+    ///
+    /// `outcome.results` is the pre-filter fused candidate list (truncated to
+    /// `limit` before hydration); `batches` is hydrated from that list and then
+    /// has the optional residual SQL filter applied. A residual filter can
+    /// therefore drop rows after the fused limit was chosen, so `batches` may
+    /// contain fewer than `limit` rows even when more matching rows exist.
+    /// Callers that need a full page under a residual filter must over-fetch
+    /// or page over filtered results.
     ///
     /// When one arm fails the surviving arm's rows are still returned, scored
     /// through the same RRF formula; only when every requested arm fails does
     /// this return an error combining both failures. Both arms and row
-    /// hydration read from one pinned manifest snapshot.
+    /// hydration read from one pinned manifest snapshot. Snapshot pinning is
+    /// deterministic for a single query; segment ids and row ids can change
+    /// after compaction.
     pub async fn hybrid_search_outcome_filtered(
         &self,
         vector_params: Option<VectorSearchParams>,
@@ -3659,7 +3668,7 @@ impl Table {
         manifest: &Manifest,
         all_entries: &[ManifestEntry],
     ) -> Result<Vec<RecordBatch>> {
-        use std::collections::{BTreeMap, VecDeque};
+        use std::collections::BTreeMap;
 
         if results.is_empty() {
             return Ok(Vec::new());
@@ -3667,10 +3676,9 @@ impl Table {
 
         // Group by segment id (BTreeMap gives ascending segment ids, matching
         // the fused tie-breaker). Within a segment, sort requested rows by
-        // row-id ascending because `read_rows_by_id` returns rows in row-id
-        // order, which lets each hydrated row be matched back to its fused
-        // entry (by exact index when no row was dropped, else by score
-        // occurrence order).
+        // row-id ascending; hydration returns surviving physical row ids, which
+        // map each hydrated row back to its fused entry by identity rather than
+        // by score bits or positional queues.
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (idx, result) in results.iter().enumerate() {
             groups
@@ -3706,47 +3714,39 @@ impl Table {
                 .iter()
                 .map(|&i| (results[i].row_id, results[i].rrf_score))
                 .collect();
-            let mut score_queues: HashMap<u32, VecDeque<usize>> = HashMap::new();
+            let mut fused_index_by_row: HashMap<u32, usize> = HashMap::new();
             for &i in &indices {
-                score_queues
-                    .entry(results[i].rrf_score.to_bits())
-                    .or_default()
-                    .push_back(i);
+                if fused_index_by_row.insert(results[i].row_id, i).is_some() {
+                    anyhow::bail!(
+                        "hybrid hydration: duplicate fused row id {} in segment {}",
+                        results[i].row_id,
+                        seg_id
+                    );
+                }
             }
             hydrate_futures.push(async move {
-                let batch = reader.read_rows_by_id(rows, None).await?;
-                let aligned: Vec<usize> = if batch.num_rows() == indices.len() {
-                    indices
-                } else {
-                    let distance = batch
-                        .column_by_name("distance")
-                        .and_then(|col| col.as_any().downcast_ref::<Float32Array>())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("hybrid hydration: missing rrf score column")
-                        })?;
-                    let mut aligned = Vec::with_capacity(batch.num_rows());
-                    for i in 0..batch.num_rows() {
-                        let bits = distance.value(i).to_bits();
-                        let idx = score_queues
-                            .get_mut(&bits)
-                            .and_then(VecDeque::pop_front)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "hybrid hydration: hydrated row score not among fused candidates"
-                                )
-                            })?;
-                        aligned.push(idx);
-                    }
-                    aligned
+                let Some((returned_ids, batch)) =
+                    reader.read_rows_by_id_with_row_ids(rows, None).await?
+                else {
+                    return Ok::<Option<(Vec<usize>, RecordBatch)>, anyhow::Error>(None);
                 };
-                Ok::<(Vec<usize>, RecordBatch), anyhow::Error>((aligned, batch))
+                let mut aligned = Vec::with_capacity(returned_ids.len());
+                for row_id in returned_ids {
+                    let idx = fused_index_by_row.get(&row_id).copied().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "hybrid hydration: returned row {row_id} not among fused candidates"
+                        )
+                    })?;
+                    aligned.push(idx);
+                }
+                Ok(Some((aligned, batch)))
             });
         }
 
         let hydrated = futures::future::try_join_all(hydrate_futures).await?;
         let mut aligned_all: Vec<usize> = Vec::new();
         let mut batches: Vec<RecordBatch> = Vec::with_capacity(hydrated.len());
-        for (aligned, batch) in hydrated {
+        for (aligned, batch) in hydrated.into_iter().flatten() {
             aligned_all.extend(aligned);
             batches.push(batch);
         }

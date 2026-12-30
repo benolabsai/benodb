@@ -20,8 +20,6 @@ import uuid
 from pathlib import Path
 
 import pytest
-
-import pytest
 import requests
 
 CRATE_ROOT = Path(__file__).resolve().parents[1]
@@ -427,6 +425,25 @@ def test_hybrid_rrf(api):
     assert metrics.status_code == 200
     assert 'bdb_hybrid_arm_latency_seconds_bucket{arm="dense"' in metrics.text
     assert 'bdb_hybrid_arm_latency_seconds_bucket{arm="bm25"' in metrics.text
+
+
+def test_hybrid_invalid_rrf_k_is_rejected(api):
+    idx = api.index("hyb-invalid")
+    api.index_doc(idx, {"body": "hello", "vec": [1.0, 0.0]}, doc_id="hyb-invalid-0")
+    assert api.refresh(idx).status_code == 200
+
+    for bad in (0, -1, "60", 1e39):
+        r = api.search(
+            idx,
+            {
+                "rrf_k": bad,
+                "query": {
+                    "match": {"body": "hello"},
+                    "knn": {"field": "vec", "vector": [1.0, 0.0], "k": 2},
+                },
+            },
+        )
+        assert r.status_code == 400, (bad, r.status_code, r.text)
 
 
 def test_filters(api):
