@@ -1005,6 +1005,7 @@ jobs:
       - name: Run the S3-gated durability tests
         run: |
           cargo test --lib mirrored_wal -- --nocapture
+          cargo test --test test_durability_robust remote_table_s3_survives_total_wal_staging_loss -- --nocapture
           cargo test --test test_multi_writer_concurrency s3_ -- --nocapture
           cargo test --test test_multi_writer_differential s3_ -- --nocapture
 
