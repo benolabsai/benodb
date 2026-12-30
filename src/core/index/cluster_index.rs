@@ -3296,16 +3296,23 @@ impl ClusterIndex {
             .map(|q| q.prepare_query(query, self.metric));
 
         // Cache codes slices by cluster_id for fast random-hop scoring.
-        let mut cluster_codes: HashMap<usize, Arc<CachedClusterCodes>> = HashMap::new();
+        let mut cluster_codes: HashMap<usize, Option<Arc<CachedClusterCodes>>> = HashMap::new();
         let mut f32_scratch: Vec<f32> = Vec::new();
         let mut score_node = |gid: usize| -> f32 {
             let cid = overlay.node_cluster[gid] as usize;
             let lid = overlay.node_local[gid] as usize;
-            let codes = cluster_codes
+            let Some(codes) = cluster_codes
                 .entry(cid)
-                .or_insert_with(|| self.get_codes(cid).expect("overlay cluster codes resident"));
+                .or_insert_with(|| self.get_codes(cid))
+                .as_ref()
+            else {
+                return f32::MAX;
+            };
             let stride = codes.code_len;
-            let raw = &codes.data()[lid * stride..(lid + 1) * stride];
+            let start = lid.saturating_mul(stride);
+            let Some(raw) = codes.data().get(start..start.saturating_add(stride)) else {
+                return f32::MAX;
+            };
             if let Some(ref pq) = prepared {
                 pq.distance(raw)
             } else if stride == self.dim * 4 {
