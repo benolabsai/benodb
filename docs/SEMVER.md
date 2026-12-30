@@ -44,8 +44,8 @@ These surfaces are governed by the policy above as of the current release:
 
 ## What may change before `1.0`
 
-The current release line is a Developer Preview. These surfaces are
-explicitly not frozen:
+The current release line is **Beta (`v0.21.0 Beta`)**. These surfaces are
+explicitly not frozen before `1.0`:
 
 - **Configuration surface**: `BDB_*` environment variable names, defaults,
   and the set of recognized keys. A knob may be renamed or re-scoped in a

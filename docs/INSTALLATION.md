@@ -623,9 +623,15 @@ The binary is produced at `target/release/bdb-search`.
 
 ```bash
 # Defaults: bind 127.0.0.1:9200, store indexes under file://~/.benodb/search
+# Recommended: require authentication even on loopback
+BDB_AUTH_REQUIRED=1 \
+BDB_JWT_PUBLIC_KEY="$(cat /etc/benodb/secrets/jwt_pub.pem)" \
 ./target/release/bdb-search
 
-# Or with explicit configuration:
+# Non-loopback bind REQUIRES credentials (refuses to start otherwise)
+# and must sit behind a TLS-terminating reverse proxy:
+BDB_AUTH_REQUIRED=1 \
+BDB_API_KEY="$(cat /run/secrets/bdb_api_key)" \
 BDB_SEARCH_BIND=0.0.0.0 \
 BDB_SEARCH_PORT=9200 \
 BDB_SEARCH_STORAGE_URI=file:///data/search \
@@ -646,9 +652,7 @@ BDB_SEARCH_STORAGE_URI=file:///data/search \
 | `BDB_CACHE_GB` | — | (inherited) read-cache size in GB. |
 | `BDB_WAL_DURABILITY` | `sync` | WAL flush durability (`sync` or `async`). |
 
-> **Security note:** `bdb-search` v1 has **no authentication** and binds to
-> `127.0.0.1` by default. If you expose it beyond localhost, place it behind a
-> reverse proxy with authentication (e.g. an auth-enabled gateway) and TLS.
+> **Security note:** `bdb-search` supports stateless authentication (`BDB_API_KEY`, `BDB_JWT_SECRET`, `BDB_JWT_PUBLIC_KEY`, `BDB_AUTH_REQUIRED=1`), binds to `127.0.0.1` by default, and **refuses to bind to a non-loopback address without credentials**. It does not terminate TLS natively — place it behind a TLS-terminating reverse proxy for any shared or untrusted network. Note that `BDB_API_KEY` grants `admin` access (`subject: "api-key"`); prefer JWTs with distinct subjects/roles for multi-user deployments, and restart the gateway after updating `.benodb-policy.json` (resolved once at startup).
 
 ### Smoke test
 

@@ -40,7 +40,7 @@ These surfaces are covered by CI and are the ones we stand behind:
 - **Engine** — Iceberg-format tables (V2 and implemented V3 subset: row lineage,
   `deletion-vector-v1` Puffin deletion vectors, and manifest fields `143–145`;
   per-PR validation against `apache/iceberg-rust` plus weekly/release-tag cross-engine reads via Spark 3.5/4.0 and Trino 482/484 in `.github/workflows/iceberg-interop.yml`),
-  WAL + MVCC commits (`WalDurability::Sync` guarantees RPO=0 across process crashes; host/container loss on remote object stores requires a persistent `BDB_WAL_DIR`), indexes
+  WAL + MVCC commits (`WalDurability::Sync` guarantees RPO=0 across process crashes and, via the remote object-store WAL mirror at `<table>/_wal/<segment>/part-<seq>.arrow`, across host/container loss; `BDB_WAL_DIR` selects local staging only), indexes
   (HNSW/IVF, TurboQuant variants, inverted/BM25, bitmap, CSR graph), compaction,
   vacuum, snapshot rollback, pinned read views, schema evolution, multi-writer OCC, and Iceberg catalogs
   ([`docs/CATALOG_USAGE.md`](CATALOG_USAGE.md) — `TableRequirement` validation + HTTP-409 CAS retry across `rest` [Bearer/OAuth2/SigV4], `s3tables`, `memory`, `jdbc` [PostgreSQL/SQLite], `glue` [SDK `version_id` & `mode="rest"`], `hive` [`expected_parameter`], `unity` [Unity Tables & Iceberg REST], and `nessie` [`expectedHash`]).

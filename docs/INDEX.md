@@ -4,7 +4,7 @@ BenoDB is an index-overlay engine for the lakehouse built in Rust. It layers rec
 
 > **⚠️ Deployment Security Notice:** BenoDB network servers (`benodb-flight`, `bdb-search`, and `benodb-mcp`) do not terminate TLS natively. They support stateless authentication (`BDB_API_KEY` or JWT tokens), but should be deployed on a trusted internal network or bound to `127.0.0.1` behind a reverse proxy that terminates TLS. See [SECURITY.md](https://github.com/benolabsai/benodb/blob/main/SECURITY.md).
 >
-> **⚠️ Durability Notice:** remote tables (`s3://`, `gs://`, `az://`) require `BDB_WAL_DIR` pointing at persistent local storage and `WalDurability::Sync` (the default) for RPO = 0. See [RELEASING.md](RELEASING.md#durability-prerequisite-read-this-before-deploying).
+> **⚠️ Durability Notice:** On remote tables (`s3://`, `gs://`, `az://`, `abfs://`), `WalDurability::Sync` (the default) mirrors every batch to immutable `<table>/_wal/<segment>/part-<seq>.arrow` objects before acknowledging it, so acknowledged writes survive host or container loss (`RPO = 0`). `BDB_WAL_DIR` controls local staging only (affecting restart re-download volume, not durability). See [RECOVERY_RUNBOOK.md](RECOVERY_RUNBOOK.md) and [RELEASING.md](RELEASING.md#durability-model-read-this-before-deploying).
 
 ---
 

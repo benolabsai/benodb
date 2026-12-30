@@ -1,6 +1,6 @@
 ---
 name: Bug Report
-about: Create a report to help us improve BenoDB (Developer Preview)
+about: Create a report to help us improve BenoDB (v0.21.0 Beta)
 title: "[BUG] "
 labels: ["bug", "triage"]
 assignees: ''
@@ -8,11 +8,14 @@ assignees: ''
 ---
 
 ### BenoDB Environment
-- **BenoDB Version:** (e.g. `0.12.0` — check via `pip show benodb` or CLI)
+- **BenoDB Version:** (e.g. `0.21.0` — check via `pip show benodb` or CLI)
 - **Operating System:** (e.g. Ubuntu 24.04, macOS Sonoma 14.5 Apple Silicon, Windows WSL2)
-- **Architecture:** (e.g. `x86_64`, `aarch64` / Apple M-series)
-- **Python / Tool Version:** (e.g. Python 3.11.8, Rust 1.80)
+- **Architecture & CPU features:** (e.g. `x86_64` AVX2/AVX-512, `aarch64` / Apple M-series)
+- **Python / Tool Version:** (e.g. Python 3.11.8, Rust 1.100.1)
 - **Installation Method:** (e.g. `pip install benodb`, Docker quickstart, source build)
+- **Storage URI Scheme:** (e.g. `file://`, `s3://`, `gs://`, `az://`, symlinked path?)
+- **Index Algorithm / `refine_factor`:** (e.g. `hnsw`, `hnsw_tq8`, `hnsw_tq4`, `hnsw_sq8`, `bm25`, `refine_factor=1|2|4`)
+- **Relevant `BDB_*` Environment Variables:** (redact secrets!)
 
 ### Bug Category
 - [ ] Installation / Wheel packaging failure
