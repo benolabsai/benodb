@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::fluent::TableQuery;
 use crate::core::index::VectorValue;
 use crate::core::index::gpu::get_thread_gpu_context;
-use crate::core::manifest::{IndexAlgorithm, IndexFile, ManifestEntry};
+use crate::core::manifest::{IndexAlgorithm, IndexFile, Manifest, ManifestEntry};
 use crate::core::planner::{FilterExpr, QueryFilter, QueryPlanner, VectorSearchParams};
 use crate::core::query::{QueryConfig, VectorSearchRequest};
 use arrow::datatypes::Schema;
@@ -18,7 +18,10 @@ use roaring::RoaringBitmap;
 
 use super::Table;
 use super::primary_key::PrimaryKeyFilter;
-use crate::core::search::{HybridSearchCoordinator, KeywordSearchParams, ScoredResult};
+use crate::core::search::{
+    FusedResult, HybridSearchConfig, HybridSearchCoordinator, HybridSearchOutcome,
+    HybridSearchRows, KeywordSearchParams, ScoredResult,
+};
 use futures::stream::BoxStream;
 use object_store::ObjectStoreExt as _;
 
@@ -81,7 +84,10 @@ pub fn coalesce_record_batch_stream(
 /// appended `distance` column carries the score, which maps each hydrated row
 /// back to the rank the caller asked for. Rows that share a score keep their
 /// row-id order (the sort is stable), so the outcome is reproducible.
-fn reorder_by_rank(batch: RecordBatch, rank_by_score: &HashMap<u32, usize>) -> Result<RecordBatch> {
+fn reorder_by_rank(
+    batch: RecordBatch,
+    ranks_by_score: &HashMap<u32, Vec<usize>>,
+) -> Result<RecordBatch> {
     let score_column = match batch
         .column_by_name("distance")
         .and_then(|col| col.as_any().downcast_ref::<Float32Array>())
@@ -89,13 +95,26 @@ fn reorder_by_rank(batch: RecordBatch, rank_by_score: &HashMap<u32, usize>) -> R
         Some(col) => col,
         None => return Ok(batch),
     };
-    let mut order: Vec<usize> = (0..batch.num_rows()).collect();
-    order.sort_by_key(|&i| {
-        rank_by_score
-            .get(&score_column.value(i).to_bits())
+    // `read_rows_by_id` returns rows in ascending row-id order. For rows that
+    // share a score, the ranks in `ranks_by_score` were recorded in that same
+    // row-id order, so each occurrence consumes the next rank for its score.
+    // Keying only the first rank per score let tied rows collide and fall back
+    // to the raw row-id order instead of their requested rank.
+    let mut cursors: HashMap<u32, usize> = HashMap::new();
+    let mut rank_for_row: Vec<usize> = Vec::with_capacity(batch.num_rows());
+    for i in 0..batch.num_rows() {
+        let bits = score_column.value(i).to_bits();
+        let next = cursors.get(&bits).copied().unwrap_or(0);
+        let rank = ranks_by_score
+            .get(&bits)
+            .and_then(|ranks| ranks.get(next))
             .copied()
-            .unwrap_or(usize::MAX)
-    });
+            .unwrap_or(usize::MAX);
+        cursors.insert(bits, next + 1);
+        rank_for_row.push(rank);
+    }
+    let mut order: Vec<usize> = (0..batch.num_rows()).collect();
+    order.sort_by_key(|&i| rank_for_row[i]);
     if order.iter().enumerate().all(|(i, &j)| i == j) {
         return Ok(batch);
     }
@@ -216,10 +235,7 @@ fn derived_router_probes(
         .map(|idx| idx.algorithm.as_str())
         .unwrap_or("hnsw_f32");
     let derived = crate::core::resources::derived_probes_for_index(
-        n_lists,
-        rows,
-        algorithm,
-        router.dim,
+        n_lists, rows, algorithm, router.dim,
         1, // router allocates one global probe budget across all routed segments
     );
     if filtered {
@@ -327,7 +343,15 @@ fn search_memory_buffer_batches(
     columns: Option<&[&str]>,
     table_schema: &arrow::datatypes::SchemaRef,
 ) -> Result<Option<RecordBatch>> {
-    search_memory_buffer_batches_inner(batches, mem_idx, vs_params_list, expr, columns, table_schema, None)
+    search_memory_buffer_batches_inner(
+        batches,
+        mem_idx,
+        vs_params_list,
+        expr,
+        columns,
+        table_schema,
+        None,
+    )
 }
 
 fn search_memory_buffer_batches_with_metric(
@@ -399,7 +423,9 @@ fn search_memory_buffer_batches_inner(
     let mut memory_hits = Vec::new();
     for vs_params in vs_params_list {
         let hits = match metric {
-            Some(m) => mem_idx.search_with_metric(&vs_params.query, vs_params.k, m, filter_bitmap.as_ref()),
+            Some(m) => {
+                mem_idx.search_with_metric(&vs_params.query, vs_params.k, m, filter_bitmap.as_ref())
+            }
             None => mem_idx.search(&vs_params.query, vs_params.k, filter_bitmap.as_ref()),
         };
         memory_hits.extend(hits);
@@ -891,8 +917,7 @@ impl Table {
             // `{seg}.{col}.tq8.cluster_*.hnsw.graph`, so a `{seg}.{col}.cluster_*`
             // glob silently misses them and misreports a full scan.
             let mut access_mode = "Brute Force Scan (No Index)";
-            let cluster_deletes_ok =
-                cluster_index_deletes_supported(&manifest, &all_entries);
+            let cluster_deletes_ok = cluster_index_deletes_supported(&manifest, &all_entries);
             let current_segments = super::preload::bare_segment_ids(&all_entries);
             let algo_label = |alg: &str| match alg.strip_prefix("cluster_").unwrap_or(alg) {
                 "tq8" | "hnsw_tq8" => "HNSW-TQ8 Cluster Index",
@@ -1308,8 +1333,9 @@ impl Table {
                                     hits = merged.num_rows(),
                                     "cluster_index: served query from the table-level artifact + write buffer"
                                 );
-                                return Ok(futures::stream::iter(std::iter::once(Ok(merged)))
-                                    .boxed());
+                                return Ok(
+                                    futures::stream::iter(std::iter::once(Ok(merged))).boxed()
+                                );
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -1505,20 +1531,40 @@ impl Table {
                 let first_vs_param = vs_params_list.first().cloned();
                 let k = first_vs_param.as_ref().map(|p| p.k).unwrap_or(10);
 
-                let scored_results = coordinator
+                let hybrid_config = HybridSearchConfig {
+                    rrf_k: config.rrf_k,
+                    dense_k: None,
+                    bm25_k: None,
+                };
+                let outcome = coordinator
                     .execute_hybrid(
                         self,
                         Some(e),
                         first_vs_param,
                         Some(keyword_params),
                         k,
-                        config.rrf_k,
+                        &hybrid_config,
                     )
                     .await?;
 
-                // Convert ScoredResults back to RecordBatches by fetching from Parquet
-                // This is a simplified version of the final row-fetcher
-                let results = self.fetch_results_by_id(scored_results, columns).await?;
+                // Hydrate against the same snapshot the arms searched.
+                let scored_results: Vec<ScoredResult> = outcome
+                    .results
+                    .iter()
+                    .map(|r| ScoredResult {
+                        segment_id: r.segment_id.clone(),
+                        row_id: r.row_id,
+                        score: r.rrf_score,
+                    })
+                    .collect();
+                let results = self
+                    .fetch_results_by_id_with_entries(
+                        scored_results,
+                        columns,
+                        &outcome.manifest,
+                        &outcome.all_entries,
+                    )
+                    .await?;
                 return Ok(futures::stream::iter(results.into_iter().map(Ok)).boxed());
             }
         }
@@ -2354,7 +2400,8 @@ impl Table {
             let base_uri = base_uri.clone();
             let schema_cloned = schema_cloned.clone();
             async move {
-                let seg_id = crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
+                let seg_id =
+                    crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
                 let rel_parquet =
                     crate::core::segment::relativize_against(&base_uri, &entry.file_path);
                 let rel_parent = rel_parquet
@@ -2427,13 +2474,13 @@ impl Table {
                 .await?
             {
                 ClusterDeleteResolution::None => Ok(ClusterRowFilterResolution::None),
-                ClusterDeleteResolution::PositionDeletes(set) => Ok(
-                    ClusterRowFilterResolution::Filter(Arc::new(
+                ClusterDeleteResolution::PositionDeletes(set) => {
+                    Ok(ClusterRowFilterResolution::Filter(Arc::new(
                         crate::core::index::cluster_index::ClusterRowFilter::Exclude(
                             set.as_ref().clone(),
                         ),
-                    )),
-                ),
+                    )))
+                }
                 ClusterDeleteResolution::UnsupportedFallback => {
                     Ok(ClusterRowFilterResolution::UnsupportedFallback)
                 }
@@ -2544,7 +2591,8 @@ impl Table {
             let schema_cloned = schema_cloned.clone();
             let expr_owned = expr_owned.clone();
             async move {
-                let seg_id = crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
+                let seg_id =
+                    crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
                 let rel_parquet =
                     crate::core::segment::relativize_against(&base_uri, &entry.file_path);
                 let rel_parent = rel_parquet
@@ -2935,15 +2983,30 @@ impl Table {
 
     pub async fn execute_vector_search_as_scored_filtered(
         &self,
-        mut params: VectorSearchParams,
+        params: VectorSearchParams,
         filter: Option<FilterExpr>,
     ) -> Result<Vec<ScoredResult>> {
-        let start_time = std::time::Instant::now();
-
         let manifest_manager = self.manifest_manager();
         let (manifest, all_entries, version) = manifest_manager
             .load_latest_full_arc_pruned(filter.as_ref())
             .await?;
+        self.execute_vector_search_as_scored_pinned(params, filter, manifest, all_entries, version)
+            .await
+    }
+
+    /// Dense retrieval against an already-loaded `(manifest, entries, version)`
+    /// snapshot. Hybrid search loads one snapshot and hands it to every arm so
+    /// a concurrent commit cannot make the arms read different versions.
+    pub(crate) async fn execute_vector_search_as_scored_pinned(
+        &self,
+        mut params: VectorSearchParams,
+        filter: Option<FilterExpr>,
+        manifest: Arc<Manifest>,
+        all_entries: Arc<Vec<ManifestEntry>>,
+        version: u64,
+    ) -> Result<Vec<ScoredResult>> {
+        let start_time = std::time::Instant::now();
+
         let iceberg_schema = manifest
             .schemas
             .iter()
@@ -3152,9 +3215,21 @@ impl Table {
         params: KeywordSearchParams,
         filter: Option<FilterExpr>,
     ) -> Result<Vec<ScoredResult>> {
-        let start_time = std::time::Instant::now();
         let manifest_manager = self.manifest_manager();
-        let (manifest, all_entries, _) = manifest_manager.load_latest_full().await?;
+        let (manifest, all_entries, _) = manifest_manager.load_latest_full_arc().await?;
+        self.execute_keyword_search_as_scored_pinned(params, filter, manifest, all_entries)
+            .await
+    }
+
+    /// BM25 retrieval against an already-loaded `(manifest, entries)` snapshot.
+    pub(crate) async fn execute_keyword_search_as_scored_pinned(
+        &self,
+        params: KeywordSearchParams,
+        filter: Option<FilterExpr>,
+        manifest: Arc<Manifest>,
+        all_entries: Arc<Vec<ManifestEntry>>,
+    ) -> Result<Vec<ScoredResult>> {
+        let start_time = std::time::Instant::now();
         let iceberg_schema = manifest
             .schemas
             .iter()
@@ -3169,7 +3244,7 @@ impl Table {
                 .map(|(e, _)| e)
                 .collect()
         } else {
-            all_entries
+            all_entries.as_ref().clone()
         };
 
         let mut all_scored = Vec::new();
@@ -3366,10 +3441,15 @@ impl Table {
         // Join key back to the rank. `read_rows_by_id` returns rows in row-id
         // order because it addresses Parquet by row group and bitmap, so the
         // score carried in the appended `distance` column is the only thing
-        // that ties a hydrated row back to its place in `results`.
-        let mut rank_by_score: HashMap<u32, usize> = HashMap::new();
+        // that ties a hydrated row back to its place in `results`. Every rank
+        // is retained per score (in row-id order within a segment) so tied
+        // scores keep their requested order instead of colliding on one rank.
+        let mut rank_by_score: HashMap<u32, Vec<usize>> = HashMap::new();
         for (rank, r) in results.iter().enumerate() {
-            rank_by_score.entry(r.score.to_bits()).or_insert(rank);
+            rank_by_score
+                .entry(r.score.to_bits())
+                .or_default()
+                .push(rank);
             let slot = *segment_slots
                 .entry(r.segment_id.clone())
                 .or_insert_with(|| {
@@ -3477,44 +3557,80 @@ impl Table {
         if k == 0 {
             return Ok(Vec::new());
         }
+        let per_arm = k.saturating_mul(2);
+        let vector_params =
+            VectorSearchParams::new(vector_column, VectorValue::Float32(query_vector), per_arm);
+        let keyword_params = KeywordSearchParams::new(text_column, query_text);
+        let config = HybridSearchConfig {
+            rrf_k: Some(rrf_k),
+            dense_k: None,
+            bm25_k: Some(per_arm),
+        };
+        let rows = self
+            .hybrid_search_outcome_filtered(
+                Some(vector_params),
+                Some(keyword_params),
+                k,
+                &config,
+                filter,
+            )
+            .await?;
+        Ok(rows.batches)
+    }
+
+    /// Hybrid retrieval returning both hydrated row batches and the arm outcome
+    /// metadata (status, latency, candidate counts, snapshot version).
+    ///
+    /// The batches carry these trailing columns after the table's own columns:
+    /// `rrf_score` (Float32), `dense_score` (Float32, nullable),
+    /// `dense_rank` (UInt32, nullable, 1-indexed), `bm25_score` (Float32,
+    /// nullable), `bm25_rank` (UInt32, nullable, 1-indexed), and `provenance`
+    /// (Utf8, `"dense+bm25" | "dense" | "bm25"`). Rows are returned in fused
+    /// rank order, with ties broken by `(segment_id, row_id)`.
+    ///
+    /// When one arm fails the surviving arm's rows are still returned, scored
+    /// through the same RRF formula; only when every requested arm fails does
+    /// this return an error combining both failures. Both arms and row
+    /// hydration read from one pinned manifest snapshot.
+    pub async fn hybrid_search_outcome_filtered(
+        &self,
+        vector_params: Option<VectorSearchParams>,
+        keyword_params: Option<KeywordSearchParams>,
+        limit: usize,
+        config: &HybridSearchConfig,
+        filter: Option<&str>,
+    ) -> Result<HybridSearchRows> {
+        if limit == 0 {
+            return Ok(HybridSearchRows {
+                batches: Vec::new(),
+                outcome: HybridSearchOutcome::empty(),
+            });
+        }
         let filter_expr = match filter.map(str::trim).filter(|sql| !sql.is_empty()) {
             Some(sql) => Some(FilterExpr::parse_sql(sql, self.arrow_schema()).await?),
             None => None,
         };
-        let per_path = k.saturating_mul(2);
-        let vector_params =
-            VectorSearchParams::new(vector_column, VectorValue::Float32(query_vector), per_path);
-        let keyword_params = KeywordSearchParams::new(text_column, query_text);
         let coordinator = HybridSearchCoordinator::new();
-        let fused = coordinator
+        let outcome = coordinator
             .execute_hybrid(
                 self,
                 filter_expr.as_ref(),
-                Some(vector_params),
-                Some(keyword_params),
-                k,
-                Some(rrf_k),
+                vector_params,
+                keyword_params,
+                limit,
+                config,
             )
             .await?;
-        if fused.is_empty() {
-            return Ok(Vec::new());
+        if outcome.results.is_empty() {
+            return Ok(HybridSearchRows {
+                batches: Vec::new(),
+                outcome,
+            });
         }
 
-        let mut batches = self.fetch_results_by_id(fused, None).await?;
-        // `fetch_results_by_id` appends the fused score as `distance`; rename it
-        // so SQL callers see the same name as the Python API.
-        for batch in &mut batches {
-            if let Ok(index) = batch.schema().index_of("distance") {
-                let mut fields = batch.schema().fields().to_vec();
-                fields[index] = Arc::new(arrow::datatypes::Field::new(
-                    "rrf_score",
-                    arrow::datatypes::DataType::Float32,
-                    false,
-                ));
-                let schema = Arc::new(Schema::new(fields));
-                *batch = RecordBatch::try_new(schema, batch.columns().to_vec())?;
-            }
-        }
+        let mut batches = self
+            .hydrate_hybrid_results(&outcome.results, &outcome.manifest, &outcome.all_entries)
+            .await?;
         // Residual predicate.
         //
         // Candidate generation already intersects an indexed column's row-id
@@ -3532,7 +3648,193 @@ impl Table {
             }
             batches = filtered;
         }
-        Ok(batches)
+        Ok(HybridSearchRows { batches, outcome })
+    }
+
+    /// Hydrate fused results from one pinned snapshot and append the RRF
+    /// metadata columns in fused rank order.
+    pub(crate) async fn hydrate_hybrid_results(
+        &self,
+        results: &[FusedResult],
+        manifest: &Manifest,
+        all_entries: &[ManifestEntry],
+    ) -> Result<Vec<RecordBatch>> {
+        use std::collections::{BTreeMap, VecDeque};
+
+        if results.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Group by segment id (BTreeMap gives ascending segment ids, matching
+        // the fused tie-breaker). Within a segment, sort requested rows by
+        // row-id ascending because `read_rows_by_id` returns rows in row-id
+        // order, which lets each hydrated row be matched back to its fused
+        // entry (by exact index when no row was dropped, else by score
+        // occurrence order).
+        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, result) in results.iter().enumerate() {
+            groups
+                .entry(result.segment_id.clone())
+                .or_default()
+                .push(idx);
+        }
+        let iceberg_schema = manifest
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == manifest.current_schema_id)
+            .or_else(|| manifest.schemas.last())
+            .cloned();
+
+        let mut hydrate_futures = Vec::with_capacity(groups.len());
+        for (seg_id, mut indices) in groups {
+            if seg_id == "vector_path" {
+                continue;
+            }
+            indices.sort_by_key(|&i| results[i].row_id);
+            let entry = all_entries
+                .iter()
+                .find(|e| {
+                    crate::core::segment::segment_id_from_path(&e.file_path) == seg_id
+                        || e.file_path == seg_id
+                })
+                .ok_or_else(|| anyhow::anyhow!("Segment {} not found in manifest", seg_id))?;
+            let mut reader = self.segment_reader(entry)?;
+            if let Some(ref s) = iceberg_schema {
+                reader = reader.with_iceberg_schema(s.clone());
+            }
+            let rows: Vec<(u32, f32)> = indices
+                .iter()
+                .map(|&i| (results[i].row_id, results[i].rrf_score))
+                .collect();
+            let mut score_queues: HashMap<u32, VecDeque<usize>> = HashMap::new();
+            for &i in &indices {
+                score_queues
+                    .entry(results[i].rrf_score.to_bits())
+                    .or_default()
+                    .push_back(i);
+            }
+            hydrate_futures.push(async move {
+                let batch = reader.read_rows_by_id(rows, None).await?;
+                let aligned: Vec<usize> = if batch.num_rows() == indices.len() {
+                    indices
+                } else {
+                    let distance = batch
+                        .column_by_name("distance")
+                        .and_then(|col| col.as_any().downcast_ref::<Float32Array>())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("hybrid hydration: missing rrf score column")
+                        })?;
+                    let mut aligned = Vec::with_capacity(batch.num_rows());
+                    for i in 0..batch.num_rows() {
+                        let bits = distance.value(i).to_bits();
+                        let idx = score_queues
+                            .get_mut(&bits)
+                            .and_then(VecDeque::pop_front)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "hybrid hydration: hydrated row score not among fused candidates"
+                                )
+                            })?;
+                        aligned.push(idx);
+                    }
+                    aligned
+                };
+                Ok::<(Vec<usize>, RecordBatch), anyhow::Error>((aligned, batch))
+            });
+        }
+
+        let hydrated = futures::future::try_join_all(hydrate_futures).await?;
+        let mut aligned_all: Vec<usize> = Vec::new();
+        let mut batches: Vec<RecordBatch> = Vec::with_capacity(hydrated.len());
+        for (aligned, batch) in hydrated {
+            aligned_all.extend(aligned);
+            batches.push(batch);
+        }
+        if batches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let concat = if batches.len() == 1 {
+            batches.remove(0)
+        } else {
+            let schema = batches[0].schema();
+            arrow::compute::concat_batches(&schema, &batches)?
+        };
+
+        // Sort rows into fused rank order. `results` is already in fused rank
+        // order, so the global fused index is the rank.
+        let mut order: Vec<usize> = (0..concat.num_rows()).collect();
+        order.sort_by_key(|&pos| aligned_all.get(pos).copied().unwrap_or(usize::MAX));
+        let take_indices =
+            arrow::array::UInt32Array::from(order.iter().map(|&p| p as u32).collect::<Vec<_>>());
+        let ordered = arrow::compute::take_record_batch(&concat, &take_indices)?;
+
+        // Rename the appended `distance` column to `rrf_score`, then append the
+        // per-arm metadata columns.
+        let mut fields: Vec<Arc<arrow::datatypes::Field>> = Vec::new();
+        for field in ordered.schema().fields() {
+            if field.name() == "distance" {
+                fields.push(Arc::new(arrow::datatypes::Field::new(
+                    "rrf_score",
+                    arrow::datatypes::DataType::Float32,
+                    false,
+                )));
+            } else {
+                fields.push(field.clone());
+            }
+        }
+        let mut columns: Vec<Arc<dyn Array>> = ordered.columns().to_vec();
+
+        let mut dense_scores: Vec<Option<f32>> = Vec::with_capacity(order.len());
+        let mut dense_ranks: Vec<Option<u32>> = Vec::with_capacity(order.len());
+        let mut bm25_scores: Vec<Option<f32>> = Vec::with_capacity(order.len());
+        let mut bm25_ranks: Vec<Option<u32>> = Vec::with_capacity(order.len());
+        let mut provenances: Vec<&'static str> = Vec::with_capacity(order.len());
+        for &pos in &order {
+            let fused = aligned_all
+                .get(pos)
+                .and_then(|&idx| results.get(idx))
+                .ok_or_else(|| anyhow::anyhow!("hybrid hydration: fused row index out of range"))?;
+            dense_scores.push(fused.dense_score);
+            dense_ranks.push(fused.dense_rank);
+            bm25_scores.push(fused.bm25_score);
+            bm25_ranks.push(fused.bm25_rank);
+            provenances.push(fused.provenance.as_str());
+        }
+
+        fields.push(Arc::new(arrow::datatypes::Field::new(
+            "dense_score",
+            arrow::datatypes::DataType::Float32,
+            true,
+        )));
+        columns.push(Arc::new(Float32Array::from(dense_scores)));
+        fields.push(Arc::new(arrow::datatypes::Field::new(
+            "dense_rank",
+            arrow::datatypes::DataType::UInt32,
+            true,
+        )));
+        columns.push(Arc::new(arrow::array::UInt32Array::from(dense_ranks)));
+        fields.push(Arc::new(arrow::datatypes::Field::new(
+            "bm25_score",
+            arrow::datatypes::DataType::Float32,
+            true,
+        )));
+        columns.push(Arc::new(Float32Array::from(bm25_scores)));
+        fields.push(Arc::new(arrow::datatypes::Field::new(
+            "bm25_rank",
+            arrow::datatypes::DataType::UInt32,
+            true,
+        )));
+        columns.push(Arc::new(arrow::array::UInt32Array::from(bm25_ranks)));
+        fields.push(Arc::new(arrow::datatypes::Field::new(
+            "provenance",
+            arrow::datatypes::DataType::Utf8,
+            false,
+        )));
+        columns.push(Arc::new(arrow::array::StringArray::from(provenances)));
+
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(schema, columns)?;
+        Ok(vec![batch])
     }
 
     /// Verifies the data integrity of all segments in the table by comparing
@@ -3685,26 +3987,41 @@ mod cluster_delete_gate_tests {
         };
 
         // Clean table.
-        assert!(cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
 
         // Attached position delete + DV.
         manifest.delete_files = vec![pos.clone(), dv.clone()];
         entry.delete_files = vec![pos.clone(), dv];
-        assert!(cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
 
         // Unlinked manifest position delete falls back.
         let orphan = make_df("orphan.parquet", DeleteContent::Position);
         manifest.delete_files.push(orphan);
-        assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(!cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
 
         // Equality delete falls back (both manifest and entry).
         manifest.delete_files = vec![eq.clone()];
         entry.delete_files = vec![pos];
-        assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(!cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
 
         manifest.delete_files.clear();
         entry.delete_files = vec![eq];
-        assert!(!cluster_index_deletes_supported(&manifest, std::slice::from_ref(&entry)));
+        assert!(!cluster_index_deletes_supported(
+            &manifest,
+            std::slice::from_ref(&entry)
+        ));
     }
 
     #[test]
@@ -3737,8 +4054,8 @@ mod cluster_delete_gate_tests {
         )
         .unwrap();
 
-        let merged = merge_cluster_and_buffer_batches(vec![base, buffer], None, &table_schema, 3)
-            .unwrap();
+        let merged =
+            merge_cluster_and_buffer_batches(vec![base, buffer], None, &table_schema, 3).unwrap();
         assert_eq!(merged.num_rows(), 3);
         let ids = merged
             .column_by_name("id")
@@ -3783,8 +4100,7 @@ mod cluster_delete_gate_tests {
         let router = TableVectorRouter::new(dim, VectorMetric::L2, records);
         let all_allowed: HashSet<String> = (0..10).map(|s| format!("seg_{s}")).collect();
 
-        let unfiltered =
-            derived_router_probes(&entries, "embedding", &router, &all_allowed, false);
+        let unfiltered = derived_router_probes(&entries, "embedding", &router, &all_allowed, false);
         assert!(
             (2..=32).contains(&unfiltered),
             "expected bounded router probes, got {unfiltered}"

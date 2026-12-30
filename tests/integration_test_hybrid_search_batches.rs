@@ -9,11 +9,16 @@
 //! column rename fails without needing a JVM.
 
 use anyhow::Result;
-use arrow::array::{Float32Builder, Int64Array, ListBuilder, StringArray};
+use arrow::array::{
+    Array, Float32Array, Float32Builder, Int64Array, ListBuilder, StringArray, UInt32Array,
+};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use benodb::Table;
+use benodb::core::index::VectorValue;
 use benodb::core::manifest::IndexAlgorithm;
+use benodb::core::planner::VectorSearchParams;
+use benodb::core::search::{ArmStatus, HybridSearchConfig, KeywordSearchParams};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -103,6 +108,205 @@ async fn hybrid_search_batches_fuses_vector_and_keyword() -> Result<()> {
         .expect("rrf_score column should be present");
     let scores = batches[0].column(score_index);
     assert!(!scores.is_empty(), "rrf_score should have a value per row");
+
+    // Per-arm provenance columns travel with the fused rows.
+    for column in [
+        "dense_score",
+        "dense_rank",
+        "bm25_score",
+        "bm25_rank",
+        "provenance",
+    ] {
+        assert!(
+            schema.index_of(column).is_ok(),
+            "hybrid batches must expose the {column} column"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn hybrid_search_outcome_reports_per_arm_scores_and_ranks() -> Result<()> {
+    let _guard = SERIAL.lock().await;
+    let (_dir, table) = table_with_indexes().await?;
+
+    let dense = VectorSearchParams::new("embedding", VectorValue::Float32(vec![1.0, 0.0]), 4);
+    let keyword = KeywordSearchParams::new("title", "graph");
+    let rows = table
+        .hybrid_search_outcome_filtered(
+            Some(dense),
+            Some(keyword),
+            3,
+            &HybridSearchConfig::default(),
+            None,
+        )
+        .await?;
+
+    assert_eq!(rows.outcome.arms.dense.status, ArmStatus::Ok);
+    assert_eq!(rows.outcome.arms.bm25.status, ArmStatus::Ok);
+    assert!(rows.outcome.arms.dense.candidate_count > 0);
+    assert!(rows.outcome.arms.bm25.candidate_count > 0);
+    assert!(rows.outcome.arms.dense.error.is_none());
+    assert!(rows.outcome.arms.bm25.error.is_none());
+    assert_eq!(
+        rows.outcome.snapshot_version,
+        rows.outcome.arms.snapshot_version
+    );
+    assert!(rows.outcome.arms.snapshot_version > 0);
+    assert!(!rows.batches.is_empty());
+
+    let batch = &rows.batches[0];
+    let schema = batch.schema();
+    for column in [
+        "rrf_score",
+        "dense_score",
+        "dense_rank",
+        "bm25_score",
+        "bm25_rank",
+        "provenance",
+    ] {
+        assert!(
+            schema.index_of(column).is_ok(),
+            "missing hybrid column {column}"
+        );
+    }
+
+    let rrf = batch
+        .column_by_name("rrf_score")
+        .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
+        .expect("rrf_score is Float32");
+    let dense_rank = batch
+        .column_by_name("dense_rank")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+        .expect("dense_rank is UInt32");
+    let bm25_rank = batch
+        .column_by_name("bm25_rank")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+        .expect("bm25_rank is UInt32");
+    let provenance = batch
+        .column_by_name("provenance")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .expect("provenance is Utf8");
+
+    // Fused order is descending by rrf_score and agrees with FusedResult.
+    for i in 1..batch.num_rows() {
+        assert!(
+            rrf.value(i - 1) >= rrf.value(i),
+            "rows must be sorted by rrf_score descending"
+        );
+    }
+    assert_eq!(batch.num_rows(), rows.outcome.results.len());
+    for (i, fused) in rows.outcome.results.iter().enumerate() {
+        let prov = provenance.value(i);
+        assert!(
+            matches!(prov, "dense" | "bm25" | "dense+bm25"),
+            "unexpected provenance {prov}"
+        );
+        if !dense_rank.is_null(i) {
+            assert!(dense_rank.value(i) >= 1, "dense_rank is 1-indexed");
+        }
+        if !bm25_rank.is_null(i) {
+            assert!(bm25_rank.value(i) >= 1, "bm25_rank is 1-indexed");
+        }
+        if prov == "dense+bm25" {
+            assert!(!dense_rank.is_null(i) && !bm25_rank.is_null(i));
+            assert!((rrf.value(i) - fused.rrf_score).abs() < 1e-6);
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn dense_arm_failure_falls_back_to_bm25_with_rrf_scores() -> Result<()> {
+    let _guard = SERIAL.lock().await;
+    let (_dir, table) = table_with_indexes().await?;
+
+    // A vector search against a non-existent column errors inside the dense
+    // arm; the lexical arm must still answer the query.
+    let dense =
+        VectorSearchParams::new("missing_embedding", VectorValue::Float32(vec![1.0, 0.0]), 4);
+    let keyword = KeywordSearchParams::new("title", "graph");
+    let rows = table
+        .hybrid_search_outcome_filtered(
+            Some(dense),
+            Some(keyword),
+            3,
+            &HybridSearchConfig::default(),
+            None,
+        )
+        .await?;
+
+    assert_eq!(rows.outcome.arms.dense.status, ArmStatus::Failed);
+    assert!(rows.outcome.arms.dense.error.is_some());
+    assert_eq!(rows.outcome.arms.dense.candidate_count, 0);
+    assert_eq!(rows.outcome.arms.bm25.status, ArmStatus::Ok);
+    assert!(!rows.batches.is_empty(), "lexical rows must survive");
+
+    let batch = &rows.batches[0];
+    let rrf = batch
+        .column_by_name("rrf_score")
+        .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
+        .expect("rrf_score is Float32");
+    let dense_score = batch
+        .column_by_name("dense_score")
+        .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
+        .expect("dense_score is Float32");
+    let dense_rank = batch
+        .column_by_name("dense_rank")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+        .expect("dense_rank is UInt32");
+    let bm25_rank = batch
+        .column_by_name("bm25_rank")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+        .expect("bm25_rank is UInt32");
+    let provenance = batch
+        .column_by_name("provenance")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .expect("provenance is Utf8");
+
+    for i in 0..batch.num_rows() {
+        assert!(dense_score.is_null(i), "failed dense arm has no score");
+        assert!(dense_rank.is_null(i), "failed dense arm has no rank");
+        assert!(!bm25_rank.is_null(i), "BM25 rank is present");
+        assert_eq!(provenance.value(i), "bm25");
+        let rank = bm25_rank.value(i) as f32;
+        let expected = 1.0 / (60.0 + rank);
+        assert!(
+            (rrf.value(i) - expected).abs() < 1e-6,
+            "fallback score must use the same RRF formula"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_arms_failing_returns_combined_error() -> Result<()> {
+    let _guard = SERIAL.lock().await;
+    let (_dir, table) = table_with_indexes().await?;
+
+    let dense =
+        VectorSearchParams::new("missing_embedding", VectorValue::Float32(vec![1.0, 0.0]), 4);
+    let keyword = KeywordSearchParams::new("missing_title", "graph");
+    let result = table
+        .hybrid_search_outcome_filtered(
+            Some(dense),
+            Some(keyword),
+            3,
+            &HybridSearchConfig::default(),
+            None,
+        )
+        .await;
+
+    let err = result.expect_err("both arms failing must be an error, not empty Ok");
+    let message = err.to_string();
+    assert!(
+        message.contains("dense"),
+        "error names dense arm: {message}"
+    );
+    assert!(message.contains("bm25"), "error names bm25 arm: {message}");
 
     Ok(())
 }

@@ -277,6 +277,26 @@ lazy_static! {
         "Catalog-policy denials by schema and action",
         &["schema", "action"]
     ).unwrap();
+
+    /// Wall time of each hybrid retrieval arm, in seconds. Label `arm` is
+    /// `dense` or `bm25`.
+    pub static ref HYBRID_ARM_LATENCY_SECONDS: prometheus::HistogramVec =
+        prometheus::register_histogram_vec!(
+            "bdb_hybrid_arm_latency_seconds",
+            "Wall time of each hybrid retrieval arm, in seconds",
+            &["arm"],
+            latency_buckets()
+        )
+        .unwrap();
+
+    /// Failed hybrid retrieval arms. Labels: `arm` (`dense` or `bm25`) and
+    /// `reason` (`error`, `panic`, or `cancelled`).
+    pub static ref HYBRID_ARM_FAILURES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "bdb_hybrid_arm_failures_total",
+        "Failed hybrid retrieval arms by arm and reason",
+        &["arm", "reason"]
+    )
+    .unwrap();
 }
 
 pub use benodb_iceberg::metrics::DELETE_FILE_CACHE_TOTAL;

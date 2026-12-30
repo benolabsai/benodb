@@ -3052,11 +3052,16 @@ class Table:
         filter: Optional[str] = None,
         columns: Optional[List[str]] = None,
         device: Optional[Any] = None,
+        dense_k: Optional[int] = None,
+        bm25_k: Optional[int] = None,
     ) -> Any:
         """
         Perform hybrid search combining vector similarity and BM25 keyword search using Reciprocal Rank Fusion (RRF).
         
         Executes in-engine using physical row identity and native RRF fusion.
+        Both arms run against one pinned manifest snapshot and can fail
+        independently: if one arm fails, the surviving arm's rows are still
+        returned, scored with the same RRF formula.
         
         Args:
             text_column: Text column for BM25 keyword search.
@@ -3064,13 +3069,21 @@ class Table:
             vector_column: Embedding column for dense vector search.
             query_vector: Dense float vector.
             k: Number of fused top results to return.
-            rrf_k: RRF smoothing constant (default: 60.0).
+            rrf_k: RRF smoothing constant (default 60.0).
             filter: Optional SQL filter expression.
             columns: Optional list of columns to return.
             device: Optional compute device.
+            dense_k: Optional dense-arm candidate count (defaults to 2 * k).
+            bm25_k: Optional BM25-arm candidate count (defaults to 2 * k).
             
         Returns:
-            pandas.DataFrame of top results sorted by `rrf_score` descending.
+            pandas.DataFrame of top results in fused rank order (sorted by
+            `rrf_score` descending, deterministic tie-break). Besides the
+            table's columns, every row carries `rrf_score`, `dense_score`,
+            `dense_rank` (1-indexed; null when the dense arm did not return
+            the row), `bm25_score`, `bm25_rank` (1-indexed; null when the
+            BM25 arm did not return the row), and `provenance`
+            ("dense+bm25", "dense", or "bm25").
         """
         df = self._inner.hybrid_search(
             text_column,
@@ -3080,6 +3093,8 @@ class Table:
             k,
             float(rrf_k),
             filter,
+            dense_k,
+            bm25_k,
         )
         if columns is not None and not df.empty:
             target_cols = [c for c in columns if c in df.columns]

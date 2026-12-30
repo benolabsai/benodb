@@ -285,16 +285,46 @@ def test_hybrid_search_fusion(rag_doc_table):
     )
     
     assert len(results) > 0
-    assert "rrf_score" in results.columns
-    assert "id" in results.columns
-    
+    for column in (
+        "rrf_score",
+        "dense_score",
+        "dense_rank",
+        "bm25_score",
+        "bm25_rank",
+        "provenance",
+        "id",
+    ):
+        assert column in results.columns
+
     # Results should be sorted descending by RRF score
     scores = results["rrf_score"].tolist()
     assert scores == sorted(scores, reverse=True)
-    
+
+    for _, row in results.iterrows():
+        assert row["provenance"] in ("dense", "bm25", "dense+bm25")
+        expected = 0.0
+        if row["dense_rank"] >= 1:
+            expected += 1.0 / (60.0 + row["dense_rank"])
+        if row["bm25_rank"] >= 1:
+            expected += 1.0 / (60.0 + row["bm25_rank"])
+        assert abs(row["rrf_score"] - expected) < 1e-5
+
     # TSMC (6) and Nvidia (7) should be at or near the top
     top_ids = results["id"].tolist()
     assert 6 in top_ids or 7 in top_ids
+
+    # Per-arm candidate depth is configurable through the thin wrapper.
+    narrowed = rag_doc_table.hybrid_search(
+        text_column="content",
+        query_text="semiconductor",
+        vector_column="embedding",
+        query_vector=[0.0, 1.0, 0.0, 0.0],
+        k=2,
+        rrf_k=60,
+        dense_k=8,
+        bm25_k=8,
+    )
+    assert 0 < len(narrowed) <= 2
 
 
 def test_hippo_rag_weighted_ppr(rag_edge_table):

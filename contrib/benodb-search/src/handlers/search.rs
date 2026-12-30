@@ -23,13 +23,16 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use benodb::core::index::VectorValue;
 use benodb::core::planner::{FilterExpr, QueryPlanner};
-use benodb::core::search::{HybridSearchCoordinator, KeywordSearchParams, ScoredResult};
+use benodb::core::search::{
+    HybridSearchConfig, HybridSearchOutcome, KeywordSearchParams, ScoredResult,
+};
 use benodb::{BenoDbError, GraphNeighborhoodOptions, Table, VectorSearchParams};
 use chrono::{DateTime, NaiveDate, SecondsFormat};
 use serde_json::{Map, Value};
 
 use crate::es_types::{
-    ClearScrollResponse, CountResponse, SearchHit, SearchHits, SearchResponse, TotalHits,
+    ClearScrollResponse, CountResponse, HybridHitInfo, HybridResponseInfo, SearchHit, SearchHits,
+    SearchResponse, TotalHits,
 };
 use crate::handlers::docs::ID_COLUMN;
 use crate::state::AppState;
@@ -230,6 +233,9 @@ enum ScoreKind {
     Relevance,
     /// Trailing float column is a distance (lower is better).
     Distance,
+    /// Hybrid RRF batches: `rrf_score` is the score (higher is better) and the
+    /// trailing per-arm metadata columns are exposed per hit, not in `_source`.
+    Hybrid,
     /// No score column (match_all); every hit scores 1.0.
     None,
 }
@@ -238,6 +244,7 @@ struct Hit {
     id: String,
     source: Value,
     score: f32,
+    hybrid: Option<HybridHitInfo>,
 }
 
 /// `_source` filtering: which fields to include/exclude in hit sources.
@@ -1920,27 +1927,31 @@ pub async fn search_core(
             .filter(|k| *k > 0.0)
     });
 
+    let mut hybrid_outcome: Option<HybridSearchOutcome> = None;
     let (batches, kind, knn_k) = match (&req.keyword, &req.vector, &req.phrase) {
         (Some(kp), Some(vp), _) => {
             // Hybrid: BM25 + HNSW fused with RRF. Multi-field matches use the
             // first field for the keyword leg (v1); pure multi-field matches
-            // are OR-merged in the keyword-only path below.
-            let scored = HybridSearchCoordinator::new()
-                .execute_hybrid(
-                    &table,
-                    None,
+            // are OR-merged in the keyword-only path below. The core path
+            // applies the request filter during candidate generation, runs both
+            // arms against one pinned snapshot, and returns per-arm metadata.
+            let config = HybridSearchConfig {
+                rrf_k,
+                dense_k: None,
+                bm25_k: None,
+            };
+            let rows = table
+                .hybrid_search_outcome_filtered(
                     Some(vp.clone()),
                     Some(kp[0].clone()),
                     1000,
-                    rrf_k,
+                    &config,
+                    req.filter.as_deref(),
                 )
                 .await
                 .map_err(translate_search_error)?;
-            let batches = table
-                .fetch_results_by_id(scored, None)
-                .await
-                .map_err(translate_search_error)?;
-            (batches, ScoreKind::Relevance, None)
+            hybrid_outcome = Some(rows.outcome);
+            (rows.batches, ScoreKind::Hybrid, None)
         }
         (Some(kp), None, _) => {
             let scored = if kp.len() == 1 {
@@ -2004,8 +2015,9 @@ pub async fn search_core(
     };
 
     // Post-filter scanned batches unless the core already applied the filter
-    // (the knn+filter `read_async` path pre-filters inside the scan).
-    let batches = if kind != ScoreKind::Distance {
+    // (the knn+filter `read_async` path and the hybrid arm path pre-filter
+    // inside the scan/candidate generation).
+    let batches = if !matches!(kind, ScoreKind::Distance | ScoreKind::Hybrid) {
         match &req.filter {
             Some(sql) => {
                 let expr = FilterExpr::parse_sql(sql, table.arrow_schema())
@@ -2087,6 +2099,13 @@ pub async fn search_core(
                         .then_with(|| a.id.cmp(&b.id))
                 });
             }
+            ScoreKind::Hybrid => {
+                // The core already returned rows in fused rank order with
+                // deterministic (segment_id, row_id) tie-breaks. A stable
+                // score-only sort preserves that order for tied RRF scores;
+                // re-sorting ties by `_id` would diverge from Python/SQL.
+                hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal));
+            }
             ScoreKind::None => {
                 hits.sort_by_key(|a| a.id.clone());
             }
@@ -2130,6 +2149,7 @@ pub async fn search_core(
                 source: h.source.clone(),
                 sort,
                 highlight,
+                hybrid: h.hybrid.clone(),
             }
         })
         .collect();
@@ -2193,6 +2213,7 @@ pub async fn search_core(
             hits: page,
         },
         aggregations,
+        hybrid: hybrid_outcome.map(|o| HybridResponseInfo { arms: o.arms }),
     })
 }
 
@@ -2306,17 +2327,77 @@ async fn merge_keyword_results(
 
 fn final_score(hit: &Hit, kind: ScoreKind) -> f32 {
     match kind {
-        ScoreKind::Relevance => hit.score,
+        ScoreKind::Relevance | ScoreKind::Hybrid => hit.score,
         // Map a distance to an ES-style relevance score in (0, 1].
         ScoreKind::Distance => 1.0 / (1.0 + hit.score),
         ScoreKind::None => 1.0,
     }
 }
 
+/// Trailing synthetic columns appended to hybrid result batches by the core.
+const HYBRID_METADATA_COLUMNS: [&str; 6] = [
+    "rrf_score",
+    "dense_score",
+    "dense_rank",
+    "bm25_score",
+    "bm25_rank",
+    "provenance",
+];
+
+fn hybrid_hit_info(batch: &RecordBatch, i: usize) -> Option<HybridHitInfo> {
+    let col = batch.column_by_name("rrf_score")?;
+    let rrf_score = col
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .filter(|a| !a.is_null(i))
+        .map(|a| a.value(i))?;
+    let provenance = batch
+        .column_by_name("provenance")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .filter(|a| !a.is_null(i))
+        .map(|a| a.value(i).to_string())
+        .unwrap_or_default();
+    let dense_score = batch
+        .column_by_name("dense_score")
+        .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
+        .filter(|a| !a.is_null(i))
+        .map(|a| a.value(i));
+    let dense_rank = batch
+        .column_by_name("dense_rank")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+        .filter(|a| !a.is_null(i))
+        .map(|a| a.value(i));
+    let bm25_score = batch
+        .column_by_name("bm25_score")
+        .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
+        .filter(|a| !a.is_null(i))
+        .map(|a| a.value(i));
+    let bm25_rank = batch
+        .column_by_name("bm25_rank")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+        .filter(|a| !a.is_null(i))
+        .map(|a| a.value(i));
+    Some(HybridHitInfo {
+        rrf_score,
+        dense_score,
+        dense_rank,
+        bm25_score,
+        bm25_rank,
+        provenance,
+    })
+}
+
 fn flatten_batch(batch: &RecordBatch, kind: ScoreKind, source: &Option<SourceFilter>) -> Vec<Hit> {
     let n = batch.num_rows();
     let mut hits = Vec::with_capacity(n);
     let id_col = batch.column_by_name(ID_COLUMN);
+    let hybrid_scores = if kind == ScoreKind::Hybrid {
+        batch
+            .column_by_name("rrf_score")
+            .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
+    } else {
+        None
+    };
     for i in 0..n {
         let id = match id_col {
             Some(c) if !c.is_null(i) => match c.data_type() {
@@ -2342,6 +2423,10 @@ fn flatten_batch(batch: &RecordBatch, kind: ScoreKind, source: &Option<SourceFil
 
         let score = match kind {
             ScoreKind::None => 1.0,
+            ScoreKind::Hybrid => match hybrid_scores {
+                Some(a) if !a.is_null(i) => a.value(i),
+                _ => 0.0,
+            },
             _ => {
                 let last = batch.column(batch.num_columns() - 1);
                 match last.as_any().downcast_ref::<Float32Array>() {
@@ -2355,6 +2440,11 @@ fn flatten_batch(batch: &RecordBatch, kind: ScoreKind, source: &Option<SourceFil
             id,
             source: row_to_json(batch, i, kind, source),
             score,
+            hybrid: if kind == ScoreKind::Hybrid {
+                hybrid_hit_info(batch, i)
+            } else {
+                None
+            },
         });
     }
     hits
@@ -2373,11 +2463,15 @@ fn row_to_json(
     let hide_trailing = matches!(kind, ScoreKind::Relevance | ScoreKind::Distance)
         && num > 0
         && batch.schema().field(num - 1).name() == "distance";
+    let is_hybrid = kind == ScoreKind::Hybrid;
     let mut obj = Map::new();
     for c in 0..num {
         let schema = batch.schema();
         let name = schema.field(c).name();
-        if name == ID_COLUMN || (c == num - 1 && hide_trailing) {
+        if name == ID_COLUMN
+            || (c == num - 1 && hide_trailing)
+            || (is_hybrid && HYBRID_METADATA_COLUMNS.contains(&name.as_str()))
+        {
             continue;
         }
         if let Some(sf) = source

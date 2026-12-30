@@ -20,6 +20,8 @@ import uuid
 from pathlib import Path
 
 import pytest
+
+import pytest
 import requests
 
 CRATE_ROOT = Path(__file__).resolve().parents[1]
@@ -404,6 +406,27 @@ def test_hybrid_rrf(api):
     for h in hits:
         # RRF fusion scores lie strictly in (0, 1).
         assert 0.0 < h["_score"] < 1.0
+        info = h["hybrid"]
+        assert info["rrf_score"] == pytest.approx(h["_score"])
+        assert info["provenance"] in ("dense", "bm25", "dense+bm25")
+        if info["dense_rank"] is not None:
+            assert info["dense_rank"] >= 1
+        if info["bm25_rank"] is not None:
+            assert info["bm25_rank"] >= 1
+        assert "provenance" not in h["_source"]
+        assert "rrf_score" not in h["_source"]
+
+    arms = body["hybrid"]["arms"]
+    assert arms["dense"]["status"] == "ok"
+    assert arms["bm25"]["status"] == "ok"
+    assert arms["dense"]["candidate_count"] > 0
+    assert arms["bm25"]["candidate_count"] > 0
+    assert arms["snapshot_version"] >= 1
+
+    metrics = api.session.get(api.base + "/metrics")
+    assert metrics.status_code == 200
+    assert 'bdb_hybrid_arm_latency_seconds_bucket{arm="dense"' in metrics.text
+    assert 'bdb_hybrid_arm_latency_seconds_bucket{arm="bm25"' in metrics.text
 
 
 def test_filters(api):
