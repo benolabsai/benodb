@@ -67,10 +67,19 @@ pub struct ClusteringOptions {
     pub strategy: String, // "zorder" | "hilbert"
 }
 
+/// Default minimum number of attached delete files that qualifies a segment
+/// for compaction even when its data file size already exceeds
+/// `min_file_size_bytes`.
+pub const DEFAULT_MIN_DELETE_FILES: usize = 16;
+
 #[derive(Clone, Debug)]
 pub struct CompactionOptions {
     pub target_file_size_bytes: i64,
     pub min_file_size_bytes: i64,
+    /// Compact a segment once it accumulates at least this many delete files,
+    /// even if `file_size_bytes >= min_file_size_bytes`. Set to `0` to ignore
+    /// delete-file count and select candidates only by file size.
+    pub min_delete_files: usize,
     pub strategy: String,
     pub max_concurrent_bins: usize,
     pub clustering: Option<ClusteringOptions>,
@@ -86,12 +95,23 @@ impl Default for CompactionOptions {
         Self {
             target_file_size_bytes: 512 * 1024 * 1024, // 512MB
             min_file_size_bytes: 384 * 1024 * 1024,    // ~384MB
+            min_delete_files: DEFAULT_MIN_DELETE_FILES,
             strategy: "binpack".to_string(),
             max_concurrent_bins: 4,
             clustering: None,
             allow_cross_partition: true,
         }
     }
+}
+
+fn is_compaction_candidate(
+    entry: &crate::core::manifest::ManifestEntry,
+    options: &CompactionOptions,
+) -> bool {
+    let too_small = entry.file_size_bytes < options.min_file_size_bytes;
+    let too_many_deletes =
+        options.min_delete_files > 0 && entry.delete_files.len() >= options.min_delete_files;
+    too_small || too_many_deletes
 }
 
 /// Greedy bin-packing of candidate entries into target-sized bins.
@@ -207,12 +227,12 @@ impl Compactor {
 
         let mut candidates = Vec::new();
         for entry in &all_entries {
-            // Only consider reasonably small files for compaction
-            if entry.file_size_bytes < self.options.min_file_size_bytes {
+            if is_compaction_candidate(entry, &self.options) {
                 tracing::debug!(
-                    "Found candidate: {} ({} bytes)",
+                    "Found candidate: {} ({} bytes, {} delete files)",
                     entry.file_path,
-                    entry.file_size_bytes
+                    entry.file_size_bytes,
+                    entry.delete_files.len()
                 );
                 candidates.push(entry.clone());
             }
@@ -1003,6 +1023,224 @@ mod tests {
             .invalidate(&cache_key)
             .await;
 
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_candidate_respects_min_delete_files_threshold() {
+        let make_entry = |size: i64, n_deletes: usize| {
+            let delete_files = (0..n_deletes)
+                .map(|i| crate::core::manifest::DeleteFile {
+                    file_path: format!("del-pos-{i}-2.parquet"),
+                    content: crate::core::manifest::DeleteContent::Position,
+                    record_count: 1,
+                    file_size_bytes: 64,
+                    partition_values: std::collections::HashMap::new(),
+                })
+                .collect();
+            crate::core::manifest::ManifestEntry {
+                file_path: "seg.parquet".to_string(),
+                file_size_bytes: size,
+                delete_files,
+                ..Default::default()
+            }
+        };
+
+        let opts = CompactionOptions {
+            min_file_size_bytes: 1000,
+            min_delete_files: 4,
+            ..Default::default()
+        };
+        assert!(!is_compaction_candidate(&make_entry(2000, 3), &opts));
+        assert!(is_compaction_candidate(&make_entry(2000, 4), &opts));
+        assert!(is_compaction_candidate(&make_entry(500, 0), &opts));
+
+        let size_only = CompactionOptions {
+            min_file_size_bytes: 1000,
+            min_delete_files: 0,
+            ..Default::default()
+        };
+        assert!(!is_compaction_candidate(&make_entry(2000, 100), &size_only));
+    }
+
+    #[tokio::test]
+    async fn compacts_segment_exceeding_min_delete_files_even_when_large() -> Result<()> {
+        use arrow::array::Int32Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow::record_batch::RecordBatch;
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let uri = format!("file://{}", dir.path().to_str().unwrap());
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let table = crate::core::table::Table::create_async(uri.clone(), schema.clone()).await?;
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int32Array::from(vec![10, 20, 30, 40])),
+            ],
+        )?;
+        table.write_async(vec![batch]).await?;
+        table.commit_async().await?;
+
+        // Produce 2 separate MoR position-delete files on the single segment.
+        table.delete_async("id = 1").await?;
+        table.delete_async("id = 2").await?;
+
+        let before = table.get_snapshot_segments().await?;
+        assert_eq!(before.len(), 1);
+        assert!(
+            before[0].delete_files.len() >= 2,
+            "expected at least 2 delete files before compaction, got {}",
+            before[0].delete_files.len()
+        );
+
+        // min_file_size_bytes = 0 disables size-based selection, so only
+        // min_delete_files can trigger compaction here.
+        let options = CompactionOptions {
+            target_file_size_bytes: 1024 * 1024,
+            min_file_size_bytes: 0,
+            min_delete_files: 2,
+            ..Default::default()
+        };
+        table.rewrite_data_files_async(Some(options)).await?;
+
+        let after = table.get_snapshot_segments().await?;
+        assert_eq!(after.len(), 1);
+        assert!(
+            after[0].delete_files.is_empty(),
+            "compaction must fold attached delete files into the replacement segment"
+        );
+
+        let rows = table.read_async(None, None, None).await?;
+        let mut ids = Vec::new();
+        for b in rows {
+            let col = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+            for i in 0..col.len() {
+                ids.push(col.value(i));
+            }
+        }
+        ids.sort();
+        assert_eq!(ids, vec![3, 4]);
+
+        let cache_key = format!("{}/{}", uri, "");
+        crate::core::cache::LATEST_VERSION_CACHE
+            .invalidate(&cache_key)
+            .await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prunes_retired_position_delete_and_keeps_shared_position_delete() -> Result<()> {
+        use arrow::array::{Int64Array, StringArray};
+        use std::sync::Arc;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new()?;
+        let uri = format!("file://{}", dir.path().to_str().unwrap());
+        let store = crate::core::storage::create_object_store(&uri)?;
+        let manager = ManifestManager::new(store.clone(), "", &uri);
+        let del_writer = crate::core::iceberg::iceberg_delete::IcebergDeleteWriter::new(
+            uri.clone(),
+            2,
+            store.clone(),
+        );
+
+        let only_a = del_writer
+            .write_position_delete(
+                None,
+                &StringArray::from(vec![format!("{uri}/seg_a.parquet")]),
+                &Int64Array::from(vec![0]),
+            )
+            .await?;
+        let shared_ab = del_writer
+            .write_position_delete(
+                None,
+                &StringArray::from(vec![
+                    format!("{uri}/seg_a.parquet"),
+                    format!("{uri}/seg_b.parquet"),
+                ]),
+                &Int64Array::from(vec![1, 2]),
+            )
+            .await?;
+
+        let mut seg_a = crate::core::manifest::ManifestEntry {
+            file_path: "seg_a.parquet".to_string(),
+            record_count: 10,
+            file_size_bytes: 1024,
+            ..Default::default()
+        };
+        seg_a.delete_files.push(only_a.clone());
+        seg_a.delete_files.push(shared_ab.clone());
+        let seg_b = crate::core::manifest::ManifestEntry {
+            file_path: "seg_b.parquet".to_string(),
+            record_count: 10,
+            file_size_bytes: 1024,
+            ..Default::default()
+        };
+        manager
+            .commit(
+                &[seg_a, seg_b],
+                &[],
+                crate::core::manifest::CommitMetadata::default(),
+            )
+            .await?;
+
+        // Retire seg_a only: only_a must be pruned, shared_ab must remain.
+        let seg_a_new = crate::core::manifest::ManifestEntry {
+            file_path: "compacted_a.parquet".to_string(),
+            record_count: 8,
+            file_size_bytes: 1024,
+            ..Default::default()
+        };
+        manager
+            .commit(
+                &[seg_a_new],
+                &["seg_a.parquet".to_string()],
+                crate::core::manifest::CommitMetadata::default(),
+            )
+            .await?;
+
+        let (m1, _, _) = manager.load_latest_full().await?;
+        let paths1: Vec<&str> = m1
+            .delete_files
+            .iter()
+            .map(|d| d.file_path.as_str())
+            .collect();
+        assert_eq!(paths1.len(), 1, "expected only shared_ab, got {paths1:?}");
+        assert!(paths1[0].ends_with(shared_ab.file_path.rsplit('/').next().unwrap_or("")));
+
+        // Retire seg_b as well: shared_ab must now be pruned too.
+        let seg_b_new = crate::core::manifest::ManifestEntry {
+            file_path: "compacted_b.parquet".to_string(),
+            record_count: 9,
+            file_size_bytes: 1024,
+            ..Default::default()
+        };
+        manager
+            .commit(
+                &[seg_b_new],
+                &["seg_b.parquet".to_string()],
+                crate::core::manifest::CommitMetadata::default(),
+            )
+            .await?;
+
+        let (m2, _, _) = manager.load_latest_full().await?;
+        assert!(
+            m2.delete_files.is_empty(),
+            "expected all obsolete position-delete files pruned, got {:?}",
+            m2.delete_files
+        );
+
+        let _ = Arc::strong_count(&store);
         Ok(())
     }
 }

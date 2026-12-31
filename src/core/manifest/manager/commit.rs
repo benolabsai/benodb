@@ -941,6 +941,74 @@ impl ManifestManager {
                 } => active_rel_paths.contains(&self.relativize_path(ref_file)),
                 _ => true,
             });
+            // Drop V2 position-delete files whose referenced data files are ALL
+            // gone from `active_rel_paths` (e.g. after compaction or CoW rewrite).
+            // Only runs when at least one data file is actually retired — normal
+            // appends and MoR AddDelete commits re-add the same `file_path`, so
+            // they incur zero extra I/O. Fails safe (keeps the file) if it is
+            // empty, non-Parquet/Avro, or cannot be inspected.
+            let has_retired_data_files = remove_paths
+                .iter()
+                .any(|p| !active_rel_paths.contains(&self.relativize_path(p)));
+            if !metadata.truncate_table && has_retired_data_files {
+                let gate = crate::core::reader::delete::position_delete_fetch_gate();
+                let mut check_futures = Vec::new();
+                for (idx, df) in global_delete_files.iter().enumerate() {
+                    if !matches!(df.content, crate::core::manifest::DeleteContent::Position) {
+                        continue;
+                    }
+                    let rel_df = self.relativize_path(&df.file_path);
+                    if !rel_df.ends_with(".parquet") && !rel_df.ends_with(".avro") {
+                        continue;
+                    }
+                    let store = self.store.clone();
+                    let root_uri = self.root_uri.clone();
+                    let gate = gate.clone();
+                    let active_ref = &active_rel_paths;
+                    check_futures.push(async move {
+                        let Ok(_permit) = gate.acquire_owned().await else {
+                            return (idx, true);
+                        };
+                        let reader = crate::core::iceberg::PositionDeleteReader::new(store);
+                        let keep = match reader.fetch_deletes_map(&rel_df).await {
+                            Ok(map) if !map.is_empty() => map.keys().any(|fp| {
+                                let rel = super::load::relativize_file_path(&root_uri, fp);
+                                active_ref.contains(&rel)
+                            }),
+                            Ok(_) | Err(_) => true,
+                        };
+                        (idx, keep)
+                    });
+                }
+                if !check_futures.is_empty() {
+                    use futures::StreamExt;
+                    let verdicts: Vec<(usize, bool)> = futures::stream::iter(check_futures)
+                        .buffer_unordered(
+                            crate::core::reader::delete::POSITION_DELETE_FETCH_CONCURRENCY,
+                        )
+                        .collect()
+                        .await;
+                    let mut drop_indices = std::collections::HashSet::new();
+                    for (idx, keep) in verdicts {
+                        if !keep {
+                            drop_indices.insert(idx);
+                        }
+                    }
+                    if !drop_indices.is_empty() {
+                        tracing::info!(
+                            "Pruned {} obsolete position-delete file(s) after retiring data files",
+                            drop_indices.len()
+                        );
+                        let mut kept = Vec::with_capacity(global_delete_files.len());
+                        for (idx, df) in global_delete_files.into_iter().enumerate() {
+                            if !drop_indices.contains(&idx) {
+                                kept.push(df);
+                            }
+                        }
+                        global_delete_files = kept;
+                    }
+                }
+            }
             // Delete files already present in the parent snapshot are EXISTING in
             // this snapshot's delete manifest, not ADDED again.
             let previous_delete_paths: std::collections::HashSet<String> = current_manifest
