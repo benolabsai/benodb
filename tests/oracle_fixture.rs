@@ -62,10 +62,40 @@ fn batch(ids: &[i32]) -> Result<RecordBatch> {
 
 async fn build(dir: &std::path::Path, version: i32) -> Result<()> {
     let uri = format!("file://{}", dir.display());
-    let table = benodb::core::table::Table::create_async(uri, schema())
-        .await
-        .with_context(|| format!("create table at {}", dir.display()))?;
-    table.set_format_version(version);
+    let table = if version == 2 {
+        // Explicit V2 genesis manifest + metadata (new tables default to V3).
+        let store = benodb::core::storage::create_object_store(&uri)?;
+        let mm = benodb::core::manifest::ManifestManager::new(store.clone(), "", &uri);
+        let manifest_schema = benodb::core::manifest::Schema::from_arrow(&schema(), 1);
+        let mut genesis = benodb::core::manifest::Manifest::new_with_schema(
+            1,
+            vec![],
+            None,
+            vec![manifest_schema.clone()],
+            1,
+        );
+        genesis.format_version = 2;
+        mm.commit_manifest(genesis).await?;
+        let mut meta = benodb::core::metadata::TableMetadata::new(
+            2,
+            uuid::Uuid::new_v4().to_string(),
+            uri.clone(),
+            manifest_schema,
+            benodb::core::manifest::PartitionSpec::default(),
+            benodb::core::manifest::SortOrder::default(),
+        );
+        meta.save_to_store(store.as_ref(), 1).await?;
+        benodb::core::table::TableBuilder::new(uri)
+            .with_index_all(false)
+            .build_async()
+            .await
+            .with_context(|| format!("open v2 table at {}", dir.display()))?
+    } else {
+        benodb::core::table::Table::create_async(uri, schema())
+            .await
+            .with_context(|| format!("create table at {}", dir.display()))?
+    };
+    assert_eq!(table.get_format_version(), version);
     table.write_async(vec![batch(&[1, 2, 3, 4, 5])?]).await?;
     table.commit_async().await?;
     table.wait_for_background_tasks_async().await?;

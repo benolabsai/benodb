@@ -112,7 +112,7 @@ impl TableMetadata {
     /// Create a minimal metadata skeleton (used by catalogs that only know the location)
     pub fn minimal(location: String) -> Self {
         Self {
-            format_version: 2,
+            format_version: 3,
             location,
             last_partition_id: default_last_partition_id(),
             ..Default::default()

@@ -141,8 +141,8 @@ async fn metadata_json_has_required_v2_fields() -> anyhow::Result<()> {
     }
 
     assert_eq!(
-        meta["format-version"], 2,
-        "default format version must be 2"
+        meta["format-version"], 3,
+        "default format version must be 3"
     );
     assert!(
         meta["table-uuid"]

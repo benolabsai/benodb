@@ -713,13 +713,14 @@ impl Table {
             .await?;
 
         let mut metadata = TableMetadata::new(
-            2,
+            3,
             uuid::Uuid::new_v4().to_string(),
             uri.clone(),
             manifest_schema,
             PartitionSpec::default(),
             SortOrder::default(),
         );
+        metadata.next_row_id = Some(0);
         metadata.save_to_store(store.as_ref(), 1).await?;
 
         TableBuilder::new(uri)
@@ -763,13 +764,14 @@ impl Table {
             .await?;
 
         let mut metadata = TableMetadata::new(
-            2,
+            3,
             uuid::Uuid::new_v4().to_string(),
             uri.clone(),
             manifest_schema,
             PartitionSpec::default(),
             SortOrder::default(),
         );
+        metadata.next_row_id = Some(0);
         metadata.save_to_store(store.as_ref(), 1).await?;
 
         TableBuilder::new(uri)
@@ -807,13 +809,14 @@ impl Table {
         manifest_manager.commit_manifest(genesis_manifest).await?;
 
         let mut metadata = TableMetadata::new(
-            2,
+            3,
             uuid::Uuid::new_v4().to_string(),
             uri.clone(),
             manifest_schema,
             spec,
             SortOrder::default(),
         );
+        metadata.next_row_id = Some(0);
         metadata.save_to_store(store.as_ref(), 1).await?;
 
         TableBuilder::new(uri)

@@ -408,7 +408,7 @@ s3://bucket/table/
 
 ### Manifest Format
 
-**Apache Iceberg V2/V3 compliant** (Avro encoding):
+**Apache Iceberg V2 and bounded V3** (Avro encoding; defaults to V3, see [`ICEBERG_COMPATIBILITY.md`](ICEBERG_COMPATIBILITY.md)):
 
 ```json
 {
@@ -550,8 +550,8 @@ benodb/
 - [x] Multi-table JOIN support
 - [x] Real-world testing (NYC Taxi, Wikipedia, embeddings)
 - [x] Nessie catalog integration
-- [x] Iceberg V2 compliance (Sort Orders, Partition Evolution, Statistics)
-- [x] Iceberg V3 features (Row Lineage, Default Values, HyperLogLog NDV)
+- [x] Iceberg V2 features (Sort Orders, Partition Evolution, Statistics)
+- [x] Bounded Iceberg V3 features (default `format-version = 3`, coalesced `deletion-vector-v1` Puffin blobs, OCC staged writes with commit-time `first_row_id`, physical row-lineage preservation on compaction, metadata-only `upgrade_format_version(3)`, and `initial-default`/`write-default` metadata round-trip; `variant`, `geometry`/`geography`, `encryption`, multi-arg transforms, and runtime default materialization are not yet implemented)
 - [x] Standard Iceberg API (`update_spec`, `replace_sort_order`, `rewrite_data_files`, `rollback_to_snapshot`)
 - [x] Python Vector Distance API with GPU acceleration
 - [x] Multi-backend GPU support (CUDA, ROCm, Metal, XPU)

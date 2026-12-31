@@ -781,6 +781,23 @@ impl ManifestManager {
         if entry.partition_values != df.partition_values {
             return false;
         }
+        // Iceberg V2 sequence-number rules: equality deletes only apply to
+        // strictly older data files (`data_seq < del_seq`), while position
+        // deletes / DVs apply to data files with `data_seq <= del_seq`.
+        if let (Some(data_seq), Some(del_seq)) = (entry.sequence_number, df.sequence_number) {
+            match &df.content {
+                crate::core::manifest::DeleteContent::Equality { .. } if data_seq >= del_seq => {
+                    return false;
+                }
+                crate::core::manifest::DeleteContent::Position
+                | crate::core::manifest::DeleteContent::DeletionVector { .. }
+                    if data_seq > del_seq =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
         match &df.content {
             crate::core::manifest::DeleteContent::DeletionVector {
                 referenced_data_file: Some(ref_file),
@@ -981,4 +998,74 @@ fn manifest_partition_summary_matches(
         ..Default::default()
     };
     crate::core::planner::QueryPlanner::new().might_match_expr(&synthetic, expr)
+}
+
+#[cfg(test)]
+mod delete_seq_tests {
+    use super::*;
+    use crate::core::manifest::{DeleteContent, DeleteFile};
+
+    #[test]
+    fn delete_file_applies_to_entry_enforces_v2_sequence_numbers() {
+        let root = "memory:///seq_test";
+        let make_entry = |seq: Option<i64>| ManifestEntry {
+            file_path: format!("{root}/seg_1.parquet"),
+            sequence_number: seq,
+            ..Default::default()
+        };
+        let make_del = |content: DeleteContent, seq: Option<i64>| DeleteFile {
+            file_path: format!("{root}/del.parquet"),
+            content,
+            file_size_bytes: 1,
+            record_count: 1,
+            partition_values: std::collections::HashMap::new(),
+            sequence_number: seq,
+        };
+        let eq = DeleteContent::Equality {
+            equality_ids: vec![1],
+        };
+        let dv = DeleteContent::DeletionVector {
+            puffin_file_path: format!("{root}/dv.puffin"),
+            referenced_data_file: Some(format!("{root}/seg_1.parquet")),
+            content_offset: 0,
+            content_size_in_bytes: 1,
+        };
+
+        assert!(ManifestManager::delete_file_applies_to_entry(
+            root,
+            &make_entry(Some(2)),
+            &make_del(eq.clone(), Some(3))
+        ));
+        assert!(!ManifestManager::delete_file_applies_to_entry(
+            root,
+            &make_entry(Some(3)),
+            &make_del(eq.clone(), Some(3))
+        ));
+        assert!(!ManifestManager::delete_file_applies_to_entry(
+            root,
+            &make_entry(Some(4)),
+            &make_del(eq, Some(3))
+        ));
+
+        assert!(ManifestManager::delete_file_applies_to_entry(
+            root,
+            &make_entry(Some(3)),
+            &make_del(DeleteContent::Position, Some(3))
+        ));
+        assert!(!ManifestManager::delete_file_applies_to_entry(
+            root,
+            &make_entry(Some(4)),
+            &make_del(DeleteContent::Position, Some(3))
+        ));
+        assert!(ManifestManager::delete_file_applies_to_entry(
+            root,
+            &make_entry(Some(3)),
+            &make_del(dv.clone(), Some(3))
+        ));
+        assert!(!ManifestManager::delete_file_applies_to_entry(
+            root,
+            &make_entry(Some(4)),
+            &make_del(dv, Some(3))
+        ));
+    }
 }

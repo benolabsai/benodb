@@ -8,15 +8,15 @@
 
 | Status | Capability Area | Key Components / Interfaces |
 | :--- | :--- | :--- |
-| ✅ **Beta (`v0.21.0`)** | **Core Lakehouse Engine** | Apache Iceberg V2/V3 format, Parquet storage, DataFusion ANSI SQL, MVCC lock-free commits, mirrored remote WAL, Ingest RAM backpressure. |
-| ✅ **Beta (`v0.21.0`)** | **Concurrency & Durability** | Unified atomic write buffer (`PendingWrite`), Table-wide maintenance barriers (`maintenance_lock`), Fenced vacuum/orphan GC. |
-| ✅ **Beta (`v0.21.0`)** | **Vector Search Overlays** | Zero-copy Arrow IPC HNSW & IVF-PQ, TurboQuant™ (TQ8 & TQ4), Native SQ8, `simsimd` + AVX2/AVX-512BW intrinsics, GPU acceleration (`benodb-gpu-ann`: CUDA, Metal, Vulkan). |
-| ✅ **Beta (`v0.21.0`)** | **Text & Scalar Overlays** | Inverted BM25 Okapi indexes, Roaring Bitmap scalar indexes, Composite multi-column filters, Statistics pruning. |
-| ✅ **Beta (`v0.21.0`)** | **Core Graph Primitives** | Zero-copy Memory-Mapped CSR Graph Index (`MmapCsrGraph`), Core Graph Traversal operator (`Table::graph_neighborhood`), Graph SQL UDFs. |
-| ✅ **Beta (`v0.21.0`)** | **JSON Path Functions & Index** | PostgreSQL `json_*` UDFs (`json_extract_path`, `json_contains`, `json_path_query`, …) over `Utf8` columns, plus a `json_path` `(path, value) -> row_ids` Puffin overlay with planner pushdown. |
-| ✅ **Beta (`v0.21.0`)** | **Lakehouse Connectors** | Native Apache Spark connector (`spark-benodb`), Trino connector (`trino-benodb`), Official dbt adapter (`dbt-benodb`). Full engine function-surface parity across Python/dbt/Spark/Trino, guarded by `tests/python/test_function_parity.py`. |
-| ✅ **Beta (`v0.21.0`)** | **Ecosystem Interfaces** | Optional Arrow Flight SQL server (`server/flight_sql`), Contrib Search Gateway (`contrib/benodb-search`: OpenSearch 7.10 & Qdrant REST), stateless auth (API key + JWT, shared module). |
-| ✅ **Beta (`v0.21.0`)** | **AI-Native & Search Extensions** | MCP server (`contrib/benodb-mcp`), SQL graph traversal (`FROM graph_neighbors(...)`), `Table::subscribe()` change feed + predicate-filtered subscriptions. |
+| ⚠️ **Developer Preview (`v0.21.0`)** | **Core Lakehouse Engine** | Apache Iceberg V2 & bounded V3 (defaults to V3), Parquet storage, DataFusion ANSI SQL, MVCC lock-free commits, mirrored remote WAL, Ingest RAM backpressure. |
+| ⚠️ **Developer Preview (`v0.21.0`)** | **Concurrency & Durability** | Unified atomic write buffer (`PendingWrite`), Table-wide maintenance barriers (`maintenance_lock`), Fenced vacuum/orphan GC. |
+| ⚠️ **Developer Preview (`v0.21.0`)** | **Vector Search Overlays** | Zero-copy Arrow IPC HNSW & IVF-PQ, TurboQuant™ (TQ8 & TQ4), Native SQ8, `simsimd` + AVX2/AVX-512BW intrinsics, GPU acceleration (`benodb-gpu-ann`: CUDA, Metal, Vulkan). |
+| ⚠️ **Developer Preview (`v0.21.0`)** | **Text & Scalar Overlays** | Inverted BM25 Okapi indexes, Roaring Bitmap scalar indexes, Composite multi-column filters, Statistics pruning. |
+| ⚠️ **Developer Preview (`v0.21.0`)** | **Core Graph Primitives** | Zero-copy Memory-Mapped CSR Graph Index (`MmapCsrGraph`), Core Graph Traversal operator (`Table::graph_neighborhood`), Graph SQL UDFs. |
+| ⚠️ **Developer Preview (`v0.21.0`)** | **JSON Path Functions & Index** | PostgreSQL `json_*` UDFs (`json_extract_path`, `json_contains`, `json_path_query`, …) over `Utf8` columns, plus a `json_path` `(path, value) -> row_ids` Puffin overlay with planner pushdown. |
+| ⚠️ **Developer Preview (`v0.21.0`)** | **Lakehouse Connectors** | Native Apache Spark connector (`spark-benodb`), Trino connector (`trino-benodb`), Official dbt adapter (`dbt-benodb`). Full engine function-surface parity across Python/dbt/Spark/Trino, guarded by `tests/python/test_function_parity.py`. |
+| ⚠️ **Developer Preview (`v0.21.0`)** | **Ecosystem Interfaces** | Optional Arrow Flight SQL server (`server/flight_sql`), Contrib Search Gateway (`contrib/benodb-search`: OpenSearch 7.10 & Qdrant REST), stateless auth (API key + JWT, shared module). |
+| ⚠️ **Developer Preview (`v0.21.0`)** | **AI-Native & Search Extensions** | MCP server (`contrib/benodb-mcp`), SQL graph traversal (`FROM graph_neighbors(...)`), `Table::subscribe()` change feed + predicate-filtered subscriptions. |
 ---
 
 ## 🏛️ Architectural Foundations (Completed)

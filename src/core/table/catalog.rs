@@ -772,6 +772,7 @@ mod delete_link_tests {
             file_size_bytes: 1,
             record_count: 1,
             partition_values,
+            sequence_number: None,
         }
     }
 
@@ -812,6 +813,7 @@ mod delete_link_tests {
             file_size_bytes: 1,
             record_count: 1,
             partition_values: HashMap::new(),
+            sequence_number: None,
         }];
         link_delete_files(&mut data, &deletes);
         assert!(data[0].delete_files.is_empty());

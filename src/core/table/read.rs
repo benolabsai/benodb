@@ -22,6 +22,24 @@ use crate::core::search::{HybridSearchCoordinator, KeywordSearchParams, ScoredRe
 use futures::stream::BoxStream;
 use object_store::ObjectStoreExt as _;
 
+/// Marker wrapper for Stage-2 `ClusterIndex` rescoring failures on live
+/// manifest segments. Prevents the outer `cluster_index` fallback arm from
+/// swallowing storage/path errors and silently returning `recall = 0.0` (#200).
+#[derive(Debug)]
+struct ClusterRescoreError(anyhow::Error);
+
+impl std::fmt::Display for ClusterRescoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ClusterRescoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 /// Coalesce a `RecordBatch` stream into batches of at least `batch_size` rows.
 ///
 /// Scanner chunk sizes are chosen for I/O, not for downstream consumers: a
@@ -1317,6 +1335,9 @@ impl Table {
                                 return Ok(
                                     futures::stream::iter(std::iter::once(Ok(merged))).boxed()
                                 );
+                            }
+                            Err(e) if e.downcast_ref::<ClusterRescoreError>().is_some() => {
+                                return Err(e);
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -2666,6 +2687,9 @@ impl Table {
             .await?;
 
         // Stage 2: sparse scatter-gather Float32 rescoring over Parquet pages.
+        // Wrap errors in `ClusterRescoreError` so live-segment read failures
+        // propagate instead of falling back to a path that can silently return
+        // empty/zero-recall results (#200).
         if refine > 1 && !base_scored.is_empty() {
             base_scored = self
                 .rescore_cluster_candidates(
@@ -2676,7 +2700,8 @@ impl Table {
                     all_entries,
                     iceberg_schema.as_ref(),
                 )
-                .await?;
+                .await
+                .map_err(ClusterRescoreError)?;
             base_scored.truncate(k);
         }
 
@@ -3666,6 +3691,7 @@ mod cluster_delete_gate_tests {
             partition_values: Default::default(),
             record_count: 1,
             file_size_bytes: 16,
+            sequence_number: None,
         }
     }
 

@@ -1,6 +1,6 @@
 # Apache Iceberg Storage & Zero-Copy Interoperability
 
-BenoDB writes 100% spec-compliant **Apache Iceberg (V2/V3) tables stored as Apache Parquet**. 
+BenoDB writes **Apache Iceberg tables stored as Apache Parquet**, defaulting to `format-version = 3` (with full read/write support for existing V2 tables). It implements the bounded V3 subset listed in §4 below; unsupported V3 features (`variant`, `geometry`/`geography`, `unknown` Arrow execution, table encryption, multi-argument partition transforms, and runtime `initial-default`/`write-default` materialization) are documented in [ICEBERG_COMPATIBILITY.md](https://github.com/benolabsai/benodb/blob/main/docs/ICEBERG_COMPATIBILITY.md).
 
 Because the storage format is standard Iceberg Parquet and the secondary index overlays (HNSW, BM25, Roaring Bitmaps) are decoupled into persistent Puffin sidecars, external query engines—such as **Apache Spark, Trino, DuckDB, Polars, and PyIceberg**—can read BenoDB tables directly with **zero copy, zero export, and zero vendor lock-in**.
 
@@ -216,11 +216,11 @@ The table below reflects machine-checked verification via `tests/test_iceberg_co
 | **Data Manifest** (`*-m*.avro`) | V2 | ✅ Conformant | Maps carry `logicalType: map`; arrays carry `element-id`. |
 | **Sort Orders** | V2 | ✅ Conformant | Persisted in metadata JSON (`sort-orders`, `default-sort-order-id`). |
 | **Partition Spec Evolution** | V2 | ✅ Conformant | Supported via `update_spec`; preserves manifest lists. |
-| **Column Statistics (NDV / Bounds)** | V2 | ✅ Conformant | `null_value_counts`, `lower_bounds`, `upper_bounds` per field ID. |
-| **Nanosecond Timestamps** | V2 | ✅ Conformant | `Timestamp(Nanosecond)` round-trips without precision loss. |
-| **Row Lineage** (`next-row-id`) | V3 | ✅ Conformant | `next-row-id` in metadata; `first-row-id` on snapshots. |
-| **Position Deletes** | V2 | ✅ Conformant | Registered in delete manifests; applied during scan planning (used across V2 and V3 tables today). |
-| **Deletion Vectors** | V3 | ✅ Written & read (format-version 3) | `Table::delete_async` on a `format_version = 3` table emits a spec-exact `deletion-vector-v1` Puffin blob and a manifest delete entry with `content = 1`, `file_format = "PUFFIN"`, `referenced_data_file`, `content_offset`, and `content_size_in_bytes`; V2 tables keep Parquet position deletes. Certified by [`tests/test_iceberg_v3_conformance.rs`](https://github.com/benolabsai/benodb/blob/main/tests/test_iceberg_v3_conformance.rs) (independent Avro reader) and by `apache/iceberg-rust` 0.11 in [`tests/iceberg_rust_oracle`](https://github.com/benolabsai/benodb/blob/main/tests/iceberg_rust_oracle/README.md). Merge-on-read deletes share the same codec. |
+| **Column Statistics (Bounds & Nulls)** | V2 | ⚠️ Partial | `null_value_counts`, `lower_bounds`, and `upper_bounds` per field ID. `column_sizes`, `value_counts`, and `nan_value_counts` are written as `null`. |
+| **Nanosecond Timestamps** | V2/V3 | ✅ Conformant | `Timestamp(Nanosecond)` round-trips without precision loss. |
+| **Row Lineage** (`next-row-id`) | V3 | ⚠️ Partial (bounded) | Default `format_version = 3`; `next-row-id` in metadata; `first-row-id`/`added-rows` on snapshots; OCC commit-time `first_row_id` on staged writes & `register_parquet_files`; metadata-only `upgrade_format_version(3)`; compaction preserves physical `_row_id`/`_last_updated_sequence_number` when present on all inputs. |
+| **Equality / Position Deletes** | V2 | ⚠️ Partial (seq-filtered) | Reads enforce V2 `sequence_number` rules; writes position deletes on V2 and coalesced Puffin DVs on V3. `write_equality_delete` is not wired into write APIs. |
+| **Deletion Vectors** | V3 | ✅ Coalesced (format-version 3) | `delete_async`, `delete_by_keys_async`, and MoR `MergePlanner` coalesce prior DVs into one `deletion-vector-v1` Puffin blob per data file per snapshot (fail-closed if unreadable), with `content = 1`, `file_format = "PUFFIN"`, and fields `143–145`. |
 | **Compound Puffin Index Blobs** | Spec | ⚠️ Extension | Secondary index overlays (HNSW, BM25, Bitmaps) stored in `.puffin`. Standard readers ignore and fall back to Parquet scans. |
 | **Staging & WAL Directories** (`_staging`, `_wal`) | Spec | ⚠️ Extension | Durability artifacts stored alongside table root; ignored by external readers. |
 

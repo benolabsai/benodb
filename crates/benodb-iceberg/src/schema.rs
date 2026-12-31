@@ -115,7 +115,7 @@ fn convert_iceberg_type_to_arrow(type_json: &serde_json::Value) -> Result<DataTy
                 Some("UTC".into()),
             )),
             "time_ns" => Ok(DataType::Time64(TimeUnit::Nanosecond)),
-            "uuid" => Ok(DataType::Utf8),
+            "uuid" => Ok(DataType::FixedSizeBinary(16)),
             _ => Err(anyhow::anyhow!("Unsupported primitive type: {}", type_str)),
         }
     } else if let Some(obj) = type_json.as_object() {
@@ -295,5 +295,18 @@ mod tests {
         });
         let schema = iceberg_json_to_arrow_schema(&schema_json).expect("schema");
         assert!(matches!(schema.field(0).data_type(), DataType::List(_)));
+    }
+
+    #[test]
+    fn uuid_maps_to_fixed_size_binary_16() {
+        let schema_json = serde_json::json!({
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {"id": 1, "name": "req_id", "required": true, "type": "uuid"}
+            ]
+        });
+        let schema = iceberg_json_to_arrow_schema(&schema_json).expect("schema");
+        assert_eq!(schema.field(0).data_type(), &DataType::FixedSizeBinary(16));
     }
 }

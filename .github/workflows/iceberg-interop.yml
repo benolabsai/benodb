@@ -142,6 +142,7 @@ jobs:
           # all answered 429 from repo1.maven.org while the Apache edge served
           # the same jar. Alternate hosts, then back off in 30s steps.
           bases=(
+            "https://maven-central.storage-download.googleapis.com/maven2/$group/$artifact/$version"
             "https://repo1.maven.org/maven2/$group/$artifact/$version"
             "https://repo.maven.apache.org/maven2/$group/$artifact/$version"
           )
@@ -279,6 +280,7 @@ jobs:
             # Same 429 exposure as the Spark runtime jar: alternate the two
             # Maven Central edges before backing off.
             bases=(
+              "https://maven-central.storage-download.googleapis.com/maven2/org/postgresql/postgresql/42.7.4"
               "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4"
               "https://repo.maven.apache.org/maven2/org/postgresql/postgresql/42.7.4"
             )

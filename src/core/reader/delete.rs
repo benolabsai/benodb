@@ -678,6 +678,7 @@ mod tests {
                     record_count: 1,
                     file_size_bytes: 0,
                     partition_values: std::collections::HashMap::new(),
+                    sequence_number: None,
                 });
             }
             let cfg = SegmentConfig::new("", &format!("seg_{r}"))
