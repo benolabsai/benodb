@@ -1005,6 +1005,15 @@ fn validate_registered_parquet_schema(
     }
     for field in actual.fields() {
         if expected.field_with_name(field.name()).is_err() {
+            // Iceberg V3 data files written by BenoDB carry physical row-lineage
+            // metadata columns alongside the user schema.
+            let is_v3_lineage_col = matches!(
+                field.name().as_str(),
+                "_row_id" | "_last_updated_sequence_number"
+            );
+            if is_v3_lineage_col && field.data_type() == &arrow::datatypes::DataType::Int64 {
+                continue;
+            }
             anyhow::bail!(
                 "column '{}' is in the Parquet file but not in the table schema",
                 field.name()

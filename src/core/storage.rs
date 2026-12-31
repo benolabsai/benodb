@@ -21,16 +21,25 @@ static MEMORY_STORES: once_cell::sync::Lazy<
     parking_lot::Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
 > = once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
 
-type S3StoreCacheKey = (String, Option<String>, Option<String>);
+type S3StoreCacheKey = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<tokio::runtime::Id>,
+);
 type S3StoreCache = parking_lot::Mutex<HashMap<S3StoreCacheKey, Arc<dyn ObjectStore>>>;
 
-/// Process-wide cache of base S3 clients keyed by `(bucket, endpoint, access_key_id)`.
+/// Process-wide cache of base S3 clients keyed by
+/// `(bucket, endpoint, access_key_id, runtime_id)`.
 ///
-/// Wrapping with `PrefixStore` per path is cheap, whereas rebuilding
-/// `AmazonS3Builder::from_env().build()` on every `create_object_store()` call
-/// creates a new `reqwest::Client`, DNS resolver, and TCP connection pool each
-/// time — exhausting file descriptors (`EMFILE`) and hammering `/etc/hosts`
-/// under concurrent or high-frequency ingest.
+/// Keying by the current Tokio runtime ID avoids sharing a `reqwest::Client`
+/// connection pool across ephemeral runtimes (where dropping one runtime kills
+/// hyper's dispatch task for another runtime still using the cached client).
+/// Within a single runtime, wrapping with `PrefixStore` per path is cheap,
+/// whereas rebuilding `AmazonS3Builder::from_env().build()` on every
+/// `create_object_store()` call creates a new `reqwest::Client`, DNS resolver,
+/// and TCP connection pool each time — exhausting file descriptors (`EMFILE`)
+/// and hammering `/etc/hosts` under concurrent or high-frequency ingest.
 static S3_STORES: once_cell::sync::Lazy<S3StoreCache> =
     once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
 
@@ -464,7 +473,8 @@ pub fn create_object_store(uri: &str) -> Result<Arc<dyn ObjectStore>> {
                 let bucket = url.host_str().context("Missing bucket in S3 URI")?;
                 let endpoint = std::env::var("AWS_ENDPOINT_URL").ok();
                 let access_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
-                let cache_key = (bucket.to_string(), endpoint.clone(), access_key);
+                let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+                let cache_key = (bucket.to_string(), endpoint.clone(), access_key, runtime_id);
 
                 let s3: Arc<dyn ObjectStore> = {
                     let cached = S3_STORES.lock().get(&cache_key).cloned();
@@ -862,8 +872,9 @@ mod tests {
         let b2 = format!("benodb-cache-test-b-{}", uuid::Uuid::new_v4().simple());
         let endpoint = std::env::var("AWS_ENDPOINT_URL").ok();
         let access_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
-        let k1 = (b1.clone(), endpoint.clone(), access_key.clone());
-        let k2 = (b2.clone(), endpoint, access_key);
+        let runtime_id = tokio::runtime::Handle::try_current().ok().map(|h| h.id());
+        let k1 = (b1.clone(), endpoint.clone(), access_key.clone(), runtime_id);
+        let k2 = (b2.clone(), endpoint, access_key, runtime_id);
 
         let _s1 = create_object_store(&format!("s3://{b1}/prefix/one"))?;
         let ptr1 = Arc::clone(S3_STORES.lock().get(&k1).expect("k1 cached"));
@@ -878,6 +889,53 @@ mod tests {
         let ptr3 = Arc::clone(S3_STORES.lock().get(&k2).expect("k2 cached"));
         assert!(!Arc::ptr_eq(&ptr1, &ptr3));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_s3_client_cache_isolates_distinct_tokio_runtimes() -> Result<()> {
+        let bucket = format!("benodb-rt-test-{}", uuid::Uuid::new_v4().simple());
+        let endpoint = std::env::var("AWS_ENDPOINT_URL").ok();
+        let access_key = std::env::var("AWS_ACCESS_KEY_ID").ok();
+
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let id1 = rt1.handle().id();
+        let id2 = rt2.handle().id();
+        assert_ne!(id1, id2);
+
+        let uri = format!("s3://{bucket}/prefix");
+        let ptr1 = rt1.block_on(async {
+            let _s = create_object_store(&uri)?;
+            let k = (
+                bucket.clone(),
+                endpoint.clone(),
+                access_key.clone(),
+                Some(id1),
+            );
+            Ok::<_, anyhow::Error>(Arc::clone(S3_STORES.lock().get(&k).expect("rt1 cached")))
+        })?;
+        drop(rt1);
+
+        let ptr2 = rt2.block_on(async {
+            let _s = create_object_store(&uri)?;
+            let k = (
+                bucket.clone(),
+                endpoint.clone(),
+                access_key.clone(),
+                Some(id2),
+            );
+            Ok::<_, anyhow::Error>(Arc::clone(S3_STORES.lock().get(&k).expect("rt2 cached")))
+        })?;
+
+        assert!(
+            !Arc::ptr_eq(&ptr1, &ptr2),
+            "distinct Tokio runtimes must not share a cached S3 client"
+        );
         Ok(())
     }
 }
