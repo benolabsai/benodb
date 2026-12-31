@@ -281,6 +281,17 @@ runs per cell:
   `L2`, `Cosine`, and `L1`).
 - **Segment write error context (`src/core/segment.rs`)**:
   `File::create(&tmp_path)` now includes `tmp_path` in the error context.
+- **Transient lock heartbeat renewal retries (`src/core/lock.rs`, #208)**:
+  The background lease heartbeat task now retries transient object-store
+  errors (`get`, body read, conditional `put_opts`, and fallback `put`) with
+  jittered exponential backoff (`100 ms` base, `2 s` cap) while within the
+  remaining confirmed lease TTL minus a safety margin, advancing
+  `last_confirmed_expires_ms` only after a renewal `PUT` succeeds.
+  Ownership/generation mismatches, malformed lock payloads, `NotFound`,
+  `Precondition`, `AlreadyExists` (including cloud-wrapped
+  `PreconditionFailed`), and permission/auth errors continue to fail closed
+  immediately. Added fault-injecting unit tests covering recovery, immediate
+  fail-closed behavior, and TTL exhaustion.
 
 ## [0.20.3] - 2026-12-26
 
