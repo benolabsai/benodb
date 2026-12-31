@@ -44,6 +44,184 @@ use uuid::Uuid;
 const RELEASING_OWNER: &str = "__benodb_releasing__";
 /// Minimum lifetime of the releasing marker even when the lease TTL is tiny.
 const RELEASING_MIN_GRACE_SECS: u64 = 2;
+/// Base and maximum delay between transient heartbeat renewal retries.
+const HEARTBEAT_RETRY_BASE_MS: u64 = 100;
+const HEARTBEAT_RETRY_MAX_MS: u64 = 2_000;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn is_definitive_heartbeat_error(err: &object_store::Error) -> bool {
+    crate::core::storage::is_already_exists(err)
+        || matches!(
+            err,
+            object_store::Error::NotFound { .. }
+                | object_store::Error::InvalidPath { .. }
+                | object_store::Error::NotSupported { .. }
+                | object_store::Error::NotImplemented { .. }
+                | object_store::Error::PermissionDenied { .. }
+                | object_store::Error::Unauthenticated { .. }
+        )
+}
+
+enum HeartbeatOutcome {
+    Renewed { expires_at: u64 },
+    Retry { delay_ms: u64 },
+    Lost(String),
+}
+
+struct HeartbeatContext {
+    store: Arc<dyn ObjectStore>,
+    path: Path,
+    owner: String,
+    generation: u64,
+    ttl_seconds: u64,
+    safety_margin_ms: u64,
+    last_confirmed_expires_ms: u64,
+    retry_attempt: u32,
+}
+
+impl HeartbeatContext {
+    fn classify_error(&self, stage: &str, err: &object_store::Error) -> HeartbeatOutcome {
+        if is_definitive_heartbeat_error(err) {
+            tracing::error!(
+                "Lock heartbeat hit definitive failure for '{}' ({}): {}. Failing closed and marking lease lost.",
+                self.path,
+                stage,
+                err
+            );
+            return HeartbeatOutcome::Lost(format!("{stage}: {err}"));
+        }
+
+        let now_ms = now_epoch_ms();
+        let deadline_ms = self
+            .last_confirmed_expires_ms
+            .saturating_sub(self.safety_margin_ms);
+        if self.ttl_seconds == 0 || now_ms >= deadline_ms {
+            let detail = if self.retry_attempt == 0 {
+                format!("{stage}: {err}")
+            } else {
+                format!(
+                    "{stage} after {} transient attempts: {err}",
+                    self.retry_attempt.saturating_add(1)
+                )
+            };
+            tracing::warn!(
+                "Lock heartbeat failed for '{}' ({}); remaining lease window exhausted (now {} ms, deadline {} ms). Marking lease lost.",
+                self.path,
+                detail,
+                now_ms,
+                deadline_ms
+            );
+            return HeartbeatOutcome::Lost(detail);
+        }
+
+        let remaining_ms = deadline_ms.saturating_sub(now_ms);
+        let base_backoff_ms = HEARTBEAT_RETRY_BASE_MS
+            .saturating_mul(1u64 << self.retry_attempt.min(4))
+            .min(HEARTBEAT_RETRY_MAX_MS);
+        let jitter_ms = rand::random::<u64>() % (base_backoff_ms / 4).max(1);
+        let delay_ms = base_backoff_ms
+            .saturating_add(jitter_ms)
+            .min(remaining_ms)
+            .max(1);
+        tracing::warn!(
+            "Transient error during lock heartbeat for '{}' ({}, attempt {}, {} ms left before safety deadline): {}. Retrying in {} ms.",
+            self.path,
+            stage,
+            self.retry_attempt.saturating_add(1),
+            remaining_ms,
+            err,
+            delay_ms
+        );
+        HeartbeatOutcome::Retry { delay_ms }
+    }
+
+    async fn renew_once(&self) -> HeartbeatOutcome {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let new_expires_at = now.saturating_add(self.ttl_seconds);
+        let payload = LockPayload {
+            owner: self.owner.clone(),
+            expires_at: new_expires_at,
+            generation: self.generation,
+        };
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return HeartbeatOutcome::Lost(
+                "heartbeat could not serialize lock payload".to_string(),
+            );
+        };
+
+        let get_res = match self.store.get(&self.path).await {
+            Ok(res) => res,
+            Err(e) => return self.classify_error("heartbeat could not read the lock", &e),
+        };
+        let meta = get_res.meta.clone();
+        let current_bytes = match get_res.bytes().await {
+            Ok(b) => b,
+            Err(e) => return self.classify_error("heartbeat could not read the lock payload", &e),
+        };
+        let current_payload: LockPayload = match serde_json::from_slice(&current_bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(
+                    "Lock heartbeat encountered malformed payload at {}: {}. Failing closed and marking lease lost.",
+                    self.path,
+                    e
+                );
+                return HeartbeatOutcome::Lost(format!(
+                    "heartbeat encountered a malformed lock payload: {e}"
+                ));
+            }
+        };
+        if current_payload.owner != self.owner || current_payload.generation != self.generation {
+            tracing::error!(
+                "Lock heartbeat detected ownership/generation change! Current owner: '{}' (gen {}), our owner: '{}' (gen {}). Aborting heartbeat renewal.",
+                current_payload.owner,
+                current_payload.generation,
+                self.owner,
+                self.generation
+            );
+            return HeartbeatOutcome::Lost(format!(
+                "heartbeat observed current holder {}",
+                describe_payload(&current_payload)
+            ));
+        }
+
+        let update_opts = PutOptions {
+            mode: PutMode::Update(UpdateVersion {
+                e_tag: meta.e_tag,
+                version: meta.version,
+            }),
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(&self.path, bytes.clone().into(), update_opts)
+            .await
+        {
+            Ok(_) => HeartbeatOutcome::Renewed {
+                expires_at: new_expires_at,
+            },
+            Err(object_store::Error::NotImplemented { .. })
+            | Err(object_store::Error::NotSupported { .. }) => {
+                match self.store.put(&self.path, bytes.into()).await {
+                    Ok(_) => HeartbeatOutcome::Renewed {
+                        expires_at: new_expires_at,
+                    },
+                    Err(e) => self.classify_error("heartbeat renewal failed", &e),
+                }
+            }
+            Err(e) => self.classify_error("heartbeat conditional renewal failed", &e),
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct LockPayload {
@@ -399,7 +577,9 @@ impl FileBasedLock {
             .put_opts(&self.path, bytes.clone().into(), opts.clone())
             .await
         {
-            Ok(_) => Ok(Some(self.spawn_heartbeat(initial_generation))),
+            Ok(_) => Ok(Some(
+                self.spawn_heartbeat(initial_generation, payload.expires_at),
+            )),
             Err(object_store::Error::AlreadyExists { .. }) => {
                 // Check if expired
                 match self.store.get(&self.path).await {
@@ -447,7 +627,12 @@ impl FileBasedLock {
                                 .put_opts(&self.path, steal_bytes.clone().into(), update_opts)
                                 .await
                             {
-                                Ok(_) => return Ok(Some(self.spawn_heartbeat(next_generation))),
+                                Ok(_) => {
+                                    return Ok(Some(self.spawn_heartbeat(
+                                        next_generation,
+                                        steal_payload.expires_at,
+                                    )));
+                                }
                                 Err(object_store::Error::NotImplemented { .. })
                                 | Err(object_store::Error::NotSupported { .. }) => {
                                     tracing::warn!(
@@ -464,7 +649,10 @@ impl FileBasedLock {
                                         .await
                                     {
                                         Ok(_) => {
-                                            return Ok(Some(self.spawn_heartbeat(next_generation)));
+                                            return Ok(Some(self.spawn_heartbeat(
+                                                next_generation,
+                                                steal_payload.expires_at,
+                                            )));
                                         }
                                         Err(_) => return Ok(None),
                                     }
@@ -481,11 +669,8 @@ impl FileBasedLock {
         }
     }
 
-    fn spawn_heartbeat(&self, generation: u64) -> LockGuard {
+    fn spawn_heartbeat(&self, generation: u64, initial_expires_at: u64) -> LockGuard {
         let (tx, mut rx) = oneshot::channel();
-        let store = self.store.clone();
-        let path = self.path.clone();
-        let owner = self.owner.clone();
         let ttl_seconds = self.ttl_seconds;
         let released = Arc::new(AtomicBool::new(false));
         let lost_lease = Arc::new(AtomicBool::new(false));
@@ -499,6 +684,22 @@ impl FileBasedLock {
         } else {
             ((ttl_seconds * 1000) / 2).max(50)
         };
+        let safety_margin_ms = if ttl_seconds == 0 {
+            0
+        } else {
+            ttl_seconds.saturating_mul(100).clamp(100, 5_000)
+        };
+        let mut ctx = HeartbeatContext {
+            store: self.store.clone(),
+            path: self.path.clone(),
+            owner: self.owner.clone(),
+            generation,
+            ttl_seconds,
+            safety_margin_ms,
+            last_confirmed_expires_ms: initial_expires_at.saturating_mul(1000),
+            retry_attempt: 0,
+        };
+        let mut next_sleep_ms = interval_ms;
 
         tokio::spawn(async move {
             loop {
@@ -507,112 +708,21 @@ impl FileBasedLock {
                         // Drop guard signaled cancellation
                         break;
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(interval_ms)) => {
-                        let now = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        let payload = LockPayload {
-                            owner: owner.clone(),
-                            expires_at: now + ttl_seconds,
-                            generation,
-                        };
-                        if let Ok(bytes) = serde_json::to_vec(&payload) {
-                            // Fetch meta to do an atomic PutMode::Update if supported
-                            match store.get(&path).await {
-                                Ok(get_res) => {
-                                    let meta = get_res.meta.clone();
-                                    let current_bytes = match get_res.bytes().await {
-                                        Ok(b) => b,
-                                        Err(e) => {
-                                            tracing::error!(
-                                                "Lock heartbeat failed to read lock payload at {}: {}. Failing closed and marking lease lost.",
-                                                path,
-                                                e
-                                            );
-                                            *lost_detail_worker.lock() = Some(format!(
-                                                "heartbeat could not read the lock payload: {}",
-                                                e
-                                            ));
-                                            lost_lease_worker.store(true, Ordering::SeqCst);
-                                            break;
-                                        }
-                                    };
-                                    let current_payload: LockPayload =
-                                        match serde_json::from_slice(&current_bytes) {
-                                            Ok(p) => p,
-                                            Err(e) => {
-                                                tracing::error!(
-                                                    "Lock heartbeat encountered malformed payload at {}: {}. Failing closed and marking lease lost.",
-                                                    path,
-                                                    e
-                                                );
-                                                *lost_detail_worker.lock() = Some(format!(
-                                                    "heartbeat encountered a malformed lock payload: {}",
-                                                    e
-                                                ));
-                                                lost_lease_worker.store(true, Ordering::SeqCst);
-                                                break;
-                                            }
-                                        };
-                                    if current_payload.owner != owner
-                                        || current_payload.generation != generation
-                                    {
-                                        tracing::error!(
-                                            "Lock heartbeat detected ownership/generation change! Current owner: '{}' (gen {}), our owner: '{}' (gen {}). Aborting heartbeat renewal.",
-                                            current_payload.owner,
-                                            current_payload.generation,
-                                            owner,
-                                            generation
-                                        );
-                                        *lost_detail_worker.lock() = Some(format!(
-                                            "heartbeat observed current holder {}",
-                                            describe_payload(&current_payload)
-                                        ));
-                                        lost_lease_worker.store(true, Ordering::SeqCst);
-                                        break;
-                                    }
-                                    let update_opts = PutOptions {
-                                        mode: PutMode::Update(UpdateVersion {
-                                            e_tag: meta.e_tag,
-                                            version: meta.version,
-                                        }),
-                                        ..Default::default()
-                                    };
-                                    match store.put_opts(&path, bytes.clone().into(), update_opts).await {
-                                        Ok(_) => {}
-                                        Err(object_store::Error::NotImplemented { .. })
-                                        | Err(object_store::Error::NotSupported { .. }) => {
-                                            if let Err(e) = store.put(&path, bytes.into()).await {
-                                                tracing::warn!("Failed to renew lock heartbeat: {}", e);
-                                                *lost_detail_worker.lock() = Some(format!(
-                                                    "heartbeat renewal failed: {}",
-                                                    e
-                                                ));
-                                                lost_lease_worker.store(true, Ordering::SeqCst);
-                                                break;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!("Failed to renew lock heartbeat: {}", e);
-                                            *lost_detail_worker.lock() = Some(format!(
-                                                "heartbeat conditional renewal failed: {}",
-                                                e
-                                            ));
-                                            lost_lease_worker.store(true, Ordering::SeqCst);
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Failed to get lock during heartbeat renewal: {}", e);
-                                    *lost_detail_worker.lock() = Some(format!(
-                                        "heartbeat could not read the lock: {}",
-                                        e
-                                    ));
-                                    lost_lease_worker.store(true, Ordering::SeqCst);
-                                    break;
-                                }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(next_sleep_ms)) => {
+                        match ctx.renew_once().await {
+                            HeartbeatOutcome::Renewed { expires_at } => {
+                                ctx.last_confirmed_expires_ms = expires_at.saturating_mul(1000);
+                                ctx.retry_attempt = 0;
+                                next_sleep_ms = interval_ms;
+                            }
+                            HeartbeatOutcome::Retry { delay_ms } => {
+                                ctx.retry_attempt = ctx.retry_attempt.saturating_add(1);
+                                next_sleep_ms = delay_ms;
+                            }
+                            HeartbeatOutcome::Lost(detail) => {
+                                *lost_detail_worker.lock() = Some(detail);
+                                lost_lease_worker.store(true, Ordering::SeqCst);
+                                break;
                             }
                         }
                     }
@@ -953,5 +1063,328 @@ mod tests {
 
         let verifier = guard_a.fencing_verifier();
         assert!(verifier().await.is_err());
+    }
+
+    #[derive(Debug, Default)]
+    struct FaultInjectingStore {
+        inner: InMemory,
+        get_failures: Mutex<std::collections::VecDeque<object_store::Error>>,
+        get_stream_failures: Mutex<std::collections::VecDeque<object_store::Error>>,
+        update_failures: Mutex<std::collections::VecDeque<object_store::Error>>,
+        overwrite_failures: Mutex<std::collections::VecDeque<object_store::Error>>,
+        persistent_update_failure: AtomicBool,
+        update_not_implemented: AtomicBool,
+        get_calls: std::sync::atomic::AtomicUsize,
+        update_calls: std::sync::atomic::AtomicUsize,
+        overwrite_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FaultInjectingStore {
+        fn transient_err(msg: &str) -> object_store::Error {
+            object_store::Error::Generic {
+                store: "FaultInjectingStore",
+                source: Box::new(std::io::Error::other(msg.to_string())),
+            }
+        }
+    }
+
+    impl std::fmt::Display for FaultInjectingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FaultInjectingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FaultInjectingStore {
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            match opts.mode {
+                PutMode::Update(_) => {
+                    self.update_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.update_not_implemented.load(Ordering::SeqCst) {
+                        return Err(object_store::Error::NotImplemented {
+                            operation: "put_opts(Update)".to_string(),
+                            implementer: "FaultInjectingStore".to_string(),
+                        });
+                    }
+                    if let Some(err) = self.update_failures.lock().pop_front() {
+                        return Err(err);
+                    }
+                    if self.persistent_update_failure.load(Ordering::SeqCst) {
+                        return Err(Self::transient_err("persistent HTTP send failure"));
+                    }
+                }
+                PutMode::Overwrite => {
+                    self.overwrite_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some(err) = self.overwrite_failures.lock().pop_front() {
+                        return Err(err);
+                    }
+                }
+                PutMode::Create => {}
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self.get_failures.lock().pop_front() {
+                return Err(err);
+            }
+            let res = self.inner.get_opts(location, options).await?;
+            if let Some(err) = self.get_stream_failures.lock().pop_front() {
+                let meta = res.meta;
+                return Ok(object_store::GetResult {
+                    payload: object_store::GetResultPayload::Stream(Box::pin(
+                        futures::stream::once(async move { Err(err) }),
+                    )),
+                    meta,
+                    range: 0..0,
+                    attributes: Default::default(),
+                });
+            }
+            Ok(res)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+    }
+
+    async fn read_lock_expires_at(store: &dyn ObjectStore, path: &Path) -> u64 {
+        let res = store.get(path).await.unwrap();
+        let bytes = res.bytes().await.unwrap();
+        let payload: LockPayload = serde_json::from_slice(&bytes).unwrap();
+        payload.expires_at
+    }
+
+    async fn wait_until(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            if cond() {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_retries_transient_put_opts_error_and_recovers() {
+        let store = Arc::new(FaultInjectingStore::default());
+        let path = Path::from("heartbeat_retry_put_opts.lock");
+        let lock = FileBasedLock::new(store.clone(), path.clone(), 4).with_clock_skew(0);
+        let guard = lock.try_acquire().await.unwrap().expect("acquires");
+        let initial_expires = read_lock_expires_at(store.as_ref(), &path).await;
+
+        store
+            .update_failures
+            .lock()
+            .push_back(FaultInjectingStore::transient_err(
+                "HTTP error: error sending request",
+            ));
+
+        let retried = wait_until(3_200, || store.update_calls.load(Ordering::SeqCst) >= 2).await;
+        assert!(retried, "heartbeat should retry transient put_opts error");
+        assert!(
+            guard.is_valid(),
+            "guard must stay valid after transient error recovers"
+        );
+        assert!(guard.verify_valid().await.is_ok());
+
+        let renewed_expires = read_lock_expires_at(store.as_ref(), &path).await;
+        assert!(
+            renewed_expires > initial_expires,
+            "confirmed expires_at should advance after retry (initial={initial_expires}, renewed={renewed_expires})"
+        );
+        guard.release().await;
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_retries_transient_get_and_stream_errors() {
+        let store = Arc::new(FaultInjectingStore::default());
+        let path = Path::from("heartbeat_retry_get.lock");
+        let lock = FileBasedLock::new(store.clone(), path.clone(), 4).with_clock_skew(0);
+        let guard = lock.try_acquire().await.unwrap().expect("acquires");
+
+        store
+            .get_failures
+            .lock()
+            .push_back(FaultInjectingStore::transient_err("connect timeout"));
+        store
+            .get_stream_failures
+            .lock()
+            .push_back(FaultInjectingStore::transient_err("stream reset"));
+
+        let renewed = wait_until(3_400, || store.update_calls.load(Ordering::SeqCst) >= 1).await;
+        assert!(
+            renewed,
+            "heartbeat should retry transient get and body read errors"
+        );
+        assert!(guard.is_valid());
+        assert!(guard.verify_valid().await.is_ok());
+        guard.release().await;
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_retries_transient_fallback_put_error() {
+        let store = Arc::new(FaultInjectingStore::default());
+        store.update_not_implemented.store(true, Ordering::SeqCst);
+        let path = Path::from("heartbeat_retry_fallback_put.lock");
+        let lock = FileBasedLock::new(store.clone(), path.clone(), 4).with_clock_skew(0);
+        let guard = lock.try_acquire().await.unwrap().expect("acquires");
+
+        store
+            .overwrite_failures
+            .lock()
+            .push_back(FaultInjectingStore::transient_err(
+                "503 Service Unavailable",
+            ));
+
+        let retried = wait_until(3_200, || store.overwrite_calls.load(Ordering::SeqCst) >= 2).await;
+        assert!(
+            retried,
+            "heartbeat should retry transient fallback put errors"
+        );
+        assert!(guard.is_valid());
+        assert!(guard.verify_valid().await.is_ok());
+        guard.release().await;
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_fails_closed_immediately_on_precondition_and_conflict() {
+        for (name, err) in [
+            (
+                "typed_precondition",
+                object_store::Error::Precondition {
+                    path: "lock".to_string(),
+                    source: Box::new(std::io::Error::other("etag mismatch")),
+                },
+            ),
+            (
+                "wrapped_precondition",
+                FaultInjectingStore::transient_err("S3 PreconditionFailed"),
+            ),
+        ] {
+            let store = Arc::new(FaultInjectingStore::default());
+            let path = Path::from(format!("heartbeat_{name}.lock"));
+            let lock = FileBasedLock::new(store.clone(), path, 4).with_clock_skew(0);
+            let guard = lock.try_acquire().await.unwrap().expect("acquires");
+
+            store.update_failures.lock().push_back(err);
+
+            let lost = wait_until(2_800, || !guard.is_valid()).await;
+            assert!(lost, "{name}: guard must fail closed immediately");
+            assert_eq!(
+                store.update_calls.load(Ordering::SeqCst),
+                1,
+                "{name}: must not retry definitive precondition failure"
+            );
+            let msg = guard.verify_valid().await.unwrap_err().to_string();
+            assert!(msg.contains("Lease lost"), "{name}: {msg}");
+            assert!(
+                msg.contains("heartbeat conditional renewal failed"),
+                "{name}: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_fails_closed_immediately_on_not_found() {
+        let store = Arc::new(FaultInjectingStore::default());
+        let path = Path::from("heartbeat_not_found.lock");
+        let lock = FileBasedLock::new(store.clone(), path.clone(), 4).with_clock_skew(0);
+        let guard = lock.try_acquire().await.unwrap().expect("acquires");
+
+        store
+            .get_failures
+            .lock()
+            .push_back(object_store::Error::NotFound {
+                path: path.to_string(),
+                source: Box::new(std::io::Error::other("deleted")),
+            });
+
+        let lost = wait_until(2_800, || !guard.is_valid()).await;
+        assert!(lost, "guard must fail closed immediately on NotFound");
+        assert_eq!(
+            store.get_calls.load(Ordering::SeqCst),
+            1,
+            "must not retry NotFound"
+        );
+        let msg = guard.verify_valid().await.unwrap_err().to_string();
+        assert!(msg.contains("Lease lost"), "{msg}");
+        assert!(msg.contains("heartbeat could not read the lock"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn test_heartbeat_exhausts_ttl_on_persistent_transient_errors() {
+        let store = Arc::new(FaultInjectingStore::default());
+        let path = Path::from("heartbeat_exhaust_ttl.lock");
+        let lock = FileBasedLock::new(store.clone(), path, 4).with_clock_skew(0);
+        let guard = lock.try_acquire().await.unwrap().expect("acquires");
+
+        store
+            .persistent_update_failure
+            .store(true, Ordering::SeqCst);
+
+        let lost = wait_until(4_500, || !guard.is_valid()).await;
+        assert!(
+            lost,
+            "guard must mark lease lost once retry window inside TTL is exhausted"
+        );
+        assert!(
+            store.update_calls.load(Ordering::SeqCst) >= 2,
+            "heartbeat should retry multiple times before exhausting TTL"
+        );
+        let msg = guard.verify_valid().await.unwrap_err().to_string();
+        assert!(msg.contains("Lease lost"), "{msg}");
+        assert!(
+            msg.contains("heartbeat conditional renewal failed after"),
+            "{msg}"
+        );
     }
 }

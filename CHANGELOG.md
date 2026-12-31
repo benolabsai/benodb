@@ -281,6 +281,47 @@ runs per cell:
   `L2`, `Cosine`, and `L1`).
 - **Segment write error context (`src/core/segment.rs`)**:
   `File::create(&tmp_path)` now includes `tmp_path` in the error context.
+- **Transient lock heartbeat renewal retries (`src/core/lock.rs`, #208)**:
+  The background lease heartbeat task now retries transient object-store
+  errors (`get`, body read, conditional `put_opts`, and fallback `put`) with
+  jittered exponential backoff (`100 ms` base, `2 s` cap) while within the
+  remaining confirmed lease TTL minus a safety margin, advancing
+  `last_confirmed_expires_ms` only after a renewal `PUT` succeeds.
+  Ownership/generation mismatches, malformed lock payloads, `NotFound`,
+  `Precondition`, `AlreadyExists` (including cloud-wrapped
+  `PreconditionFailed`), and permission/auth errors continue to fail closed
+  immediately. Added fault-injecting unit tests covering recovery, immediate
+  fail-closed behavior, and TTL exhaustion.
+- **Bounded position-delete fetch concurrency (`src/core/reader/delete.rs`)**:
+  Replaced the unbounded `futures::future::join_all` in
+  `load_merged_deletes_inner()` with a process-wide semaphore
+  (`POSITION_DELETE_FETCH_CONCURRENCY = 16`) and `buffer_unordered(16)`.
+  Previously, multi-segment callers (`merge`, `primary_key`, scans) running
+  8–16 segments in parallel could fire hundreds or thousands of simultaneous
+  object-store `GET`/`HEAD` requests when segments accumulated many
+  `del-pos-*.parquet` files, saturating object-store I/O pools and starving
+  lease heartbeats. Added a unit test verifying the process-wide concurrency
+  cap across concurrent readers.
+- **Delete-file-count compaction threshold (`src/core/compaction.rs`)**:
+  Added `CompactionOptions::min_delete_files` (default
+  `DEFAULT_MIN_DELETE_FILES = 16`; `0` disables) so `Compactor` rewrites
+  segments that accumulate too many delete files even when
+  `file_size_bytes >= min_file_size_bytes`. Added unit tests covering
+  candidate selection and end-to-end delete folding with
+  `min_file_size_bytes = 0`.
+- **Obsolete V2 position-delete pruning on segment retirement
+  (`src/core/manifest/manager/commit.rs`)**:
+  Previously, `ManifestManager::commit()` pruned retired V3 deletion vectors
+  whose target data file was no longer active, but retained every V2
+  `DeleteContent::Position` (`del-pos-*.parquet`) file indefinitely — even
+  after compaction rewrote every segment it referenced. When a commit retires
+  at least one data file (compaction / CoW rewrite / drop; zero overhead on
+  appends and MoR `AddDelete` commits), `commit()` now inspects V2
+  position-delete files through the shared fetch semaphore and cache, dropping
+  any file whose referenced data files are all gone from the active manifest
+  (failing safe by keeping uninspectable files). Added tests verifying both
+  pruning and retention of shared delete files referencing a still-live
+  segment.
 
 ## [0.20.3] - 2026-12-26
 
