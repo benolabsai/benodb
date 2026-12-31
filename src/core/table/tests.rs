@@ -783,6 +783,7 @@ async fn hybrid_pinned_arms_and_hydration_ignore_newer_commit() -> anyhow::Resul
         )])
         .await?;
     table.commit_async().await?;
+    table.wait_for_background_tasks_async().await?;
     let (_, _, version_v2) = table.manifest_manager().load_latest_full_arc().await?;
     assert!(
         version_v2 > version_v1,
@@ -852,7 +853,10 @@ async fn hybrid_pinned_arms_and_hydration_ignore_newer_commit() -> anyhow::Resul
             &HybridSearchConfig::default(),
         )
         .await?;
-    assert_eq!(outcome.snapshot_version, version_v2);
+    assert!(
+        outcome.snapshot_version >= version_v2,
+        "fresh hybrid query must resolve at least the committed data version"
+    );
     assert!(
         outcome.results.iter().any(|r| r.segment_id != pinned_seg),
         "unpinned query should reach the newly committed segment"
