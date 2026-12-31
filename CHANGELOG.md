@@ -334,6 +334,25 @@ runs per cell:
   and commits incrementally per wave of `max_concurrent_bins.max(1)` bins so
   late failures preserve completed waves. Added unit tests covering retries,
   definitive errors, single-upload verification, and incremental wave commits.
+- **Symlinked local table roots and silent `rf > 1` rescore fallback
+  (`src/core/segment.rs`, `src/core/table/read.rs`, #200)**:
+  `path_is_under()` and `relativize_against()` now canonicalize local paths
+  (including the longest existing ancestor for paths not yet on disk) when a
+  direct lexical prefix match misses, so tables opened through a symlinked
+  directory resolve their segment files identically under both canonical and
+  symlinked roots. Stage-2 `rescore_cluster_candidates()` failures are wrapped
+  in `ClusterRescoreError` and propagated instead of falling back to the
+  per-segment scan and silently returning `recall = 0.0`. Added symlink
+  regression tests in `src/core/segment.rs`.
+- **Streaming multipart upload for large `.puffin` index bundles
+  (`src/core/segment.rs`)**:
+  Replaced `std::fs::read(&staging_puffin_path)` + single non-multipart
+  `store.put()` with `upload_local_file_to_store()`, matching `write.rs` and
+  `stage.rs`: bundles `<= MIN_MULTIPART_PART_BYTES` (`5 MiB`) still use a
+  single `PUT`, while larger bundles stream in `multipart_part_bytes(len)`
+  chunks via `put_multipart` (aborting cleanly on error) to avoid multi-GB RAM
+  spikes, `180s` single-`PUT` timeouts, and S3's `5 GB` single-`PUT` ceiling.
+  Added a streaming multipart round-trip test.
 
 ## [0.20.3] - 2026-12-26
 
