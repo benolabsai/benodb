@@ -418,12 +418,13 @@ jobs:
   #########################
   # macOS / Metal correctness
   #########################
-  # GitHub's macos-15 runners are Apple Silicon, so the native Metal backend is
-  # testable for free. The cross-backend harness uses CPU as the gold source and
-  # validates whatever backend is present (here: Metal).
+  # Run on `macos-latest` (macos-26 arm64) while `torch-macos` stays on
+  # `macos-15` so the two Apple Silicon CI jobs do not contend on the same
+  # pinned runner pool. The cross-backend harness uses CPU as the gold source
+  # and validates whatever backend is present (here: Metal).
   metal:
     name: Metal Correctness (macOS)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
 
