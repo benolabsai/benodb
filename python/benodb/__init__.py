@@ -4432,19 +4432,43 @@ class Table:
         """
         return self._inner.set_index_columns(config)
 
-    def rewrite_data_files(self, min_file_size_bytes: Optional[int] = None) -> None:
+    def rewrite_data_files(
+        self,
+        min_file_size_bytes: Optional[int] = None,
+        max_concurrent_bins: Optional[int] = None,
+        min_delete_files: Optional[int] = None,
+    ) -> None:
         """Compact small segments into larger ones (Iceberg-style rewrite).
 
         Args:
             min_file_size_bytes: segments smaller than this are compaction
                 candidates; the target output size is 2x this value. Defaults
                 to the engine's 384 MB / 512 MB pair.
+            max_concurrent_bins: maximum number of bins compacted concurrently
+                per wave (clamped to >= 1; defaults to 4). Use 1-2 on
+                single-disk or bandwidth-constrained object stores.
+            min_delete_files: compact a segment once it has at least this many
+                delete files even when above ``min_file_size_bytes`` (0 disables;
+                defaults to 16).
         """
-        return self._inner.rewrite_data_files(min_file_size_bytes)
+        return self._inner.rewrite_data_files(
+            min_file_size_bytes,
+            max_concurrent_bins,
+            min_delete_files,
+        )
 
-    def compact(self, min_file_size_bytes: Optional[int] = None) -> None:
+    def compact(
+        self,
+        min_file_size_bytes: Optional[int] = None,
+        max_concurrent_bins: Optional[int] = None,
+        min_delete_files: Optional[int] = None,
+    ) -> None:
         """Alias for `rewrite_data_files`."""
-        return self.rewrite_data_files(min_file_size_bytes)
+        return self.rewrite_data_files(
+            min_file_size_bytes,
+            max_concurrent_bins,
+            min_delete_files,
+        )
 
     def snapshot_version(self) -> int:
         """Return the latest committed manifest version (MVCC snapshot id).

@@ -332,7 +332,11 @@ runs per cell:
   retries transient `PUT` errors up to `5` times with jittered exponential
   backoff (`500 ms` base, `10 s` cap, failing immediately on definitive errors),
   and commits incrementally per wave of `max_concurrent_bins.max(1)` bins so
-  late failures preserve completed waves. Added unit tests covering retries,
+  late failures preserve completed waves. Also added per-entry transient read
+  retries (`4` attempts, jittered `500 ms`→`10 s` backoff, buffering per entry
+  so retries never duplicate rows) and exposed optional `max_concurrent_bins`
+  and `min_delete_files` keyword arguments on Python `compact()` /
+  `rewrite_data_files()`. Added unit tests covering read/write retries,
   definitive errors, single-upload verification, and incremental wave commits.
 - **Symlinked local table roots and silent `rf > 1` rescore fallback
   (`src/core/segment.rs`, `src/core/table/read.rs`, #200)**:

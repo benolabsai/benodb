@@ -1943,12 +1943,24 @@ impl PyTable {
     }
 
     /// Run Compaction to generate Manifest and optimize files
-    #[pyo3(signature = (min_file_size_bytes=None))]
-    fn rewrite_data_files(&self, py: Python<'_>, min_file_size_bytes: Option<i64>) -> PyResult<()> {
+    #[pyo3(signature = (min_file_size_bytes=None, max_concurrent_bins=None, min_delete_files=None))]
+    fn rewrite_data_files(
+        &self,
+        py: Python<'_>,
+        min_file_size_bytes: Option<i64>,
+        max_concurrent_bins: Option<usize>,
+        min_delete_files: Option<usize>,
+    ) -> PyResult<()> {
         let mut options = CompactionOptions::default();
         if let Some(min_size) = min_file_size_bytes {
             options.min_file_size_bytes = min_size;
             options.target_file_size_bytes = min_size * 2;
+        }
+        if let Some(bins) = max_concurrent_bins {
+            options.max_concurrent_bins = bins.max(1);
+        }
+        if let Some(min_deletes) = min_delete_files {
+            options.min_delete_files = min_deletes;
         }
 
         py.detach(|| self.table.rewrite_data_files(Some(options)))
@@ -1956,9 +1968,20 @@ impl PyTable {
     }
 
     /// Legacy alias for rewrite_data_files
-    #[pyo3(signature = (min_file_size_bytes=None))]
-    fn compact(&self, py: Python<'_>, min_file_size_bytes: Option<i64>) -> PyResult<()> {
-        self.rewrite_data_files(py, min_file_size_bytes)
+    #[pyo3(signature = (min_file_size_bytes=None, max_concurrent_bins=None, min_delete_files=None))]
+    fn compact(
+        &self,
+        py: Python<'_>,
+        min_file_size_bytes: Option<i64>,
+        max_concurrent_bins: Option<usize>,
+        min_delete_files: Option<usize>,
+    ) -> PyResult<()> {
+        self.rewrite_data_files(
+            py,
+            min_file_size_bytes,
+            max_concurrent_bins,
+            min_delete_files,
+        )
     }
 
     /// Compact index sidecars across segments into Voronoi-clustered Puffin files

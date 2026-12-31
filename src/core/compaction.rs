@@ -22,6 +22,26 @@ use tracing;
 const COMPACTION_PUT_MAX_ATTEMPTS: usize = 5;
 const COMPACTION_PUT_RETRY_BASE_MS: u64 = 500;
 const COMPACTION_PUT_RETRY_MAX_MS: u64 = 10_000;
+const COMPACTION_READ_MAX_ATTEMPTS: usize = 4;
+const COMPACTION_READ_RETRY_BASE_MS: u64 = 500;
+const COMPACTION_READ_RETRY_MAX_MS: u64 = 10_000;
+
+fn is_transient_read_error(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(os_err) = cause.downcast_ref::<object_store::Error>() {
+            return !is_definitive_put_error(os_err);
+        }
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("request or response body error")
+        || msg.contains("error sending request")
+        || msg.contains("connection reset")
+        || msg.contains("broken pipe")
+        || msg.contains("unexpected eof")
+        || msg.contains("timed out")
+        || msg.contains("service unavailable")
+        || msg.contains("slowdown")
+}
 
 fn is_definitive_put_error(err: &object_store::Error) -> bool {
     crate::core::storage::is_already_exists(err)
@@ -443,6 +463,75 @@ impl Compactor {
     }
 
     /// Compacts a single bin and returns the (NewEntries, OldPaths) without committing.
+    async fn read_entry_batches_with_retry(
+        &self,
+        entry: &crate::core::manifest::ManifestEntry,
+        rel_parent: &str,
+        segment_id: &str,
+        rel_parquet: &str,
+        iceberg_schema: Option<&crate::core::manifest::Schema>,
+        target_arrow_schema: Option<arrow::datatypes::SchemaRef>,
+    ) -> Result<Vec<arrow::record_batch::RecordBatch>> {
+        for attempt in 0..COMPACTION_READ_MAX_ATTEMPTS {
+            // Carry the segment's delete files and external data_store / Iceberg
+            // schema into the reader so compaction physically removes deleted
+            // rows (including equality deletes) and evolves schemas cleanly.
+            let mut config = SegmentConfig::new(rel_parent, segment_id)
+                .with_parquet_path(rel_parquet.to_string())
+                .with_delete_files(entry.delete_files.clone());
+            if let Some(ds) = &self.data_store {
+                config = config.with_data_store(ds.clone());
+            }
+            let mut reader = HybridReader::new(config, self.store.clone(), &self.root_uri);
+            if let Some(schema) = iceberg_schema {
+                reader = reader.with_iceberg_schema(schema.clone());
+            }
+
+            let read_res: Result<Vec<arrow::record_batch::RecordBatch>> = async {
+                let mut stream = reader.stream_all(target_arrow_schema.clone()).await?;
+                let mut entry_batches = Vec::new();
+                while let Some(batch_res) = stream.next().await {
+                    let batch = batch_res?;
+                    if batch.num_rows() > 0 {
+                        entry_batches.push(batch);
+                    }
+                }
+                Ok(entry_batches)
+            }
+            .await;
+
+            match read_res {
+                Ok(batches) => return Ok(batches),
+                Err(err) => {
+                    if !is_transient_read_error(&err) || attempt + 1 >= COMPACTION_READ_MAX_ATTEMPTS
+                    {
+                        return Err(err);
+                    }
+                    let base_ms = COMPACTION_READ_RETRY_BASE_MS
+                        .saturating_mul(1u64 << attempt.min(4))
+                        .min(COMPACTION_READ_RETRY_MAX_MS);
+                    let jitter_ms = rand::random::<u64>() % (base_ms / 4).max(1);
+                    let delay_ms = base_ms
+                        .saturating_add(jitter_ms)
+                        .min(COMPACTION_READ_RETRY_MAX_MS);
+                    tracing::warn!(
+                        "Transient error reading compaction input '{}' (attempt {}/{}): {}. Retrying in {} ms.",
+                        entry.file_path,
+                        attempt + 1,
+                        COMPACTION_READ_MAX_ATTEMPTS,
+                        err,
+                        delay_ms
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+        Err(anyhow::anyhow!(
+            "compaction read exhausted retries for '{}'",
+            entry.file_path
+        ))
+    }
+
     async fn compact_bin(
         &self,
         bin: Vec<crate::core::manifest::ManifestEntry>,
@@ -486,29 +575,21 @@ impl Compactor {
                 None => "",
             };
 
-            // Carry the segment's delete files and external data_store / Iceberg
-            // schema into the reader so compaction physically removes deleted
-            // rows (including equality deletes) and evolves schemas cleanly.
-            let mut config = SegmentConfig::new(rel_parent, segment_id)
-                .with_parquet_path(rel_parquet.clone())
-                .with_delete_files(entry.delete_files.clone());
-            if let Some(ds) = &self.data_store {
-                config = config.with_data_store(ds.clone());
-            }
-            let mut reader = HybridReader::new(config, self.store.clone(), &self.root_uri);
-            if let Some(schema) = iceberg_schema {
-                reader = reader.with_iceberg_schema(schema.clone());
-            }
-
-            // Compaction reads all live columns to preserve full data
-            let mut stream = reader.stream_all(target_arrow_schema.clone()).await?;
-
-            while let Some(batch_res) = stream.next().await {
-                let batch = batch_res?;
-                if batch.num_rows() > 0 {
-                    all_batches.push(batch);
-                }
-            }
+            // Compaction reads all live columns to preserve full data. Buffer
+            // each entry locally and retry transient S3/body errors from
+            // scratch so a mid-stream drop never duplicates rows or kills the
+            // entire wave.
+            let entry_batches = self
+                .read_entry_batches_with_retry(
+                    entry,
+                    rel_parent,
+                    segment_id,
+                    &rel_parquet,
+                    iceberg_schema,
+                    target_arrow_schema.clone(),
+                )
+                .await?;
+            all_batches.extend(entry_batches);
         }
 
         // If every row in every segment of this bin was deleted, remove the
@@ -1550,6 +1631,181 @@ mod tests {
         crate::core::cache::LATEST_VERSION_CACHE
             .invalidate(&cache_key)
             .await;
+        Ok(())
+    }
+
+    #[test]
+    fn is_transient_read_error_classifies_transport_vs_definitive() {
+        let transient_os = anyhow::Error::new(object_store::Error::Generic {
+            store: "S3",
+            source: Box::new(std::io::Error::other(
+                "HTTP error: request or response body error",
+            )),
+        });
+        assert!(is_transient_read_error(&transient_os));
+
+        let transient_msg = anyhow::anyhow!("External: Generic S3 error: connection reset");
+        assert!(is_transient_read_error(&transient_msg));
+
+        let not_found = anyhow::Error::new(object_store::Error::NotFound {
+            path: "seg.parquet".to_string(),
+            source: Box::new(std::io::Error::other("missing")),
+        });
+        assert!(!is_transient_read_error(&not_found));
+
+        let precond = anyhow::Error::new(object_store::Error::Precondition {
+            path: "seg.parquet".to_string(),
+            source: Box::new(std::io::Error::other("etag mismatch")),
+        });
+        assert!(!is_transient_read_error(&precond));
+
+        let schema_err = anyhow::anyhow!("Invalid Parquet file: corrupted footer");
+        assert!(!is_transient_read_error(&schema_err));
+    }
+
+    #[derive(Debug, Default)]
+    struct FlakyGetStore {
+        inner: object_store::memory::InMemory,
+        get_failures: parking_lot::Mutex<std::collections::VecDeque<object_store::Error>>,
+        get_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::fmt::Display for FlakyGetStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FlakyGetStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FlakyGetStore {
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.get_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(err) = self.get_failures.lock().pop_front() {
+                return Err(err);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn read_entry_batches_retries_transient_error_without_duplicating_rows() -> Result<()> {
+        let store = Arc::new(FlakyGetStore::default());
+        let dyn_store: Arc<dyn ObjectStore> = store.clone();
+        let uri = "memory:///compact_read_retry";
+        let manager = ManifestManager::new(dyn_store.clone(), "", uri);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let manifest_schema = crate::core::manifest::Schema::from_arrow(&schema, 1);
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20, 30]))],
+        )?;
+        let dir = tempfile::tempdir()?;
+        let seg_cfg = SegmentConfig::new(dir.path().to_str().unwrap(), "seg_flaky")
+            .with_parquet_path("seg_flaky.parquet".to_string());
+        let mut writer = HybridSegmentWriter::new(seg_cfg);
+        writer.set_store(dyn_store.clone());
+        writer.write_batch(&batch)?;
+        let entry = writer.to_manifest_entry();
+        let local_src = dir.path().join("seg_flaky.parquet");
+        dyn_store
+            .put(
+                &Path::from("seg_flaky.parquet"),
+                fs::read(&local_src).await?.into(),
+            )
+            .await?;
+
+        store
+            .get_failures
+            .lock()
+            .push_back(object_store::Error::Generic {
+                store: "FlakyGetStore",
+                source: Box::new(std::io::Error::other(
+                    "HTTP error: request or response body error",
+                )),
+            });
+
+        let compactor = Compactor {
+            store: dyn_store,
+            data_store: None,
+            manifest: manager,
+            options: CompactionOptions::default(),
+            base_path: String::new(),
+            root_uri: uri.to_string(),
+            index_all: false,
+            index_columns: Vec::new(),
+            index_configs: HashMap::new(),
+        };
+        let batches = compactor
+            .read_entry_batches_with_retry(
+                &entry,
+                "",
+                "seg_flaky",
+                "seg_flaky.parquet",
+                Some(&manifest_schema),
+                Some(schema),
+            )
+            .await?;
+
+        let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 3, "retry must not duplicate or drop rows");
+        assert!(
+            store.get_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "expected at least one retry after transient get failure"
+        );
         Ok(())
     }
 }
