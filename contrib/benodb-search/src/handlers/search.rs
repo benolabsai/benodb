@@ -2026,9 +2026,10 @@ pub async fn search_core(
         }
     };
 
-    // Post-filter scanned batches unless the core already applied the filter
-    // (the knn+filter `read_async` path and the hybrid arm path pre-filter
-    // inside the scan/candidate generation).
+    // Post-filter scanned batches unless the core already applied the filter.
+    // The knn+filter `read_async` path pre-filters inside the scan, and the
+    // hybrid path applies the SQL filter after hydration, so no second gateway
+    // filter is applied to either kind.
     let batches = if !matches!(kind, ScoreKind::Distance | ScoreKind::Hybrid) {
         match &req.filter {
             Some(sql) => {

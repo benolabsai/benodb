@@ -28,6 +28,21 @@ use tokio::sync::Mutex;
 /// the search then returns no candidates. Serialize the index-building tests.
 static SERIAL: Mutex<()> = Mutex::const_new(());
 
+fn hydrated_ids(batches: &[RecordBatch]) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column_by_name("id")
+                .expect("id column")
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id is Int64");
+            (0..ids.len()).map(|i| ids.value(i)).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 fn sample_batch() -> RecordBatch {
     let ids = Int64Array::from(vec![1, 2, 3]);
     let titles = StringArray::from(vec!["graph rag", "vector search", "graph database"]);
@@ -307,6 +322,70 @@ async fn both_arms_failing_returns_combined_error() -> Result<()> {
         "error names dense arm: {message}"
     );
     assert!(message.contains("bm25"), "error names bm25 arm: {message}");
+    assert!(
+        message.contains("missing_embedding"),
+        "error names dense column: {message}"
+    );
+    assert!(
+        message.contains("missing_title"),
+        "error names bm25 column: {message}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_keyword_column_falls_back_to_dense() -> Result<()> {
+    let _guard = SERIAL.lock().await;
+    let (_dir, table) = table_with_indexes().await?;
+
+    let dense = VectorSearchParams::new("embedding", VectorValue::Float32(vec![1.0, 0.0]), 4);
+    let keyword = KeywordSearchParams::new("missing_title", "graph");
+    let rows = table
+        .hybrid_search_outcome_filtered(
+            Some(dense),
+            Some(keyword),
+            3,
+            &HybridSearchConfig::default(),
+            None,
+        )
+        .await?;
+
+    assert_eq!(rows.outcome.arms.bm25.status, ArmStatus::Failed);
+    let error = rows
+        .outcome
+        .arms
+        .bm25
+        .error
+        .as_deref()
+        .expect("failed bm25 arm records an error");
+    assert!(
+        error.contains("missing_title"),
+        "error names missing column: {error}"
+    );
+    assert_eq!(rows.outcome.arms.bm25.candidate_count, 0);
+    assert_eq!(rows.outcome.arms.dense.status, ArmStatus::Ok);
+    assert!(!rows.batches.is_empty(), "dense rows must survive");
+
+    let batch = &rows.batches[0];
+    let provenance = batch
+        .column_by_name("provenance")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .expect("provenance is Utf8");
+    let dense_rank = batch
+        .column_by_name("dense_rank")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+        .expect("dense_rank is UInt32");
+    let bm25_rank = batch
+        .column_by_name("bm25_rank")
+        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
+        .expect("bm25_rank is UInt32");
+
+    for i in 0..batch.num_rows() {
+        assert!(!dense_rank.is_null(i), "dense rank is present");
+        assert!(bm25_rank.is_null(i), "failed bm25 arm has no rank");
+        assert_eq!(provenance.value(i), "dense");
+    }
 
     Ok(())
 }
@@ -479,6 +558,101 @@ async fn residual_filter_drops_rows_without_reordering_fused_results() -> Result
         filtered_ids, expected,
         "surviving rows keep their original fused order after drops"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn residual_filter_can_underfill_after_fused_limit() -> Result<()> {
+    let _guard = SERIAL.lock().await;
+    let (_dir, table) = table_with_indexes().await?;
+    let dense = || VectorSearchParams::new("embedding", VectorValue::Float32(vec![1.0, 0.0]), 4);
+    let keyword = || KeywordSearchParams::new("title", "graph");
+    let limit = 2;
+
+    let unfiltered = table
+        .hybrid_search_outcome_filtered(
+            Some(dense()),
+            Some(keyword()),
+            limit,
+            &HybridSearchConfig::default(),
+            None,
+        )
+        .await?;
+    let unfiltered_ids = hydrated_ids(&unfiltered.batches);
+    assert_eq!(unfiltered.outcome.results.len(), limit);
+    assert_eq!(unfiltered_ids.len(), limit);
+    let top_id = unfiltered_ids[0];
+
+    let predicate = format!("id != {top_id}");
+    let filtered = table
+        .hybrid_search_outcome_filtered(
+            Some(dense()),
+            Some(keyword()),
+            limit,
+            &HybridSearchConfig::default(),
+            Some(&predicate),
+        )
+        .await?;
+
+    assert_eq!(
+        filtered.outcome.results.len(),
+        limit,
+        "outcome.results keeps the post-fusion top-k before residual filtering"
+    );
+    let filtered_ids = hydrated_ids(&filtered.batches);
+    assert!(
+        filtered_ids.len() < limit,
+        "residual filter drops a fused top-k row after the limit was chosen"
+    );
+    assert!(
+        !filtered_ids.contains(&top_id),
+        "residual filter must drop the excluded top row"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn hybrid_search_batches_filtered_preserves_fused_order() -> Result<()> {
+    let _guard = SERIAL.lock().await;
+    let (_dir, table) = table_with_indexes().await?;
+
+    let unfiltered = table
+        .hybrid_search_batches("title", "graph", "embedding", vec![1.0, 0.0], 3, 60.0)
+        .await?;
+    let unfiltered_ids = hydrated_ids(&unfiltered);
+    assert!(
+        unfiltered_ids.len() >= 2,
+        "fixture needs multiple fused rows"
+    );
+    let expected: Vec<i64> = unfiltered_ids
+        .iter()
+        .copied()
+        .filter(|id| *id >= 2)
+        .collect();
+    assert!(!expected.is_empty(), "filter must keep at least one row");
+
+    let filtered = table
+        .hybrid_search_batches_filtered(
+            "title",
+            "graph",
+            "embedding",
+            vec![1.0, 0.0],
+            3,
+            60.0,
+            Some("id >= 2"),
+        )
+        .await?;
+    let filtered_ids = hydrated_ids(&filtered);
+    assert!(
+        filtered_ids.iter().all(|id| *id >= 2),
+        "hybrid_search_batches_filtered must return only matching rows"
+    );
+    assert_eq!(
+        filtered_ids, expected,
+        "filtered rows keep the unfiltered fused order"
+    );
+
     Ok(())
 }
 
