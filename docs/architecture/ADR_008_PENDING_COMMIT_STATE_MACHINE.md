@@ -100,7 +100,7 @@ Instead of truncating the entire `_wal/` directory on commit, each open table wr
 ### 3.4 Staged Distributed Connector Contract (`stage.rs`)
 
 For distributed JVM connectors (Spark `BatchWrite` executors staging Parquet files while the driver commits metadata), [`src/core/table/stage.rs`](https://github.com/benolabsai/benodb/blob/main/src/core/table/stage.rs) aligns with `M2` invariants without forcing multi-GB executor payloads through the driver:
-- `Table::write_mode()` returns `"files"` for Iceberg Format Version 2 (allowing stateless parallel executor staging via `stage_data_files_async` + driver deduplicated `commit_staged_entries_async`) and `"buffered"` for Format Version 3 (routing through the WAL + `PendingCommit` V3 row-lineage OCC coordinator so concurrent tasks cannot emit overlapping `_row_id` ranges).
+- `Table::write_mode()` returns `"files"` for both Iceberg Format Version 2 and Format Version 3. For V3 tables, `commit_staged_entries_async` assigns contiguous, non-overlapping `first_row_id` ranges at commit time under strict `expected_version` OCC, retrying against the new manifest head whenever a concurrent writer lands first. Staged Parquet files inherit `_row_id` and `_last_updated_sequence_number` from the manifest entry per Iceberg V3 row lineage.
 - `commit_staged_entries_async` acquires `maintenance_lock.read()` + `commit_lock`, calls `load_latest_direct()`, deduplicates already-committed paths on retry, and calls `ensure_table_metadata_async` + `publish_snapshot_async`.
 
 ---

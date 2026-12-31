@@ -220,10 +220,36 @@ async fn v2_manifest_still_declares_format_version_2() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let uri = table_uri(&tmp.path().join("v2_table"));
 
-    // Default table creation is V2; do not touch the format version.
-    let table = benodb::core::table::Table::create_async(uri.clone(), events_schema())
+    // Explicitly create a V2 genesis manifest and metadata to confirm existing
+    // V2 tables are never silently upgraded to V3 on write.
+    let store = benodb::core::storage::create_object_store(&uri)?;
+    let manifest_manager = benodb::core::manifest::ManifestManager::new(store.clone(), "", &uri);
+    let manifest_schema = benodb::core::manifest::Schema::from_arrow(&events_schema(), 1);
+    let mut genesis = benodb::core::manifest::Manifest::new_with_schema(
+        1,
+        vec![],
+        None,
+        vec![manifest_schema.clone()],
+        1,
+    );
+    genesis.format_version = 2;
+    manifest_manager.commit_manifest(genesis).await?;
+    let mut metadata = benodb::core::metadata::TableMetadata::new(
+        2,
+        uuid::Uuid::new_v4().to_string(),
+        uri.clone(),
+        manifest_schema,
+        benodb::core::manifest::PartitionSpec::default(),
+        benodb::core::manifest::SortOrder::default(),
+    );
+    metadata.save_to_store(store.as_ref(), 1).await?;
+
+    let table = benodb::core::table::TableBuilder::new(uri.clone())
+        .with_index_all(false)
+        .build_async()
         .await
-        .context("create v2 table")?;
+        .context("open v2 table")?;
+    assert_eq!(table.get_format_version(), 2);
     table.write_async(vec![events_batch()?]).await?;
     table.commit_async().await?;
     table.wait_for_background_tasks_async().await?;
@@ -347,6 +373,414 @@ async fn v3_delete_writes_a_deletion_vector_instead_of_parquet_position_deletes(
         vec![1, 2],
         "deletion vector must mask positions of ids 3,4,5"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v3_mor_deletes_coalesce_to_single_dv_per_data_file() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let uri = table_uri(&tmp.path().join("v3_dv_coalesce"));
+
+    let table = benodb::core::table::Table::create_async(uri.clone(), events_schema())
+        .await
+        .context("create default v3 table")?;
+    assert_eq!(table.get_format_version(), 3);
+
+    let batch = RecordBatch::try_new(
+        events_schema(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5, 6])),
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e", "f"])),
+            Arc::new(Float32Array::from(vec![0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6])),
+        ],
+    )?;
+    table.write_async(vec![batch]).await?;
+    table.commit_async().await?;
+    table.wait_for_background_tasks_async().await?;
+
+    // Three separate deletes targeting the same data file must coalesce into
+    // exactly one live DV per data file per snapshot without resurrecting rows.
+    table.delete_async("id = 2").await?;
+    table.delete_async("id = 4").await?;
+    table.delete_async("id = 6").await?;
+
+    let mm = benodb::core::manifest::ManifestManager::new(table.store.clone(), "", &uri);
+    let (manifest, entries, _) = mm.load_latest_full().await?;
+    assert_eq!(entries.len(), 1, "expected single data file");
+    let dv_count = manifest
+        .delete_files
+        .iter()
+        .filter(|df| {
+            matches!(
+                df.content,
+                benodb::core::manifest::DeleteContent::DeletionVector { .. }
+            )
+        })
+        .count();
+    assert_eq!(
+        dv_count, 1,
+        "V3 snapshot must carry at most 1 deletion vector per data file, got {dv_count}"
+    );
+    assert_eq!(
+        read_ids(&table).await?,
+        vec![1, 3, 5],
+        "coalesced deletion vector must preserve all prior deletes"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v3_staged_writes_assign_non_overlapping_row_ids_under_concurrency() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let uri = table_uri(&tmp.path().join("v3_staged"));
+
+    let t1 = benodb::core::table::Table::create_async(uri.clone(), events_schema())
+        .await
+        .context("create default v3 table")?;
+    assert_eq!(t1.get_format_version(), 3);
+    assert_eq!(t1.write_mode(), "files");
+
+    let t2 = benodb::core::table::TableBuilder::new(uri.clone())
+        .with_index_all(false)
+        .build_async()
+        .await
+        .context("open second handle")?;
+    assert_eq!(t2.get_format_version(), 3);
+    assert_eq!(t2.write_mode(), "files");
+
+    let make_batch = |ids: Vec<i32>| -> Result<RecordBatch> {
+        let len = ids.len();
+        Ok(RecordBatch::try_new(
+            events_schema(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(vec!["x"; len])),
+                Arc::new(Float32Array::from(vec![0.5f32; len])),
+            ],
+        )?)
+    };
+
+    let e1 = t1
+        .stage_data_files_async(vec![make_batch(vec![1, 2, 3])?])
+        .await?;
+    let e2 = t2
+        .stage_data_files_async(vec![make_batch(vec![10, 20])?])
+        .await?;
+    let e3 = t1
+        .stage_data_files_async(vec![make_batch(vec![100, 101, 102, 103])?])
+        .await?;
+
+    let (r1, r2, r3) = tokio::join!(
+        t1.commit_staged_entries_async(e1),
+        t2.commit_staged_entries_async(e2),
+        t1.commit_staged_entries_async(e3),
+    );
+    r1?;
+    r2?;
+    r3?;
+
+    let mm = benodb::core::manifest::ManifestManager::new(t1.store.clone(), "", &uri);
+    let (_manifest, entries, _) = mm.load_latest_full().await?;
+    assert_eq!(entries.len(), 3, "expected all 3 staged files committed");
+
+    let mut ranges: Vec<(i64, i64)> = Vec::new();
+    let mut total_rows = 0i64;
+    for e in &entries {
+        let start = e
+            .first_row_id
+            .context("every V3 staged manifest entry must receive first_row_id at commit")?;
+        let end = start + e.record_count;
+        ranges.push((start, end));
+        total_rows += e.record_count;
+    }
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        assert!(
+            pair[0].1 <= pair[1].0,
+            "V3 staged row-id ranges overlap: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    let meta = benodb::core::metadata::TableMetadata::load_latest(t1.store.as_ref()).await?;
+    assert_eq!(meta.format_version, 3);
+    assert_eq!(meta.next_row_id, Some(total_rows));
+
+    assert_eq!(
+        read_ids(&t1).await?,
+        vec![1, 2, 3, 10, 20, 100, 101, 102, 103]
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v3_upgrade_format_version_assigns_row_ids_without_rewrite() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let uri = table_uri(&tmp.path().join("v2_to_v3"));
+
+    let store = benodb::core::storage::create_object_store(&uri)?;
+    let mm = benodb::core::manifest::ManifestManager::new(store.clone(), "", &uri);
+    let manifest_schema = benodb::core::manifest::Schema::from_arrow(&events_schema(), 1);
+    let mut genesis = benodb::core::manifest::Manifest::new_with_schema(
+        1,
+        vec![],
+        None,
+        vec![manifest_schema.clone()],
+        1,
+    );
+    genesis.format_version = 2;
+    mm.commit_manifest(genesis).await?;
+    let mut metadata = benodb::core::metadata::TableMetadata::new(
+        2,
+        uuid::Uuid::new_v4().to_string(),
+        uri.clone(),
+        manifest_schema,
+        benodb::core::manifest::PartitionSpec::default(),
+        benodb::core::manifest::SortOrder::default(),
+    );
+    metadata.save_to_store(store.as_ref(), 1).await?;
+
+    let table = benodb::core::table::TableBuilder::new(uri.clone())
+        .with_index_all(false)
+        .build_async()
+        .await?;
+    assert_eq!(table.get_format_version(), 2);
+    table.write_async(vec![events_batch()?]).await?;
+    table.commit_async().await?;
+    table.wait_for_background_tasks_async().await?;
+
+    let (_m_before, entries_before, _) = mm.load_latest_full().await?;
+    assert_eq!(entries_before.len(), 1);
+    let orig_file = entries_before[0].file_path.clone();
+    assert!(entries_before[0].first_row_id.is_none());
+
+    // Metadata-only upgrade (empty write buffer).
+    table.upgrade_format_version_async(3).await?;
+    assert_eq!(table.get_format_version(), 3);
+
+    let (m_after, entries_after, _) = mm.load_latest_full().await?;
+    assert_eq!(m_after.format_version, 3);
+    assert_eq!(entries_after.len(), 1);
+    assert_eq!(
+        entries_after[0].file_path, orig_file,
+        "upgrade_format_version must not rewrite data files"
+    );
+    assert_eq!(entries_after[0].first_row_id, Some(0));
+
+    let meta = benodb::core::metadata::TableMetadata::load_latest(store.as_ref()).await?;
+    assert_eq!(meta.format_version, 3);
+    assert_eq!(meta.next_row_id, Some(3));
+    assert_eq!(read_ids(&table).await?, vec![1, 2, 3]);
+
+    // Downgrade must be rejected.
+    assert!(table.upgrade_format_version_async(2).await.is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v3_compaction_preserves_row_id_and_last_updated_sequence_number() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let uri = table_uri(&tmp.path().join("v3_compact_lineage"));
+
+    let table = benodb::core::table::Table::create_async(uri.clone(), events_schema())
+        .await
+        .context("create default v3 table")?;
+    assert_eq!(table.get_format_version(), 3);
+
+    for (id, name) in [(1, "a"), (2, "b"), (3, "c")] {
+        let batch = RecordBatch::try_new(
+            events_schema(),
+            vec![
+                Arc::new(Int32Array::from(vec![id])),
+                Arc::new(StringArray::from(vec![name])),
+                Arc::new(Float32Array::from(vec![0.1f32])),
+            ],
+        )?;
+        table.write_async(vec![batch]).await?;
+        table.commit_async().await?;
+    }
+    table.wait_for_background_tasks_async().await?;
+
+    // Read physical (id, _row_id, _last_updated_sequence_number) directly from
+    // the live Parquet data files (filtering out deleted positions via the
+    // table's live delete artifacts).
+    async fn read_lineage(
+        tbl: &benodb::core::table::Table,
+        uri: &str,
+        root: &std::path::Path,
+    ) -> Result<Vec<(i32, i64, i64)>> {
+        let mm = benodb::core::manifest::ManifestManager::new(tbl.store.clone(), "", uri);
+        let (_m, entries, _) = mm.load_latest_full().await?;
+        let live_ids: std::collections::HashSet<i32> = read_ids(tbl).await?.into_iter().collect();
+        let mut out = Vec::new();
+        for e in &entries {
+            let rel = e
+                .file_path
+                .strip_prefix(uri.trim_end_matches('/'))
+                .unwrap_or(&e.file_path)
+                .trim_start_matches('/');
+            let full = root.join(rel);
+            let file = std::fs::File::open(&full)
+                .with_context(|| format!("open parquet {}", full.display()))?;
+            let builder =
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)?;
+            for batch in builder.build()? {
+                let b = batch?;
+                let ids = b
+                    .column_by_name("id")
+                    .context("missing id")?
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .context("id Int32")?;
+                let rids = b
+                    .column_by_name("_row_id")
+                    .context("missing _row_id in physical parquet")?
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .context("_row_id Int64")?;
+                let seqs = b
+                    .column_by_name("_last_updated_sequence_number")
+                    .context("missing _last_updated_sequence_number in physical parquet")?
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .context("seq Int64")?;
+                for i in 0..b.num_rows() {
+                    let id = ids.value(i);
+                    if live_ids.contains(&id) {
+                        out.push((id, rids.value(i), seqs.value(i)));
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    let tbl_root = tmp.path().join("v3_compact_lineage");
+    table.delete_async("id = 2").await?;
+    let before = read_lineage(&table, &uri, &tbl_root).await?;
+    assert_eq!(before.len(), 2);
+
+    table
+        .rewrite_data_files_async(Some(benodb::core::compaction::CompactionOptions {
+            min_file_size_bytes: 1024 * 1024,
+            ..Default::default()
+        }))
+        .await?;
+
+    let after = read_lineage(&table, &uri, &tbl_root).await?;
+    assert_eq!(
+        after, before,
+        "compaction must preserve per-row _row_id and _last_updated_sequence_number"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v3_delete_by_keys_and_mor_merge_coalesce_to_single_dv() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let uri = table_uri(&tmp.path().join("v3_dv_merge_keys"));
+
+    let table = benodb::core::table::Table::create_async(uri.clone(), events_schema())
+        .await
+        .context("create default v3 table")?;
+    table.set_primary_key_async(vec!["id".to_string()]).await?;
+
+    let initial = RecordBatch::try_new(
+        events_schema(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
+            Arc::new(StringArray::from(vec!["a", "b", "c", "d", "e"])),
+            Arc::new(Float32Array::from(vec![0.1f32, 0.2, 0.3, 0.4, 0.5])),
+        ],
+    )?;
+    table.write_async(vec![initial]).await?;
+    table.commit_async().await?;
+    table.wait_for_background_tasks_async().await?;
+
+    let mm = benodb::core::manifest::ManifestManager::new(table.store.clone(), "", &uri);
+    let (_m0, entries0, _) = mm.load_latest_full().await?;
+    let orig_file = entries0[0].file_path.clone();
+
+    // Delete key 2 via `delete_by_keys_async`.
+    table.delete_by_keys_async("id", &["2".to_string()]).await?;
+
+    // MoR merge updating key 4 in the same segment.
+    let upd = RecordBatch::try_new(
+        events_schema(),
+        vec![
+            Arc::new(Int32Array::from(vec![4])),
+            Arc::new(StringArray::from(vec!["d2"])),
+            Arc::new(Float32Array::from(vec![0.9f32])),
+        ],
+    )?;
+    let table_for_merge = table.clone();
+    tokio::task::spawn_blocking(move || {
+        table_for_merge.merge(
+            vec![upd],
+            "id",
+            benodb::core::table::merge::MergeMode::MergeOnRead,
+        )
+    })
+    .await??;
+
+    let (manifest, _entries, _) = mm.load_latest_full().await?;
+    let dvs_for_orig = manifest
+        .delete_files
+        .iter()
+        .filter(|df| match &df.content {
+            benodb::core::manifest::DeleteContent::DeletionVector {
+                referenced_data_file: Some(rf),
+                ..
+            } => rf.ends_with(orig_file.rsplit('/').next().unwrap_or(orig_file.as_str())),
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        dvs_for_orig, 1,
+        "delete_by_keys + MoR merge must coalesce to exactly 1 DV for the original file, got {dvs_for_orig}"
+    );
+    assert_eq!(read_ids(&table).await?, vec![1, 3, 4, 5]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn v3_register_parquet_files_assigns_first_row_id() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let src_uri = table_uri(&tmp.path().join("src"));
+    let dst_uri = table_uri(&tmp.path().join("dst"));
+
+    // Stage one compliant Parquet file via `src` (same schema / field IDs).
+    let src = benodb::core::table::Table::create_async(src_uri.clone(), events_schema()).await?;
+    let staged = src.stage_data_files_async(vec![events_batch()?]).await?;
+    assert_eq!(staged.len(), 1);
+    let src_file = tmp.path().join("src").join(&staged[0].file_path);
+
+    let dst = benodb::core::table::Table::create_async(dst_uri.clone(), events_schema()).await?;
+    assert_eq!(dst.get_format_version(), 3);
+    let dst_file = tmp.path().join("dst").join("ext_seg.parquet");
+    std::fs::copy(&src_file, &dst_file)?;
+
+    let registered = dst
+        .register_parquet_files_async(&["ext_seg.parquet".to_string()])
+        .await?;
+    assert_eq!(registered.len(), 1);
+
+    let mm = benodb::core::manifest::ManifestManager::new(dst.store.clone(), "", &dst_uri);
+    let (_m, entries, _) = mm.load_latest_full().await?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].first_row_id, Some(0));
+
+    let meta = benodb::core::metadata::TableMetadata::load_latest(dst.store.as_ref()).await?;
+    assert_eq!(meta.next_row_id, Some(3));
+    assert_eq!(read_ids(&dst).await?, vec![1, 2, 3]);
 
     Ok(())
 }

@@ -3691,6 +3691,7 @@ mod cluster_delete_gate_tests {
             partition_values: Default::default(),
             record_count: 1,
             file_size_bytes: 16,
+            sequence_number: None,
         }
     }
 

@@ -2029,6 +2029,14 @@ impl PyTable {
         self.table.set_format_version(version);
     }
 
+    /// Upgrade the table's Iceberg format version in place (metadata-only).
+    /// Upgrading V2 -> V3 assigns `first_row_id` to existing entries lacking
+    /// one and initializes `next_row_id` without rewriting Parquet data files.
+    fn upgrade_format_version(&self, py: Python<'_>, version: i32) -> PyResult<()> {
+        py.detach(|| self.table.upgrade_format_version(version))
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err((e.to_string(),)))
+    }
+
     /// Update the table's partition specification
     fn update_spec(&self, py: Python<'_>, fields: Vec<PyPartitionField>) -> PyResult<()> {
         let rust_fields: Vec<crate::core::manifest::PartitionField> = fields

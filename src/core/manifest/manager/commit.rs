@@ -910,14 +910,56 @@ impl ManifestManager {
             // global list (deduped by path) and clear the per-entry view so it
             // is never persisted. This breaks the read-attach -> commit-persist
             // cycle that previously grew the list without bound.
+            //
+            // For Iceberg V3 deletion vectors, any incoming DV targeting a data
+            // file supersedes prior DVs for that same data file so every
+            // snapshot keeps at most one DV per data file.
             let mut global_delete_files: Vec<crate::core::manifest::DeleteFile> =
                 current_manifest.delete_files.clone();
+            let incoming_dv_targets: HashSet<String> = add_entries
+                .iter()
+                .flat_map(|e| e.delete_files.iter())
+                .filter_map(|df| match &df.content {
+                    crate::core::manifest::DeleteContent::DeletionVector {
+                        referenced_data_file: Some(ref_file),
+                        ..
+                    } => Some(self.relativize_path(ref_file)),
+                    _ => None,
+                })
+                .collect();
+            if !incoming_dv_targets.is_empty() {
+                global_delete_files.retain(|df| match &df.content {
+                    crate::core::manifest::DeleteContent::DeletionVector {
+                        referenced_data_file: Some(ref_file),
+                        ..
+                    } => !incoming_dv_targets.contains(&self.relativize_path(ref_file)),
+                    _ => true,
+                });
+            }
             let mut seen_delete_paths: std::collections::HashSet<String> = global_delete_files
                 .iter()
                 .map(|d| d.file_path.clone())
                 .collect();
             for entry in add_entries {
                 for df in &entry.delete_files {
+                    if let crate::core::manifest::DeleteContent::DeletionVector {
+                        referenced_data_file: Some(ref_file),
+                        ..
+                    } = &df.content
+                    {
+                        let target_rel = self.relativize_path(ref_file);
+                        global_delete_files.retain(|existing| match &existing.content {
+                            crate::core::manifest::DeleteContent::DeletionVector {
+                                referenced_data_file: Some(existing_ref),
+                                ..
+                            } => self.relativize_path(existing_ref) != target_rel,
+                            _ => true,
+                        });
+                        seen_delete_paths = global_delete_files
+                            .iter()
+                            .map(|d| d.file_path.clone())
+                            .collect();
+                    }
                     if seen_delete_paths.insert(df.file_path.clone()) {
                         global_delete_files.push(df.clone());
                     }
@@ -3050,6 +3092,7 @@ mod tests {
                 file_size_bytes: 16,
                 record_count: 1,
                 partition_values: HashMap::new(),
+                sequence_number: None,
             });
 
         let mut active = HashSet::new();
@@ -3682,6 +3725,7 @@ mod tests {
             file_size_bytes: 16,
             record_count: 1,
             partition_values: HashMap::new(),
+            sequence_number: None,
         });
         manager
             .commit(std::slice::from_ref(&entry), &[], CommitMetadata::default())
@@ -3805,6 +3849,50 @@ mod tests {
                 .properties
                 .contains_key(crate::core::manifest::COMMIT_IDS_KEY),
             "the converged head must carry a receipt window"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commit_supersedes_prior_dv_for_same_data_file() -> Result<()> {
+        let store = Arc::new(InMemory::new());
+        let root = "memory:///dv_supersede";
+        let manager = ManifestManager::new(store, "", root);
+
+        let dv = |name: &str| crate::core::manifest::DeleteFile {
+            file_path: format!("{root}/{name}"),
+            content: crate::core::manifest::DeleteContent::DeletionVector {
+                puffin_file_path: format!("{root}/{name}"),
+                referenced_data_file: Some(format!("{root}/seg_1.parquet")),
+                content_offset: 0,
+                content_size_in_bytes: 10,
+            },
+            file_size_bytes: 10,
+            record_count: 1,
+            partition_values: HashMap::new(),
+            sequence_number: None,
+        };
+
+        let mut e1 = ManifestEntry {
+            file_path: format!("{root}/seg_1.parquet"),
+            file_size_bytes: 100,
+            record_count: 5,
+            ..Default::default()
+        };
+        e1.delete_files.push(dv("del-dv-1.puffin"));
+        manager
+            .commit(std::slice::from_ref(&e1), &[], CommitMetadata::default())
+            .await?;
+
+        let mut e2 = e1.clone();
+        e2.delete_files = vec![dv("del-dv-2.puffin")];
+        let landed = manager
+            .commit(std::slice::from_ref(&e2), &[], CommitMetadata::default())
+            .await?;
+        assert_eq!(landed.delete_files.len(), 1);
+        assert_eq!(
+            landed.delete_files[0].file_path,
+            format!("{root}/del-dv-2.puffin")
         );
         Ok(())
     }

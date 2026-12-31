@@ -43,6 +43,8 @@ pub struct DeleteFile {
     pub record_count: i64,
     #[serde(default)]
     pub partition_values: HashMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_number: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

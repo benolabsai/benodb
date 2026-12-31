@@ -165,7 +165,7 @@ impl Table {
                     .cloned();
 
                 let raw_fv = self.get_format_version().max(manifest.format_version);
-                let effective_fv = if raw_fv == 0 { 2 } else { raw_fv };
+                let effective_fv = if raw_fv == 0 { 3 } else { raw_fv };
                 let entry_row_id_base: i64 = candidate_entries
                     .iter()
                     .filter_map(|e| e.first_row_id.map(|f| f + e.record_count))

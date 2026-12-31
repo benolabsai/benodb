@@ -1,5 +1,26 @@
 ## [0.21.0] - 2026-12-31 (Developer Preview)
 
+### Changed
+
+- **Iceberg V3 is now the default table format (`crates/benodb-iceberg/src/writer.rs`, `src/core/manifest/types.rs`, `src/core/metadata.rs`, `src/core/table/mod.rs`, `src/core/table/write.rs`, `src/core/table/merge.rs`, `src/core/table/stage.rs`, `src/bin/iceberg_rest.rs`)**:
+  - Newly created tables default to `format_version = 3` with `next_row_id = 0`. Existing V2 tables stay on V2 until explicitly upgraded.
+  - Added `Table::upgrade_format_version(version)` / `upgrade_format_version_async(version)` (and Python binding) for metadata-only V2 to V3 upgrades that assign `first_row_id` to entries lacking one and initialize `next_row_id` without rewriting Parquet data files (previously `table.format_version = 3; table.commit()` silently returned early on an empty write buffer).
+- **Iceberg V3 deletion-vector coalescing (`crates/benodb-iceberg/src/delete.rs`, `src/core/merge.rs`, `src/core/table/maintenance.rs`, `src/core/manifest/manager/commit.rs`)**:
+  - Added `write_coalesced_deletion_vector_puffin()`, which fetches and unions any prior `deletion-vector-v1` blobs targeting the same data file with new positions (failing closed on fetch/decode errors so deletes are never resurrected) and replaces prior DVs instead of appending. Manifest commits now enforce at most one live DV per data file per snapshot.
+- **Iceberg V3 staged writes and `register_parquet_files` (`src/core/table/stage.rs`)**:
+  - Enabled `write_mode() == "files"` for V3 tables. `commit_staged_entries_async()` assigns contiguous, non-overlapping `first_row_id` ranges at commit time under `expected_version` OCC, retrying on `ManifestVersionMismatch`. Removed the V2-only guard in `register_parquet_files_async()`.
+- **Compaction V3 row-lineage preservation (`src/core/compaction.rs`)**:
+  - Compaction reads V3 bins without stripping `_row_id` or `_last_updated_sequence_number`, preserves both columns across compacted output segments when present on all inputs, and stamps `first_row_id` to the minimum surviving `_row_id`.
+- **Docs accuracy & Alpha status alignment (`docs/ICEBERG_COMPATIBILITY.md`, `docs/source/guides/ICEBERG_STORAGE.md`, `docs/source/guides/INSTALLATION.md`, `docs/source/guides/adr_008.md`, `docs/ROADMAP.md`, `docs/source/guides/PRODUCTION_READINESS_ASSESSMENT.md`, `README.md`)**:
+  - Removed overstated `"100% spec-compliant"` and checked-off default-value claims; explicitly documented bounded V3 scope and unimplemented V3 features (`variant`, `geometry`/`geography`, `unknown` Arrow execution, table encryption, multi-arg transforms, runtime `initial-default`/`write-default` materialization).
+  - Updated remaining stale Beta labels in `ROADMAP.md` and `PRODUCTION_READINESS_ASSESSMENT.md` to Developer Preview (`3 - Alpha`).
+- **Iceberg V2 compatibility fixes (`crates/benodb-iceberg/src/{manifest_types,schema,transform,writer}.rs`, `src/core/manifest/types.rs`, `src/core/manifest/manager/load.rs`)**:
+  - Preserved `sequence_number` on `DeleteFile` and enforced Iceberg V2 delete applicability (`data_seq < del_seq` for equality deletes, `data_seq <= del_seq` for position deletes and DVs) so re-inserted rows after an equality delete are never dropped.
+  - Fixed `transform.rs`: UTF-8 `truncate(W)` now slices on Unicode code-point boundaries instead of bytes; integer/decimal truncation uses `rem_euclid` floor math; pre-1970 temporal transforms use `div_euclid`; added `Binary`/`FixedSizeBinary`/`Timestamp` bucketing and `Binary`/`FixedSizeBinary`/`Decimal128` truncation; zero widths/bucket counts return `null` instead of panicking on `% 0`; unsupported bucket types return `null` instead of bucket `0`.
+  - Fixed `schema.rs`: Iceberg `"uuid"` now maps to `FixedSizeBinary(16)` instead of `Utf8`.
+  - Fixed legacy `write_manifest_file()` in `writer.rs` to write `"data"` (not `"0"`) for Avro `content` metadata and populate `null_value_counts`, `lower_bounds`, and `upper_bounds`.
+  - Disclosed omitted optional V2 stats (`column_sizes`, `value_counts`, `nan_value_counts`), omitted `split_offsets`/`key_metadata`/`sort_order_id`, unemitted `DELETED` (`status = 2`) entries, and read-only equality delete status in `docs/ICEBERG_COMPATIBILITY.md`.
+
 ### Added
 
 - **Opt-in disposable global-graph overlay over `cluster-codes`

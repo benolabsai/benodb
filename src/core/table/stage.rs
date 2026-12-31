@@ -20,9 +20,13 @@
 //! driver accepted are ever committed, and the uncommitted files become orphans
 //! for `remove_orphan_files`.
 //!
-//! `Table::write_mode` says whether a table supports this: `format_version = 3`
-//! tables do not, because `_row_id` is assigned from the manifest head and two
-//! tasks staging concurrently would hand out overlapping ids.
+//! Both V2 and V3 tables support staged writes. For Iceberg V3 tables,
+//! `first_row_id` is assigned at commit time inside
+//! [`Table::commit_staged_entries_async`] under optimistic concurrency control
+//! (`expected_version`), retrying against the new manifest head whenever a
+//! concurrent writer lands first so row-id ranges never overlap. Staged Parquet
+//! files inherit `_row_id` and `_last_updated_sequence_number` from the
+//! manifest entry per the Iceberg V3 row-lineage specification.
 
 use anyhow::{Context, Result};
 use arrow::array::Array;
@@ -41,16 +45,11 @@ impl Table {
     ///
     /// * `"files"` — tasks may write data files, the driver commits their
     ///   entries ([`Table::stage_data_files_async`] /
-    ///   [`Table::commit_staged_entries_async`]).
-    /// * `"buffered"` — the table needs commit-time coordination a task cannot
-    ///   provide (`format_version = 3` row-id assignment), so writes must go
-    ///   through `write_async` + `commit_async`.
+    ///   [`Table::commit_staged_entries_async`]). Supported for both V2 and V3
+    ///   tables; V3 assigns non-overlapping `first_row_id` ranges at commit
+    ///   time under optimistic concurrency control.
     pub fn write_mode(&self) -> &'static str {
-        if self.get_format_version() >= 3 {
-            "buffered"
-        } else {
-            "files"
-        }
+        "files"
     }
 
     /// Write `batches` as data files with their indexes and return the manifest
@@ -230,6 +229,9 @@ impl Table {
         let entry_count = entries.len();
 
         let mut new_manifest = None;
+        let mut v3_first_row_id: Option<i64> = None;
+        let mut v3_added_rows: Option<i64> = None;
+        let mut v3_next_row_id: Option<i64> = None;
         let max_commit_attempts = 50;
 
         for attempt in 0..max_commit_attempts {
@@ -240,12 +242,17 @@ impl Table {
                 Vec::new()
             };
 
+            let raw_fv = self
+                .get_format_version()
+                .max(latest_manifest.format_version);
+            let effective_fv = if raw_fv == 0 { 3 } else { raw_fv };
+
             let existing_paths: std::collections::HashSet<String> = existing_entries
                 .iter()
                 .map(|e| normalize_rel(&e.file_path))
                 .collect();
 
-            let pending_entries: Vec<ManifestEntry> = entries
+            let mut pending_entries: Vec<ManifestEntry> = entries
                 .iter()
                 .filter(|e| !existing_paths.contains(&normalize_rel(&e.file_path)))
                 .cloned()
@@ -258,6 +265,22 @@ impl Table {
                     self.uri,
                     latest_manifest.version
                 );
+                if effective_fv >= 3 {
+                    let entry_rels: std::collections::HashSet<String> = entries
+                        .iter()
+                        .map(|e| normalize_rel(&e.file_path))
+                        .collect();
+                    let matched: Vec<&ManifestEntry> = existing_entries
+                        .iter()
+                        .filter(|e| entry_rels.contains(&normalize_rel(&e.file_path)))
+                        .collect();
+                    v3_first_row_id = matched.iter().filter_map(|e| e.first_row_id).min();
+                    v3_added_rows = Some(matched.iter().map(|e| e.record_count).sum());
+                    v3_next_row_id = matched
+                        .iter()
+                        .filter_map(|e| e.first_row_id.map(|f| f + e.record_count))
+                        .max();
+                }
                 new_manifest = Some(latest_manifest);
                 break;
             }
@@ -267,16 +290,48 @@ impl Table {
                     .await?;
             }
 
+            let (attempt_first_row_id, attempt_added_rows, attempt_next_row_id) =
+                if effective_fv >= 3 {
+                    let entry_row_id_base: i64 = existing_entries
+                        .iter()
+                        .filter_map(|e| e.first_row_id.map(|f| f + e.record_count))
+                        .max()
+                        .unwrap_or(0);
+                    let metadata_next_row_id =
+                        crate::core::metadata::TableMetadata::load_latest(self.store.as_ref())
+                            .await
+                            .ok()
+                            .and_then(|m| m.next_row_id)
+                            .unwrap_or(0);
+                    let row_id_base = entry_row_id_base.max(metadata_next_row_id);
+                    let mut next_id = row_id_base;
+                    let mut added_rows = 0i64;
+                    for entry in &mut pending_entries {
+                        // Assign contiguous, non-overlapping Iceberg V3 row-id
+                        // ranges at commit time; Parquet files without a
+                        // physical `_row_id` inherit `first_row_id + pos`.
+                        entry.first_row_id = Some(next_id);
+                        next_id += entry.record_count.max(0);
+                        added_rows += entry.record_count.max(0);
+                    }
+                    (Some(row_id_base), Some(added_rows), Some(next_id))
+                } else {
+                    (None, None, None)
+                };
+
             if let Some(ref guard) = _cross_process_guard {
                 guard.verify_valid().await?;
             }
 
             let commit_metadata = crate::core::manifest::CommitMetadata {
-                expected_version: if !pk_columns.is_empty() {
+                // Serialize V3 commits under OCC even without primary keys so
+                // concurrent staged commits never assign overlapping row IDs.
+                expected_version: if !pk_columns.is_empty() || effective_fv >= 3 {
                     Some(latest_ver)
                 } else {
                     None
                 },
+                format_version: Some(effective_fv),
                 publication_fence: _cross_process_guard.as_ref().map(|g| g.fencing_verifier()),
                 ..Default::default()
             };
@@ -286,6 +341,9 @@ impl Table {
                 .await
             {
                 Ok(manifest) => {
+                    v3_first_row_id = attempt_first_row_id;
+                    v3_added_rows = attempt_added_rows;
+                    v3_next_row_id = attempt_next_row_id;
                     new_manifest = Some(manifest);
                     break;
                 }
@@ -297,7 +355,7 @@ impl Table {
                 {
                     tracing::debug!(
                         attempt,
-                        "Concurrent manifest publication detected; reloading manifest and re-validating primary keys"
+                        "Concurrent manifest publication detected; reloading manifest and re-validating primary keys / V3 row-id ranges"
                     );
                     let delay_ms = 10 + (rand::random::<u64>() % 25);
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -315,7 +373,14 @@ impl Table {
         })?;
 
         self.ensure_table_metadata_async(&new_manifest).await?;
-        self.publish_snapshot_async(&new_manifest, "append").await?;
+        self.publish_snapshot_with_lineage_async(
+            &new_manifest,
+            "append",
+            v3_first_row_id,
+            v3_added_rows,
+            v3_next_row_id,
+        )
+        .await?;
 
         tracing::info!(
             "Committed {} staged data file(s) ({} rows) to {} as snapshot v{}",
@@ -720,7 +785,7 @@ impl Table {
         let uri_clone = self.uri.clone();
         let manifest_clone = new_manifest.clone();
         let raw_fv = self.get_format_version().max(new_manifest.format_version);
-        let eff_fv = if raw_fv == 0 { 2 } else { raw_fv };
+        let eff_fv = if raw_fv == 0 { 3 } else { raw_fv };
 
         crate::core::metadata::TableMetadata::commit_update_atomic(
             self.store.as_ref(),
@@ -774,7 +839,8 @@ impl Table {
     ///   across row groups), `file_size_bytes` from the object metadata;
     /// * for a partitioned table the hive segments `name=value` supply the
     ///   partition values;
-    /// * format version 2 tables only (v3 assigns `_row_id` at commit);
+    /// * both format version 2 and 3 tables (V3 assigns non-overlapping
+    ///   `first_row_id` ranges at commit time under OCC);
     /// * the whole batch lands in **one** manifest commit (reusing
     ///   [`Table::commit_staged_entries_async`], which also skips
     ///   already-registered paths and enforces the primary-key invariant —
@@ -805,12 +871,6 @@ impl Table {
                     "register_parquet_files: table has no schema — create the table with a schema first"
                 )
             })?;
-        if manifest.format_version >= 3 {
-            anyhow::bail!(
-                "register_parquet_files: format version {} assigns _row_id at commit; in-place registration supports format version 2 tables",
-                manifest.format_version
-            );
-        }
         let expected_arrow = schema.to_arrow();
         let spec = manifest.partition_spec.clone();
 

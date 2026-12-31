@@ -373,14 +373,14 @@ pub struct Manifest {
 }
 
 fn default_format_version() -> i32 {
-    2 // Default to V2 for backward compatibility
+    3 // Default to Iceberg V3
 }
 
 impl Manifest {
     pub fn new(version: u64, entries: Vec<ManifestEntry>, prev_version: Option<u64>) -> Self {
         Self {
             version,
-            format_version: 2,
+            format_version: 3,
             timestamp_ms: Utc::now().timestamp_millis(),
             manifest_list_path: None,
             entries,
@@ -413,7 +413,7 @@ impl Manifest {
             .unwrap_or(0);
         Self {
             version,
-            format_version: 2,
+            format_version: 3,
             timestamp_ms: Utc::now().timestamp_millis(),
             manifest_list_path: None,
             entries,
@@ -448,7 +448,7 @@ impl Manifest {
         let spec_id = partition_spec.spec_id;
         Self {
             version,
-            format_version: 2,
+            format_version: 3,
             timestamp_ms: Utc::now().timestamp_millis(),
             manifest_list_path: None,
             entries,
@@ -609,6 +609,7 @@ pub fn convert_iceberg_to_object(
             file_size_bytes: df.file_size_in_bytes,
             record_count: df.record_count,
             partition_values,
+            sequence_number: iceberg_entry.sequence_number,
         }))
     }
 }

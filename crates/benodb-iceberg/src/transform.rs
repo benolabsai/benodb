@@ -146,6 +146,9 @@ impl IcebergTransform {
                 }
             }
             Self::Bucket(n) => {
+                if *n == 0 {
+                    return serde_json::Value::Null;
+                }
                 let mut hash_val: u32 = 0;
                 for array in arrays {
                     let field_hash = match array.data_type() {
@@ -208,6 +211,27 @@ impl IcebergTransform {
                             let s = a.value(row_i);
                             murmur3_32_x86(s.as_bytes(), hash_val)
                         }
+                        arrow::datatypes::DataType::Binary => {
+                            let a = if let Some(arr) =
+                                array.as_any().downcast_ref::<arrow::array::BinaryArray>()
+                            {
+                                arr
+                            } else {
+                                return serde_json::Value::Null;
+                            };
+                            murmur3_32_x86(a.value(row_i), hash_val)
+                        }
+                        arrow::datatypes::DataType::FixedSizeBinary(_) => {
+                            let a = if let Some(arr) = array
+                                .as_any()
+                                .downcast_ref::<arrow::array::FixedSizeBinaryArray>(
+                            ) {
+                                arr
+                            } else {
+                                return serde_json::Value::Null;
+                            };
+                            murmur3_32_x86(a.value(row_i), hash_val)
+                        }
                         arrow::datatypes::DataType::Date32 => {
                             let a = if let Some(arr) =
                                 array.as_any().downcast_ref::<arrow::array::Date32Array>()
@@ -220,7 +244,21 @@ impl IcebergTransform {
                             let bytes = (val as i64).to_le_bytes();
                             murmur3_32_x86(&bytes, hash_val)
                         }
-                        _ => 0,
+                        arrow::datatypes::DataType::Timestamp(
+                            arrow::datatypes::TimeUnit::Microsecond,
+                            _,
+                        ) => {
+                            let a = if let Some(arr) = array
+                                .as_any()
+                                .downcast_ref::<arrow::array::TimestampMicrosecondArray>(
+                            ) {
+                                arr
+                            } else {
+                                return serde_json::Value::Null;
+                            };
+                            murmur3_32_x86(&a.value(row_i).to_le_bytes(), hash_val)
+                        }
+                        _ => return serde_json::Value::Null,
                     };
                     hash_val = field_hash;
                 }
@@ -228,6 +266,15 @@ impl IcebergTransform {
                 serde_json::json!((hash_val & 0x7FFFFFFF) % *n)
             }
             Self::Truncate(w) => {
+                if *w == 0 {
+                    return serde_json::Value::Null;
+                }
+                let truncate_utf8 = |s: &str| -> String {
+                    match s.char_indices().nth(*w as usize) {
+                        Some((byte_idx, _)) => s[..byte_idx].to_string(),
+                        None => s.to_string(),
+                    }
+                };
                 let array = arrays[0];
                 match array.data_type() {
                     arrow::datatypes::DataType::Utf8 => {
@@ -238,9 +285,7 @@ impl IcebergTransform {
                         } else {
                             return serde_json::Value::Null;
                         };
-                        let s = a.value(row_i);
-                        let limit = (*w as usize).min(s.len());
-                        serde_json::json!(&s[..limit])
+                        serde_json::json!(truncate_utf8(a.value(row_i)))
                     }
                     arrow::datatypes::DataType::LargeUtf8 => {
                         let a = if let Some(arr) = array
@@ -251,9 +296,7 @@ impl IcebergTransform {
                         } else {
                             return serde_json::Value::Null;
                         };
-                        let s = a.value(row_i);
-                        let limit = (*w as usize).min(s.len());
-                        serde_json::json!(&s[..limit])
+                        serde_json::json!(truncate_utf8(a.value(row_i)))
                     }
                     arrow::datatypes::DataType::Utf8View => {
                         let a = if let Some(arr) = array
@@ -264,9 +307,32 @@ impl IcebergTransform {
                         } else {
                             return serde_json::Value::Null;
                         };
-                        let s = a.value(row_i);
-                        let limit = (*w as usize).min(s.len());
-                        serde_json::json!(&s[..limit])
+                        serde_json::json!(truncate_utf8(a.value(row_i)))
+                    }
+                    arrow::datatypes::DataType::Binary => {
+                        let a = if let Some(arr) =
+                            array.as_any().downcast_ref::<arrow::array::BinaryArray>()
+                        {
+                            arr
+                        } else {
+                            return serde_json::Value::Null;
+                        };
+                        let b = a.value(row_i);
+                        let limit = (*w as usize).min(b.len());
+                        serde_json::json!(&b[..limit])
+                    }
+                    arrow::datatypes::DataType::FixedSizeBinary(_) => {
+                        let a = if let Some(arr) = array
+                            .as_any()
+                            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+                        {
+                            arr
+                        } else {
+                            return serde_json::Value::Null;
+                        };
+                        let b = a.value(row_i);
+                        let limit = (*w as usize).min(b.len());
+                        serde_json::json!(&b[..limit])
                     }
                     arrow::datatypes::DataType::Int32 => {
                         let a = if let Some(arr) =
@@ -277,7 +343,8 @@ impl IcebergTransform {
                             return serde_json::Value::Null;
                         };
                         let v = a.value(row_i);
-                        serde_json::json!(v - (v % (*w as i32)))
+                        let width = *w as i32;
+                        serde_json::json!(v - v.rem_euclid(width))
                     }
                     arrow::datatypes::DataType::Int64 => {
                         let a = if let Some(arr) =
@@ -288,7 +355,21 @@ impl IcebergTransform {
                             return serde_json::Value::Null;
                         };
                         let v = a.value(row_i);
-                        serde_json::json!(v - (v % (*w as i64)))
+                        let width = *w as i64;
+                        serde_json::json!(v - v.rem_euclid(width))
+                    }
+                    arrow::datatypes::DataType::Decimal128(_, _) => {
+                        let a = if let Some(arr) = array
+                            .as_any()
+                            .downcast_ref::<arrow::array::Decimal128Array>()
+                        {
+                            arr
+                        } else {
+                            return serde_json::Value::Null;
+                        };
+                        let v = a.value(row_i);
+                        let width = *w as i128;
+                        serde_json::json!((v - v.rem_euclid(width)).to_string())
                     }
                     _ => serde_json::Value::Null,
                 }
@@ -326,7 +407,7 @@ impl IcebergTransform {
                         return serde_json::Value::Null;
                     };
                     let micros = a.value(row_i);
-                    let seconds = micros / 1_000_000;
+                    let seconds = micros.div_euclid(1_000_000);
                     let opt_dt = chrono::DateTime::from_timestamp(seconds, 0);
                     if let Some(dt) = opt_dt {
                         serde_json::json!(dt.year() - 1970)
@@ -369,7 +450,7 @@ impl IcebergTransform {
                         return serde_json::Value::Null;
                     };
                     let micros = a.value(row_i);
-                    let seconds = micros / 1_000_000;
+                    let seconds = micros.div_euclid(1_000_000);
                     let opt_dt = chrono::DateTime::from_timestamp(seconds, 0);
                     if let Some(dt) = opt_dt {
                         serde_json::json!((dt.year() - 1970) * 12 + (dt.month() as i32) - 1)
@@ -406,8 +487,8 @@ impl IcebergTransform {
                         return serde_json::Value::Null;
                     };
                     let micros = a.value(row_i);
-                    // Spec: input timestamp (micros) -> days from epoch
-                    serde_json::json!(micros / (1_000_000 * 60 * 60 * 24))
+                    // Spec: input timestamp (micros) -> floor days from epoch
+                    serde_json::json!(micros.div_euclid(1_000_000 * 60 * 60 * 24))
                 } else {
                     serde_json::Value::Null
                 }
@@ -429,7 +510,7 @@ impl IcebergTransform {
                         return serde_json::Value::Null;
                     };
                     let micros = a.value(row_i);
-                    serde_json::json!(micros / (1_000_000 * 60 * 60))
+                    serde_json::json!(micros.div_euclid(1_000_000 * 60 * 60))
                 } else {
                     serde_json::Value::Null
                 }
@@ -443,4 +524,103 @@ impl IcebergTransform {
 /// Aligned with official `iceberg-rust` implementation.
 pub fn murmur3_32_x86(data: &[u8], seed: u32) -> u32 {
     murmur3::murmur3_32(&mut std::io::Cursor::new(data), seed).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Int32Array, Int64Array, StringArray, TimestampMicrosecondArray};
+    use std::sync::Arc;
+
+    #[test]
+    fn truncate_utf8_uses_code_points_not_bytes() {
+        let arr = StringArray::from(vec!["aé🌍b"]);
+        let t = IcebergTransform::parse("truncate[3]");
+        assert_eq!(t.apply(&arr, 0), serde_json::json!("aé🌍"));
+    }
+
+    #[test]
+    fn truncate_integers_uses_floor_modulo() {
+        let i32_arr = Int32Array::from(vec![-1, -10, -11, 0, 9, 10, 15]);
+        let i64_arr = Int64Array::from(vec![-1i64, -11, 15]);
+        let t = IcebergTransform::parse("truncate[10]");
+        assert_eq!(t.apply(&i32_arr, 0), serde_json::json!(-10));
+        assert_eq!(t.apply(&i32_arr, 1), serde_json::json!(-10));
+        assert_eq!(t.apply(&i32_arr, 2), serde_json::json!(-20));
+        assert_eq!(t.apply(&i32_arr, 3), serde_json::json!(0));
+        assert_eq!(t.apply(&i32_arr, 4), serde_json::json!(0));
+        assert_eq!(t.apply(&i32_arr, 5), serde_json::json!(10));
+        assert_eq!(t.apply(&i32_arr, 6), serde_json::json!(10));
+        assert_eq!(t.apply(&i64_arr, 0), serde_json::json!(-10));
+        assert_eq!(t.apply(&i64_arr, 1), serde_json::json!(-20));
+        assert_eq!(t.apply(&i64_arr, 2), serde_json::json!(10));
+    }
+
+    #[test]
+    fn pre_1970_temporal_transforms_floor_toward_neg_infinity() {
+        // 1969-12-31T23:59:59.999999Z -> -1 microsecond
+        let arr = TimestampMicrosecondArray::from(vec![-1i64]);
+        assert_eq!(IcebergTransform::Year.apply(&arr, 0), serde_json::json!(-1));
+        assert_eq!(
+            IcebergTransform::Month.apply(&arr, 0),
+            serde_json::json!(-1)
+        );
+        assert_eq!(IcebergTransform::Day.apply(&arr, 0), serde_json::json!(-1));
+        assert_eq!(IcebergTransform::Hour.apply(&arr, 0), serde_json::json!(-1));
+    }
+
+    #[test]
+    fn zero_width_and_bucket_count_do_not_panic_and_unknown_type_returns_null() {
+        let i_arr = Int32Array::from(vec![42]);
+        assert_eq!(
+            IcebergTransform::Bucket(0).apply(&i_arr, 0),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            IcebergTransform::Truncate(0).apply(&i_arr, 0),
+            serde_json::Value::Null
+        );
+        let bool_arr = arrow::array::BooleanArray::from(vec![true]);
+        let arr: Arc<dyn Array> = Arc::new(bool_arr);
+        assert_eq!(
+            IcebergTransform::Bucket(8).apply(arr.as_ref(), 0),
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn truncate_binary_fixed_decimal_and_bucket_binary_fixed_timestamp() {
+        let bin = arrow::array::BinaryArray::from_vec(vec![b"abcdef".as_slice()]);
+        assert_eq!(
+            IcebergTransform::Truncate(3).apply(&bin, 0),
+            serde_json::json!([97, 98, 99])
+        );
+        let fixed = arrow::array::FixedSizeBinaryArray::try_from_iter(
+            vec![vec![1u8, 2, 3, 4, 5]].into_iter(),
+        )
+        .expect("fixed");
+        assert_eq!(
+            IcebergTransform::Truncate(2).apply(&fixed, 0),
+            serde_json::json!([1, 2])
+        );
+        let dec = arrow::array::Decimal128Array::from(vec![-1i128, 25i128])
+            .with_precision_and_scale(10, 2)
+            .expect("decimal");
+        assert_eq!(
+            IcebergTransform::Truncate(10).apply(&dec, 0),
+            serde_json::json!("-10")
+        );
+        assert_eq!(
+            IcebergTransform::Truncate(10).apply(&dec, 1),
+            serde_json::json!("20")
+        );
+
+        let b_bin = IcebergTransform::Bucket(16).apply(&bin, 0);
+        let b_fix = IcebergTransform::Bucket(16).apply(&fixed, 0);
+        let ts = TimestampMicrosecondArray::from(vec![1_700_000_000_000_000i64]);
+        let b_ts = IcebergTransform::Bucket(16).apply(&ts, 0);
+        assert!(b_bin.as_u64().is_some_and(|v| v < 16));
+        assert!(b_fix.as_u64().is_some_and(|v| v < 16));
+        assert!(b_ts.as_u64().is_some_and(|v| v < 16));
+    }
 }

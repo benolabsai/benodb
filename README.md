@@ -915,7 +915,7 @@ s3://bucket/table/
 
 ### Manifest Format
 
-**Apache Iceberg V2/V3 compliant** (Avro encoding):
+**Apache Iceberg V2 and bounded V3** (Avro encoding; new tables default to `format_version = 3`, see [`ICEBERG_COMPATIBILITY.md`](https://www.benolabsai.com/docs/guides/iceberg_compatibility.html) for unsupported V3 features):
 
 ```json
 {

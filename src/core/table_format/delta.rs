@@ -650,6 +650,7 @@ impl DeltaFormat {
             file_size_bytes: size_in_bytes.unwrap_or(0),
             record_count: dv.cardinality,
             partition_values: partition_values.clone(),
+            sequence_number: None,
         }))
     }
 

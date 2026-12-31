@@ -56,6 +56,92 @@ fn maintenance_pool() -> &'static ThreadPool {
 }
 
 impl Table {
+    /// Upgrade the table's Iceberg format version in place without rewriting
+    /// Parquet data files (metadata-only snapshot).
+    ///
+    /// Upgrading from V2 to V3 initializes `next_row_id` and assigns contiguous
+    /// `first_row_id` ranges to any existing manifest entries that lack one,
+    /// commits a new manifest carrying `format_version = 3`, publishes a
+    /// `replace` snapshot, and updates the live handle.
+    pub fn upgrade_format_version(&self, target_version: i32) -> Result<()> {
+        self.runtime()
+            .block_on(self.upgrade_format_version_async(target_version))
+    }
+
+    /// Async implementation of [`Table::upgrade_format_version`].
+    pub async fn upgrade_format_version_async(&self, target_version: i32) -> Result<()> {
+        if target_version != 2 && target_version != 3 {
+            anyhow::bail!("unsupported Iceberg format version {target_version}; expected 2 or 3");
+        }
+        let _maintenance_guard = self.locks.maintenance_lock.write().await;
+        let _commit_guard = self.locks.commit_lock.lock().await;
+
+        let manifest_manager = ManifestManager::new(self.store.clone(), "", &self.uri);
+        let (latest_manifest, existing_entries_arc, latest_ver) =
+            manifest_manager.load_latest_direct_full_arc().await?;
+        let existing_entries = existing_entries_arc.as_ref();
+        let current_fv = self
+            .get_format_version()
+            .max(latest_manifest.format_version);
+        if current_fv > target_version {
+            anyhow::bail!(
+                "cannot downgrade Iceberg format version from {current_fv} to {target_version}"
+            );
+        }
+        if latest_manifest.format_version >= target_version {
+            self.set_format_version(target_version);
+            return Ok(());
+        }
+
+        let mut updated_entries = Vec::new();
+        let (v3_first_row_id, v3_added_rows, v3_next_row_id) = if target_version >= 3 {
+            let entry_row_id_base: i64 = existing_entries
+                .iter()
+                .filter_map(|e| e.first_row_id.map(|f| f + e.record_count))
+                .max()
+                .unwrap_or(0);
+            let metadata_next_row_id =
+                crate::core::metadata::TableMetadata::load_latest(self.store.as_ref())
+                    .await
+                    .ok()
+                    .and_then(|m| m.next_row_id)
+                    .unwrap_or(0);
+            let mut next_id = entry_row_id_base.max(metadata_next_row_id);
+            for mut entry in existing_entries.iter().cloned() {
+                if entry.first_row_id.is_none() {
+                    entry.first_row_id = Some(next_id);
+                    next_id += entry.record_count.max(0);
+                    updated_entries.push(entry);
+                }
+            }
+            (Some(next_id), Some(0), Some(next_id))
+        } else {
+            (None, None, None)
+        };
+
+        let new_manifest = manifest_manager
+            .commit(
+                &updated_entries,
+                &[],
+                crate::core::manifest::CommitMetadata {
+                    format_version: Some(target_version),
+                    expected_version: Some(latest_ver),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        self.publish_snapshot_with_lineage_async(
+            &new_manifest,
+            "replace",
+            v3_first_row_id,
+            v3_added_rows,
+            v3_next_row_id,
+        )
+        .await?;
+        self.set_format_version(target_version);
+        Ok(())
+    }
+
     /// Rewrite data files to optimize snapshots (Compaction)
     pub fn rewrite_data_files(&self, options: Option<CompactionOptions>) -> Result<()> {
         self.runtime()
@@ -463,7 +549,7 @@ impl Table {
                     .await?;
 
                 let mut new_entry = entry.clone();
-                new_entry.delete_files.push(delete_file);
+                Self::attach_delete_artifact(&self.uri, &mut new_entry, delete_file);
                 all_updated_entries.push(new_entry);
             } else {
                 all_updated_entries.push(entry.clone());
@@ -493,24 +579,46 @@ impl Table {
 
     /// Write a V3 `deletion-vector-v1` Puffin file for a single data file.
     ///
-    /// Thin wrapper over [`crate::core::iceberg::delete::write_deletion_vector_puffin`]
-    /// so `Table::delete_async` and `MergePlanner`'s merge-on-read path emit
-    /// byte-identical DV entries.
+    /// Thin wrapper over [`crate::core::iceberg::delete::write_coalesced_deletion_vector_puffin`]
+    /// so `Table::delete_async`, `Table::delete_by_keys_async`, and `MergePlanner`
+    /// emit byte-identical coalesced DV entries (at most one DV per data file).
     async fn write_deletion_vector_file_async(
         &self,
         entry: &crate::core::manifest::ManifestEntry,
         rel_parent: &str,
-        positions: &[i64],
+        new_deletes: &[i64],
     ) -> Result<crate::core::manifest::DeleteFile> {
-        crate::core::iceberg::delete::write_deletion_vector_puffin(
+        crate::core::iceberg::delete::write_coalesced_deletion_vector_puffin(
             &self.store,
             &self.uri,
             &entry.file_path,
             rel_parent,
-            positions,
+            &entry.delete_files,
+            new_deletes,
             &entry.partition_values,
         )
         .await
+    }
+
+    fn attach_delete_artifact(
+        root_uri: &str,
+        entry: &mut crate::core::manifest::ManifestEntry,
+        delete_file: crate::core::manifest::DeleteFile,
+    ) {
+        if matches!(
+            delete_file.content,
+            crate::core::manifest::DeleteContent::DeletionVector { .. }
+        ) {
+            let target_rel = crate::core::segment::relativize_against(root_uri, &entry.file_path);
+            entry.delete_files.retain(|df| match &df.content {
+                crate::core::manifest::DeleteContent::DeletionVector {
+                    referenced_data_file: Some(ref_file),
+                    ..
+                } => crate::core::segment::relativize_against(root_uri, ref_file) != target_rel,
+                _ => true,
+            });
+        }
+        entry.delete_files.push(delete_file);
     }
 
     /// Write the delete artifact for `entry` that marks the given physical row
@@ -716,7 +824,7 @@ impl Table {
                     .write_delete_artifact_async(&entry, &rel_parent, &new_deletes)
                     .await?;
                 let mut new_entry = entry;
-                new_entry.delete_files.push(delete_file);
+                Self::attach_delete_artifact(&self.uri, &mut new_entry, delete_file);
                 all_updated_entries.push(new_entry);
             }
         }

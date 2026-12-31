@@ -1642,7 +1642,7 @@ impl Table {
             }
 
             let raw_fv = self.get_format_version().max(head_manifest.format_version);
-            let effective_fv = if raw_fv == 0 { 2 } else { raw_fv };
+            let effective_fv = if raw_fv == 0 { 3 } else { raw_fv };
             let sequence_number = (head_ver + 1) as i64;
 
             // Consolidate batches of compatible schemas before partitioning/writing
@@ -2206,7 +2206,7 @@ impl Table {
 
         if phase < CommitPhase::IcebergPublished {
             let effective_fv = if new_manifest.format_version == 0 {
-                self.get_format_version().max(2)
+                self.get_format_version().max(3)
             } else {
                 new_manifest.format_version
             };

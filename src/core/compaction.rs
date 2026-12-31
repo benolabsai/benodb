@@ -295,6 +295,7 @@ impl Compactor {
 
         // 1. Discovery: ONLY consider segments active in the latest manifest
         let (manifest, all_entries, _) = self.manifest.load_latest_full().await?;
+        let format_version = manifest.format_version;
         let partition_spec = manifest.partition_spec.clone();
         let latest_iceberg_schema = manifest
             .schemas
@@ -399,7 +400,11 @@ impl Compactor {
                         let compactor = self.clone();
                         let pspec = partition_spec.clone();
                         let schema = latest_iceberg_schema.clone();
-                        async move { compactor.compact_bin(bin, &pspec, schema.as_ref()).await }
+                        async move {
+                            compactor
+                                .compact_bin(bin, &pspec, schema.as_ref(), format_version)
+                                .await
+                        }
                     })
                     .buffer_unordered(wave_size)
                     .collect()
@@ -537,6 +542,7 @@ impl Compactor {
         bin: Vec<crate::core::manifest::ManifestEntry>,
         partition_spec: &crate::core::manifest::PartitionSpec,
         iceberg_schema: Option<&crate::core::manifest::Schema>,
+        format_version: i32,
     ) -> Result<(Vec<crate::core::manifest::ManifestEntry>, Vec<String>)> {
         if bin.is_empty() {
             return Err(anyhow::anyhow!("Empty bin"));
@@ -575,10 +581,17 @@ impl Compactor {
                 None => "",
             };
 
-            // Compaction reads all live columns to preserve full data. Buffer
-            // each entry locally and retry transient S3/body errors from
-            // scratch so a mid-stream drop never duplicates rows or kills the
-            // entire wave.
+            // Compaction reads all live columns to preserve full data. On
+            // Iceberg V3 tables, pass `None` as the projection schema so
+            // physical `_row_id` and `_last_updated_sequence_number` columns
+            // survive compaction rather than being stripped. Buffer each entry
+            // locally and retry transient S3/body errors from scratch so a
+            // mid-stream drop never duplicates rows or kills the entire wave.
+            let read_schema = if format_version >= 3 {
+                None
+            } else {
+                target_arrow_schema.clone()
+            };
             let entry_batches = self
                 .read_entry_batches_with_retry(
                     entry,
@@ -586,7 +599,7 @@ impl Compactor {
                     segment_id,
                     &rel_parquet,
                     iceberg_schema,
-                    target_arrow_schema.clone(),
+                    read_schema,
                 )
                 .await?;
             all_batches.extend(entry_batches);
@@ -604,7 +617,64 @@ impl Compactor {
             return Ok((Vec::new(), old_paths));
         }
 
-        let schema = target_arrow_schema.unwrap_or_else(|| all_batches[0].schema());
+        let preserve_v3_lineage = format_version >= 3
+            && all_batches.iter().all(|b| {
+                b.schema().index_of("_row_id").is_ok()
+                    && b.schema().index_of("_last_updated_sequence_number").is_ok()
+            });
+        let schema = if preserve_v3_lineage {
+            let base_schema = target_arrow_schema.unwrap_or_else(|| all_batches[0].schema());
+            let mut fields: Vec<arrow::datatypes::FieldRef> =
+                base_schema.fields().iter().cloned().collect();
+            if base_schema.index_of("_row_id").is_err() {
+                fields.push(Arc::new(arrow::datatypes::Field::new(
+                    "_row_id",
+                    arrow::datatypes::DataType::Int64,
+                    false,
+                )));
+            }
+            if base_schema
+                .index_of("_last_updated_sequence_number")
+                .is_err()
+            {
+                fields.push(Arc::new(arrow::datatypes::Field::new(
+                    "_last_updated_sequence_number",
+                    arrow::datatypes::DataType::Int64,
+                    false,
+                )));
+            }
+            let effective_schema = Arc::new(arrow::datatypes::Schema::new(fields));
+            let mut aligned = Vec::with_capacity(all_batches.len());
+            for b in all_batches {
+                let mut cols = Vec::with_capacity(effective_schema.fields().len());
+                for f in effective_schema.fields() {
+                    if let Ok(idx) = b.schema().index_of(f.name()) {
+                        let col = b.column(idx);
+                        if col.data_type() == f.data_type() {
+                            cols.push(col.clone());
+                        } else {
+                            cols.push(arrow::compute::cast(col, f.data_type())?);
+                        }
+                    } else {
+                        cols.push(arrow::array::new_null_array(f.data_type(), b.num_rows()));
+                    }
+                }
+                aligned.push(arrow::record_batch::RecordBatch::try_new(
+                    effective_schema.clone(),
+                    cols,
+                )?);
+            }
+            all_batches = aligned;
+            effective_schema
+        } else {
+            if format_version >= 3 {
+                tracing::warn!(
+                    "compaction: bin of {} V3 file(s) lacks physical `_row_id`/`_last_updated_sequence_number` on one or more inputs; row lineage will remain metadata-only",
+                    bin.len()
+                );
+            }
+            target_arrow_schema.unwrap_or_else(|| all_batches[0].schema())
+        };
         let merged_batch = arrow::compute::concat_batches(&schema, &all_batches)?;
 
         let chunks = partition_spec.partition_batch(&merged_batch)?;
@@ -841,6 +911,14 @@ impl Compactor {
             }
 
             let column_stats = writer.get_stats();
+            let first_row_id = if preserve_v3_lineage {
+                chunk_batch
+                    .column_by_name("_row_id")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
+                    .and_then(arrow::compute::min)
+            } else {
+                None
+            };
 
             let entry = crate::core::manifest::ManifestEntry {
                 file_path: main_parquet_path,
@@ -856,6 +934,7 @@ impl Compactor {
                 max_clustering_score,
                 normalization_mins,
                 normalization_maxs,
+                first_row_id,
                 ..Default::default()
             };
 
@@ -1193,6 +1272,7 @@ mod tests {
                     record_count: 1,
                     file_size_bytes: 64,
                     partition_values: std::collections::HashMap::new(),
+                    sequence_number: None,
                 })
                 .collect();
             crate::core::manifest::ManifestEntry {
@@ -1235,7 +1315,33 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Field::new("val", DataType::Int32, false),
         ]));
-        let table = crate::core::table::Table::create_async(uri.clone(), schema.clone()).await?;
+        // Explicitly create a V2 table so two separate delete commits emit
+        // two uncoalesced Parquet position-delete files (V3 coalesces to 1 DV).
+        let store = crate::core::storage::create_object_store(&uri)?;
+        let mm = crate::core::manifest::ManifestManager::new(store.clone(), "", &uri);
+        let manifest_schema = crate::core::manifest::Schema::from_arrow(&schema, 1);
+        let mut genesis = crate::core::manifest::Manifest::new_with_schema(
+            1,
+            vec![],
+            None,
+            vec![manifest_schema.clone()],
+            1,
+        );
+        genesis.format_version = 2;
+        mm.commit_manifest(genesis).await?;
+        let mut meta = crate::core::metadata::TableMetadata::new(
+            2,
+            uuid::Uuid::new_v4().to_string(),
+            uri.clone(),
+            manifest_schema,
+            crate::core::manifest::PartitionSpec::default(),
+            crate::core::manifest::SortOrder::default(),
+        );
+        meta.save_to_store(store.as_ref(), 1).await?;
+        let table = crate::core::table::TableBuilder::new(uri.clone())
+            .with_index_all(false)
+            .build_async()
+            .await?;
 
         let batch = RecordBatch::try_new(
             schema.clone(),
@@ -1577,6 +1683,7 @@ mod tests {
                 vec![src_entry],
                 &crate::core::manifest::PartitionSpec::default(),
                 Some(&manifest_schema),
+                3,
             )
             .await?;
         assert_eq!(new_entries.len(), 1);

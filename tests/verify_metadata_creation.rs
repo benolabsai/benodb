@@ -27,7 +27,7 @@ async fn test_table_metadata_creation() -> anyhow::Result<()> {
     let bytes = res.bytes().await?;
 
     let metadata: serde_json::Value = serde_json::from_slice(&bytes)?;
-    assert_eq!(metadata["format-version"], 2);
+    assert_eq!(metadata["format-version"], 3);
     assert_eq!(metadata["location"], uri);
 
     // 2. Verify version-hint.text

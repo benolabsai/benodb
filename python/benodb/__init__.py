@@ -3688,6 +3688,16 @@ class Table:
     def format_version(self, value: int):
         self._inner.format_version = value
 
+    def upgrade_format_version(self, version: int):
+        """Upgrade the table's Iceberg format version in place (metadata-only).
+
+        Unlike assigning ``table.format_version = 3`` (which only takes effect
+        on the next non-empty write commit), this immediately commits a
+        metadata-only ``replace`` snapshot, assigns ``first_row_id`` to any
+        existing entries lacking one, and initializes ``next_row_id``.
+        """
+        return self._inner.upgrade_format_version(version)
+
     def wait_for_background_tasks(self):
         """Wait for all background tasks (like index building) to complete."""
         return self._inner.wait_for_background_tasks()
