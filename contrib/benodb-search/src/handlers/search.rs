@@ -1939,9 +1939,9 @@ pub async fn search_core(
             // Hybrid: BM25 + HNSW fused with RRF. Multi-field matches use the
             // first field for the keyword leg (v1, legacy behavior); pure
             // multi-field matches are OR-merged in the keyword-only path below.
-            // The core path applies the request filter during candidate
-            // generation, runs both arms against one pinned snapshot, and
-            // returns per-arm metadata.
+            // The core path applies the request filter to hydrated rows after
+            // fusion, runs both arms against one pinned snapshot, and returns
+            // per-arm metadata.
             //
             // Fetch only the page window from+size, bounded at 1000, and let
             // the core default both arm caps symmetrically to 2 * window

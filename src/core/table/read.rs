@@ -102,6 +102,20 @@ fn reorder_by_ranks(batch: RecordBatch, rank_for_row: &[usize]) -> Result<Record
     Ok(arrow::compute::take_record_batch(&batch, &indices)?)
 }
 
+fn validate_manifest_column(manifest: &Manifest, column: &str) -> Result<()> {
+    let schema = manifest
+        .schemas
+        .iter()
+        .find(|s| s.schema_id == manifest.current_schema_id)
+        .or_else(|| manifest.schemas.last());
+    if let Some(schema) = schema
+        && !schema.fields.iter().any(|f| f.name == column)
+    {
+        anyhow::bail!("Column '{column}' not found in table schema");
+    }
+    Ok(())
+}
+
 /// Default IVF probe count for a table-level vector index.
 ///
 /// Scales with the cluster count so small indexes probe most clusters (recall
@@ -2988,6 +3002,7 @@ impl Table {
         all_entries: Arc<Vec<ManifestEntry>>,
         version: u64,
     ) -> Result<Vec<ScoredResult>> {
+        validate_manifest_column(&manifest, &params.column)?;
         let start_time = std::time::Instant::now();
 
         let iceberg_schema = manifest
@@ -3212,6 +3227,7 @@ impl Table {
         manifest: Arc<Manifest>,
         all_entries: Arc<Vec<ManifestEntry>>,
     ) -> Result<Vec<ScoredResult>> {
+        validate_manifest_column(&manifest, &params.column)?;
         let start_time = std::time::Instant::now();
         let iceberg_schema = manifest
             .schemas
@@ -3535,11 +3551,10 @@ impl Table {
 
     /// Hybrid retrieval with an optional scalar predicate.
     ///
-    /// The predicate is parsed once and handed to both retrieval paths, which
-    /// push it into candidate generation (row-id bitmap intersect for the vector
-    /// path, bitmap retain before the BM25 heap truncation). This is what makes
-    /// `filter` work on the Trino/Spark `hybrid_search` surfaces instead of
-    /// being rejected or silently ignored.
+    /// The predicate is parsed once and applied as a residual filter to the
+    /// hydrated fused rows, while `outcome.results` keeps the pre-filter fused
+    /// candidate list. This is what makes `filter` work on the Trino/Spark
+    /// `hybrid_search` surfaces instead of being rejected or silently ignored.
     #[allow(clippy::too_many_arguments)]
     pub async fn hybrid_search_batches_filtered(
         &self,
@@ -3623,7 +3638,7 @@ impl Table {
         let outcome = coordinator
             .execute_hybrid(
                 self,
-                filter_expr.as_ref(),
+                None,
                 vector_params,
                 keyword_params,
                 limit,
