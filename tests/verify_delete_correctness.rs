@@ -128,7 +128,15 @@ async fn verify_delete_files_format(uri: &str, expected_min_count: usize) -> any
         let entry = entry?;
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with("del-pos-")
+            if name.starts_with("del-dv-") && name.ends_with(".puffin") {
+                count += 1;
+                println!("Found valid V3 deletion vector file: {}", name);
+                let bytes = std::fs::read(&path)?;
+                assert!(
+                    bytes.len() >= 4 && &bytes[..4] == b"PFA1",
+                    "deletion vector Puffin file must start with PFA1 magic"
+                );
+            } else if name.starts_with("del-pos-")
                 && (name.ends_with(".avro") || name.ends_with(".parquet"))
             {
                 count += 1;
