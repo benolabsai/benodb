@@ -322,6 +322,18 @@ runs per cell:
   (failing safe by keeping uninspectable files). Added tests verifying both
   pruning and retention of shared delete files referencing a still-live
   segment.
+- **Compaction single-upload, transient `PUT` retries, and incremental wave
+  commits (`src/core/compaction.rs`)**:
+  `compact_bin()` previously uploaded each compacted data Parquet file twice
+  (once before `finish_indexing()` and again in the `generated_files` loop)
+  with no retry on transient upload failures, and `rewrite_data_files()` held
+  every bin until a single commit at the very end. It now uploads the data
+  Parquet once (recording path, size, and SHA-256 checksum on the first upload),
+  retries transient `PUT` errors up to `5` times with jittered exponential
+  backoff (`500 ms` base, `10 s` cap, failing immediately on definitive errors),
+  and commits incrementally per wave of `max_concurrent_bins.max(1)` bins so
+  late failures preserve completed waves. Added unit tests covering retries,
+  definitive errors, single-upload verification, and incremental wave commits.
 
 ## [0.20.3] - 2026-12-26
 
