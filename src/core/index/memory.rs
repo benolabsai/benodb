@@ -360,7 +360,7 @@ impl InMemoryVectorIndex {
         results
     }
 
-    /// Brute-force search using the shared [`distance`] metric space so results
+    /// Brute-force search using the shared [`crate::core::index::distance`] metric space so results
     /// merge directly with [`crate::core::index::ClusterIndex`] scores (e.g.
     /// Euclidean L2 rather than squared L2, Cosine, negative InnerProduct, etc.).
     pub fn search_with_metric(
@@ -695,7 +695,10 @@ mod tests {
         )]));
         // Row 0: [3.0, 0.0], Row 1: [0.0, 4.0]
         let array = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
-            vec![Some(vec![Some(3.0), Some(0.0)]), Some(vec![Some(0.0), Some(4.0)])],
+            vec![
+                Some(vec![Some(3.0), Some(0.0)]),
+                Some(vec![Some(0.0), Some(4.0)]),
+            ],
             dim as i32,
         );
         let batch = RecordBatch::try_new(schema, vec![Arc::new(array)]).unwrap();

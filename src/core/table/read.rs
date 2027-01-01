@@ -3636,14 +3636,7 @@ impl Table {
         };
         let coordinator = HybridSearchCoordinator::new();
         let outcome = coordinator
-            .execute_hybrid(
-                self,
-                None,
-                vector_params,
-                keyword_params,
-                limit,
-                config,
-            )
+            .execute_hybrid(self, None, vector_params, keyword_params, limit, config)
             .await?;
         if outcome.results.is_empty() {
             return Ok(HybridSearchRows {

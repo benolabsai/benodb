@@ -67,8 +67,9 @@ impl Table {
                         polars_arrow::ffi::ArrowSchema,
                         arrow::ffi::FFI_ArrowSchema,
                     >(c_schema);
-                    arrow::ffi::from_ffi(ffi_arr, &ffi_schema)
-                        .with_context(|| format!("Arrow FFI import failed for column '{}'", col.name()))?
+                    arrow::ffi::from_ffi(ffi_arr, &ffi_schema).with_context(|| {
+                        format!("Arrow FFI import failed for column '{}'", col.name())
+                    })?
                 };
                 let arrow_data = arrow::array::make_array(arrow_arr);
                 fields.push(arrow::datatypes::Field::new(

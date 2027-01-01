@@ -571,8 +571,9 @@ impl PreparedPqQuery {
                             v2 += v_lut[i2];
                             v3 += v_lut[i3];
                         }
-                        for (lane, (dot, v_sq)) in
-                            [(d0, v0), (d1, v1), (d2, v2), (d3, v3)].into_iter().enumerate()
+                        for (lane, (dot, v_sq)) in [(d0, v0), (d1, v1), (d2, v2), (d3, v3)]
+                            .into_iter()
+                            .enumerate()
                         {
                             let denom = (self.q_norm_sq * v_sq).sqrt();
                             let dist = if denom > 1e-12 {

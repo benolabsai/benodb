@@ -209,9 +209,10 @@ impl Table {
     /// for this table. Overrides the process-wide `BDB_AUTO_CLUSTER_INDEX` env
     /// var (which defaults to **off**).
     pub fn set_auto_cluster_index(&self, enabled: bool) {
-        self.indexing
-            .auto_cluster_index
-            .store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+        self.indexing.auto_cluster_index.store(
+            if enabled { 2 } else { 1 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Whether automatic table-level cluster index builds are enabled for this

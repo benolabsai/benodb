@@ -1359,9 +1359,9 @@ impl<T: Clone + Send + Sync, D: Distance<T> + Send + Sync> Hnsw<T, D> {
                 break;
             }
             let diverse = selected.is_empty()
-                || !selected
-                    .iter()
-                    .any(|s| self.dist_f.eval(&cand.point_ref.v, &s.point_ref.v) <= cand.dist_to_ref);
+                || !selected.iter().any(|s| {
+                    self.dist_f.eval(&cand.point_ref.v, &s.point_ref.v) <= cand.dist_to_ref
+                });
             if diverse {
                 selected.push(cand);
             } else if self.keep_pruned {
@@ -2056,7 +2056,10 @@ mod tests {
 
         let q_nb = q.neighbours.read();
         assert_eq!(
-            q_nb[0].iter().map(|p| p.point_ref.origin_id).collect::<Vec<_>>(),
+            q_nb[0]
+                .iter()
+                .map(|p| p.point_ref.origin_id)
+                .collect::<Vec<_>>(),
             vec![2],
             "layer-0 reverse edge from a level-2 hub must land at layer 0"
         );

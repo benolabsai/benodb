@@ -941,9 +941,7 @@ impl Table {
         let f32_bytes = rows.saturating_mul(dim.saturating_mul(4).saturating_add(16));
         let f32_limit = (memory_bytes as f64 * 0.5) as u64;
         let n_lists = crate::core::index::cluster_index::auto_cluster_count(rows).max(1) as u64;
-        let probes = (((n_lists as f64).sqrt() as u64) * 5)
-            .max(16)
-            .min(n_lists);
+        let probes = (((n_lists as f64).sqrt() as u64) * 5).max(16).min(n_lists);
         let est_f32_scan_bytes = f32_bytes
             .saturating_mul(probes)
             .checked_div(n_lists)

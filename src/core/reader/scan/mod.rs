@@ -2988,6 +2988,7 @@ impl HybridReader {
         Ok(rescored)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn search_hnsw_ivf(
         &self,
         idx_info: &crate::core::manifest::IndexFile,
@@ -3053,7 +3054,7 @@ impl HybridReader {
         // optimum for 0.45 recall points.
         let explicit_probes = probes.is_some();
         let n_probe = probes.unwrap_or_else(|| {
-            let rows = self.config.record_count.unwrap_or(0).max(0) as usize;
+            let rows = self.config.record_count.unwrap_or(0) as usize;
             let derived = crate::core::resources::derived_probes_for_index(
                 hnsw_ivf.n_lists(),
                 rows,
