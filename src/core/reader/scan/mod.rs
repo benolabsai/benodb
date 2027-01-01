@@ -1509,6 +1509,10 @@ impl HybridReader {
         };
 
         // 4. Decode the selected row groups (or reuse the cached decode).
+        // Split fetch (object-store reads) from decoding (Parquet) so a phase
+        // profile can tell I/O from column decoding.
+        let mut fetch_us: u128 = 0;
+        let mut parquet_us: u128 = 0;
         let batches = match crate::core::cache::INVERTED_INDEX_CACHE
             .get_with_metrics(&sel_key, "inverted_index")
             .await
@@ -1538,10 +1542,12 @@ impl HybridReader {
                         for c in 0..rg.num_columns() {
                             let (start, l) = rg.columns()[c].byte_range();
                             if l > 0 {
+                                let t_fetch = std::time::Instant::now();
                                 let bytes = self
                                     .store
                                     .get_range(&inv_path, (off + start)..(off + start + l))
                                     .await?;
+                                fetch_us += t_fetch.elapsed().as_micros();
                                 segments.push((start, bytes));
                             }
                         }
@@ -1554,6 +1560,7 @@ impl HybridReader {
                         meta.clone(),
                         parquet::arrow::arrow_reader::ArrowReaderOptions::new(),
                     )?;
+                    let t_pq = std::time::Instant::now();
                     let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
                         chunk_reader,
                         arrow_meta,
@@ -1564,8 +1571,10 @@ impl HybridReader {
                     for batch_result in reader {
                         decoded.push(batch_result?);
                     }
+                    parquet_us += t_pq.elapsed().as_micros();
                     decoded
                 } else {
+                    let t_fetch = std::time::Instant::now();
                     let inv_bytes = match fetched_bytes {
                         Some(b) => b,
                         None => {
@@ -1573,6 +1582,8 @@ impl HybridReader {
                                 .await?
                         }
                     };
+                    fetch_us += t_fetch.elapsed().as_micros();
+                    let t_pq = std::time::Instant::now();
                     let builder =
                         parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
                             Bytes::from(inv_bytes),
@@ -1586,6 +1597,7 @@ impl HybridReader {
                     for batch_result in reader {
                         decoded.push(batch_result?);
                     }
+                    parquet_us += t_pq.elapsed().as_micros();
                     decoded
                 };
                 crate::core::cache::INVERTED_INDEX_CACHE
@@ -1792,6 +1804,8 @@ impl HybridReader {
                 column = %column,
                 terms = query_tokens.len(),
                 meta_us,
+                fetch_us,
+                parquet_us,
                 decode_us,
                 aux_us,
                 score_us,
