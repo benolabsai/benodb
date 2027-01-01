@@ -179,7 +179,7 @@ async fn reindex_upgrades_legacy_two_column_index() -> anyhow::Result<()> {
     let inv_bytes = read_puffin_blob(&puffin_path, PUFFIN_BLOB_LEXICAL_BM25);
     assert_eq!(
         inv_columns_from_bytes(&inv_bytes),
-        vec!["key", "row_ids", "positions"],
+        vec!["key", "row_ids", "positions", "block_max"],
         "freshly built index must be position-aware"
     );
 
@@ -196,7 +196,7 @@ async fn reindex_upgrades_legacy_two_column_index() -> anyhow::Result<()> {
     assert_eq!(rebuilt, 1, "one segment should be rebuilt");
     assert_eq!(
         inv_columns_from_bytes(&read_puffin_blob(&puffin_path, PUFFIN_BLOB_LEXICAL_BM25)),
-        vec!["key", "row_ids", "positions"],
+        vec!["key", "row_ids", "positions", "block_max"],
         "reindex must restore the position-aware layout"
     );
 

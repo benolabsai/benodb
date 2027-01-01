@@ -1309,6 +1309,8 @@ impl HybridSegmentWriter {
             // every query decode the whole vocabulary and every posting list, which
             // is what kept BM25 uncacheable and slow on large tables.
             const INVERTED_ROW_GROUP_TERMS: usize = 32;
+            /// Document ids per BlockMax posting block (max term frequency per block).
+            const INVERTED_BLOCK_DOCS: usize = 128;
 
             let inv_schema = std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
                 arrow::datatypes::Field::new("key", arrow::datatypes::DataType::Utf8, false),
@@ -1335,6 +1337,17 @@ impl HybridSegmentWriter {
                                     true,
                                 ),
                             )),
+                            true,
+                        ),
+                    )),
+                    false,
+                ),
+                arrow::datatypes::Field::new(
+                    "block_max",
+                    arrow::datatypes::DataType::List(std::sync::Arc::new(
+                        arrow::datatypes::Field::new(
+                            "item",
+                            arrow::datatypes::DataType::UInt32,
                             true,
                         ),
                     )),
@@ -1367,6 +1380,8 @@ impl HybridSegmentWriter {
                     let pos_inner_builder = arrow::array::UInt32Builder::new();
                     let pos_doc_builder = arrow::array::ListBuilder::new(pos_inner_builder);
                     let mut positions_builder = arrow::array::ListBuilder::new(pos_doc_builder);
+                    let bmax_value_builder = arrow::array::UInt32Builder::new();
+                    let mut block_max_builder = arrow::array::ListBuilder::new(bmax_value_builder);
 
                     let mut in_group = 0usize;
                     while in_group < INVERTED_ROW_GROUP_TERMS {
@@ -1389,7 +1404,17 @@ impl HybridSegmentWriter {
                         }
 
                         let mut last_id = 0;
+                        // Per-block maximum term frequency: block k covers docs
+                        // [k*B, (k+1)*B) of this term's postings list, so a reader
+                        // can bound the score any block can contribute and skip
+                        // blocks that cannot enter the top-k (BlockMax WAND).
+                        let mut block_max = 0u32;
+                        let mut in_block = 0usize;
                         for (row_id, positions) in doc_postings {
+                            let tf = positions.len() as u32;
+                            if tf > block_max {
+                                block_max = tf;
+                            }
                             list_builder.values().append_value(row_id - last_id);
                             last_id = row_id;
 
@@ -1398,7 +1423,17 @@ impl HybridSegmentWriter {
                                 doc_pos_builder.values().append_value(pos);
                             }
                             doc_pos_builder.append(true);
+                            in_block += 1;
+                            if in_block == INVERTED_BLOCK_DOCS {
+                                block_max_builder.values().append_value(block_max);
+                                block_max = 0;
+                                in_block = 0;
+                            }
                         }
+                        if in_block > 0 {
+                            block_max_builder.values().append_value(block_max);
+                        }
+                        block_max_builder.append(true);
                         list_builder.append(true);
                         positions_builder.append(true);
                         in_group += 1;
@@ -1412,6 +1447,7 @@ impl HybridSegmentWriter {
                             std::sync::Arc::new(key_builder.finish()),
                             std::sync::Arc::new(list_builder.finish()),
                             std::sync::Arc::new(positions_builder.finish()),
+                            std::sync::Arc::new(block_max_builder.finish()),
                         ],
                     )?;
                     writer.write(&inv_batch)?;
