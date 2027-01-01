@@ -704,3 +704,162 @@ async fn corrupt_table_epoch_fails_writes_closed() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn hybrid_pinned_arms_and_hydration_ignore_newer_commit() -> anyhow::Result<()> {
+    use crate::core::index::VectorValue;
+    use crate::core::manifest::IndexAlgorithm;
+    use crate::core::planner::VectorSearchParams;
+    use crate::core::search::{
+        HybridSearchConfig, HybridSearchCoordinator, KeywordSearchParams, ReciprocalRankFusion,
+    };
+
+    fn batch(ids: Vec<i64>, titles: Vec<&str>, vectors: [[f32; 2]; 3]) -> RecordBatch {
+        use arrow::array::ListBuilder;
+        let id_arr = arrow::array::Int64Array::from(ids);
+        let title_arr = StringArray::from(titles);
+        let mut embedding = ListBuilder::new(arrow::array::Float32Builder::new());
+        for v in vectors {
+            embedding.values().append_value(v[0]);
+            embedding.values().append_value(v[1]);
+            embedding.append(true);
+        }
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("title", DataType::Utf8, false),
+            Field::new(
+                "embedding",
+                DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+                false,
+            ),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(id_arr),
+                Arc::new(title_arr),
+                Arc::new(embedding.finish()),
+            ],
+        )
+        .expect("sample batch")
+    }
+
+    let uri = format!("memory://hybrid-pinned-{}", uuid::Uuid::new_v4());
+    let table = Table::new_async(uri).await?;
+    table
+        .write_async(vec![batch(
+            vec![1, 2, 3],
+            vec!["graph rag", "vector search", "graph database"],
+            [[1.0, 0.0], [0.0, 1.0], [0.9, 0.1]],
+        )])
+        .await?;
+    table.commit_async().await?;
+    table
+        .add_index("embedding".to_string(), IndexAlgorithm::hnsw())
+        .await?;
+    table
+        .add_index(
+            "title".to_string(),
+            IndexAlgorithm::Bm25 {
+                k1: 1.2,
+                b: 0.75,
+                tokenizer: "standard".to_string(),
+            },
+        )
+        .await?;
+    table.rebuild_index("embedding".to_string()).await?;
+    table.rebuild_index("title".to_string()).await?;
+
+    let (manifest_v1, entries_v1, version_v1) =
+        table.manifest_manager().load_latest_full_arc().await?;
+
+    // Commit a fourth row after the snapshot above is loaded. Any read that
+    // re-resolves the latest manifest instead of using the pin sees it.
+    table
+        .write_async(vec![batch(
+            vec![4, 5, 6],
+            vec!["graph fresh", "unrelated", "fresh graph"],
+            [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+        )])
+        .await?;
+    table.commit_async().await?;
+    table.wait_for_background_tasks_async().await?;
+    let (_, _, version_v2) = table.manifest_manager().load_latest_full_arc().await?;
+    assert!(
+        version_v2 > version_v1,
+        "fixture must advance the manifest version"
+    );
+
+    let dense = table
+        .execute_vector_search_as_scored_pinned(
+            VectorSearchParams::new("embedding", VectorValue::Float32(vec![1.0, 0.0]), 10),
+            None,
+            manifest_v1.clone(),
+            entries_v1.clone(),
+            version_v1,
+        )
+        .await?;
+    assert!(!dense.is_empty(), "pinned dense arm returns rows");
+    let pinned_seg = dense[0].segment_id.clone();
+    assert!(
+        dense.iter().all(|r| r.segment_id == pinned_seg),
+        "pinned dense arm must only read the snapshot segment, not the newly committed one"
+    );
+
+    let bm25 = table
+        .execute_keyword_search_as_scored_pinned(
+            KeywordSearchParams::new("title", "graph"),
+            None,
+            manifest_v1.clone(),
+            entries_v1.clone(),
+        )
+        .await?;
+    assert!(!bm25.is_empty(), "pinned BM25 arm returns rows");
+    assert!(
+        bm25.iter().all(|r| r.segment_id == pinned_seg),
+        "pinned BM25 arm must read the same snapshot segment as the dense arm"
+    );
+
+    // Hydration against the pinned snapshot must not see the newer segment.
+    let fused = ReciprocalRankFusion::default().fuse_hybrid(&dense, &bm25, 10);
+    let batches = table
+        .hydrate_hybrid_results(&fused, &manifest_v1, &entries_v1)
+        .await?;
+    assert_eq!(batches.len(), 1);
+    let ids = batches[0]
+        .column_by_name("id")
+        .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
+        .expect("hydrated rows carry id");
+    for i in 0..ids.len() {
+        assert!(
+            ids.value(i) <= 3,
+            "hydration read row {} from the newer snapshot",
+            ids.value(i)
+        );
+    }
+
+    // A fresh coordinator call resolves the newer snapshot and finds row 4.
+    let outcome = HybridSearchCoordinator::new()
+        .execute_hybrid(
+            &table,
+            None,
+            Some(VectorSearchParams::new(
+                "embedding",
+                VectorValue::Float32(vec![1.0, 0.0]),
+                10,
+            )),
+            Some(KeywordSearchParams::new("title", "fresh")),
+            10,
+            &HybridSearchConfig::default(),
+        )
+        .await?;
+    assert!(
+        outcome.snapshot_version >= version_v2,
+        "fresh hybrid query must resolve at least the committed data version"
+    );
+    assert!(
+        outcome.results.iter().any(|r| r.segment_id != pinned_seg),
+        "unpinned query should reach the newly committed segment"
+    );
+    Ok(())
+}

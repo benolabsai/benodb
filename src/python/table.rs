@@ -1438,7 +1438,18 @@ impl PyTable {
     }
 
     /// Hybrid search combining vector search and BM25 keyword search using Reciprocal Rank Fusion (RRF).
-    #[pyo3(signature = (text_column, query_text, vector_column, query_vector, k=10, rrf_k=60.0, filter=None))]
+    ///
+    /// Besides the table's own columns, the returned rows carry reserved
+    /// trailing columns in this order: `rrf_score` (higher-better), `dense_score`
+    /// (native distance, lower-better), `dense_rank` (1-indexed, null when the
+    /// row was not in the dense arm), `bm25_score` (higher-better), `bm25_rank`
+    /// (1-indexed, null when absent from the keyword arm), and `provenance`
+    /// ("dense+bm25", "dense", "bm25"). When one arm fails the surviving arm
+    /// still returns rows scored with the same RRF formula. `rrf_k` must be
+    /// finite and greater than 0; invalid values raise an error. `dense_k` and
+    /// `bm25_k` each default to `2 * k` and are applied symmetrically.
+    #[pyo3(signature = (text_column, query_text, vector_column, query_vector, k=10, rrf_k=60.0, filter=None, dense_k=None, bm25_k=None))]
+    #[allow(clippy::too_many_arguments)]
     fn hybrid_search(
         &self,
         py: Python<'_>,
@@ -1449,18 +1460,41 @@ impl PyTable {
         k: usize,
         rrf_k: f32,
         filter: Option<String>,
+        dense_k: Option<usize>,
+        bm25_k: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
         let batches = py
             .detach(|| {
-                TOKIO_RUNTIME.block_on(self.table.hybrid_search_batches_filtered(
-                    &text_column,
-                    &query_text,
-                    &vector_column,
-                    query_vector,
-                    k,
-                    rrf_k,
-                    filter.as_deref(),
-                ))
+                TOKIO_RUNTIME.block_on(async {
+                    use crate::core::index::VectorValue;
+                    use crate::core::planner::VectorSearchParams;
+                    use crate::core::search::{HybridSearchConfig, KeywordSearchParams};
+                    let default_cap = k.saturating_mul(2);
+                    let dense_candidates = dense_k.unwrap_or(default_cap);
+                    let bm25_candidates = bm25_k.unwrap_or(default_cap);
+                    let dense_params = VectorSearchParams::new(
+                        &vector_column,
+                        VectorValue::Float32(query_vector),
+                        dense_candidates,
+                    );
+                    let keyword_params = KeywordSearchParams::new(&text_column, &query_text);
+                    let config = HybridSearchConfig {
+                        rrf_k: Some(rrf_k),
+                        dense_k: Some(dense_candidates),
+                        bm25_k: Some(bm25_candidates),
+                    };
+                    let rows = self
+                        .table
+                        .hybrid_search_outcome_filtered(
+                            Some(dense_params),
+                            Some(keyword_params),
+                            k,
+                            &config,
+                            filter.as_deref(),
+                        )
+                        .await?;
+                    Ok::<_, anyhow::Error>(rows.batches)
+                })
             })
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 

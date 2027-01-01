@@ -282,6 +282,28 @@ pub struct SearchResponse {
     pub hits: SearchHits,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregations: Option<Value>,
+    /// Hybrid search execution metadata (per-arm status, latency, candidate
+    /// counts, pinned snapshot version). Present only on hybrid responses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid: Option<HybridResponseInfo>,
+}
+
+/// Envelope-level hybrid metadata: the execution outcome of both retrieval arms.
+#[derive(Debug, Clone, Serialize)]
+pub struct HybridResponseInfo {
+    pub arms: benodb::core::search::HybridArmOutcomes,
+}
+
+/// Per-hit hybrid provenance and per-arm scores/ranks. Ranks are 1-indexed;
+/// `dense_*` / `bm25_*` are null when that arm did not return the row.
+#[derive(Debug, Clone, Serialize)]
+pub struct HybridHitInfo {
+    pub rrf_score: f32,
+    pub dense_score: Option<f32>,
+    pub dense_rank: Option<u32>,
+    pub bm25_score: Option<f32>,
+    pub bm25_rank: Option<u32>,
+    pub provenance: String,
 }
 
 /// ES 7.10 `DELETE /_search/scroll` response.
@@ -319,6 +341,9 @@ pub struct SearchHit {
     pub sort: Option<Vec<Value>>,
     #[serde(rename = "highlight", skip_serializing_if = "Option::is_none")]
     pub highlight: Option<std::collections::HashMap<String, Vec<String>>>,
+    /// Per-hit hybrid arm scores, ranks, and provenance (hybrid queries only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hybrid: Option<HybridHitInfo>,
 }
 
 /// ES 7.10 `GET /{index}/_count` response.

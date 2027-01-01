@@ -118,6 +118,7 @@ async fn graph_search_core(
                 hits: vec![],
             },
             aggregations: None,
+            hybrid: None,
         });
     }
 

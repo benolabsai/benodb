@@ -83,7 +83,7 @@ pub enum QuantizerImpl {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum PreparedQuantizedQuery<'a> {
-    BenoQuant(benoquant::PreparedBenoQuantQuery<'a>),
+    BenoQuant(Box<benoquant::PreparedBenoQuantQuery<'a>>),
     Sq(sq::PreparedSqQuery<'a>),
     Pq(pq::PreparedPqQuery),
 }
@@ -94,7 +94,7 @@ impl QuantizerImpl {
     pub fn prepare_query(&self, query: &[f32], metric: VectorMetric) -> PreparedQuantizedQuery<'_> {
         match self {
             QuantizerImpl::BenoQuant(q) => {
-                PreparedQuantizedQuery::BenoQuant(q.prepare_query(query, metric))
+                PreparedQuantizedQuery::BenoQuant(Box::new(q.prepare_query(query, metric)))
             }
             QuantizerImpl::Sq(q) => PreparedQuantizedQuery::Sq(q.prepare_query(query, metric)),
             QuantizerImpl::Pq(q) => PreparedQuantizedQuery::Pq(q.prepare_query(query, metric)),
