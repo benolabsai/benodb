@@ -276,6 +276,35 @@ mod tests {
     }
 
     #[test]
+    fn row_group_ranges_select_only_covering_groups() {
+        let ranges = vec![
+            Some(("alpha".to_string(), "beta".to_string())),
+            Some(("gamma".to_string(), "gamma".to_string())),
+            Some(("omega".to_string(), "zeta".to_string())),
+            None, // no statistics on this group: must fail open
+        ];
+        let r = InvertedRowGroupRanges::new(ranges);
+        let tokens = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(r.select(&tokens(&["alpha"])), vec![0, 3]);
+        assert_eq!(r.select(&tokens(&["beta"])), vec![0, 3]);
+        assert_eq!(r.select(&tokens(&["gamma"])), vec![1, 3]);
+        assert_eq!(r.select(&tokens(&["beta", "omega"])), vec![0, 2, 3]);
+        // A token before the first group or after the last still reads the
+        // statistics-less group, which is why it is always included.
+        assert_eq!(r.select(&tokens(&["aaa"])), vec![3]);
+    }
+
+    #[test]
+    fn row_group_range_generation_is_monotonic() {
+        let a = InvertedRowGroupRanges::new(vec![]);
+        let b = InvertedRowGroupRanges::new(vec![]);
+        assert!(b.generation > a.generation);
+        assert!(a.select(&["anything".to_string()]).is_empty());
+        assert!(a.is_empty());
+    }
+
+    #[test]
     fn doc_len_norm_identity_at_average_length() {
         let p = Bm25Params::default();
         assert!((doc_len_norm(20, 20.0, p.b) - 1.0).abs() < 1e-6);
