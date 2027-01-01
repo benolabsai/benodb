@@ -1353,6 +1353,17 @@ impl HybridSegmentWriter {
                     )),
                     false,
                 ),
+                arrow::datatypes::Field::new(
+                    "tf",
+                    arrow::datatypes::DataType::List(std::sync::Arc::new(
+                        arrow::datatypes::Field::new(
+                            "item",
+                            arrow::datatypes::DataType::UInt32,
+                            true,
+                        ),
+                    )),
+                    false,
+                ),
             ]));
 
             // Write to memory buffer then to store. String-indexed columns embed
@@ -1382,6 +1393,8 @@ impl HybridSegmentWriter {
                     let mut positions_builder = arrow::array::ListBuilder::new(pos_doc_builder);
                     let bmax_value_builder = arrow::array::UInt32Builder::new();
                     let mut block_max_builder = arrow::array::ListBuilder::new(bmax_value_builder);
+                    let tf_value_builder = arrow::array::UInt32Builder::new();
+                    let mut tf_builder = arrow::array::ListBuilder::new(tf_value_builder);
 
                     let mut in_group = 0usize;
                     while in_group < INVERTED_ROW_GROUP_TERMS {
@@ -1412,6 +1425,7 @@ impl HybridSegmentWriter {
                         let mut in_block = 0usize;
                         for (row_id, positions) in doc_postings {
                             let tf = positions.len() as u32;
+                            tf_builder.values().append_value(tf);
                             if tf > block_max {
                                 block_max = tf;
                             }
@@ -1434,6 +1448,7 @@ impl HybridSegmentWriter {
                             block_max_builder.values().append_value(block_max);
                         }
                         block_max_builder.append(true);
+                        tf_builder.append(true);
                         list_builder.append(true);
                         positions_builder.append(true);
                         in_group += 1;
@@ -1448,6 +1463,7 @@ impl HybridSegmentWriter {
                             std::sync::Arc::new(list_builder.finish()),
                             std::sync::Arc::new(positions_builder.finish()),
                             std::sync::Arc::new(block_max_builder.finish()),
+                            std::sync::Arc::new(tf_builder.finish()),
                         ],
                     )?;
                     writer.write(&inv_batch)?;
