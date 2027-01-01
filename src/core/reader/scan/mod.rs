@@ -1291,6 +1291,7 @@ impl HybridReader {
         if k == 0 {
             return Ok(vec![]);
         }
+        let t_start = std::time::Instant::now();
         // Scalar pre-filter: resolve the predicate to a row-id bitmap before
         // scoring so filtered-out documents never enter the BM25 heap. Without
         // this the caller would have to post-filter the top-k list, which
@@ -1452,6 +1453,8 @@ impl HybridReader {
             }
         }
 
+        let meta_us = t_start.elapsed().as_micros();
+
         // 3. Tokenize Query
         // Resolution order: caller override > footer metadata (cached) > the
         // writer's default analyzer (kept in sync with build_inverted.rs).
@@ -1597,6 +1600,8 @@ impl HybridReader {
         // once per cached selection. A query then looks each token up (instead
         // of scanning every distinct key) and reads doc lengths from a dense
         // vector (instead of re-parsing the doclen Parquet blob).
+        let decode_us = t_start.elapsed().as_micros();
+
         let doc_stats = match crate::core::cache::BM25_DOC_STATS_CACHE
             .get(&cache_key)
             .await
@@ -1624,6 +1629,8 @@ impl HybridReader {
 
         let n_docs = aux.n_docs;
         let avg_doc_len = aux.avg_doc_len;
+
+        let aux_us = t_start.elapsed().as_micros();
 
         // 5. Score into dense vectors indexed by row id. Posting traversal is the
         // hot loop of a BM25 query — a frequent term can hit every document of the
@@ -1735,6 +1742,8 @@ impl HybridReader {
             }
         }
 
+        let score_us = t_start.elapsed().as_micros();
+
         // 6. Drop deleted documents and rows excluded by scalar/residual filters
         // or equality deletes BEFORE truncating to top-k so live rows are never
         // displaced by deleted/filtered candidates.
@@ -1765,6 +1774,8 @@ impl HybridReader {
             }
         }
 
+        let filter_us = t_start.elapsed().as_micros();
+
         let mut results: Vec<(usize, f32)> = scored
             .into_iter()
             .map(|rid| (rid as usize, scores[rid as usize]))
@@ -1773,6 +1784,21 @@ impl HybridReader {
 
         if results.len() > k {
             results.truncate(k);
+        }
+
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                segment = %self.config.segment_id,
+                column = %column,
+                terms = query_tokens.len(),
+                meta_us,
+                decode_us,
+                aux_us,
+                score_us,
+                filter_us,
+                total_us = t_start.elapsed().as_micros(),
+                "keyword_search_index phases"
+            );
         }
 
         Ok(results)
