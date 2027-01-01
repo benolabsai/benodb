@@ -73,6 +73,86 @@ pub fn term_score(
     idf(df, n_docs) * (tf * (params.k1 + 1.0) / (tf + params.k1 * norm))
 }
 
+/// Segment-level BM25 document statistics (from the doc-length sidecar).
+///
+/// Invariant across query row-group selections, so it is cached once per
+/// segment instead of being rebuilt for every selection.
+#[derive(Debug, Default)]
+pub struct Bm25DocStats {
+    /// row id -> document length (token count); 0 when the sidecar is absent.
+    pub doc_lengths: Vec<u32>,
+    /// Document count used for IDF / average length.
+    pub n_docs: usize,
+    /// Average document length (`0.0` when no doclen sidecar exists).
+    pub avg_doc_len: f32,
+}
+
+impl Bm25DocStats {
+    /// Document length for `row_id` (0 when the doclen sidecar is absent).
+    pub fn doc_len(&self, row_id: u32) -> u32 {
+        self.doc_lengths.get(row_id as usize).copied().unwrap_or(0)
+    }
+
+    /// Approximate heap footprint in bytes (for cache weighing).
+    pub fn size_in_bytes(&self) -> usize {
+        self.doc_lengths.len() * std::mem::size_of::<u32>()
+    }
+}
+
+/// Parquet row-group `key` (term) ranges of an inverted-index blob.
+///
+/// Inverted blobs are written as term-sorted row groups, so the footer's
+/// per-row-group min/max statistics on `key` identify which groups can contain
+/// a query's tokens. `generation` stamps the caches derived from this entry so
+/// an invalidated index can never be served from a stale selection.
+#[derive(Debug, Clone, Default)]
+pub struct InvertedRowGroupRanges {
+    pub generation: u64,
+    /// `None` when a row group has no `key` statistics (it must be read).
+    pub ranges: Vec<Option<(String, String)>>,
+}
+
+static RG_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl InvertedRowGroupRanges {
+    pub fn new(ranges: Vec<Option<(String, String)>>) -> Self {
+        let generation = RG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        Self { generation, ranges }
+    }
+
+    /// Row groups that can contain any of the sorted `tokens`.
+    ///
+    /// A group is selected when its `[min, max]` range covers a token, or when
+    /// it has no statistics (fail-open to reading it). Parquet string
+    /// statistics are byte-ordered and Rust `str` ordering is UTF-8 byte order,
+    /// so the comparison is exact; truncated statistics only widen the range.
+    pub fn select(&self, tokens: &[String]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, r) in self.ranges.iter().enumerate() {
+            match r {
+                None => out.push(i),
+                Some((min, max)) => {
+                    let idx = tokens.partition_point(|t| t.as_str() < min.as_str());
+                    if idx < tokens.len() && tokens[idx].as_str() <= max.as_str() {
+                        out.push(i);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Number of row groups this entry describes.
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// True when no row group is described.
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+}
+
 /// Derived per-index structures for BM25 query evaluation (#151).
 ///
 /// Built once per cached inverted index and reused across queries:

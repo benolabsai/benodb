@@ -781,6 +781,38 @@ pub static BM25_AUX_CACHE: Lazy<Cache<String, Arc<crate::core::index::bm25::Bm25
             .build()
     });
 
+/// Segment-level BM25 document statistics (doc-length vector, n_docs, avgdl),
+/// keyed like `INVERTED_INDEX_CACHE`. Cached once per segment so a new
+/// row-group selection never re-reads the doc-length sidecar.
+pub static BM25_DOC_STATS_CACHE: Lazy<Cache<String, Arc<crate::core::index::bm25::Bm25DocStats>>> =
+    Lazy::new(|| {
+        let cache_gb: u64 = crate::core::resources::cache_gb_from_env();
+        let limit_bytes = cache_gb * 1024 * 1024 * 1024 / 8;
+        let max_kb = limit_bytes / 1024;
+        Cache::builder()
+            .support_invalidation_closures()
+            .weigher(
+                |_key, value: &Arc<crate::core::index::bm25::Bm25DocStats>| -> u32 {
+                    (value.size_in_bytes() / 1024).min(u32::MAX as usize) as u32
+                },
+            )
+            .max_capacity(max_kb)
+            .time_to_idle(Duration::from_secs(60 * 15))
+            .build()
+    });
+
+/// Row-group term ranges per inverted-index blob, keyed like
+/// `INVERTED_INDEX_CACHE`. Tiny (two short strings per row group), so a BM25
+/// query can choose which row groups to decode without fetching the blob.
+pub static INVERTED_RG_STATS_CACHE: Lazy<
+    Cache<String, Arc<crate::core::index::bm25::InvertedRowGroupRanges>>,
+> = Lazy::new(|| {
+    Cache::builder()
+        .max_capacity(4_096)
+        .time_to_idle(Duration::from_secs(60 * 15))
+        .build()
+});
+
 /// Analyzer-name cache keyed by inverted-index file path. Readers pull the
 /// analyzer name from the inv file's key/value metadata once and cache it so
 /// repeated queries re-tokenize identically without re-reading the footer.
@@ -899,6 +931,8 @@ pub async fn invalidate_file_caches(root_uri: &str, path: &str) {
         HNSW_IVF_CACHE.invalidate(*k).await;
         INVERTED_INDEX_CACHE.invalidate(*k).await;
         BM25_AUX_CACHE.invalidate(*k).await;
+        INVERTED_RG_STATS_CACHE.invalidate(*k).await;
+        BM25_DOC_STATS_CACHE.invalidate(*k).await;
         ANALYZER_META_CACHE.invalidate(*k).await;
         POSITION_DELETE_CACHE.invalidate(*k).await;
         FULL_DELETE_FILE_CACHE.invalidate(*k).await;
@@ -933,6 +967,8 @@ pub async fn invalidate_column_caches_async(
     for k in &keys {
         INVERTED_INDEX_CACHE.invalidate(k).await;
         BM25_AUX_CACHE.invalidate(k).await;
+        INVERTED_RG_STATS_CACHE.invalidate(k).await;
+        BM25_DOC_STATS_CACHE.invalidate(k).await;
         ANALYZER_META_CACHE.invalidate(k).await;
         BYTE_CACHE.invalidate(k).await;
         INDEX_CACHE.invalidate(k).await;

@@ -1300,48 +1300,15 @@ impl HybridSegmentWriter {
             // Column 0: key (Utf8)
             // Column 1: row_ids (List<UInt32>) - unique doc IDs per term (delta-encoded)
             // Column 2: positions (List<List<UInt32>>) - ordinal token positions per doc
-            let mut key_builder = arrow::array::StringBuilder::new();
-            let value_builder = arrow::array::UInt32Builder::new();
-            let mut list_builder = arrow::array::ListBuilder::new(value_builder);
-
-            let pos_inner_builder = arrow::array::UInt32Builder::new();
-            let pos_doc_builder = arrow::array::ListBuilder::new(pos_inner_builder);
-            let mut positions_builder = arrow::array::ListBuilder::new(pos_doc_builder);
-
-            for (key, mut postings) in inverted_map {
-                key_builder.append_value(&key);
-                postings.sort_unstable_by_key(|&(row_id, pos)| (row_id, pos));
-
-                // Group postings by unique row_id
-                let mut doc_postings: Vec<(u32, Vec<u32>)> = Vec::new();
-                for (row_id, pos) in postings {
-                    if let Some(last) = doc_postings.last_mut()
-                        && last.0 == row_id
-                    {
-                        last.1.push(pos);
-                        continue;
-                    }
-                    doc_postings.push((row_id, vec![pos]));
-                }
-
-                let mut last_id = 0;
-                for (row_id, positions) in doc_postings {
-                    list_builder.values().append_value(row_id - last_id);
-                    last_id = row_id;
-
-                    let doc_pos_builder = positions_builder.values();
-                    for pos in positions {
-                        doc_pos_builder.values().append_value(pos);
-                    }
-                    doc_pos_builder.append(true);
-                }
-                list_builder.append(true);
-                positions_builder.append(true);
-            }
-
-            let key_array = std::sync::Arc::new(key_builder.finish());
-            let list_array = std::sync::Arc::new(list_builder.finish());
-            let pos_array = std::sync::Arc::new(positions_builder.finish());
+            //
+            // Terms are already sorted (the source is a BTreeMap) and are written in
+            // row groups of `INVERTED_ROW_GROUP_TERMS` terms. Parquet records per
+            // row-group min/max statistics on `key`, so a query decodes only the row
+            // groups whose term range covers its tokens (see
+            // `HybridReader::keyword_search_index`). Writing one giant row group made
+            // every query decode the whole vocabulary and every posting list, which
+            // is what kept BM25 uncacheable and slow on large tables.
+            const INVERTED_ROW_GROUP_TERMS: usize = 512;
 
             let inv_schema = std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
                 arrow::datatypes::Field::new("key", arrow::datatypes::DataType::Utf8, false),
@@ -1375,8 +1342,6 @@ impl HybridSegmentWriter {
                 ),
             ]));
 
-            let inv_batch =
-                RecordBatch::try_new(inv_schema.clone(), vec![key_array, list_array, pos_array])?;
             // Write to memory buffer then to store. String-indexed columns embed
             // the analyzer name in key/value metadata so readers re-tokenize
             // queries identically.
@@ -1391,8 +1356,69 @@ impl HybridSegmentWriter {
                 let props = parquet::file::properties::WriterProperties::builder()
                     .set_key_value_metadata(kv_meta)
                     .build();
-                let mut writer = ArrowWriter::try_new(&mut buffer, inv_schema, Some(props))?;
-                writer.write(&inv_batch)?;
+                let mut writer =
+                    ArrowWriter::try_new(&mut buffer, inv_schema.clone(), Some(props))?;
+
+                let mut terms = inverted_map.into_iter().peekable();
+                loop {
+                    let mut key_builder = arrow::array::StringBuilder::new();
+                    let value_builder = arrow::array::UInt32Builder::new();
+                    let mut list_builder = arrow::array::ListBuilder::new(value_builder);
+                    let pos_inner_builder = arrow::array::UInt32Builder::new();
+                    let pos_doc_builder = arrow::array::ListBuilder::new(pos_inner_builder);
+                    let mut positions_builder = arrow::array::ListBuilder::new(pos_doc_builder);
+
+                    let mut in_group = 0usize;
+                    while in_group < INVERTED_ROW_GROUP_TERMS {
+                        let Some((key, mut postings)) = terms.next() else {
+                            break;
+                        };
+                        key_builder.append_value(&key);
+                        postings.sort_unstable_by_key(|&(row_id, pos)| (row_id, pos));
+
+                        // Group postings by unique row_id
+                        let mut doc_postings: Vec<(u32, Vec<u32>)> = Vec::new();
+                        for (row_id, pos) in postings {
+                            if let Some(last) = doc_postings.last_mut()
+                                && last.0 == row_id
+                            {
+                                last.1.push(pos);
+                                continue;
+                            }
+                            doc_postings.push((row_id, vec![pos]));
+                        }
+
+                        let mut last_id = 0;
+                        for (row_id, positions) in doc_postings {
+                            list_builder.values().append_value(row_id - last_id);
+                            last_id = row_id;
+
+                            let doc_pos_builder = positions_builder.values();
+                            for pos in positions {
+                                doc_pos_builder.values().append_value(pos);
+                            }
+                            doc_pos_builder.append(true);
+                        }
+                        list_builder.append(true);
+                        positions_builder.append(true);
+                        in_group += 1;
+                    }
+                    if in_group == 0 {
+                        break;
+                    }
+                    let inv_batch = RecordBatch::try_new(
+                        inv_schema.clone(),
+                        vec![
+                            std::sync::Arc::new(key_builder.finish()),
+                            std::sync::Arc::new(list_builder.finish()),
+                            std::sync::Arc::new(positions_builder.finish()),
+                        ],
+                    )?;
+                    writer.write(&inv_batch)?;
+                    // Seal the row group: its `key` min/max statistics and page
+                    // offsets are what the reader prunes on.
+                    writer.flush()?;
+                }
                 writer.close()?;
             }
 

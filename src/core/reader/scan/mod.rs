@@ -1143,32 +1143,11 @@ impl HybridReader {
     /// a `term -> (batch, row)` dictionary over the decoded posting batches and
     /// the decoded doc-length sidecar (dense by row id), with the document
     /// count and average length.
-    async fn build_bm25_aux(
+    async fn build_bm25_doc_stats(
         &self,
         column: &str,
         full_inv_path_str: &str,
-        batches: &[arrow::record_batch::RecordBatch],
-    ) -> Result<crate::core::index::bm25::Bm25AuxIndex> {
-        // 1. Term dictionary: one entry per (batch, row) whose key is the term.
-        let mut term_index: std::collections::HashMap<String, Vec<(u32, u32)>> =
-            std::collections::HashMap::new();
-        for (batch_idx, batch) in batches.iter().enumerate() {
-            let key_array = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<arrow::array::StringArray>()
-                .ok_or_else(|| anyhow::anyhow!("Expected StringArray in inverted index keys"))?;
-            for row_idx in 0..batch.num_rows() {
-                if key_array.is_null(row_idx) {
-                    continue;
-                }
-                term_index
-                    .entry(key_array.value(row_idx).to_string())
-                    .or_default()
-                    .push((batch_idx as u32, row_idx as u32));
-            }
-        }
-
+    ) -> Result<crate::core::index::bm25::Bm25DocStats> {
         // 2. Doc-length sidecar (per-row token counts) written by finish_indexing.
         //    Recorded as a companion blob (Puffin) or a standalone loose sidecar.
         let doclen_idx_info = self.config.index_files.iter().find(|f| {
@@ -1256,12 +1235,47 @@ impl HybridReader {
             total_doc_len as f32 / n_docs as f32
         };
 
-        Ok(crate::core::index::bm25::Bm25AuxIndex {
-            term_index,
+        Ok(crate::core::index::bm25::Bm25DocStats {
             doc_lengths,
             n_docs,
             avg_doc_len,
         })
+    }
+
+    /// `term -> (batch, row)` posting slots for the query's tokens only.
+    ///
+    /// The decoded batches are already row-group pruned, so this scans a few
+    /// thousand keys instead of the whole vocabulary, and the dictionary no
+    /// longer has to be cached per selection.
+    fn bm25_term_index_for_tokens(
+        batches: &[arrow::record_batch::RecordBatch],
+        tokens: &[String],
+    ) -> std::collections::HashMap<String, Vec<(u32, u32)>> {
+        let wanted: std::collections::HashSet<&str> = tokens.iter().map(|t| t.as_str()).collect();
+        let mut term_index: std::collections::HashMap<String, Vec<(u32, u32)>> =
+            std::collections::HashMap::new();
+        for (batch_idx, batch) in batches.iter().enumerate() {
+            let Some(key_array) = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+            else {
+                continue;
+            };
+            for row_idx in 0..batch.num_rows() {
+                if key_array.is_null(row_idx) {
+                    continue;
+                }
+                let key = key_array.value(row_idx);
+                if wanted.contains(key) {
+                    term_index
+                        .entry(key.to_string())
+                        .or_default()
+                        .push((batch_idx as u32, row_idx as u32));
+                }
+            }
+        }
+        term_index
     }
 
     /// `1/(1+score)` at the boundary so row order stays aligned with scores.
@@ -1308,7 +1322,12 @@ impl HybridReader {
             })
             .ok_or_else(|| anyhow::anyhow!("No keyword/inverted index found for column '{}' in segment {} (Available: {:?})", column, self.config.segment_id, self.config.index_files))?;
 
-        // 2. Load Inverted Index Batches
+        // 2. Resolve metadata (analyzer + row-group term ranges) so the row
+        // groups to decode can be chosen before decoding anything. Inverted
+        // blobs are written as term-sorted row groups, so Parquet's per-group
+        // `key` min/max statistics let a query decode only the groups that can
+        // contain its tokens. Legacy single-group blobs and blobs without
+        // statistics decode everything, exactly as before.
         let full_inv_path_str = self.resolve_index_path(&idx_info.file_path);
 
         let cache_key = if let Some(offset) = idx_info.blob_offset {
@@ -1317,49 +1336,98 @@ impl HybridReader {
             format!("{}/{}", self.cache_root(), full_inv_path_str)
         };
 
-        let batches = match crate::core::cache::INVERTED_INDEX_CACHE
-            .get_with_metrics(&cache_key, "inverted_index")
-            .await
-        {
-            Some(cached) => {
-                if analyzer.is_none()
-                    && crate::core::cache::ANALYZER_META_CACHE
-                        .get(&cache_key)
-                        .await
-                        .is_none()
-                    && let Ok(inv_bytes) =
-                        self.load_inverted_bytes(&full_inv_path_str, idx_info).await
-                    && let Ok(builder) =
-                        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                            Bytes::from(inv_bytes),
-                        )
-                    && let Some(kv_list) = builder.metadata().file_metadata().key_value_metadata()
-                {
-                    for kv in kv_list {
+        let cached_analyzer = crate::core::cache::ANALYZER_META_CACHE
+            .get(&cache_key)
+            .await;
+        let cached_ranges = crate::core::cache::INVERTED_RG_STATS_CACHE
+            .get(&cache_key)
+            .await;
+        let inv_path = Path::from(full_inv_path_str.as_str());
+        // A Puffin blob is a Parquet file at `blob_offset`; standalone
+        // `.inv.parquet` files have no blob range and take the whole-file path.
+        let blob_range: Option<(u64, u64)> = match (idx_info.blob_offset, idx_info.blob_length) {
+            (Some(off), Some(len)) if off >= 0 && len > 8 => Some((off as u64, len as u64)),
+            _ => None,
+        };
+
+        // Fetch only the Parquet footer: it carries the analyzer, the schema and
+        // the per-row-group `key` statistics that row-group selection prunes on.
+        // Reading the whole blob here (as the pre-row-group reader did) is what
+        // made BM25 queries slow on large tables.
+        async fn fetch_inv_footer(
+            store: &Arc<dyn object_store::ObjectStore>,
+            path: &Path,
+            off: u64,
+            len: u64,
+        ) -> Result<std::sync::Arc<parquet::file::metadata::ParquetMetaData>> {
+            let tail = store.get_range(path, (off + len - 8)..(off + len)).await?;
+            if tail.len() != 8 || &tail[4..8] != b"PAR1" {
+                anyhow::bail!("inverted index blob has no Parquet footer");
+            }
+            let footer_len = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64;
+            let footer = store
+                .get_range(path, (off + len - 8 - footer_len)..(off + len - 8))
+                .await?;
+            Ok(std::sync::Arc::new(
+                parquet::file::metadata::ParquetMetaDataReader::decode_metadata(&footer)?,
+            ))
+        }
+
+        fn cache_ranges_from_meta(
+            meta: &parquet::file::metadata::ParquetMetaData,
+        ) -> crate::core::index::bm25::InvertedRowGroupRanges {
+            let ranges: Vec<Option<(String, String)>> = (0..meta.num_row_groups())
+                .map(|rg| {
+                    let col = &meta.row_group(rg).columns()[0];
+                    col.statistics().and_then(|st| {
+                        Some((
+                            String::from_utf8_lossy(st.min_bytes_opt()?).into_owned(),
+                            String::from_utf8_lossy(st.max_bytes_opt()?).into_owned(),
+                        ))
+                    })
+                })
+                .collect();
+            crate::core::index::bm25::InvertedRowGroupRanges::new(ranges)
+        }
+
+        let mut fetched_bytes: Option<Vec<u8>> = None;
+        let mut parquet_meta: Option<std::sync::Arc<parquet::file::metadata::ParquetMetaData>> =
+            None;
+        if cached_analyzer.is_none() || cached_ranges.is_none() {
+            if let Some((off, len)) = blob_range
+                && let Ok(meta) = fetch_inv_footer(&self.store, &inv_path, off, len).await
+            {
+                if let Some(kvs) = meta.file_metadata().key_value_metadata() {
+                    for kv in kvs {
                         if kv.key == "analyzer" {
-                            if let Some(value) = &kv.value {
+                            if let Some(v) = &kv.value {
                                 crate::core::cache::ANALYZER_META_CACHE
-                                    .insert(cache_key.clone(), value.clone())
+                                    .insert(cache_key.clone(), v.clone())
                                     .await;
                             }
                             break;
                         }
                     }
                 }
-                cached.as_ref().clone()
+                if cached_ranges.is_none() {
+                    crate::core::cache::INVERTED_RG_STATS_CACHE
+                        .insert(
+                            cache_key.clone(),
+                            std::sync::Arc::new(cache_ranges_from_meta(&meta)),
+                        )
+                        .await;
+                }
+                parquet_meta = Some(meta);
             }
-            _ => {
-                // Cache Miss - Load from Disk
+            if parquet_meta.is_none() {
+                // Legacy standalone `.inv.parquet` (no blob range) or unreadable footer.
                 let inv_bytes = self
                     .load_inverted_bytes(&full_inv_path_str, idx_info)
                     .await?;
-
                 let builder =
                     parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                        Bytes::from(inv_bytes),
+                        Bytes::from(inv_bytes.clone()),
                     )?;
-                // Record the analyzer name from the footer's key/value metadata so
-                // repeated queries re-tokenize identically without re-reading.
                 if let Some(kv_list) = builder.metadata().file_metadata().key_value_metadata() {
                     for kv in kv_list {
                         if kv.key == "analyzer" {
@@ -1372,17 +1440,17 @@ impl HybridReader {
                         }
                     }
                 }
-                let reader = builder.build()?;
-                let mut decoded = Vec::new();
-                for batch_result in reader {
-                    decoded.push(batch_result?);
+                if cached_ranges.is_none() {
+                    crate::core::cache::INVERTED_RG_STATS_CACHE
+                        .insert(
+                            cache_key.clone(),
+                            std::sync::Arc::new(cache_ranges_from_meta(builder.metadata())),
+                        )
+                        .await;
                 }
-                crate::core::cache::INVERTED_INDEX_CACHE
-                    .insert(cache_key.clone(), Arc::new(decoded.clone()))
-                    .await;
-                decoded
+                fetched_bytes = Some(inv_bytes);
             }
-        };
+        }
 
         // 3. Tokenize Query
         // Resolution order: caller override > footer metadata (cached) > the
@@ -1411,24 +1479,149 @@ impl HybridReader {
             return Ok(vec![]);
         }
 
-        // 4. Derived BM25 structures (#151): a term -> (batch, row) dictionary
+        // Row-group selection: decode only groups whose term range covers a
+        // query token. `None` means the ranges are unknown (read everything).
+        let (selection_generation, selected_groups) =
+            match crate::core::cache::INVERTED_RG_STATS_CACHE
+                .get(&cache_key)
+                .await
+            {
+                Some(ranges) => {
+                    let selected = ranges.select(&query_tokens);
+                    if selected.is_empty() {
+                        return Ok(vec![]);
+                    }
+                    (ranges.generation, Some(selected))
+                }
+                None => (0, None),
+            };
+
+        // Decoded batches (and the aux index built from them) are the pruned
+        // set, so they are cached per selection under a key stamped with the
+        // range generation: once the index is invalidated the generation moves
+        // on and no stale pruned entry can be served.
+        let sel_key = match &selected_groups {
+            Some(groups) => format!("{cache_key}#g{selection_generation}:rg{groups:?}"),
+            None => format!("{cache_key}#g{selection_generation}:all"),
+        };
+
+        // 4. Decode the selected row groups (or reuse the cached decode).
+        let batches = match crate::core::cache::INVERTED_INDEX_CACHE
+            .get_with_metrics(&sel_key, "inverted_index")
+            .await
+        {
+            Some(cached) => cached.as_ref().clone(),
+            None => {
+                // Metadata is needed for the chunk byte ranges; re-read the footer
+                // (a couple of KB) when the metadata lookup above was skipped.
+                let meta_owned = match (parquet_meta.as_ref(), blob_range) {
+                    (Some(m), _) => Some(m.clone()),
+                    (None, Some((off, len))) => fetch_inv_footer(&self.store, &inv_path, off, len)
+                        .await
+                        .ok(),
+                    _ => None,
+                };
+                let decoded = if let (Some(meta), Some((off, _len))) =
+                    (meta_owned.as_ref(), blob_range)
+                {
+                    // Fetch only the selected row groups' column chunks.
+                    let groups: Vec<usize> = match &selected_groups {
+                        Some(g) => g.clone(),
+                        None => (0..meta.num_row_groups()).collect(),
+                    };
+                    let mut segments: Vec<(u64, Bytes)> = Vec::new();
+                    for g in &groups {
+                        let rg = meta.row_group(*g);
+                        for c in 0..rg.num_columns() {
+                            let (start, l) = rg.columns()[c].byte_range();
+                            if l > 0 {
+                                let bytes = self
+                                    .store
+                                    .get_range(&inv_path, (off + start)..(off + start + l))
+                                    .await?;
+                                segments.push((start, bytes));
+                            }
+                        }
+                    }
+                    let chunk_reader = RangedParquetReader {
+                        len: blob_range.map(|(_, l)| l).unwrap_or(0),
+                        segments,
+                    };
+                    let arrow_meta = parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(
+                        meta.clone(),
+                        parquet::arrow::arrow_reader::ArrowReaderOptions::new(),
+                    )?;
+                    let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
+                        chunk_reader,
+                        arrow_meta,
+                    )
+                    .with_row_groups(groups);
+                    let reader = builder.build()?;
+                    let mut decoded = Vec::new();
+                    for batch_result in reader {
+                        decoded.push(batch_result?);
+                    }
+                    decoded
+                } else {
+                    let inv_bytes = match fetched_bytes {
+                        Some(b) => b,
+                        None => {
+                            self.load_inverted_bytes(&full_inv_path_str, idx_info)
+                                .await?
+                        }
+                    };
+                    let builder =
+                        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                            Bytes::from(inv_bytes),
+                        )?;
+                    let builder = match &selected_groups {
+                        Some(groups) => builder.with_row_groups(groups.clone()),
+                        None => builder,
+                    };
+                    let reader = builder.build()?;
+                    let mut decoded = Vec::new();
+                    for batch_result in reader {
+                        decoded.push(batch_result?);
+                    }
+                    decoded
+                };
+                crate::core::cache::INVERTED_INDEX_CACHE
+                    .insert(sel_key.clone(), Arc::new(decoded.clone()))
+                    .await;
+                decoded
+            }
+        };
+
+        // 4b. Derived BM25 structures (#151): a term -> (batch, row) dictionary
         // over the decoded posting batches plus the doc-length sidecar, built
-        // once per cached index. A query then looks each token up (instead of
-        // scanning every distinct key) and reads doc lengths from a dense
+        // once per cached selection. A query then looks each token up (instead
+        // of scanning every distinct key) and reads doc lengths from a dense
         // vector (instead of re-parsing the doclen Parquet blob).
-        let aux = match crate::core::cache::BM25_AUX_CACHE.get(&cache_key).await {
+        let doc_stats = match crate::core::cache::BM25_DOC_STATS_CACHE
+            .get(&cache_key)
+            .await
+        {
             Some(cached) => cached,
             None => {
                 let built = std::sync::Arc::new(
-                    self.build_bm25_aux(column, &full_inv_path_str, &batches)
+                    self.build_bm25_doc_stats(column, &full_inv_path_str)
                         .await?,
                 );
-                crate::core::cache::BM25_AUX_CACHE
+                crate::core::cache::BM25_DOC_STATS_CACHE
                     .insert(cache_key.clone(), built.clone())
                     .await;
                 built
             }
         };
+        // Doc lengths / n_docs / avgdl are segment-level (cached); the term
+        // dictionary covers just this query's tokens over the pruned batches.
+        let aux = crate::core::index::bm25::Bm25AuxIndex {
+            term_index: Self::bm25_term_index_for_tokens(&batches, &query_tokens),
+            doc_lengths: doc_stats.doc_lengths.clone(),
+            n_docs: doc_stats.n_docs,
+            avg_doc_len: doc_stats.avg_doc_len,
+        };
+
         let n_docs = aux.n_docs;
         let avg_doc_len = aux.avg_doc_len;
 
@@ -3099,5 +3292,81 @@ impl HybridReader {
             .fetch_add(matches.len() as u64, std::sync::atomic::Ordering::Relaxed);
 
         Ok(matches)
+    }
+}
+
+/// Sync `ChunkReader` over prefetched Parquet byte ranges.
+///
+/// The inverted-index reader fetches the footer (metadata + row-group `key`
+/// statistics) and then only the column chunks of the row groups its query
+/// tokens select, serving them through this reader. Fetching the whole blob
+/// instead is what made BM25 queries slow on large tables.
+struct RangedParquetReader {
+    len: u64,
+    segments: Vec<(u64, bytes::Bytes)>,
+}
+
+impl RangedParquetReader {
+    fn slice(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
+        let end = start.saturating_add(length as u64);
+        for (seg_start, data) in &self.segments {
+            let seg_end = *seg_start + data.len() as u64;
+            if start >= *seg_start && start < seg_end {
+                let local = (start - *seg_start) as usize;
+                if length <= data.len() - local {
+                    return Ok(data.slice(local..local + length));
+                }
+                // Span more than one prefetched chunk: stitch them together.
+                let mut out = Vec::with_capacity(length);
+                out.extend_from_slice(&data[local..]);
+                let mut cursor = seg_end;
+                while cursor < end {
+                    let Some((ns, nd)) = self
+                        .segments
+                        .iter()
+                        .find(|(s, d)| *s <= cursor && cursor < *s + d.len() as u64)
+                    else {
+                        break;
+                    };
+                    let l = (cursor - *ns) as usize;
+                    let take = ((end - cursor) as usize).min(nd.len() - l);
+                    out.extend_from_slice(&nd[l..l + take]);
+                    cursor += take as u64;
+                }
+                if cursor >= end {
+                    return Ok(bytes::Bytes::from(out));
+                }
+            }
+        }
+        Err(parquet::errors::ParquetError::General(format!(
+            "inverted index byte range {start}..{end} was not prefetched"
+        )))
+    }
+}
+
+impl parquet::file::reader::Length for RangedParquetReader {
+    fn len(&self) -> u64 {
+        self.len
+    }
+}
+
+impl parquet::file::reader::ChunkReader for RangedParquetReader {
+    type T = std::io::Cursor<bytes::Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        for (seg_start, data) in &self.segments {
+            let seg_end = *seg_start + data.len() as u64;
+            if start >= *seg_start && start < seg_end {
+                let local = (start - *seg_start) as usize;
+                return Ok(std::io::Cursor::new(data.slice(local..)));
+            }
+        }
+        Err(parquet::errors::ParquetError::General(format!(
+            "inverted index read at {start} was not prefetched"
+        )))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
+        self.slice(start, length)
     }
 }

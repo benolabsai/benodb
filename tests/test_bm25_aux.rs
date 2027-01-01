@@ -12,7 +12,7 @@ use arrow::array::StringArray;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use benodb::Table;
-use benodb::core::cache::BM25_AUX_CACHE;
+use benodb::core::cache::BM25_DOC_STATS_CACHE;
 use benodb::core::manifest::IndexAlgorithm;
 use benodb::core::search::KeywordSearchParams;
 use tempfile::tempdir;
@@ -54,8 +54,8 @@ async fn bm25_aux_cache_is_populated_and_reused() -> anyhow::Result<()> {
     )
     .await?;
 
-    BM25_AUX_CACHE.invalidate_all();
-    BM25_AUX_CACHE.run_pending_tasks().await;
+    BM25_DOC_STATS_CACHE.invalidate_all();
+    BM25_DOC_STATS_CACHE.run_pending_tasks().await;
 
     let params = KeywordSearchParams {
         column: "content".to_string(),
@@ -67,9 +67,9 @@ async fn bm25_aux_cache_is_populated_and_reused() -> anyhow::Result<()> {
         .await?;
     assert_eq!(first.len(), 2, "brown appears in two documents");
 
-    BM25_AUX_CACHE.run_pending_tasks().await;
+    BM25_DOC_STATS_CACHE.run_pending_tasks().await;
     assert!(
-        BM25_AUX_CACHE.entry_count() >= 1,
+        BM25_DOC_STATS_CACHE.entry_count() >= 1,
         "the derived term dictionary / doc-lengths must be cached after a query"
     );
 
