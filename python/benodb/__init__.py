@@ -3709,6 +3709,16 @@ class Table:
     def format_version(self, value: int):
         self._inner.format_version = value
 
+    def upgrade_format_version(self, version: int):
+        """Upgrade the table's Iceberg format version in place (metadata-only).
+
+        Unlike assigning ``table.format_version = 3`` (which only takes effect
+        on the next non-empty write commit), this immediately commits a
+        metadata-only ``replace`` snapshot, assigns ``first_row_id`` to any
+        existing entries lacking one, and initializes ``next_row_id``.
+        """
+        return self._inner.upgrade_format_version(version)
+
     def wait_for_background_tasks(self):
         """Wait for all background tasks (like index building) to complete."""
         return self._inner.wait_for_background_tasks()
@@ -4308,6 +4318,46 @@ class Table:
     def auto_cluster_index(self, value):
         self._inner.set_auto_cluster_index(bool(value))
 
+    def set_parquet_layout(self, page_bytes: Optional[int] = None, row_group_rows: Optional[int] = None):
+        """Override Parquet data page size (bytes) and/or max row-group row count
+        for subsequent writes. Pass ``None`` to reset to engine defaults
+        (32 KiB pages, 1,048,576 rows per row group).
+        """
+        self._inner.set_parquet_layout(page_bytes, row_group_rows)
+
+    def set_cluster_cache_kib(self, kib: Optional[int] = None):
+        """Override the ClusterIndex Moka cache capacity in KiB (``None`` or
+        ``0`` restores ``BDB_CACHE_GB / 4``). Drops cached index handles so the
+        next query reloads with the new capacity.
+        """
+        self._inner.set_cluster_cache_kib(kib)
+
+    def set_cluster_search_options(
+        self,
+        mode: Optional[str] = None,
+        prefetch: Optional[bool] = None,
+        selective_meta: Optional[bool] = None,
+        streaming: Optional[bool] = None,
+        residency_probe: Optional[bool] = None,
+    ):
+        """Configure per-table ClusterIndex search/ablation knobs.
+
+        Replaces the removed ``BDB_CLUSTER_*`` and ``BDB_INDEX_RESIDENCY_PROBE``
+        env vars without expanding runtime environment variables. Omitted
+        (``None``) fields keep their current value.
+        """
+        self._inner.set_cluster_search_options(
+            mode=mode,
+            prefetch=prefetch,
+            selective_meta=selective_meta,
+            streaming=streaming,
+            residency_probe=residency_probe,
+        )
+
+    def get_cluster_search_options(self) -> dict:
+        """Return the active ClusterIndex search/ablation options for this table."""
+        return self._inner.get_cluster_search_options()
+
     def build_deferred_indexes(self):
         """Build indexes skipped while ``defer_indexes`` was set (idempotent)."""
         return self._inner.build_deferred_indexes()
@@ -4413,19 +4463,43 @@ class Table:
         """
         return self._inner.set_index_columns(config)
 
-    def rewrite_data_files(self, min_file_size_bytes: Optional[int] = None) -> None:
+    def rewrite_data_files(
+        self,
+        min_file_size_bytes: Optional[int] = None,
+        max_concurrent_bins: Optional[int] = None,
+        min_delete_files: Optional[int] = None,
+    ) -> None:
         """Compact small segments into larger ones (Iceberg-style rewrite).
 
         Args:
             min_file_size_bytes: segments smaller than this are compaction
                 candidates; the target output size is 2x this value. Defaults
                 to the engine's 384 MB / 512 MB pair.
+            max_concurrent_bins: maximum number of bins compacted concurrently
+                per wave (clamped to >= 1; defaults to 4). Use 1-2 on
+                single-disk or bandwidth-constrained object stores.
+            min_delete_files: compact a segment once it has at least this many
+                delete files even when above ``min_file_size_bytes`` (0 disables;
+                defaults to 16).
         """
-        return self._inner.rewrite_data_files(min_file_size_bytes)
+        return self._inner.rewrite_data_files(
+            min_file_size_bytes,
+            max_concurrent_bins,
+            min_delete_files,
+        )
 
-    def compact(self, min_file_size_bytes: Optional[int] = None) -> None:
+    def compact(
+        self,
+        min_file_size_bytes: Optional[int] = None,
+        max_concurrent_bins: Optional[int] = None,
+        min_delete_files: Optional[int] = None,
+    ) -> None:
         """Alias for `rewrite_data_files`."""
-        return self.rewrite_data_files(min_file_size_bytes)
+        return self.rewrite_data_files(
+            min_file_size_bytes,
+            max_concurrent_bins,
+            min_delete_files,
+        )
 
     def snapshot_version(self) -> int:
         """Return the latest committed manifest version (MVCC snapshot id).

@@ -1,8 +1,8 @@
 # BenoDB Comprehensive Benchmark Report
 
-- **Generated At**: 2026-12-29 16:56:51 UTC
+- **Generated At**: 2026-12-30 13:03:33 UTC
 - **Engine version**: 0.21.0
-- **Updated At**: 2026-12-29
+- **Updated At**: 2026-12-30
 - **Platform**: Linux-7.0.0-48-generic-x86_64-with-glibc2.43
 - **Python**: 3.14.4
 - **Session**: 2c5e4a5f9ffc
@@ -22,7 +22,7 @@
 | §4 BEIR | 3.6k–8.7k documents | 2026-12-28 |
 | §5, §7, §8 production / resilience / soak | 8–32 threads; 60 s soak | 2026-12-28 – 2026-12-29 |
 | §9 vector matrix | 20k vectors (500 queries) + 10M BigANN baselines | 2026-12-28 – 2026-12-29 |
-| §11–§13 10M–100M out of core & Parquet I/O | BigANN 10M/100M & Cohere 10M (`16 GiB` cgroup) | 2026-12-14 – 2026-12-22 |
+| §11–§13 10M–100M out of core & Parquet I/O | BigANN 10M/100M & Cohere 10M (`16 GiB` cgroup) | 2026-12-14 – 2026-12-30 |
 
 ## Machine state (part of the measurement)
 
@@ -95,12 +95,12 @@ Representative throughput and recall rows pulled directly from the measured sect
 | Engine | Precision | Recall@10 | Row QPS ▼ | Row p50 (ms) | Index (MB) |
 |---|---|---|---|---|---|
 | faiss_ivfpq (pq, n_p=32) | pq | 0.8555 | 379.5 | 2.52 | 240.7 |
-| **benodb (tq8, ef=64, n_p=16)** | **tq8** | **0.9513** | **255.7** | **3.68** | **5,352.1** |
+| **benodb (tq8, ef=64, n_p=16)** | **tq8** | **0.9513** | **273.5** | **3.44** | **5,352.1** |
 | faiss_ivfsq8 (sq, n_p=32) | sq | 0.9706 | 183.2 | 5.17 | 1,360.5 |
-| **benodb (tq8, ef=128, n_p=32)** | **tq8** | **0.9683** | **140.2** | **6.81** | **5,352.1** |
+| **benodb (tq8, ef=128, n_p=32)** | **tq8** | **0.9683** | **148.3** | **6.42** | **5,352.1** |
 | diskann (pq-128, ef=80) | pq-128 | 0.9548 | 127.7 | 7.75 | 6,584.0 |
 
-All rows above run single-threaded (`c=1`, so `QPS ≈ 1000 / p50_ms`). Under 8 concurrent client threads (`c=8`), BenoDB aggregates: `ef=64, n_p=16` -> **1146.1 QPS** (`p50=6.66 ms`, `Recall@10=0.9513`); `ef=128, n_p=32` -> **599.2 QPS** (`p50=13.08 ms`, `Recall@10=0.9683`).
+All rows above run single-threaded (`c=1`, so `QPS ≈ 1000 / p50_ms`). Under 8 concurrent client threads (`c=8`), BenoDB aggregates: `ef=64, n_p=16` -> **1081.8 QPS** (`p50=7.05 ms`, `Recall@10=0.9513`); `ef=128, n_p=32` -> **588.2 QPS** (`p50=13.10 ms`, `Recall@10=0.9683`).
 
 ---
 
@@ -480,7 +480,7 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 > [!NOTE]
 > **NeurIPS BigANN 10M Out of Core Competitor Baseline & Quantizer Taxonomy (1 client thread).**
-> Evaluated on official NeurIPS BigANN 10M (10,000,000 vectors × 128-D uint8, 10,000 official queries, official ground truth `GT.10M`) under an 8 vCPU, 16 GiB RAM container envelope at `c=1` client concurrency. BenoDB `v0.19.0` measurements reflect `table_rerun` `c=1` runs.
+> Evaluated on official NeurIPS BigANN 10M (10,000,000 vectors × 128-D uint8, 10,000 official queries, official ground truth `GT.10M`) under an 8 vCPU, 16 GiB RAM container envelope at `c=1` client concurrency. BenoDB `v0.21.0` measurements reflect `table_rerun` `c=1` runs.
 >
 > **Quantizer Architecture & Codebook Distinction:**
 > - **PQ-16 (`faiss_ivfpq`)**: 16 independently trained 8-dimensional subspace codebooks (`s=8`) with IVF exact rescoring.
@@ -517,8 +517,8 @@ Full-row retrieval hydrates the uncompressed `float32` payload directly from Par
 
 | Engine | Index Precision | Recall@k | Index QPS | Index p50 (ms) | Index p99 (ms) | Row QPS ▼ | Row p50 (ms) | Row p99 (ms) | Build (s) | Index (MB) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **benodb (ef=64)** | **tq8** | **0.9513** | **255.7** | **3.68** | **6.19** | **255.7** | **3.68** | **6.19** | **-** | **5352.07** |
-| **benodb (ef=128)** | **tq8** | **0.9683** | **140.2** | **6.81** | **10.42** | **140.2** | **6.81** | **10.42** | **-** | **5352.07** |
+| **benodb (ef=64)** | **tq8** | **0.9513** | **273.5** | **3.44** | **6.12** | **273.5** | **3.44** | **6.12** | **-** | **5352.07** |
+| **benodb (ef=128)** | **tq8** | **0.9683** | **148.3** | **6.42** | **10.1** | **148.3** | **6.42** | **10.1** | **-** | **5352.07** |
 
 ### Vector — `fashion-mnist-784-euclidean`
 
@@ -887,7 +887,7 @@ Every engine runs inside the same Docker envelope (`BENCH_CPUS`/`BENCH_MEM`, rec
 | sql | clickhouse | MergeTree ORDER BY tuple(); Parquet loaded via the client | client → server (ClickHouse) |
 | sql | trino | Hive connector over the shared Parquet (external table) | client → server (Trino) |
 
-## 11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0)
+## 11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.21.0)
 
 **Workload Profile:** NeurIPS BigANN 100M (100,000,000 vectors, 128-D uint8, L2, 200 official queries × 3 repeats).  
 **Hardware Envelope:** Controlled `Standard_D8lds_v5` limit (8 vCPUs, 16 GiB RAM cgroup, `oom_kill = 0`).
@@ -898,20 +898,20 @@ Every engine runs inside the same Docker envelope (`BENCH_CPUS`/`BENCH_MEM`, rec
 
 | Quantizer | ef_search | n_probe | rf | Recall@10 | QPS | p50 (ms) | p99 (ms) | NVMe (MiB/q) | Peak cgroup (MiB) |
 |---|---|---|---|---|---|---|---|---|---|
-| Native SQ8 | 32 | 4 | 1 | 0.8600 | 354.7 | 20.98 | 47.51 | 14.85 | 13,033.5 |
-| Native SQ8 | 32 | 8 | 1 | 0.9270 | 196.2 | 39.40 | 79.12 | 18.09 | 13,734.9 |
-| Native SQ8 | 32 | 16 | 1 | 0.9650 | 101.2 | 75.99 | 133.38 | 18.77 | 13,708.1 |
-| Native SQ8 | 128 | 32 | 1 | 0.9795 | 51.5 | 149.65 | 245.34 | 18.81 | 13,601.9 |
-| BenoQuant TQ8 | 32 | 4 | 1 | 0.8570 | 368.5 | 19.99 | 39.41 | 14.52 | 13,042.6 |
-| BenoQuant TQ8 | 32 | 8 | 1 | 0.9345 | 177.9 | 41.85 | 84.34 | 17.55 | 13,888.7 |
-| BenoQuant TQ8 | 32 | 16 | 1 | 0.9620 | 101.0 | 75.37 | 134.91 | 18.35 | 13,824.3 |
-| BenoQuant TQ8 | 128 | 32 | 1 | 0.9710 | 53.3 | 143.18 | 219.33 | 18.55 | 13,771.4 |
-| BenoQuant TQ4 | 32 | 4 | 4 | 0.8560 | 202.5 | 37.06 | 78.75 | 3.44 | 8,567.0 |
-| BenoQuant TQ4 | 32 | 8 | 4 | 0.9390 | 119.2 | 64.15 | 126.10 | 3.63 | 8,547.8 |
-| BenoQuant TQ4 | 32 | 16 | 4 | 0.9785 | 66.7 | 113.23 | 205.07 | 3.72 | 8,350.7 |
-| BenoQuant TQ4 | 128 | 32 | 4 | 0.9870 | 36.6 | 210.79 | 317.28 | 3.76 | 8,190.7 |
+| Native SQ8 | 32 | 4 | 1 | 0.8600 | 345.7 | 21.44 | 48.54 | 14.85 | 13,170.9 |
+| Native SQ8 | 32 | 8 | 1 | 0.9270 | 188.1 | 40.92 | 78.43 | 18.09 | 13,643.7 |
+| Native SQ8 | 32 | 16 | 1 | 0.9650 | 103.7 | 76.33 | 149.25 | 18.78 | 13,769.6 |
+| Native SQ8 | 128 | 32 | 1 | 0.9795 | 52.8 | 146.57 | 232.43 | 18.81 | 13,651.4 |
+| BenoQuant TQ8 | 32 | 4 | 1 | 0.8570 | 308.3 | 24.85 | 49.38 | 14.15 | 13,343.9 |
+| BenoQuant TQ8 | 32 | 8 | 1 | 0.9345 | 170.7 | 46.03 | 92.75 | 17.55 | 13,909.5 |
+| BenoQuant TQ8 | 32 | 16 | 1 | 0.9620 | 87.6 | 88.30 | 150.93 | 18.35 | 13,991.9 |
+| BenoQuant TQ8 | 128 | 32 | 1 | 0.9710 | 46.8 | 166.89 | 287.43 | 18.56 | 13,885.4 |
+| BenoQuant TQ4 | 32 | 4 | 4 | 0.8560 | 395.0 | 18.10 | 37.46 | 3.44 | 8,642.9 |
+| BenoQuant TQ4 | 32 | 8 | 4 | 0.9390 | 254.9 | 30.04 | 48.17 | 3.63 | 8,892.9 |
+| BenoQuant TQ4 | 32 | 16 | 4 | 0.9785 | 150.7 | 50.33 | 80.88 | 3.72 | 8,893.0 |
+| BenoQuant TQ4 | 128 | 32 | 4 | 0.9870 | 88.2 | 88.29 | 129.73 | 3.76 | 8,631.6 |
 
-TQ4 with Stage 2 exact float32 rescoring (`rf=4`) reaches **0.9870** Recall@10 at `n_probe=32` while keeping peak cgroup memory at **8,190.7 MiB** (about half of the 16 GiB container ceiling) and reading **3.76 MiB/q** from NVMe.
+TQ4 with Stage 2 exact float32 rescoring (`rf=4`) reaches **0.9870** Recall@10 at `n_probe=32` while keeping peak cgroup memory at **8,631.6 MiB** (just over half of the 16 GiB container ceiling) and reading **3.76 MiB/q** from NVMe.
 
 ### 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)
 
@@ -919,41 +919,41 @@ Measured on the same 100M BigANN indexes at `n_probe=16` across tightening cgrou
 
 | Quantizer | Memory Limit | Demand QPS | Demand p50 (ms) | Demand Faults (GiB) | Streaming QPS | Streaming p50 (ms) | Speedup |
 |---|---|---|---|---|---|---|---|
-| Native SQ8 | 16G | 13.80 | 79.7 | 0.53 | 84.48 | 79.9 | **6.1x** |
-| Native SQ8 | 12G | 14.11 | 81.5 | 0.53 | 71.05 | 95.7 | **5.0x** |
-| Native SQ8 | 8G | 0.84 | 8,519.0 | 13.85 | 14.60 | 448.3 | **17.4x** |
-| Native SQ8 | 4G | 0.48 | 16,245.5 | 24.56 | 7.10 | 848.6 | **14.8x** |
-| BenoQuant TQ4 | 16G | 21.36 | 133.8 | 0.32 | 56.88 | 127.8 | **2.7x** |
-| BenoQuant TQ4 | 12G | 21.26 | 141.4 | 0.32 | 55.42 | 130.5 | **2.6x** |
-| BenoQuant TQ4 | 8G | 21.95 | 132.5 | 0.33 | 56.28 | 129.8 | **2.6x** |
-| BenoQuant TQ4 | 4G | 1.65 | 4,702.8 | 7.25 | 18.59 | 350.2 | **11.3x** |
+| Native SQ8 | 16G | 15.11 | 89.6 | 0.56 | 79.18 | 89.8 | **5.2x** |
+| Native SQ8 | 12G | 13.62 | 86.4 | 0.58 | 75.15 | 85.9 | **5.5x** |
+| Native SQ8 | 8G | 0.84 | 8,273.7 | 13.87 | 13.30 | 435.3 | **15.8x** |
+| Native SQ8 | 4G | 0.45 | 17,278.9 | 24.86 | 7.93 | 835.9 | **17.6x** |
+| BenoQuant TQ4 | 16G | 25.10 | 57.6 | 0.33 | 120.17 | 58.9 | **4.8x** |
+| BenoQuant TQ4 | 12G | 25.56 | 56.5 | 0.33 | 118.98 | 56.8 | **4.7x** |
+| BenoQuant TQ4 | 8G | 24.35 | 55.5 | 0.33 | 120.82 | 56.7 | **5.0x** |
+| BenoQuant TQ4 | 4G | 1.51 | 4,857.3 | 7.31 | 23.54 | 293.8 | **15.6x** |
 
 ---
 
-## 12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)
+## 12. High-Dimensional Cohere 10M Benchmark Audit (v0.21.0)
 
 **Workload Profile:** Cohere 10M (10,000,000 vectors, 768-D, L2 over normalized embeddings, 1,000 queries × 3 repeats).  
 **Hardware Envelope:** Controlled `Standard_D8lds_v5` limit (8 vCPUs, 16 GiB RAM cgroup).
 
 | Quantizer | Index (GiB) | ef_search | n_probe | rf | Recall@10 | QPS | p50 (ms) | p99 (ms) | Peak cgroup (MiB) |
 |---|---|---|---|---|---|---|---|---|---|
-| Native SQ8 | 30.62 | 32 | 8 | 1 | 0.9172 | 357.1 | 22.09 | 36.04 | 7,989.3 |
-| Native SQ8 | 30.62 | 32 | 16 | 1 | 0.9619 | 180.5 | 44.47 | 63.70 | 7,959.0 |
-| Native SQ8 | 30.62 | 128 | 32 | 1 | 0.9833 | 89.7 | 90.42 | 118.29 | 7,909.4 |
-| Native SQ8 | 30.62 | 32 | 8 | 4 | 0.9206 | 267.1 | 29.41 | 43.49 | 9,666.5 |
-| Native SQ8 | 30.62 | 64 | 16 | 4 | 0.9667 | 152.8 | 52.87 | 72.26 | 9,495.9 |
-| Native SQ8 | 30.62 | 64 | 32 | 4 | 0.9888 | 83.5 | 97.14 | 124.27 | 9,389.9 |
-| BenoQuant TQ8 | 30.62 | 32 | 8 | 1 | 0.9110 | 353.2 | 22.06 | 36.79 | 8,001.1 |
-| BenoQuant TQ8 | 30.62 | 32 | 16 | 1 | 0.9551 | 176.6 | 45.60 | 71.25 | 7,918.0 |
-| BenoQuant TQ8 | 30.62 | 128 | 32 | 1 | 0.9775 | 89.5 | 90.84 | 129.01 | 7,870.6 |
-| BenoQuant TQ4 | 16.39 | 32 | 8 | 1 | 0.8521 | 275.7 | 28.32 | 44.66 | 4,301.4 |
-| BenoQuant TQ4 | 16.39 | 32 | 8 | 4 | 0.9229 | 220.6 | 35.28 | 53.21 | 6,007.8 |
-| BenoQuant TQ4 | 16.39 | 32 | 16 | 4 | 0.9689 | 128.2 | 61.10 | 86.19 | 5,775.2 |
-| BenoQuant TQ4 | 16.39 | 128 | 32 | 4 | 0.9884 | 69.1 | 113.20 | 156.53 | 5,736.5 |
+| Native SQ8 | 30.62 | 32 | 8 | 1 | 0.9172 | 324.9 | 23.72 | 37.97 | 16,384.0 |
+| Native SQ8 | 30.62 | 32 | 16 | 1 | 0.9619 | 168.2 | 46.51 | 64.34 | 16,384.0 |
+| Native SQ8 | 30.62 | 128 | 32 | 1 | 0.9833 | 86.9 | 90.61 | 115.40 | 16,384.0 |
+| Native SQ8 | 30.62 | 32 | 8 | 4 | 0.9206 | 213.8 | 36.51 | 53.51 | 9,769.8 |
+| Native SQ8 | 30.62 | 64 | 16 | 4 | 0.9667 | 125.7 | 62.48 | 87.60 | 9,471.0 |
+| Native SQ8 | 30.62 | 64 | 32 | 4 | 0.9888 | 77.8 | 100.27 | 144.95 | 9,440.9 |
+| BenoQuant TQ8 | 30.62 | 32 | 8 | 1 | 0.9110 | 313.5 | 24.56 | 40.19 | 8,171.0 |
+| BenoQuant TQ8 | 30.62 | 32 | 16 | 1 | 0.9551 | 165.9 | 47.31 | 67.54 | 7,988.0 |
+| BenoQuant TQ8 | 30.62 | 128 | 32 | 1 | 0.9775 | 83.9 | 94.83 | 123.56 | 7,903.0 |
+| BenoQuant TQ4 | 16.39 | 32 | 8 | 1 | 0.8331 | 662.7 | 11.67 | 18.94 | 4,364.8 |
+| BenoQuant TQ4 | 16.39 | 32 | 8 | 4 | 0.9229 | 385.0 | 19.68 | 35.21 | 6,215.5 |
+| BenoQuant TQ4 | 16.39 | 32 | 16 | 4 | 0.9688 | 257.2 | 30.26 | 42.29 | 6,030.1 |
+| BenoQuant TQ4 | 16.39 | 128 | 32 | 4 | 0.9882 | 144.9 | 54.43 | 71.40 | 5,808.9 |
 
 ---
 
-## 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0)
+## 13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.21.0)
 
 **Workload Profile:** NeurIPS BigANN 10M (10,000,000 vectors, 128-D uint8, L2). Cold page cache sweeps evict kernel pages via `posix_fadvise(POSIX_FADV_DONTNEED)` prior to timing.
 
@@ -961,24 +961,24 @@ Measured on the same 100M BigANN indexes at `n_probe=16` across tightening cgrou
 
 | Page Size | Recall@10 | Throughput (QPS) | p50 (ms) | Physical NVMe (MiB/q) | Logical rchar (MiB/q) | Decoded Rows / q |
 |---|---|---|---|---|---|---|
-| 4 KB | 0.9380 | 66.4 | 14.75 | 1.75 | 1.22 | 80 |
-| 8 KB | 0.9380 | 79.8 | 11.99 | 1.54 | 1.01 | 80 |
-| 16 KB | 0.9380 | 84.7 | 11.09 | 1.74 | 1.20 | 80 |
-| 32 KB | 0.9380 | 82.3 | 11.45 | 2.51 | 1.97 | 80 |
-| 64 KB | 0.9380 | 74.8 | 12.54 | 4.04 | 3.48 | 80 |
-| 256 KB | 0.9380 | 35.6 | 26.31 | 20.71 | 11.42 | 80 |
-| 1 MB | 0.9380 | 17.2 | 55.62 | 49.55 | 40.22 | 80 |
+| 4 KB | 0.9380 | 61.9 | 15.53 | 1.74 | 1.21 | 80 |
+| 8 KB | 0.9120 | 75.7 | 12.58 | 1.54 | 0.99 | 80 |
+| 16 KB | 0.9380 | 83.7 | 11.42 | 1.73 | 1.20 | 80 |
+| 32 KB | 0.9380 | 75.1 | 12.45 | 2.51 | 1.96 | 80 |
+| 64 KB | 0.9120 | 66.1 | 14.20 | 4.04 | 3.46 | 80 |
+| 256 KB | 0.9120 | 36.0 | 26.13 | 20.65 | 11.37 | 80 |
+| 1 MB | 0.9380 | 17.2 | 56.13 | 49.50 | 40.18 | 80 |
 
 ### 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries × 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)
 
 | Cache State | Configuration | Recall@10 | Throughput (QPS) | p50 (ms) | Physical NVMe (MiB/q) | Logical rchar (MiB/q) | Peak cgroup (MiB) |
 |---|---|---|---|---|---|---|---|
-| Cold Disk (`puffin`) | Codes SIMD Full (`prefetch=1`, `selective_meta=1`) | 0.9518 | 50.1 | 4.57 | 2.79 | 2.79 | 1,469.5 |
-| Cold Disk (`puffin`) | Codes SIMD (`prefetch=0`, `selective_meta=1`) | 0.9518 | 57.0 | 4.45 | 2.80 | 2.94 | 1,470.6 |
-| Cold Disk (`puffin`) | Codes SIMD (`prefetch=1`, `selective_meta=0`) | 0.9518 | 45.4 | 6.42 | 2.79 | 2.75 | 1,478.0 |
-| Cold Disk (`puffin`) | Codes SIMD (`prefetch=0`, `selective_meta=0`) | 0.9518 | 51.5 | 6.26 | 2.80 | 2.94 | 1,482.3 |
-| Cold Disk (`puffin`) | Out of core graph traversal | 0.9174 | 5.6 | 13.65 | 7.88 | 0.42 | 4,345.7 |
-| Warm OS Page Cache | Codes SIMD Full (`prefetch=1`, `selective_meta=1`) | 0.9518 | 1101.3 | 6.90 | 0.16 | 0.50 | 1,702.4 |
-| Warm OS Page Cache | Codes SIMD (`prefetch=0`, `selective_meta=1`) | 0.9518 | 1074.6 | 7.14 | 0.16 | 0.50 | 1,700.2 |
-| Warm OS Page Cache | Codes SIMD (`prefetch=1`, `selective_meta=0`) | 0.9518 | 1083.2 | 7.04 | 0.16 | 0.50 | 1,704.6 |
+| Cold Disk (`puffin`) | Codes SIMD Full (`prefetch=1`, `selective_meta=1`) | 0.9518 | 51.8 | 5.05 | 2.80 | 2.79 | 1,638.2 |
+| Cold Disk (`puffin`) | Codes SIMD (`prefetch=0`, `selective_meta=1`) | 0.9518 | 57.4 | 5.12 | 2.80 | 2.94 | 1,492.1 |
+| Cold Disk (`puffin`) | Codes SIMD (`prefetch=1`, `selective_meta=0`) | 0.9518 | 46.9 | 6.74 | 2.80 | 2.84 | 1,494.1 |
+| Cold Disk (`puffin`) | Codes SIMD (`prefetch=0`, `selective_meta=0`) | 0.9518 | 50.7 | 6.78 | 2.80 | 2.94 | 1,498.0 |
+| Cold Disk (`puffin`) | Out of core graph traversal | 0.9174 | 6.3 | 13.13 | 7.89 | 0.42 | 4,368.0 |
+| Warm OS Page Cache | Codes SIMD Full (`prefetch=1`, `selective_meta=1`) | 0.9518 | 1035.0 | 7.29 | 0.16 | 0.50 | 1,699.6 |
+| Warm OS Page Cache | Codes SIMD (`prefetch=0`, `selective_meta=1`) | 0.9518 | 1088.8 | 6.94 | 0.16 | 0.50 | 1,722.5 |
+| Warm OS Page Cache | Codes SIMD (`prefetch=1`, `selective_meta=0`) | 0.9518 | 1078.3 | 6.97 | 0.16 | 0.50 | 1,713.4 |
 

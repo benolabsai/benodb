@@ -95,8 +95,9 @@ def test_write_buffer_and_index():
     print("Disk Vector Search success.")
 
     # Cleanup
+    table.wait_for_background_tasks()
     if os.path.exists(uri):
-        shutil.rmtree(uri)
+        shutil.rmtree(uri, ignore_errors=True)
 
 if __name__ == "__main__":
     test_write_buffer_and_index()

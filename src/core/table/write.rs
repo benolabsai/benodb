@@ -1642,7 +1642,7 @@ impl Table {
             }
 
             let raw_fv = self.get_format_version().max(head_manifest.format_version);
-            let effective_fv = if raw_fv == 0 { 2 } else { raw_fv };
+            let effective_fv = if raw_fv == 0 { 3 } else { raw_fv };
             let sequence_number = (head_ver + 1) as i64;
 
             // Consolidate batches of compatible schemas before partitioning/writing
@@ -1792,6 +1792,8 @@ impl Table {
             // calls `build_deferred_indexes_async` once at the end.
             let defer_indexes = self.get_defer_indexes();
             let default_device = self.indexing.default_device.read().clone();
+            let parquet_page_bytes = self.get_parquet_page_bytes();
+            let parquet_row_group_rows = self.get_parquet_row_group_rows();
 
             let concurrency = self
                 .query_config
@@ -1823,7 +1825,9 @@ impl Table {
                             .with_index_all(false)
                             .with_columns_to_index(Vec::new())
                             .with_partition_values(partition_values.clone())
-                            .with_default_device(default_device_inner);
+                            .with_default_device(default_device_inner)
+                            .with_parquet_page_bytes(parquet_page_bytes)
+                            .with_parquet_row_group_rows(parquet_row_group_rows);
                         let mut writer_write = HybridSegmentWriter::new(config_write);
                         writer_write.primary_key = self.schema_state.primary_key.read().clone();
                         writer_write.set_store(self.store.clone());
@@ -2202,7 +2206,7 @@ impl Table {
 
         if phase < CommitPhase::IcebergPublished {
             let effective_fv = if new_manifest.format_version == 0 {
-                self.get_format_version().max(2)
+                self.get_format_version().max(3)
             } else {
                 new_manifest.format_version
             };

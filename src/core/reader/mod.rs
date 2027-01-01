@@ -453,6 +453,7 @@ mod tests {
                 file_size_bytes: del_len as i64,
                 record_count: deleted_bitmap.len() as i64,
                 partition_values: std::collections::HashMap::new(),
+                sequence_number: None,
             },
         ]);
 

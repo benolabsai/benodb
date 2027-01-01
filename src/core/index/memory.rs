@@ -360,7 +360,7 @@ impl InMemoryVectorIndex {
         results
     }
 
-    /// Brute-force search using the shared [`crate::core::index::distance`] metric space so results
+    /// Brute-force search using the shared `distance` metric space so results
     /// merge directly with [`crate::core::index::ClusterIndex`] scores (e.g.
     /// Euclidean L2 rather than squared L2, Cosine, negative InnerProduct, etc.).
     pub fn search_with_metric(

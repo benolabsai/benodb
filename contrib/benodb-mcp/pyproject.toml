@@ -15,7 +15,7 @@ authors = [
 ]
 keywords = ["database", "mcp", "llm", "claude", "ai", "vector-search"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",

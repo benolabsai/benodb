@@ -1,12 +1,12 @@
 # BenoDB — Release Readiness Assessment
-- **Status:** Living document — **Developer Preview Ready** (Core storage, concurrency, and bounded Iceberg V2/V3 integrity gates passed; distributed clustering, native TLS, and enterprise HA deferred).
+- **Status:** Living document — **Developer Preview (`v0.21.0`, Alpha)** (Core local-FS storage and bounded Iceberg V2/V3 integrity gates passed; large-scale object-storage hardening is ongoing. Distributed clustering, native TLS, and enterprise HA remain deferred.)
 - **Initial reviews:** 2026-09-30 (concurrency & workspace boundary review); 2026-10-03 (v0.13.0 core storage WS1–WS5 audit)
-- **Last verified:** 2026-11-25 (updated for `v0.17.3`: `ADR-008` `PendingCommit`, `ADR-009` catalog CAS parity, `ADR-010` Iceberg V3 DVs & `iceberg-rust`/Spark/Trino conformance, `0.17.0` `benodb` rename & `bsql`/`ClusterIndex`, and `0.17.3` Flight SQL RBAC, HNSW IPC bounds, WAL/segment sync, and doc alignment)
-- **Scope:** Architectural audit of core storage invariants, differential oracles, crash recovery, cross-engine interop, and security against the **Developer Preview Release Bar**.
-- **Current Version:** 0.17.3
+- **Last verified:** 2026-12-31 (reverted from Beta to Developer Preview / Alpha pending large-scale object-storage hardening; Iceberg V3 default, DV coalescing, OCC staged writes, compaction lineage preservation, metadata-only `upgrade_format_version(3)`, and V2 delete sequence-number / transform / `uuid` fixes landed; `0` production panic sites across all 6 targets, `clippy -D warnings` clean on Rust `1.100.1`)
+- **Scope:** Architectural audit of core storage invariants, differential oracles, crash recovery, cross-engine interop, and security against the **Developer Preview (`v0.21.0`)** release bar.
+- **Current Version:** 0.21.0 (Developer Preview / Alpha)
 
-> **Release Scope Notice (v0.17.3):**
-> Releases from `v0.15.2` through `v0.17.3` remain at the **Developer Preview** bar (single-table object-store coordination rather than distributed multi-node consensus). Since `v0.15.1`, the codebase has landed:
+> **Release Scope Notice (`v0.21.0` Developer Preview):**
+> `v0.21.0` remains **Developer Preview (`3 - Alpha`)** while large-scale remote object-storage hardening continues. Local filesystem operation is well-tested; distributed multi-node consensus and internet-facing TLS hardening remain out of scope. Disclosed security and isolation limits (**S1–S4**) live in [`BETA_KNOWN_ISSUES.md`](BETA_KNOWN_ISSUES.md). Since `v0.15.1`, the codebase has landed:
 > - **`M2` / `ADR-008` (`PendingCommit` state machine):** Explicit `CommitPhase::Staging` -> `ManifestCommitted` -> `IcebergPublished`, linearizable `buffer_epoch` read double-checking, WAL segment rotation/pruning with torn-EOF recovery, and idempotent `benodb.committed_wal_tx` convergence ([ADR-008](https://www.benolabsai.com/docs/guides/adr_008.html)).
 > - **`ADR-009` (Catalog parity & CAS hardening):** Equivalent compare-and-swap / HTTP `409` conflict semantics across `rest`, `s3tables`, `memory`, `jdbc`, `glue`, `hive`, `unity`, and `nessie`, backed by a shared real-service conformance suite ([ADR-009](https://github.com/benolabsai/benodb/blob/main/docs/architecture/ADR_009_CATALOG_PARITY_AND_CAS_HARDENING.md)).
 > - **`ADR-010` (Bounded Iceberg V3 conformance):** Spec-exact `deletion-vector-v1` Puffin blobs, manifest fields `143–145`, V3 row lineage (`_row_id`, `_last_updated_sequence_number`), and independent reader validation via `apache/iceberg-rust` per-PR and Apache Spark 3.5/4.0 + Trino 482/484 in `.github/workflows/iceberg-interop.yml` ([ADR-010](https://github.com/benolabsai/benodb/blob/main/docs/architecture/ADR_010_ICEBERG_V3_DELETION_VECTORS_AND_CROSS_ENGINE_CONFORMANCE.md)).
@@ -28,11 +28,11 @@ This assessment summarizes the verification of core invariants (WS1-WS5) and the
 | Query engine | **Proven** (matches DuckDB/DataFusion row counts on tested suites) |
 | Rust implementation | **Proven** (library `--features no-panic` gate enforced in CI; see [`NO_PANIC_POLICY.md`](NO_PANIC_POLICY.md) for residual `hnswio`/binary scope) |
 | Testing infrastructure | **Hardened** (WS1-WS5 differential harnesses, fuzzing, real-service catalog suite, and release soak gate active) |
-| Crash/recovery confidence | **High** (survives randomized WS2 crash-injection sweep; remote object-store host-loss RPO=0 requires persistent `BDB_WAL_DIR`) |
+| Crash/recovery confidence | **High** (survives randomized WS2 crash-injection sweep; remote object-store tables mirror WAL batches to `<table>/_wal/<segment>/part-<seq>.arrow` before `Sync` ack so host loss preserves acknowledged writes; `BDB_WAL_DIR` is staging only) |
 | Multi-writer concurrency | **Single-table OCC Ready** (survives WS3/M2 concurrency harness with object-store/catalog faults; no distributed cross-table or multi-node consensus) |
-| Security | **Developer Preview** (API key + HS256/RS256 JWT on gateway and Flight SQL; OAuth2/SigV4 for catalogs; catalog storage policy; requires trusted network or TLS-terminating reverse proxy) |
+| Security | **Beta (trusted network)** (API key + HS256/RS256 JWT on gateway, MCP SSE, and Flight SQL; OAuth2/SigV4 for catalogs; catalog storage policy; non-loopback unauthenticated bind refused; requires trusted network or TLS-terminating reverse proxy; see S1–S4 in [`BETA_KNOWN_ISSUES.md`](BETA_KNOWN_ISSUES.md)) |
 | Operational tooling | Progressing (metrics, tracing, and `bdb-admin` shipped; unified index-freshness and WAL-backlog observability still maturing) |
-| **Overall** | **Developer Preview Ready** |
+| **Overall** | **Beta Ready (`v0.21.0 Beta`, pending final release gate)** |
 
 ### ✅ Resolved Blocker (Resolved 2026-10-10 / Verified 2026-10-28): `lastfm-64-dot` Vector Recall Anomaly
 During initial post-audit execution of the end-to-end benchmark suite, an anomaly was discovered where vector recall dropped to **~6%** specifically on the `lastfm-64-dot` dataset for `hnsw_tq8`. 
@@ -46,7 +46,7 @@ During initial post-audit execution of the end-to-end benchmark suite, an anomal
 The following core invariants have been tested and proven under adversarial conditions:
 1. **Overlay Invariant** — indexes are derived, reconstructible state.
 2. **Publication Invariant** — a manifest references only durable artifacts.
-3. **Durability Invariant** — WAL truncation only after a committed snapshot (`WalDurability::Sync` guarantees RPO=0 across process crashes; surviving host/container loss on remote object stores requires pointing `BDB_WAL_DIR` / `with_wal_dir()` at a persistent volume).
+3. **Durability Invariant** — WAL truncation only after a committed snapshot (`WalDurability::Sync` guarantees RPO=0 across process crashes and, via immutable remote WAL parts in `<table>/_wal/<segment>/part-<seq>.arrow`, across host/container loss on object stores; `BDB_WAL_DIR` / `with_wal_dir()` controls local staging only).
 4. **Maintenance Invariant** — delete only if not referenced / not in-flight.
 5. **Resource Invariant** — memory-scaled build concurrency; library no-panic gate (`--features no-panic` on `--lib`, with documented `hnswio` / `metrics.rs` / binary exemptions in [`NO_PANIC_POLICY.md`](NO_PANIC_POLICY.md)).
 
@@ -126,7 +126,7 @@ IdP or a shared secret); no per-table or per-column access control; no audit log
 
 With the completion of WS1-WS5 and the resolution of the quantization boundary anomaly, the core storage engine has survived millions of operations (insert/update/delete/predicate/vector/snapshot/commit/compaction/index-rebuild) with injected failures without divergence between indexed and full-scan execution.
 
-The system meets the exit criteria for a **Developer Preview** (pending real-world usage and operational tooling maturity).
+The system meets the exit criteria for **Beta (`v0.21.0 Beta`)** for evaluation and bounded single-node / object-storage workloads once the release acceptance tests pass (distributed HA, internet-facing TLS hardening, and formal full-repo verification remain post-beta work).
 
 ---
 

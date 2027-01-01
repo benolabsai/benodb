@@ -356,3 +356,9 @@ Observed on the 0.17.x line. Re-check each against the version you install.
 8. `DROP TABLE` removes the table from the session but leaves its directory, which blocks recreating a table of the same name.
 9. `CREATE INDEX` and `ADD PRIMARY KEY` record metadata without building sidecars, so plans stay full scans. HNSW is even accepted on a text column.
 10. Table metadata stores absolute `file://` paths, so a moved or copied warehouse cannot be opened where it sits.
+
+## SSE / HTTP Transport Security & Policy Scope
+
+When running `benodb-mcp --transport sse`, the server binds to `127.0.0.1:8080` by default and refuses non-loopback binds without credentials (`BDB_API_KEY`, `BDB_JWT_SECRET`, or `BDB_JWT_PUBLIC_KEY`). Always set `BDB_AUTH_REQUIRED=1` and terminate TLS at a reverse proxy before exposing the SSE endpoint on a shared network. Prefer JWTs over the shared `BDB_API_KEY` (which maps to `subject: "api-key"`, `roles: ["admin"]`).
+
+MCP schema permissions (`guard_schema_writes()`) provide **connector-level schema authorization** by parsing recognized DDL/DML SQL statements inside the MCP gateway — they are not a universal database-wide or row/column-level authorization layer across embedded SQL sessions. Per the current `guard_schema_writes()` contract, reads remain unrestricted across schemas inside the MCP SQL handler unless restricted outside the connector.

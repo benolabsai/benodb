@@ -25,7 +25,7 @@
 //! that contains only delete entries.
 
 use anyhow::{Context, Result};
-use arrow::array::{Array, Int32Array, Int64Array, ListArray, StringArray};
+use arrow::array::{Int32Array, Int64Array, ListArray, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use benodb::Table;
@@ -136,7 +136,7 @@ async fn written_table_is_readable_as_standard_iceberg() -> Result<()> {
     let metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(latest_metadata_path(&table_dir)?)?)?;
 
-    assert_eq!(metadata["format-version"], 2);
+    assert_eq!(metadata["format-version"], 3);
     assert_eq!(
         metadata["last-partition-id"], 999,
         "Iceberg requires last-partition-id; 999 is the unpartitioned value"
@@ -193,10 +193,10 @@ async fn written_table_is_readable_as_standard_iceberg() -> Result<()> {
             snapshot.get("parent-snapshot-id").is_none(),
             "Iceberg's parser rejects an explicit null parent-snapshot-id"
         );
-        // Row lineage is a v3 snapshot field; a v2 table must not carry it.
+        // Row lineage is a v3 snapshot field; a v3 table must carry it.
         assert!(
-            snapshot.get("first-row-id").is_none() && snapshot.get("added-rows").is_none(),
-            "v3 row-lineage fields must not appear in a v2 snapshot"
+            snapshot.get("first-row-id").is_some() && snapshot.get("added-rows").is_some(),
+            "v3 snapshots must carry first-row-id and added-rows"
         );
     }
 
@@ -299,10 +299,10 @@ async fn deletes_live_in_their_own_content_one_manifest() -> Result<()> {
     )?;
     table.write_async(vec![batch]).await?;
     table.commit_async().await?;
-    // Writes a position delete file and commits a new snapshot.
+    // Writes a deletion vector and commits a new snapshot.
     table.delete_async("id = 2").await?;
-    // A second delete lands in a later snapshot: the first delete file must be
-    // carried forward as EXISTING, not re-added.
+    // A second delete on the same V3 data file coalesces with the first DV so
+    // the snapshot carries exactly one ADDED deletion vector per data file.
     table.delete_async("id = 4").await?;
 
     let metadata: serde_json::Value =
@@ -407,12 +407,12 @@ async fn deletes_live_in_their_own_content_one_manifest() -> Result<()> {
             content == 1 || content == 2,
             "delete manifest entries must be position/equality deletes, got {content}"
         );
-        // Parquet is what the spec's example writers use and what every client
-        // implements; the spec permits Avro, but Parquet is the portable default.
+        // V3 tables default to Puffin deletion vectors (`content = 1`,
+        // `file_format = "PUFFIN"`); V2 tables emit Parquet position deletes.
         let format = avro_record_field(data_file, "file_format")
             .and_then(avro_string)
             .expect("file_format");
-        assert_eq!(format, "PARQUET", "position deletes must be Parquet");
+        assert_eq!(format, "PUFFIN", "v3 position deletes must be Puffin DVs");
 
         // Entry status follows the spec: a file added by an earlier snapshot is
         // EXISTING (0) with a null snapshot id; a new one is ADDED (1).
@@ -443,79 +443,54 @@ async fn deletes_live_in_their_own_content_one_manifest() -> Result<()> {
     }
     assert_eq!(
         added_entries, 1,
-        "only the newly deleted file is ADDED in the latest snapshot"
+        "coalesced V3 deletion vector is ADDED in the latest snapshot"
     );
     assert_eq!(
-        existing_entries, 1,
-        "the earlier delete file is EXISTING, not re-added"
+        existing_entries, 0,
+        "prior DV for the same data file must be superseded by the coalesced DV"
     );
     assert_eq!(
         manifest_added_deletes, 1,
         "the manifest-list entry must report one added delete file"
     );
     assert_eq!(
-        manifest_existing_deletes, 1,
-        "the manifest-list entry must report one existing delete file"
+        manifest_existing_deletes, 0,
+        "the manifest-list entry must report zero superseded existing delete files"
     );
 
-    // The rows inside the delete file must name the absolute data-file URI that
-    // the data manifest declares. Store-relative paths make readers silently
-    // skip the delete instead of reporting an error.
-    let delete_files: Vec<_> = std::fs::read_dir(&table_dir)?
+    // V3 writes one `del-dv-*.puffin` per delete commit (2 on disk across the
+    // two snapshots), and the live manifest keeps only the single coalesced DV
+    // referencing the absolute data-file URI that the data manifest declares.
+    let dv_files: Vec<_> = std::fs::read_dir(&table_dir)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("del-pos-") && name.ends_with(".parquet"))
+                .is_some_and(|name| name.starts_with("del-dv-") && name.ends_with(".puffin"))
         })
         .collect();
     assert_eq!(
-        delete_files.len(),
+        dv_files.len(),
         2,
-        "one Parquet position-delete file per delete commit"
+        "one Puffin DV file written per delete commit (prior snapshot retained on disk)"
     );
-    let mut referenced_paths = Vec::new();
-    for delete_file in &delete_files {
-        let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-            std::fs::File::open(delete_file)?,
-        )?
-        .build()?;
-        for batch in reader {
-            let batch = batch?;
-            let column = batch
-                .column_by_name("file_path")
-                .expect("file_path column")
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("file_path must be Utf8");
-            for value in column.iter().flatten() {
-                referenced_paths.push(value.to_string());
-            }
-        }
-    }
-    assert_eq!(
-        referenced_paths.len(),
-        2,
-        "each delete file holds the one deleted row"
-    );
-    for referenced in &referenced_paths {
-        assert!(
-            data_file_paths.iter().any(|path| path == referenced),
-            "delete row references `{referenced}`, which no data manifest declares"
-        );
-    }
 
-    // BenoDB's own manifest keeps the authoritative delete list, which is
-    // how the engine still applies them internally.
     let engine_manifest = latest_engine_manifest(&table_dir)?;
+    let live_deletes = engine_manifest["delete_files"]
+        .as_array()
+        .expect("delete_files");
     assert_eq!(
-        engine_manifest["delete_files"]
-            .as_array()
-            .expect("delete_files")
-            .len(),
-        2,
-        "the engine manifest must still record both delete files"
+        live_deletes.len(),
+        1,
+        "the live V3 engine manifest must carry exactly one coalesced DV per data file"
+    );
+    let referenced = live_deletes[0]["content"]["deletion-vector"]["referenced_data_file"]
+        .as_str()
+        .expect("referenced_data_file");
+    assert!(
+        data_file_paths.iter().any(|path| path == referenced),
+        "DV references `{referenced}`, which no data manifest declares"
     );
 
     // A data-only append after the deletes exercises the append-only fast path:
@@ -573,8 +548,8 @@ async fn deletes_live_in_their_own_content_one_manifest() -> Result<()> {
         "an append adds no delete files, so none are ADDED"
     );
     assert_eq!(
-        existing_deletes, 2,
-        "both delete files are EXISTING for the append snapshot"
+        existing_deletes, 1,
+        "the single coalesced deletion vector is EXISTING for the append snapshot"
     );
 
     Ok(())

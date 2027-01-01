@@ -26,7 +26,7 @@ BenoDB is an embedded Rust engine with Python bindings (`pip install benodb`) th
 | Index DDL | `USING hnsw` / `USING ivfflat` | `USING hnsw` / `hnsw_tq8` / `hnsw_tq4` / `bm25` / `bitmap` |
 | Hybrid retrieval | Compose with `tsvector` queries | `table.hybrid_search()` (BM25 + vector RRF), `table.graph_rag_search()` |
 | Measured 100M scale | Not reported here | 196.2 QPS at 0.9270 Recall@10 (Native SQ8, 8 vCPU / 16 GiB cgroup); TQ4 fits 8.0-8.4 GiB at 0.9870 Recall@10 |
-| Transactions / HA | Full OLTP, replication, failover | Single-node embedded engine (Developer Preview v0.21.0) |
+| Transactions / HA | Full OLTP, replication, failover | Single-node embedded engine (`v0.21.0 Beta`) |
 
 Measured against other engines in the same benchmark session (8 vCPU / 16 GiB; see [the benchmark report](https://github.com/benolabsai/benodb/blob/main/benchmarks/results/BENCHMARK_REPORT.md)):
 
@@ -65,17 +65,17 @@ session.register("events", table)
 df = session.sql("SELECT * FROM events ORDER BY embedding <-> '[0.12, -0.03, 0.08]' LIMIT 10")
 ```
 
-> ⚠️ **Developer Preview**
-> BenoDB is an early-stage database engine intended for evaluation, benchmarking, and community feedback. 
-> - **API & Storage Mutability:** APIs, configuration schemas, and secondary index sidecar on-disk layouts may evolve between preview releases.
-> - **Workload Suitability:** Not yet recommended for irreplaceable production data or mission-critical workloads requiring enterprise high-availability SLAs. Always back up authoritative data and pin versions.
-> - **Durability Scope:** Under default `WalDurability::Sync`, acknowledged writes survive **process crashes** (`RPO = 0`). For `s3://`, `gs://`, or `az://` tables, surviving **host or container loss** prior to an Iceberg snapshot commit requires setting `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) to a persistent volume rather than the default `/tmp/benostream_wal/` directory (see [Recovery Runbook](https://www.benolabsai.com/docs/guides/recovery_runbook.html)). If an advisory index sidecar is missing or damaged, queries fall back to direct Parquet scans while the overlay rebuilds.
+> ⚠️ **Developer Preview (`v0.21.0`)**
+> BenoDB is an early-stage embedded Rust database engine with Python bindings for SQL, vector, lexical, and graph retrieval over Iceberg and Parquet. Local filesystem (`file://`) workflows are exercised extensively in CI, soak, and benchmarks; remote object-storage (`s3://`, `gs://`, `az://`) hardening under large-scale workloads is still actively underway before declaring Beta. Distributed high availability and internet-facing server hardening are not yet supported (see [Known Issues](https://github.com/benolabsai/benodb/blob/main/docs/BETA_KNOWN_ISSUES.md)).
+> - **API & Storage Stability:** Core `Table`/`Session` lifecycle APIs and manifest compatibility follow [`SEMVER.md`](https://github.com/benolabsai/benodb/blob/main/docs/SEMVER.md). Configuration keys (`BDB_*`), telemetry names, experimental connectors, and secondary index sidecar layouts may evolve before `1.0`.
+> - **Workload Suitability:** Suitable for evaluation, benchmarking, and bounded workloads with backups and pinned versions; not yet certified for mission-critical HA SLAs.
+> - **Durability Scope:** Under default `WalDurability::Sync`, acknowledged writes survive **process crashes** (`RPO = 0`). On remote object-store tables (`s3://`, `gs://`, `az://`, `abfs://`), every batch is mirrored to immutable `<table>/_wal/<segment>/part-<seq>.arrow` objects before acknowledgement and startup restores missing segments from the bucket (failing closed if remote recovery fails), so acknowledged `Sync` writes also survive **host or container loss**. `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) selects local staging only and affects restart re-download volume, not durability (see [Recovery Runbook](https://www.benolabsai.com/docs/guides/recovery_runbook.html)). If an advisory index sidecar is missing or damaged, queries fall back to direct Parquet scans while the overlay rebuilds.
 
 ### 📋 Feature Classification & Preview Scope
 
 | Tier | Capabilities | Status |
 | :--- | :--- | :--- |
-| **Supported Core (Preview)** | Embedded Python & Rust engine, Apache Iceberg V2 & bounded V3 (`format_version = 3` row lineage, `deletion-vector-v1` Puffin blobs, fields `143–145`; cross-engine reads verified in CI by `iceberg-rust`, Spark 3.5/4.0, and Trino 482/484), HNSW/IVF/TurboQuant vector search, Voronoi Puffin compaction, in-process CSR graph analytics, DataFusion SQL, [dbt](https://www.benolabsai.com/docs/integrations/dbt.html) adapter, [Arrow Flight SQL](https://www.benolabsai.com/docs/integrations/flight_sql.html) (single-process), [MCP](https://www.benolabsai.com/docs/integrations/mcp.html) server, OpenSearch/Qdrant REST gateway (`bdb-search`) | ✅ Covered by CI for developer evaluation (see [`SUPPORT_MATRIX.md`](https://www.benolabsai.com/docs/guides/support_matrix.html)) |
+| **Supported Core (Developer Preview)** | Embedded Python & Rust engine, Apache Iceberg V2 & bounded V3 (`format_version = 3` row lineage, `deletion-vector-v1` Puffin blobs, fields `143–145`; cross-engine reads verified in CI by `iceberg-rust`, Spark 3.5/4.0, and Trino 482/484), HNSW/IVF/TurboQuant vector search, Voronoi Puffin compaction, in-process CSR graph analytics, DataFusion SQL, [dbt](https://www.benolabsai.com/docs/integrations/dbt.html) adapter, [Arrow Flight SQL](https://www.benolabsai.com/docs/integrations/flight_sql.html) (single-process), [MCP](https://www.benolabsai.com/docs/integrations/mcp.html) server, OpenSearch/Qdrant REST gateway (`bdb-search`) | ⚠️ Developer preview (local FS well-tested; large-scale object-storage hardening ongoing — see [`SUPPORT_MATRIX.md`](https://www.benolabsai.com/docs/guides/support_matrix.html)) |
 | **Experimental / Optional** | Bespoke Java connectors ([Apache Spark](https://www.benolabsai.com/docs/integrations/spark.html) `spark-benodb` 3.5 & 4.x; [Trino](https://www.benolabsai.com/docs/integrations/trino.html) `trino-benodb` 482–483 & 484+), batch GPU acceleration (`benodb-gpu-ann`), live Snowflake External Volume / Open Catalog integration (**untested** against live Snowflake accounts) | ⚠️ Functional/experimental; excluded from supported-core guarantee (`trino-benodb` typed UDTFs remain open; Snowflake live-account testing pending) |
 
 > **Serverless by default.** BenoDB runs directly against object storage and does not require a database server or always-on cluster. For applications that prefer a network-accessible database endpoint, BenoDB also provides an optional Arrow Flight SQL server interface.
@@ -915,7 +915,7 @@ s3://bucket/table/
 
 ### Manifest Format
 
-**Apache Iceberg V2/V3 compliant** (Avro encoding):
+**Apache Iceberg V2 and bounded V3** (Avro encoding; new tables default to `format_version = 3`, see [`ICEBERG_COMPATIBILITY.md`](https://www.benolabsai.com/docs/guides/iceberg_compatibility.html) for unsupported V3 features):
 
 ```json
 {

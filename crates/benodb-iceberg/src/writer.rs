@@ -326,10 +326,9 @@ pub type ManifestChunk = (
 );
 
 impl IcebergWriter {
-    /// Writer for Iceberg V2 manifests (the default, and what every `format-version = 2`
-    /// table must keep emitting).
+    /// Writer for Iceberg V3 manifests (the default).
     pub fn new() -> Self {
-        Self { format_version: 2 }
+        Self { format_version: 3 }
     }
 
     /// Writer for a specific table `format-version`.
@@ -465,7 +464,7 @@ impl IcebergWriter {
             &mut writer,
             partition_spec,
             table_schema,
-            "0",
+            "data",
             self.format_version,
         )?;
 
@@ -544,7 +543,9 @@ impl IcebergWriter {
             );
             data_file.put(
                 "null_value_counts",
-                apache_avro::types::Value::Union(0, Box::new(apache_avro::types::Value::Null)),
+                stat_map_avro(&entry.data_file.null_value_counts, |v| {
+                    apache_avro::types::Value::Long(*v)
+                }),
             );
             data_file.put(
                 "nan_value_counts",
@@ -552,11 +553,15 @@ impl IcebergWriter {
             );
             data_file.put(
                 "lower_bounds",
-                apache_avro::types::Value::Union(0, Box::new(apache_avro::types::Value::Null)),
+                stat_map_avro(&entry.data_file.lower_bounds, |b| {
+                    apache_avro::types::Value::Bytes(b.clone())
+                }),
             );
             data_file.put(
                 "upper_bounds",
-                apache_avro::types::Value::Union(0, Box::new(apache_avro::types::Value::Null)),
+                stat_map_avro(&entry.data_file.upper_bounds, |b| {
+                    apache_avro::types::Value::Bytes(b.clone())
+                }),
             );
 
             // Partition Data
@@ -1573,6 +1578,94 @@ mod bounds_roundtrip_tests {
             saw_lower && saw_upper,
             "manifest did not carry non-empty bounds for a column with min/max \
              (lower={saw_lower}, upper={saw_upper})"
+        );
+    }
+
+    #[test]
+    fn write_manifest_file_declares_data_content_and_writes_stats() {
+        let schema = crate::manifest_types::Schema {
+            schema_id: 0,
+            fields: vec![crate::manifest_types::SchemaField {
+                id: 1,
+                name: "x".to_string(),
+                type_str: "int".to_string(),
+                required: false,
+                fields: Vec::new(),
+                indexes: Vec::new(),
+                initial_default: None,
+                write_default: None,
+            }],
+            identifier_field_ids: Vec::new(),
+        };
+        let entry = crate::types::IcebergManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            delete_files: Vec::new(),
+            data_file: crate::types::IcebergDataFile {
+                content: 0,
+                file_path: "file:///t/seg.parquet".to_string(),
+                file_format: "PARQUET".to_string(),
+                partition: Vec::new(),
+                record_count: 5,
+                file_size_in_bytes: 128,
+                column_sizes: None,
+                value_counts: None,
+                null_value_counts: Some([(1, 1)].into_iter().collect()),
+                nan_value_counts: None,
+                lower_bounds: Some([(1, 10i32.to_le_bytes().to_vec())].into_iter().collect()),
+                upper_bounds: Some([(1, 99i32.to_le_bytes().to_vec())].into_iter().collect()),
+                equality_ids: None,
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+                index_files: None,
+                file_checksum: None,
+                first_row_id: None,
+            },
+        };
+        let spec = crate::manifest_types::PartitionSpec::default();
+        let bytes = IcebergWriter::with_format_version(2)
+            .write_manifest_file(&[entry], &spec, &schema, 1, 1)
+            .expect("write_manifest_file");
+        let reader = apache_avro::Reader::new(&bytes[..]).expect("avro reader");
+        assert_eq!(
+            reader
+                .user_metadata()
+                .get("content")
+                .map(|b| String::from_utf8_lossy(b).into_owned()),
+            Some("data".to_string())
+        );
+        let mut saw_nulls = false;
+        let mut saw_lower = false;
+        let mut saw_upper = false;
+        for rec in reader {
+            let apache_avro::types::Value::Record(top) = rec.expect("avro record") else {
+                continue;
+            };
+            let Some(apache_avro::types::Value::Record(fields)) =
+                top.iter().find(|(k, _)| k == "data_file").map(|(_, v)| v)
+            else {
+                continue;
+            };
+            for (k, v) in fields {
+                let non_empty = matches!(
+                    v,
+                    apache_avro::types::Value::Union(_, inner)
+                        if matches!(inner.as_ref(), apache_avro::types::Value::Array(a) if !a.is_empty())
+                );
+                match k.as_str() {
+                    "null_value_counts" if non_empty => saw_nulls = true,
+                    "lower_bounds" if non_empty => saw_lower = true,
+                    "upper_bounds" if non_empty => saw_upper = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_nulls && saw_lower && saw_upper,
+            "write_manifest_file dropped stats (nulls={saw_nulls}, lower={saw_lower}, upper={saw_upper})"
         );
     }
 }

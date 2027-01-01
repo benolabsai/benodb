@@ -410,7 +410,7 @@ async fn get_table(
             match manager.load_latest().await {
                 Ok((manifest, version)) => {
                     let mut metadata = TableMetadata::new(
-                        2,
+                        manifest.format_version.max(2),
                         uuid::Uuid::new_v4().to_string(),
                         table_full_uri.clone(),
                         manifest.schemas.last().cloned().unwrap_or_default(),
@@ -511,7 +511,7 @@ async fn create_table(
                 .unwrap_or_else(|_| {
                     // Fallback if load fails (shouldn't happen on fresh create)
                     TableMetadata::new(
-                        2,
+                        3,
                         uuid::Uuid::new_v4().to_string(),
                         location.clone(),
                         benodb::core::manifest::Schema::from_arrow(&arrow_schema, 0),

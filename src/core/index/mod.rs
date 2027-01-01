@@ -81,6 +81,7 @@ pub enum QuantizerImpl {
 /// Preprocessed query state across any supported [`QuantizerImpl`] for
 /// calibrated, un-clamped Asymmetric Distance Calculation (ADC).
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum PreparedQuantizedQuery<'a> {
     BenoQuant(Box<benoquant::PreparedBenoQuantQuery<'a>>),
     Sq(sq::PreparedSqQuery<'a>),

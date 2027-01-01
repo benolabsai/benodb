@@ -58,20 +58,27 @@ rebuilds them without operator action:
   batches accepted since the last sync. That is the trade the policy sells:
   lower write latency, a nonzero recovery point objective. Use `sync` when a
   lost acknowledged write is unacceptable.
-* **The default WAL directory on remote tables.** For `s3://`, `gs://`, and
-  `az://` tables without an explicit WAL location, the WAL lands under the
-  system temp directory, which a container restart discards. Set `BDB_WAL_DIR`
-  or `TableBuilder::with_wal_dir()` to persistent local storage. This is the
-  single most common durability misconfiguration in embedded deployments; see
-  the runbook note in `docs/CONCURRENCY.md`.
+* **Remote WAL mirror vs. local staging.** For `s3://`, `gs://`, `az://`, and
+  `abfs://` tables, the local WAL directory (`BDB_WAL_DIR`,
+  `TableBuilder::with_wal_dir()`, or the default `/tmp/benodb_wal_staging/...`)
+  is **staging only**. Every batch is uploaded to immutable
+  `<table>/_wal/<segment>/part-<seq>.arrow` objects in the table's bucket before
+  `WalDurability::Sync` acknowledges it, and startup restores any segment the
+  bucket holds and staging does not (failing closed if remote WAL recovery
+  cannot complete). A host or container loss therefore does not discard
+  acknowledged `Sync` writes; `BDB_WAL_DIR` affects only recovery download
+  volume and local staging I/O. See `docs/RECOVERY_RUNBOOK.md` and
+  `docs/CONCURRENCY.md`.
 * **Cross-table atomicity.** A commit covers one table. There is no
   multi-table transaction and no distributed consensus. Two tables that must
   move together need an application-level protocol.
 
 ## The host's side of the contract
 
-1. Provision a durable local volume for the WAL when the table lives on object
-   storage.
+1. Place `BDB_WAL_DIR` (or `TableBuilder::with_wal_dir()`) on fast local disk
+   when running high-throughput remote ingests so staging does not compete with
+   `/tmp` tmpfs or the page cache; durability for remote tables comes from the
+   object-store mirror (`<table>/_wal/<segment>/part-<seq>.arrow`).
 2. Call `shutdown_async()` (or drop the last `Table` handle) on graceful
    exit. The `DaemonShutdownGuard` drains background workers; a `SIGKILL` skip
    is safe but leaves the replay and sweep work to the next open.
@@ -91,5 +98,5 @@ rebuilds them without operator action:
 | Index sidecars | Reconstructible | `recover_indexes_async()` |
 | Synced-but-uncommitted WAL tail | Reconstructible | WAL replay, idempotent |
 | Async-mode unacked batches | Lost | None (policy trade) |
-| Remote WAL in `/tmp` default | Lost on host restart | Your `BDB_WAL_DIR` |
+| Remote WAL staging in `/tmp` default | Local staging discarded; restored from bucket mirror | `<table>/_wal/<segment>/part-<seq>.arrow` |
 | Scratch staging directories | Leaked until swept | `Drop` guard, startup sweep |

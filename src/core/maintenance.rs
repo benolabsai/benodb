@@ -345,6 +345,7 @@ mod tests {
             file_size_bytes: 14,
             record_count: 1,
             partition_values: Default::default(),
+            sequence_number: None,
         };
 
         let mut entry = ManifestEntry {
@@ -402,6 +403,7 @@ mod tests {
             file_size_bytes: 3,
             record_count: 1,
             partition_values: Default::default(),
+            sequence_number: None,
         };
 
         let mut e1 = seg_old.clone();

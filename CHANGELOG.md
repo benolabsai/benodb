@@ -1,4 +1,25 @@
-## [0.21.0] - 2026-12-29 (unreleased)
+## [0.21.0] - 2026-12-31 (Developer Preview)
+
+### Changed
+
+- **Iceberg V3 is now the default table format (`crates/benodb-iceberg/src/writer.rs`, `src/core/manifest/types.rs`, `src/core/metadata.rs`, `src/core/table/mod.rs`, `src/core/table/write.rs`, `src/core/table/merge.rs`, `src/core/table/stage.rs`, `src/bin/iceberg_rest.rs`)**:
+  - Newly created tables default to `format_version = 3` with `next_row_id = 0`. Existing V2 tables stay on V2 until explicitly upgraded.
+  - Added `Table::upgrade_format_version(version)` / `upgrade_format_version_async(version)` (and Python binding) for metadata-only V2 to V3 upgrades that assign `first_row_id` to entries lacking one and initialize `next_row_id` without rewriting Parquet data files (previously `table.format_version = 3; table.commit()` silently returned early on an empty write buffer).
+- **Iceberg V3 deletion-vector coalescing (`crates/benodb-iceberg/src/delete.rs`, `src/core/merge.rs`, `src/core/table/maintenance.rs`, `src/core/manifest/manager/commit.rs`)**:
+  - Added `write_coalesced_deletion_vector_puffin()`, which fetches and unions any prior `deletion-vector-v1` blobs targeting the same data file with new positions (failing closed on fetch/decode errors so deletes are never resurrected) and replaces prior DVs instead of appending. Manifest commits now enforce at most one live DV per data file per snapshot.
+- **Iceberg V3 staged writes and `register_parquet_files` (`src/core/table/stage.rs`)**:
+  - Enabled `write_mode() == "files"` for V3 tables. `commit_staged_entries_async()` assigns contiguous, non-overlapping `first_row_id` ranges at commit time under `expected_version` OCC, retrying on `ManifestVersionMismatch`. Removed the V2-only guard in `register_parquet_files_async()`.
+- **Compaction V3 row-lineage preservation (`src/core/compaction.rs`)**:
+  - Compaction reads V3 bins without stripping `_row_id` or `_last_updated_sequence_number`, preserves both columns across compacted output segments when present on all inputs, and stamps `first_row_id` to the minimum surviving `_row_id`.
+- **Docs accuracy & Alpha status alignment (`docs/ICEBERG_COMPATIBILITY.md`, `docs/source/guides/ICEBERG_STORAGE.md`, `docs/source/guides/INSTALLATION.md`, `docs/source/guides/adr_008.md`, `docs/ROADMAP.md`, `docs/source/guides/PRODUCTION_READINESS_ASSESSMENT.md`, `README.md`)**:
+  - Removed overstated `"100% spec-compliant"` and checked-off default-value claims; explicitly documented bounded V3 scope and unimplemented V3 features (`variant`, `geometry`/`geography`, `unknown` Arrow execution, table encryption, multi-arg transforms, runtime `initial-default`/`write-default` materialization).
+  - Updated remaining stale Beta labels in `ROADMAP.md` and `PRODUCTION_READINESS_ASSESSMENT.md` to Developer Preview (`3 - Alpha`).
+- **Iceberg V2 compatibility fixes (`crates/benodb-iceberg/src/{manifest_types,schema,transform,writer}.rs`, `src/core/manifest/types.rs`, `src/core/manifest/manager/load.rs`)**:
+  - Preserved `sequence_number` on `DeleteFile` and enforced Iceberg V2 delete applicability (`data_seq < del_seq` for equality deletes, `data_seq <= del_seq` for position deletes and DVs) so re-inserted rows after an equality delete are never dropped.
+  - Fixed `transform.rs`: UTF-8 `truncate(W)` now slices on Unicode code-point boundaries instead of bytes; integer/decimal truncation uses `rem_euclid` floor math; pre-1970 temporal transforms use `div_euclid`; added `Binary`/`FixedSizeBinary`/`Timestamp` bucketing and `Binary`/`FixedSizeBinary`/`Decimal128` truncation; zero widths/bucket counts return `null` instead of panicking on `% 0`; unsupported bucket types return `null` instead of bucket `0`.
+  - Fixed `schema.rs`: Iceberg `"uuid"` now maps to `FixedSizeBinary(16)` instead of `Utf8`.
+  - Fixed legacy `write_manifest_file()` in `writer.rs` to write `"data"` (not `"0"`) for Avro `content` metadata and populate `null_value_counts`, `lower_bounds`, and `upper_bounds`.
+  - Disclosed omitted optional V2 stats (`column_sizes`, `value_counts`, `nan_value_counts`), omitted `split_offsets`/`key_metadata`/`sort_order_id`, unemitted `DELETED` (`status = 2`) entries, and read-only equality delete status in `docs/ICEBERG_COMPATIBILITY.md`.
 
 ### Added
 
@@ -196,10 +217,16 @@ runs per cell:
   6.6 ns). The regenerated report reflects the `44e3d883` quiet pass
   (3-repeat CPU matrix medians + refined + GPU + 24 host ANN-Benchmarks runs +
   production concurrency; 203 vector records verified, 0 failures / 0 warnings).
-- **Not re-measured**: §11–§13 (BigANN 100M / Cohere 10M out-of-core) keep
-  their 0.19.x artifacts; §1 internal ANN-Benchmarks and §5 production
-  concurrency were re-run on the shared host and land within session noise
-  (−2…−10%), so no gain is claimed there.
+- **Out-of-core and MuSiQue re-runs (`v0.21.0`)**: §11–§13 (BigANN 10M
+  `table1`–`table3`, Cohere 10M `table4`, BigANN 100M `table7`–`table8` +
+  `table8_default_rf2`) and MuSiQue `table5` (full `f32`/`tq8`/`tq4` matrix
+  including `Qwen3-Reranker-4B`, `Jev 1.13`, alternate embedders, and
+  `ClusterIndex` codes-only baselines) were re-measured on `v0.21.0`
+  (`2026-12-29`/`30`; prebuilt on-disk 100M database directories were reused
+  rather than rebuilt from scratch). `entity_rag_results.json` and
+  `musique_graphrag_sq8.json` were not re-run. §1 internal ANN-Benchmarks
+  and §5 production concurrency were re-run on the shared host and land
+  within session noise (−2…−10%), so no gain is claimed there.
 
 ### Changed
 
@@ -275,6 +302,82 @@ runs per cell:
   `L2`, `Cosine`, and `L1`).
 - **Segment write error context (`src/core/segment.rs`)**:
   `File::create(&tmp_path)` now includes `tmp_path` in the error context.
+- **Transient lock heartbeat renewal retries (`src/core/lock.rs`, #208)**:
+  The background lease heartbeat task now retries transient object-store
+  errors (`get`, body read, conditional `put_opts`, and fallback `put`) with
+  jittered exponential backoff (`100 ms` base, `2 s` cap) while within the
+  remaining confirmed lease TTL minus a safety margin, advancing
+  `last_confirmed_expires_ms` only after a renewal `PUT` succeeds.
+  Ownership/generation mismatches, malformed lock payloads, `NotFound`,
+  `Precondition`, `AlreadyExists` (including cloud-wrapped
+  `PreconditionFailed`), and permission/auth errors continue to fail closed
+  immediately. Added fault-injecting unit tests covering recovery, immediate
+  fail-closed behavior, and TTL exhaustion.
+- **Bounded position-delete fetch concurrency (`src/core/reader/delete.rs`)**:
+  Replaced the unbounded `futures::future::join_all` in
+  `load_merged_deletes_inner()` with a process-wide semaphore
+  (`POSITION_DELETE_FETCH_CONCURRENCY = 16`) and `buffer_unordered(16)`.
+  Previously, multi-segment callers (`merge`, `primary_key`, scans) running
+  8–16 segments in parallel could fire hundreds or thousands of simultaneous
+  object-store `GET`/`HEAD` requests when segments accumulated many
+  `del-pos-*.parquet` files, saturating object-store I/O pools and starving
+  lease heartbeats. Added a unit test verifying the process-wide concurrency
+  cap across concurrent readers.
+- **Delete-file-count compaction threshold (`src/core/compaction.rs`)**:
+  Added `CompactionOptions::min_delete_files` (default
+  `DEFAULT_MIN_DELETE_FILES = 16`; `0` disables) so `Compactor` rewrites
+  segments that accumulate too many delete files even when
+  `file_size_bytes >= min_file_size_bytes`. Added unit tests covering
+  candidate selection and end-to-end delete folding with
+  `min_file_size_bytes = 0`.
+- **Obsolete V2 position-delete pruning on segment retirement
+  (`src/core/manifest/manager/commit.rs`)**:
+  Previously, `ManifestManager::commit()` pruned retired V3 deletion vectors
+  whose target data file was no longer active, but retained every V2
+  `DeleteContent::Position` (`del-pos-*.parquet`) file indefinitely — even
+  after compaction rewrote every segment it referenced. When a commit retires
+  at least one data file (compaction / CoW rewrite / drop; zero overhead on
+  appends and MoR `AddDelete` commits), `commit()` now inspects V2
+  position-delete files through the shared fetch semaphore and cache, dropping
+  any file whose referenced data files are all gone from the active manifest
+  (failing safe by keeping uninspectable files). Added tests verifying both
+  pruning and retention of shared delete files referencing a still-live
+  segment.
+- **Compaction single-upload, transient `PUT` retries, and incremental wave
+  commits (`src/core/compaction.rs`)**:
+  `compact_bin()` previously uploaded each compacted data Parquet file twice
+  (once before `finish_indexing()` and again in the `generated_files` loop)
+  with no retry on transient upload failures, and `rewrite_data_files()` held
+  every bin until a single commit at the very end. It now uploads the data
+  Parquet once (recording path, size, and SHA-256 checksum on the first upload),
+  retries transient `PUT` errors up to `5` times with jittered exponential
+  backoff (`500 ms` base, `10 s` cap, failing immediately on definitive errors),
+  and commits incrementally per wave of `max_concurrent_bins.max(1)` bins so
+  late failures preserve completed waves. Also added per-entry transient read
+  retries (`4` attempts, jittered `500 ms`→`10 s` backoff, buffering per entry
+  so retries never duplicate rows) and exposed optional `max_concurrent_bins`
+  and `min_delete_files` keyword arguments on Python `compact()` /
+  `rewrite_data_files()`. Added unit tests covering read/write retries,
+  definitive errors, single-upload verification, and incremental wave commits.
+- **Symlinked local table roots and silent `rf > 1` rescore fallback
+  (`src/core/segment.rs`, `src/core/table/read.rs`, #200)**:
+  `path_is_under()` and `relativize_against()` now canonicalize local paths
+  (including the longest existing ancestor for paths not yet on disk) when a
+  direct lexical prefix match misses, so tables opened through a symlinked
+  directory resolve their segment files identically under both canonical and
+  symlinked roots. Stage-2 `rescore_cluster_candidates()` failures are wrapped
+  in `ClusterRescoreError` and propagated instead of falling back to the
+  per-segment scan and silently returning `recall = 0.0`. Added symlink
+  regression tests in `src/core/segment.rs`.
+- **Streaming multipart upload for large `.puffin` index bundles
+  (`src/core/segment.rs`)**:
+  Replaced `std::fs::read(&staging_puffin_path)` + single non-multipart
+  `store.put()` with `upload_local_file_to_store()`, matching `write.rs` and
+  `stage.rs`: bundles `<= MIN_MULTIPART_PART_BYTES` (`5 MiB`) still use a
+  single `PUT`, while larger bundles stream in `multipart_part_bytes(len)`
+  chunks via `put_multipart` (aborting cleanly on error) to avoid multi-GB RAM
+  spikes, `180s` single-`PUT` timeouts, and S3's `5 GB` single-`PUT` ceiling.
+  Added a streaming multipart round-trip test.
 
 ## [0.20.3] - 2026-12-26
 

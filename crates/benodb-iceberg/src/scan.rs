@@ -162,6 +162,7 @@ impl DeleteFile {
             file_size_bytes: df.file_size_in_bytes,
             record_count: df.record_count,
             partition_values: Default::default(),
+            sequence_number: entry.sequence_number,
         })
     }
 }

@@ -1864,6 +1864,9 @@ impl<'a> PreparedSqQuery<'a> {
             return;
         }
 
+        #[cfg(target_arch = "aarch64")]
+        let threshold = initial_threshold;
+        #[cfg(not(target_arch = "aarch64"))]
         let mut threshold = initial_threshold;
 
         #[cfg(target_arch = "aarch64")]

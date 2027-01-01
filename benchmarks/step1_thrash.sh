@@ -12,9 +12,8 @@
 # the codes scan costs.
 set -uo pipefail
 
-PY=${PY:-/tmp/venv-t8/bin/python}
+PY=${PY:-/home/ralbright/projects/benolabs/.venv/bin/python}
 BENCH=/home/ralbright/projects/benodb/benchmarks
-export PYTHONPATH="/home/ralbright/projects/benodb/python${PYTHONPATH:+:$PYTHONPATH}"
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 OUT=${OUT_DIR:-$BENCH/scratch_thrash}
@@ -74,10 +73,17 @@ say "=== thrash cell inside scope MemoryMax=$MEM probes=$PROBES queries=$NQ ==="
 sync
 iostat -x 1 600 > /tmp/step1_iostat.log 2>&1 &
 IOSTAT_PID=$!
+THRASH_FLAGS=()
+[ "${STREAMING:-1}" = "0" ] && THRASH_FLAGS+=(--no-streaming)
+[ "${RESIDENCY_PROBE:-0}" = "1" ] && THRASH_FLAGS+=(--residency-probe)
+[ "${PREFETCH:-1}" = "0" ] && THRASH_FLAGS+=(--no-prefetch)
+[ "${SELECTIVE_META:-1}" = "0" ] && THRASH_FLAGS+=(--no-selective-meta)
+[ -n "${SEARCH_MODE:-}" ] && THRASH_FLAGS+=(--search-mode "$SEARCH_MODE")
+[ -n "${CLUSTER_CACHE_KIB:-}" ] && THRASH_FLAGS+=(--cluster-cache-kib "$CLUSTER_CACHE_KIB")
 systemd-run --user --scope --unit=bdb-step1-$$ \
   -p MemoryMax="$MEM" -p MemorySwapMax=0 -p CPUQuota=800% --quiet \
-  env PYTHONPATH="$PYTHONPATH" \
-  "$PY" "$BENCH/thrash_cell.py" "$DB" "$QF" "$DIM" "$PROBES" "$NQ" "${THREADS:-1}" "${WARMUP:-0}"
+  env -u PYTHONPATH \
+  "$PY" "$BENCH/thrash_cell.py" "$DB" "$QF" "$DIM" "$PROBES" "$NQ" "${THREADS:-1}" "${WARMUP:-0}" "${THRASH_FLAGS[@]}"
 RC=$?
 kill "$IOSTAT_PID" 2>/dev/null
 sleep 1

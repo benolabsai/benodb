@@ -408,7 +408,7 @@ s3://bucket/table/
 
 ### Manifest Format
 
-**Apache Iceberg V2/V3 compliant** (Avro encoding):
+**Apache Iceberg V2 and bounded V3** (Avro encoding; defaults to V3, see [`ICEBERG_COMPATIBILITY.md`](ICEBERG_COMPATIBILITY.md)):
 
 ```json
 {
@@ -550,8 +550,8 @@ benodb/
 - [x] Multi-table JOIN support
 - [x] Real-world testing (NYC Taxi, Wikipedia, embeddings)
 - [x] Nessie catalog integration
-- [x] Iceberg V2 compliance (Sort Orders, Partition Evolution, Statistics)
-- [x] Iceberg V3 features (Row Lineage, Default Values, HyperLogLog NDV)
+- [x] Iceberg V2 features (Sort Orders, Partition Evolution, Statistics)
+- [x] Bounded Iceberg V3 features (default `format-version = 3`, coalesced `deletion-vector-v1` Puffin blobs, OCC staged writes with commit-time `first_row_id`, physical row-lineage preservation on compaction, metadata-only `upgrade_format_version(3)`, and `initial-default`/`write-default` metadata round-trip; `variant`, `geometry`/`geography`, `encryption`, multi-arg transforms, and runtime default materialization are not yet implemented)
 - [x] Standard Iceberg API (`update_spec`, `replace_sort_order`, `rewrite_data_files`, `rollback_to_snapshot`)
 - [x] Python Vector Distance API with GPU acceleration
 - [x] Multi-backend GPU support (CUDA, ROCm, Metal, XPU)
@@ -623,9 +623,15 @@ The binary is produced at `target/release/bdb-search`.
 
 ```bash
 # Defaults: bind 127.0.0.1:9200, store indexes under file://~/.benodb/search
+# Recommended: require authentication even on loopback
+BDB_AUTH_REQUIRED=1 \
+BDB_JWT_PUBLIC_KEY="$(cat /etc/benodb/secrets/jwt_pub.pem)" \
 ./target/release/bdb-search
 
-# Or with explicit configuration:
+# Non-loopback bind REQUIRES credentials (refuses to start otherwise)
+# and must sit behind a TLS-terminating reverse proxy:
+BDB_AUTH_REQUIRED=1 \
+BDB_API_KEY="$(cat /run/secrets/bdb_api_key)" \
 BDB_SEARCH_BIND=0.0.0.0 \
 BDB_SEARCH_PORT=9200 \
 BDB_SEARCH_STORAGE_URI=file:///data/search \
@@ -646,9 +652,7 @@ BDB_SEARCH_STORAGE_URI=file:///data/search \
 | `BDB_CACHE_GB` | — | (inherited) read-cache size in GB. |
 | `BDB_WAL_DURABILITY` | `sync` | WAL flush durability (`sync` or `async`). |
 
-> **Security note:** `bdb-search` v1 has **no authentication** and binds to
-> `127.0.0.1` by default. If you expose it beyond localhost, place it behind a
-> reverse proxy with authentication (e.g. an auth-enabled gateway) and TLS.
+> **Security note:** `bdb-search` supports stateless authentication (`BDB_API_KEY`, `BDB_JWT_SECRET`, `BDB_JWT_PUBLIC_KEY`, `BDB_AUTH_REQUIRED=1`), binds to `127.0.0.1` by default, and **refuses to bind to a non-loopback address without credentials**. It does not terminate TLS natively — place it behind a TLS-terminating reverse proxy for any shared or untrusted network. Note that `BDB_API_KEY` grants `admin` access (`subject: "api-key"`); prefer JWTs with distinct subjects/roles for multi-user deployments, and restart the gateway after updating `.benodb-policy.json` (resolved once at startup).
 
 ### Smoke test
 

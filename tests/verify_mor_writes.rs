@@ -40,7 +40,8 @@ mod tests {
         table.commit_async().await?;
 
         // 3. Delete Rows (ID = 2 and ID = 4)
-        // This should generate a Position Delete File
+        // V3 tables (the default) record these as deletion-vector Puffin
+        // blobs; V2 tables write Parquet position-delete files.
         table.delete_async("id = 2").await?;
         table.delete_async("id = 4").await?;
 
@@ -51,16 +52,19 @@ mod tests {
         for path in paths {
             let p = path?.path();
             let name = p.file_name().unwrap().to_str().unwrap();
-            // Position deletes are written as Parquet.
-            if name.starts_with("del-pos-")
-                && (name.ends_with(".parquet") || name.ends_with(".avro"))
+            if (name.starts_with("del-dv-") && name.ends_with(".puffin"))
+                || (name.starts_with("del-pos-")
+                    && (name.ends_with(".parquet") || name.ends_with(".avro")))
             {
                 found_del_file = true;
                 println!("Found Delete File: {}", name);
             }
         }
 
-        assert!(found_del_file, "Position Delete File should be created");
+        assert!(
+            found_del_file,
+            "Delete artifact (V3 deletion vector or V2 position delete file) should be created"
+        );
 
         // 5. Verify Manifest contains Delete Entry
         let manifest_manager = benodb::core::manifest::ManifestManager::new(

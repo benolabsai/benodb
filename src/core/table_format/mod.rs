@@ -121,6 +121,24 @@ pub(crate) fn link_delete_files(data_entries: &mut [ManifestEntry], delete_files
             _ => None,
         };
         for data in data_entries.iter_mut() {
+            if let (Some(data_seq), Some(del_seq)) =
+                (data.sequence_number, delete_file.sequence_number)
+            {
+                match &delete_file.content {
+                    crate::core::manifest::types::DeleteContent::Equality { .. }
+                        if data_seq >= del_seq =>
+                    {
+                        continue;
+                    }
+                    crate::core::manifest::types::DeleteContent::Position
+                    | crate::core::manifest::types::DeleteContent::DeletionVector { .. }
+                        if data_seq > del_seq =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let applies = match &referenced {
                 Some(target) => benodb_iceberg::normalize_scheme(&data.file_path) == *target,
                 None => data.partition_values == delete_file.partition_values,
@@ -129,5 +147,60 @@ pub(crate) fn link_delete_files(data_entries: &mut [ManifestEntry], delete_files
                 data.delete_files.push(delete_file.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod link_delete_seq_tests {
+    use super::*;
+    use crate::core::manifest::types::DeleteContent;
+
+    #[test]
+    fn link_delete_files_enforces_v2_sequence_numbers() {
+        let mut entries = vec![
+            ManifestEntry {
+                file_path: "s3://b/t/old.parquet".to_string(),
+                sequence_number: Some(2),
+                ..Default::default()
+            },
+            ManifestEntry {
+                file_path: "s3://b/t/same.parquet".to_string(),
+                sequence_number: Some(3),
+                ..Default::default()
+            },
+            ManifestEntry {
+                file_path: "s3://b/t/new.parquet".to_string(),
+                sequence_number: Some(4),
+                ..Default::default()
+            },
+        ];
+        let deletes = vec![
+            DeleteFile {
+                file_path: "s3://b/t/eq.avro".to_string(),
+                content: DeleteContent::Equality {
+                    equality_ids: vec![1],
+                },
+                file_size_bytes: 1,
+                record_count: 1,
+                partition_values: Default::default(),
+                sequence_number: Some(3),
+            },
+            DeleteFile {
+                file_path: "s3://b/t/pos.parquet".to_string(),
+                content: DeleteContent::Position,
+                file_size_bytes: 1,
+                record_count: 1,
+                partition_values: Default::default(),
+                sequence_number: Some(3),
+            },
+        ];
+        link_delete_files(&mut entries, &deletes);
+        // old (seq 2): equality + position both apply
+        assert_eq!(entries[0].delete_files.len(), 2);
+        // same (seq 3): only position applies (equality requires data_seq < del_seq)
+        assert_eq!(entries[1].delete_files.len(), 1);
+        assert_eq!(entries[1].delete_files[0].file_path, "s3://b/t/pos.parquet");
+        // new (seq 4): neither applies
+        assert!(entries[2].delete_files.is_empty());
     }
 }

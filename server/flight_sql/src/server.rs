@@ -1858,4 +1858,66 @@ mod stream_tests {
             "client B never entered a transaction"
         );
     }
+
+    /// Documents S2: two clients using the shared API key resolve to the same
+    /// subject (`"api-key"`). Distinct `x-benodb-session-id` headers isolate
+    /// their transactions; reusing the same header maps both callers to the
+    /// same `hdr:api-key:{id}` session key.
+    #[tokio::test]
+    async fn shared_api_key_session_id_scoping_and_collision_contract() {
+        use benodb::core::auth::AuthClaims;
+        use tonic::metadata::MetadataValue;
+
+        let api_key_request = |id: &'static str| {
+            let mut req = Request::new(Action {
+                r#type: "begin_transaction".to_string(),
+                body: Vec::new().into(),
+            });
+            req.extensions_mut().insert(AuthClaims {
+                subject: "api-key".to_string(),
+                roles: vec!["admin".to_string()],
+            });
+            req.metadata_mut()
+                .insert("x-benodb-session-id", MetadataValue::from_static(id));
+            req
+        };
+
+        let key_distinct_a = session_key(&api_key_request("conn-1"));
+        let key_distinct_b = session_key(&api_key_request("conn-2"));
+        assert_eq!(key_distinct_a, "hdr:api-key:conn-1");
+        assert_eq!(key_distinct_b, "hdr:api-key:conn-2");
+        assert_ne!(
+            key_distinct_a, key_distinct_b,
+            "unique x-benodb-session-id per connection isolates shared API-key callers"
+        );
+
+        let key_colliding_a = session_key(&api_key_request("shared-id"));
+        let key_colliding_b = session_key(&api_key_request("shared-id"));
+        assert_eq!(
+            key_colliding_a, key_colliding_b,
+            "documented S2 constraint: colliding header under shared subject shares session key"
+        );
+
+        // Distinct JWT subjects remain isolated even with identical header values.
+        let jwt_request = |sub: &str| {
+            let mut req = Request::new(Action {
+                r#type: "begin_transaction".to_string(),
+                body: Vec::new().into(),
+            });
+            req.extensions_mut().insert(AuthClaims {
+                subject: sub.to_string(),
+                roles: vec!["admin".to_string()],
+            });
+            req.metadata_mut().insert(
+                "x-benodb-session-id",
+                MetadataValue::from_static("shared-id"),
+            );
+            req
+        };
+        assert_ne!(
+            session_key(&jwt_request("alice")),
+            session_key(&jwt_request("bob")),
+            "distinct JWT subjects must never collide even with identical session IDs"
+        );
+    }
 }

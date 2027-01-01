@@ -487,37 +487,43 @@ fn avro_to_arrow_array(
 ///   DV is silently ignored.
 /// * the blob payload must be the spec envelope, not a raw roaring bitmap, or a
 ///   foreign reader rejects it.
-pub async fn write_deletion_vector_puffin(
+fn relativize_for_dv(root_uri: &str, path: &str) -> String {
+    let base = root_uri
+        .strip_prefix("file://")
+        .unwrap_or(root_uri)
+        .trim_end_matches('/');
+    let target = path.strip_prefix("file://").unwrap_or(path);
+    target
+        .strip_prefix(base)
+        .unwrap_or(target)
+        .trim_start_matches('/')
+        .to_string()
+}
+
+fn absolute_dv_path(table_root_uri: &str, path: &str) -> String {
+    if path.contains("://") || path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!(
+            "{}/{}",
+            table_root_uri.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        )
+    }
+}
+
+async fn write_deletion_vector_bitmap_puffin(
     store: &Arc<dyn object_store::ObjectStore>,
     table_root_uri: &str,
     referenced_data_file: &str,
     rel_parent: &str,
-    positions: &[i64],
+    bitmap: &roaring::RoaringBitmap,
     partition_values: &HashMap<String, serde_json::Value>,
 ) -> Result<crate::manifest_types::DeleteFile> {
     use crate::manifest_types::{DeleteContent, DeleteFile};
 
-    let absolute = |path: &str| -> String {
-        if path.contains("://") || path.starts_with('/') {
-            path.to_string()
-        } else {
-            format!(
-                "{}/{}",
-                table_root_uri.trim_end_matches('/'),
-                path.trim_start_matches('/')
-            )
-        }
-    };
-    let referenced_data_file = absolute(referenced_data_file);
-
-    let mut bitmap = roaring::RoaringBitmap::new();
-    for &pos in positions {
-        let pos_u32 = u32::try_from(pos).with_context(|| {
-            format!("deletion-vector position {pos} does not fit u32 for '{referenced_data_file}'")
-        })?;
-        bitmap.insert(pos_u32);
-    }
-    let payload = crate::puffin::encode_deletion_vector_v1(&bitmap)?;
+    let referenced_data_file = absolute_dv_path(table_root_uri, referenced_data_file);
+    let payload = crate::puffin::encode_deletion_vector_v1(bitmap)?;
 
     let mut properties = HashMap::new();
     properties.insert(
@@ -555,9 +561,9 @@ pub async fn write_deletion_vector_puffin(
     Ok(DeleteFile {
         // The manifest must carry the resolvable URI; the store write above used
         // the relative path.
-        file_path: absolute(&rel_path),
+        file_path: absolute_dv_path(table_root_uri, &rel_path),
         content: DeleteContent::DeletionVector {
-            puffin_file_path: absolute(&rel_path),
+            puffin_file_path: absolute_dv_path(table_root_uri, &rel_path),
             referenced_data_file: Some(referenced_data_file),
             content_offset,
             content_size_in_bytes,
@@ -565,7 +571,114 @@ pub async fn write_deletion_vector_puffin(
         file_size_bytes: bytes.len() as i64,
         record_count: bitmap.len() as i64,
         partition_values: partition_values.clone(),
+        sequence_number: None,
     })
+}
+
+pub async fn write_deletion_vector_puffin(
+    store: &Arc<dyn object_store::ObjectStore>,
+    table_root_uri: &str,
+    referenced_data_file: &str,
+    rel_parent: &str,
+    positions: &[i64],
+    partition_values: &HashMap<String, serde_json::Value>,
+) -> Result<crate::manifest_types::DeleteFile> {
+    let abs_ref = absolute_dv_path(table_root_uri, referenced_data_file);
+    let mut bitmap = roaring::RoaringBitmap::new();
+    for &pos in positions {
+        let pos_u32 = u32::try_from(pos).with_context(|| {
+            format!("deletion-vector position {pos} does not fit u32 for '{abs_ref}'")
+        })?;
+        bitmap.insert(pos_u32);
+    }
+    write_deletion_vector_bitmap_puffin(
+        store,
+        table_root_uri,
+        &abs_ref,
+        rel_parent,
+        &bitmap,
+        partition_values,
+    )
+    .await
+}
+
+/// Write a single `deletion-vector-v1` Puffin blob that unions any prior
+/// deletion vectors targeting `referenced_data_file` with `new_positions`.
+///
+/// Enforces the Iceberg V3 invariant of at most one deletion vector per data
+/// file per snapshot. Fails closed if an existing deletion vector cannot be
+/// fetched or decoded so prior deletes are never silently resurrected.
+pub async fn write_coalesced_deletion_vector_puffin(
+    store: &Arc<dyn object_store::ObjectStore>,
+    table_root_uri: &str,
+    referenced_data_file: &str,
+    rel_parent: &str,
+    existing_delete_files: &[crate::manifest_types::DeleteFile],
+    new_positions: &[i64],
+    partition_values: &HashMap<String, serde_json::Value>,
+) -> Result<crate::manifest_types::DeleteFile> {
+    use crate::manifest_types::DeleteContent;
+
+    let target_rel = relativize_for_dv(table_root_uri, referenced_data_file);
+    let abs_ref = absolute_dv_path(table_root_uri, referenced_data_file);
+    let mut bitmap = roaring::RoaringBitmap::new();
+
+    for df in existing_delete_files {
+        let DeleteContent::DeletionVector {
+            puffin_file_path,
+            referenced_data_file: Some(ref_file),
+            content_offset,
+            content_size_in_bytes,
+        } = &df.content
+        else {
+            continue;
+        };
+        if relativize_for_dv(table_root_uri, ref_file) != target_rel {
+            continue;
+        }
+        let rel_dv = relativize_for_dv(table_root_uri, puffin_file_path);
+        let start = u64::try_from(*content_offset).with_context(|| {
+            format!("negative deletion-vector offset {content_offset} in '{puffin_file_path}'")
+        })?;
+        let size = u64::try_from(*content_size_in_bytes).with_context(|| {
+            format!("negative deletion-vector size {content_size_in_bytes} in '{puffin_file_path}'")
+        })?;
+        let end = start.checked_add(size).ok_or_else(|| {
+            anyhow::anyhow!("deletion-vector byte range overflow in '{puffin_file_path}'")
+        })?;
+        let bytes = store
+            .get_range(&object_store::path::Path::from(rel_dv.as_str()), start..end)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to fetch existing deletion vector '{puffin_file_path}' for coalescing"
+                )
+            })?;
+        let existing_bm =
+            crate::puffin::read_deletion_vector_from_bytes(&bytes).with_context(|| {
+                format!(
+                    "Failed to decode existing deletion vector '{puffin_file_path}' for coalescing"
+                )
+            })?;
+        bitmap |= existing_bm;
+    }
+
+    for &pos in new_positions {
+        let pos_u32 = u32::try_from(pos).with_context(|| {
+            format!("deletion-vector position {pos} does not fit u32 for '{abs_ref}'")
+        })?;
+        bitmap.insert(pos_u32);
+    }
+
+    write_deletion_vector_bitmap_puffin(
+        store,
+        table_root_uri,
+        &abs_ref,
+        rel_parent,
+        &bitmap,
+        partition_values,
+    )
+    .await
 }
 
 /// Writer for Iceberg Delete Files (Position and Equality Deletes).
@@ -705,6 +818,7 @@ impl IcebergDeleteWriter {
             file_size_bytes: len as i64,
             record_count: file_path_column.len() as i64,
             partition_values,
+            sequence_number: None,
         })
     }
 
@@ -812,6 +926,7 @@ impl IcebergDeleteWriter {
             file_size_bytes: len as i64,
             record_count: batch.num_rows() as i64,
             partition_values: std::collections::HashMap::new(),
+            sequence_number: None,
         })
     }
 
@@ -873,5 +988,81 @@ impl IcebergDeleteWriter {
             _ => Value::String(format!("{:?}", array)), // Fallback
         };
         Ok(val)
+    }
+}
+
+#[cfg(test)]
+mod dv_coalesce_tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn coalesced_dv_fails_closed_when_prior_dv_missing_or_corrupt() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let root = "memory:///dv_fail_closed";
+        let data_file = "memory:///dv_fail_closed/seg_1.parquet";
+        let missing = crate::manifest_types::DeleteFile {
+            file_path: "memory:///dv_fail_closed/del-dv-missing.puffin".to_string(),
+            content: crate::manifest_types::DeleteContent::DeletionVector {
+                puffin_file_path: "memory:///dv_fail_closed/del-dv-missing.puffin".to_string(),
+                referenced_data_file: Some(data_file.to_string()),
+                content_offset: 0,
+                content_size_in_bytes: 16,
+            },
+            file_size_bytes: 16,
+            record_count: 1,
+            partition_values: HashMap::new(),
+            sequence_number: None,
+        };
+        assert!(
+            write_coalesced_deletion_vector_puffin(
+                &store,
+                root,
+                data_file,
+                "",
+                &[missing],
+                &[2],
+                &HashMap::new(),
+            )
+            .await
+            .is_err(),
+            "missing prior DV must fail closed rather than resurrect deleted rows"
+        );
+
+        let corrupt_path = "del-dv-corrupt.puffin";
+        store
+            .put(
+                &object_store::path::Path::from(corrupt_path),
+                bytes::Bytes::from_static(b"not-a-valid-dv-payload").into(),
+            )
+            .await
+            .expect("put corrupt dv");
+        let corrupt = crate::manifest_types::DeleteFile {
+            file_path: format!("{root}/{corrupt_path}"),
+            content: crate::manifest_types::DeleteContent::DeletionVector {
+                puffin_file_path: format!("{root}/{corrupt_path}"),
+                referenced_data_file: Some(data_file.to_string()),
+                content_offset: 0,
+                content_size_in_bytes: 22,
+            },
+            file_size_bytes: 22,
+            record_count: 1,
+            partition_values: HashMap::new(),
+            sequence_number: None,
+        };
+        assert!(
+            write_coalesced_deletion_vector_puffin(
+                &store,
+                root,
+                data_file,
+                "",
+                &[corrupt],
+                &[2],
+                &HashMap::new(),
+            )
+            .await
+            .is_err(),
+            "corrupt prior DV must fail closed rather than resurrect deleted rows"
+        );
     }
 }

@@ -8,9 +8,9 @@
  },
  "new": "benchmarks/results/BENCHMARK_REPORT.md",
  "new_meta": {
-  "Generated At": "2026-12-29 16:56:51 UTC",
+  "Generated At": "2026-12-30 12:33:36 UTC",
   "Engine version": "0.21.0",
-  "Updated At": "2026-12-29",
+  "Updated At": "2026-12-30",
   "Platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43"
  },
  "deltas": [
@@ -470,22 +470,22 @@
    "row": "benodb (tq8, ef=64, n_p=16) | tq8",
    "metric": "Row QPS \u25bc",
    "old": 255.7,
-   "new": 255.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 273.5,
+   "diff": 17.80000000000001,
+   "pct": 6.961282753226442,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "Vector Search at a Glance (8 vCPUs, CPU) > 10M Vectors Out of Core (`bigann-10M`, 128-D L2, 16 GiB RAM, 1 client thread)",
    "row": "benodb (tq8, ef=64, n_p=16) | tq8",
    "metric": "Row p50 (ms)",
    "old": 3.68,
-   "new": 3.68,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 3.44,
+   "diff": -0.2400000000000002,
+   "pct": -6.521739130434788,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "Vector Search at a Glance (8 vCPUs, CPU) > 10M Vectors Out of Core (`bigann-10M`, 128-D L2, 16 GiB RAM, 1 client thread)",
@@ -558,22 +558,22 @@
    "row": "benodb (tq8, ef=128, n_p=32) | tq8",
    "metric": "Row QPS \u25bc",
    "old": 140.2,
-   "new": 140.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 148.3,
+   "diff": 8.100000000000023,
+   "pct": 5.77746077032812,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "Vector Search at a Glance (8 vCPUs, CPU) > 10M Vectors Out of Core (`bigann-10M`, 128-D L2, 16 GiB RAM, 1 client thread)",
    "row": "benodb (tq8, ef=128, n_p=32) | tq8",
    "metric": "Row p50 (ms)",
    "old": 6.81,
-   "new": 6.81,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.42,
+   "diff": -0.3899999999999997,
+   "pct": -5.726872246696031,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "Vector Search at a Glance (8 vCPUs, CPU) > 10M Vectors Out of Core (`bigann-10M`, 128-D L2, 16 GiB RAM, 1 client thread)",
@@ -4298,66 +4298,66 @@
    "row": "benodb (ef=64) | tq8",
    "metric": "Index QPS",
    "old": 255.7,
-   "new": 255.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 273.5,
+   "diff": 17.80000000000001,
+   "pct": 6.961282753226442,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=64) | tq8",
    "metric": "Index p50 (ms)",
    "old": 3.68,
-   "new": 3.68,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 3.44,
+   "diff": -0.2400000000000002,
+   "pct": -6.521739130434788,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=64) | tq8",
    "metric": "Index p99 (ms)",
    "old": 6.19,
-   "new": 6.19,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.12,
+   "diff": -0.07000000000000028,
+   "pct": -1.130856219709213,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=64) | tq8",
    "metric": "Row QPS \u25bc",
    "old": 255.7,
-   "new": 255.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 273.5,
+   "diff": 17.80000000000001,
+   "pct": 6.961282753226442,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=64) | tq8",
    "metric": "Row p50 (ms)",
    "old": 3.68,
-   "new": 3.68,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 3.44,
+   "diff": -0.2400000000000002,
+   "pct": -6.521739130434788,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=64) | tq8",
    "metric": "Row p99 (ms)",
    "old": 6.19,
-   "new": 6.19,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.12,
+   "diff": -0.07000000000000028,
+   "pct": -1.130856219709213,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
@@ -4386,66 +4386,66 @@
    "row": "benodb (ef=128) | tq8",
    "metric": "Index QPS",
    "old": 140.2,
-   "new": 140.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 148.3,
+   "diff": 8.100000000000023,
+   "pct": 5.77746077032812,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=128) | tq8",
    "metric": "Index p50 (ms)",
    "old": 6.81,
-   "new": 6.81,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.42,
+   "diff": -0.3899999999999997,
+   "pct": -5.726872246696031,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=128) | tq8",
    "metric": "Index p99 (ms)",
    "old": 10.42,
-   "new": 10.42,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 10.1,
+   "diff": -0.3200000000000003,
+   "pct": -3.0710172744721715,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=128) | tq8",
    "metric": "Row QPS \u25bc",
    "old": 140.2,
-   "new": 140.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 148.3,
+   "diff": 8.100000000000023,
+   "pct": 5.77746077032812,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=128) | tq8",
    "metric": "Row p50 (ms)",
    "old": 6.81,
-   "new": 6.81,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.42,
+   "diff": -0.3899999999999997,
+   "pct": -5.726872246696031,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
    "row": "benodb (ef=128) | tq8",
    "metric": "Row p99 (ms)",
    "old": 10.42,
-   "new": 10.42,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 10.1,
+   "diff": -0.3200000000000003,
+   "pct": -3.0710172744721715,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "9. Docker Competitor Matrix (shared hardware envelope) > Vector \u2014 `bigann-10M` > BenoQuant, 8-bit Blocked8 rotation + SQ (`tq8`)",
@@ -18763,33 +18763,33 @@
    "row": "Native SQ8 | 32 | 4 | 1",
    "metric": "QPS",
    "old": 354.7,
-   "new": 354.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 345.7,
+   "diff": -9.0,
+   "pct": -2.5373555117000284,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "Native SQ8 | 32 | 4 | 1",
    "metric": "p50 (ms)",
    "old": 20.98,
-   "new": 20.98,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 21.44,
+   "diff": 0.46000000000000085,
+   "pct": 2.1925643469971443,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "Native SQ8 | 32 | 4 | 1",
    "metric": "p99 (ms)",
    "old": 47.51,
-   "new": 47.51,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 48.54,
+   "diff": 1.0300000000000011,
+   "pct": 2.167964639023366,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -18807,11 +18807,11 @@
    "row": "Native SQ8 | 32 | 4 | 1",
    "metric": "Peak cgroup (MiB)",
    "old": 13033.5,
-   "new": 13033.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13170.9,
+   "diff": 137.39999999999964,
+   "pct": 1.0542064679479775,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -18862,31 +18862,31 @@
    "row": "Native SQ8 | 32 | 8 | 1",
    "metric": "QPS",
    "old": 196.2,
-   "new": 196.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 188.1,
+   "diff": -8.099999999999994,
+   "pct": -4.128440366972475,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "Native SQ8 | 32 | 8 | 1",
    "metric": "p50 (ms)",
    "old": 39.4,
-   "new": 39.4,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 40.92,
+   "diff": 1.5200000000000031,
+   "pct": 3.8578680203045765,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "Native SQ8 | 32 | 8 | 1",
    "metric": "p99 (ms)",
    "old": 79.12,
-   "new": 79.12,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 78.43,
+   "diff": -0.6899999999999977,
+   "pct": -0.872093023255811,
    "direction": "lower",
    "verdict": "flat"
   },
@@ -18906,9 +18906,9 @@
    "row": "Native SQ8 | 32 | 8 | 1",
    "metric": "Peak cgroup (MiB)",
    "old": 13734.9,
-   "new": 13734.9,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13643.7,
+   "diff": -91.19999999999891,
+   "pct": -0.6640019221108192,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -18961,20 +18961,20 @@
    "row": "Native SQ8 | 32 | 16 | 1",
    "metric": "QPS",
    "old": 101.2,
-   "new": 101.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 103.7,
+   "diff": 2.5,
+   "pct": 2.4703557312252964,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "Native SQ8 | 32 | 16 | 1",
    "metric": "p50 (ms)",
    "old": 75.99,
-   "new": 75.99,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 76.33,
+   "diff": 0.3400000000000034,
+   "pct": 0.44742729306488144,
    "direction": "lower",
    "verdict": "flat"
   },
@@ -18983,20 +18983,20 @@
    "row": "Native SQ8 | 32 | 16 | 1",
    "metric": "p99 (ms)",
    "old": 133.38,
-   "new": 133.38,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 149.25,
+   "diff": 15.870000000000005,
+   "pct": 11.898335582546112,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "Native SQ8 | 32 | 16 | 1",
    "metric": "NVMe (MiB/q)",
    "old": 18.77,
-   "new": 18.77,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 18.78,
+   "diff": 0.010000000000001563,
+   "pct": 0.05327650506127631,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -19005,9 +19005,9 @@
    "row": "Native SQ8 | 32 | 16 | 1",
    "metric": "Peak cgroup (MiB)",
    "old": 13708.1,
-   "new": 13708.1,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13769.6,
+   "diff": 61.5,
+   "pct": 0.44863985526805317,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -19060,33 +19060,33 @@
    "row": "Native SQ8 | 128 | 32 | 1",
    "metric": "QPS",
    "old": 51.5,
-   "new": 51.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 52.8,
+   "diff": 1.2999999999999972,
+   "pct": 2.5242718446601886,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "Native SQ8 | 128 | 32 | 1",
    "metric": "p50 (ms)",
    "old": 149.65,
-   "new": 149.65,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 146.57,
+   "diff": -3.0800000000000125,
+   "pct": -2.0581356498496577,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "Native SQ8 | 128 | 32 | 1",
    "metric": "p99 (ms)",
    "old": 245.34,
-   "new": 245.34,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 232.43,
+   "diff": -12.909999999999997,
+   "pct": -5.262085269422025,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19104,9 +19104,9 @@
    "row": "Native SQ8 | 128 | 32 | 1",
    "metric": "Peak cgroup (MiB)",
    "old": 13601.9,
-   "new": 13601.9,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13651.4,
+   "diff": 49.5,
+   "pct": 0.36391974650600284,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -19159,55 +19159,55 @@
    "row": "BenoQuant TQ8 | 32 | 4 | 1",
    "metric": "QPS",
    "old": 368.5,
-   "new": 368.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 308.3,
+   "diff": -60.19999999999999,
+   "pct": -16.336499321573942,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 32 | 4 | 1",
    "metric": "p50 (ms)",
    "old": 19.99,
-   "new": 19.99,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 24.85,
+   "diff": 4.860000000000003,
+   "pct": 24.312156078039035,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 32 | 4 | 1",
    "metric": "p99 (ms)",
    "old": 39.41,
-   "new": 39.41,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 49.38,
+   "diff": 9.970000000000006,
+   "pct": 25.298147678254267,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 32 | 4 | 1",
    "metric": "NVMe (MiB/q)",
    "old": 14.52,
-   "new": 14.52,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 14.15,
+   "diff": -0.3699999999999992,
+   "pct": -2.548209366391179,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 32 | 4 | 1",
    "metric": "Peak cgroup (MiB)",
    "old": 13042.6,
-   "new": 13042.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13343.9,
+   "diff": 301.2999999999993,
+   "pct": 2.3101222148957974,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19258,33 +19258,33 @@
    "row": "BenoQuant TQ8 | 32 | 8 | 1",
    "metric": "QPS",
    "old": 177.9,
-   "new": 177.9,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 170.7,
+   "diff": -7.200000000000017,
+   "pct": -4.047217537942674,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 32 | 8 | 1",
    "metric": "p50 (ms)",
    "old": 41.85,
-   "new": 41.85,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 46.03,
+   "diff": 4.18,
+   "pct": 9.988052568697729,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 32 | 8 | 1",
    "metric": "p99 (ms)",
    "old": 84.34,
-   "new": 84.34,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 92.75,
+   "diff": 8.409999999999997,
+   "pct": 9.971543751482091,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19302,9 +19302,9 @@
    "row": "BenoQuant TQ8 | 32 | 8 | 1",
    "metric": "Peak cgroup (MiB)",
    "old": 13888.7,
-   "new": 13888.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13909.5,
+   "diff": 20.799999999999272,
+   "pct": 0.14976203676369473,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -19357,33 +19357,33 @@
    "row": "BenoQuant TQ8 | 32 | 16 | 1",
    "metric": "QPS",
    "old": 101.0,
-   "new": 101.0,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 87.6,
+   "diff": -13.400000000000006,
+   "pct": -13.267326732673274,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 32 | 16 | 1",
    "metric": "p50 (ms)",
    "old": 75.37,
-   "new": 75.37,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 88.3,
+   "diff": 12.929999999999993,
+   "pct": 17.155366856839578,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 32 | 16 | 1",
    "metric": "p99 (ms)",
    "old": 134.91,
-   "new": 134.91,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 150.93,
+   "diff": 16.02000000000001,
+   "pct": 11.874583055370255,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19401,11 +19401,11 @@
    "row": "BenoQuant TQ8 | 32 | 16 | 1",
    "metric": "Peak cgroup (MiB)",
    "old": 13824.3,
-   "new": 13824.3,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13991.9,
+   "diff": 167.60000000000036,
+   "pct": 1.2123579494079293,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19456,42 +19456,42 @@
    "row": "BenoQuant TQ8 | 128 | 32 | 1",
    "metric": "QPS",
    "old": 53.3,
-   "new": 53.3,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 46.8,
+   "diff": -6.5,
+   "pct": -12.195121951219514,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 128 | 32 | 1",
    "metric": "p50 (ms)",
    "old": 143.18,
-   "new": 143.18,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 166.89,
+   "diff": 23.70999999999998,
+   "pct": 16.55957535968709,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 128 | 32 | 1",
    "metric": "p99 (ms)",
    "old": 219.33,
-   "new": 219.33,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 287.43,
+   "diff": 68.1,
+   "pct": 31.049104089727802,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ8 | 128 | 32 | 1",
    "metric": "NVMe (MiB/q)",
    "old": 18.55,
-   "new": 18.55,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 18.56,
+   "diff": 0.00999999999999801,
+   "pct": 0.053908355795137516,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -19500,9 +19500,9 @@
    "row": "BenoQuant TQ8 | 128 | 32 | 1",
    "metric": "Peak cgroup (MiB)",
    "old": 13771.4,
-   "new": 13771.4,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13885.4,
+   "diff": 114.0,
+   "pct": 0.8278025473081895,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -19555,33 +19555,33 @@
    "row": "BenoQuant TQ4 | 32 | 4 | 4",
    "metric": "QPS",
    "old": 202.5,
-   "new": 202.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 395.0,
+   "diff": 192.5,
+   "pct": 95.06172839506173,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ4 | 32 | 4 | 4",
    "metric": "p50 (ms)",
    "old": 37.06,
-   "new": 37.06,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 18.1,
+   "diff": -18.96,
+   "pct": -51.16028062601187,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ4 | 32 | 4 | 4",
    "metric": "p99 (ms)",
    "old": 78.75,
-   "new": 78.75,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 37.46,
+   "diff": -41.29,
+   "pct": -52.43174603174603,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19599,9 +19599,9 @@
    "row": "BenoQuant TQ4 | 32 | 4 | 4",
    "metric": "Peak cgroup (MiB)",
    "old": 8567.0,
-   "new": 8567.0,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 8642.9,
+   "diff": 75.89999999999964,
+   "pct": 0.885957744834827,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -19654,33 +19654,33 @@
    "row": "BenoQuant TQ4 | 32 | 8 | 4",
    "metric": "QPS",
    "old": 119.2,
-   "new": 119.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 254.9,
+   "diff": 135.7,
+   "pct": 113.84228187919463,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ4 | 32 | 8 | 4",
    "metric": "p50 (ms)",
    "old": 64.15,
-   "new": 64.15,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 30.04,
+   "diff": -34.11000000000001,
+   "pct": -53.172252533125494,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ4 | 32 | 8 | 4",
    "metric": "p99 (ms)",
    "old": 126.1,
-   "new": 126.1,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 48.17,
+   "diff": -77.92999999999999,
+   "pct": -61.80015860428231,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19698,11 +19698,11 @@
    "row": "BenoQuant TQ4 | 32 | 8 | 4",
    "metric": "Peak cgroup (MiB)",
    "old": 8547.8,
-   "new": 8547.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 8892.9,
+   "diff": 345.10000000000036,
+   "pct": 4.03729614637685,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19753,33 +19753,33 @@
    "row": "BenoQuant TQ4 | 32 | 16 | 4",
    "metric": "QPS",
    "old": 66.7,
-   "new": 66.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 150.7,
+   "diff": 83.99999999999999,
+   "pct": 125.93703148425786,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ4 | 32 | 16 | 4",
    "metric": "p50 (ms)",
    "old": 113.23,
-   "new": 113.23,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 50.33,
+   "diff": -62.900000000000006,
+   "pct": -55.55064912125762,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ4 | 32 | 16 | 4",
    "metric": "p99 (ms)",
    "old": 205.07,
-   "new": 205.07,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 80.88,
+   "diff": -124.19,
+   "pct": -60.55980884575999,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19797,11 +19797,11 @@
    "row": "BenoQuant TQ4 | 32 | 16 | 4",
    "metric": "Peak cgroup (MiB)",
    "old": 8350.7,
-   "new": 8350.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 8893.0,
+   "diff": 542.2999999999993,
+   "pct": 6.494066365693884,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19852,33 +19852,33 @@
    "row": "BenoQuant TQ4 | 128 | 32 | 4",
    "metric": "QPS",
    "old": 36.6,
-   "new": 36.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 88.2,
+   "diff": 51.6,
+   "pct": 140.98360655737704,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ4 | 128 | 32 | 4",
    "metric": "p50 (ms)",
    "old": 210.79,
-   "new": 210.79,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 88.29,
+   "diff": -122.49999999999999,
+   "pct": -58.114711324066604,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
    "row": "BenoQuant TQ4 | 128 | 32 | 4",
    "metric": "p99 (ms)",
    "old": 317.28,
-   "new": 317.28,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 129.73,
+   "diff": -187.54999999999998,
+   "pct": -59.11182551689359,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.1 BigANN 100M Pareto Frontier: Native SQ8, BenoQuant TQ8, and TQ4 (`rf=4`)",
@@ -19896,121 +19896,121 @@
    "row": "BenoQuant TQ4 | 128 | 32 | 4",
    "metric": "Peak cgroup (MiB)",
    "old": 8190.7,
-   "new": 8190.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 8631.6,
+   "diff": 440.90000000000055,
+   "pct": 5.382934303539387,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 16G",
    "metric": "Demand QPS",
    "old": 13.8,
-   "new": 13.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 15.11,
+   "diff": 1.3099999999999987,
+   "pct": 9.492753623188396,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 16G",
    "metric": "Demand p50 (ms)",
    "old": 79.7,
-   "new": 79.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 89.6,
+   "diff": 9.899999999999991,
+   "pct": 12.421580928481795,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 16G",
    "metric": "Demand Faults (GiB)",
    "old": 0.53,
-   "new": 0.53,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.56,
+   "diff": 0.030000000000000027,
+   "pct": 5.660377358490571,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 16G",
    "metric": "Streaming QPS",
    "old": 84.48,
-   "new": 84.48,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 79.18,
+   "diff": -5.299999999999997,
+   "pct": -6.273674242424239,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 16G",
    "metric": "Streaming p50 (ms)",
    "old": 79.9,
-   "new": 79.9,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 89.8,
+   "diff": 9.899999999999991,
+   "pct": 12.39048811013766,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 12G",
    "metric": "Demand QPS",
    "old": 14.11,
-   "new": 14.11,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13.62,
+   "diff": -0.4900000000000002,
+   "pct": -3.472714386959605,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 12G",
    "metric": "Demand p50 (ms)",
    "old": 81.5,
-   "new": 81.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 86.4,
+   "diff": 4.900000000000006,
+   "pct": 6.012269938650314,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 12G",
    "metric": "Demand Faults (GiB)",
    "old": 0.53,
-   "new": 0.53,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.58,
+   "diff": 0.04999999999999993,
+   "pct": 9.43396226415093,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 12G",
    "metric": "Streaming QPS",
    "old": 71.05,
-   "new": 71.05,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 75.15,
+   "diff": 4.1000000000000085,
+   "pct": 5.77058409570726,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 12G",
    "metric": "Streaming p50 (ms)",
    "old": 95.7,
-   "new": 95.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 85.9,
+   "diff": -9.799999999999997,
+   "pct": -10.240334378265409,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
@@ -20028,20 +20028,20 @@
    "row": "Native SQ8 | 8G",
    "metric": "Demand p50 (ms)",
    "old": 8519.0,
-   "new": 8519.0,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 8273.7,
+   "diff": -245.29999999999927,
+   "pct": -2.879445944359658,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 8G",
    "metric": "Demand Faults (GiB)",
    "old": 13.85,
-   "new": 13.85,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13.87,
+   "diff": 0.019999999999999574,
+   "pct": 0.14440433212996084,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -20050,209 +20050,209 @@
    "row": "Native SQ8 | 8G",
    "metric": "Streaming QPS",
    "old": 14.6,
-   "new": 14.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13.3,
+   "diff": -1.299999999999999,
+   "pct": -8.904109589041088,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 8G",
    "metric": "Streaming p50 (ms)",
    "old": 448.3,
-   "new": 448.3,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 435.3,
+   "diff": -13.0,
+   "pct": -2.8998438545616776,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 4G",
    "metric": "Demand QPS",
    "old": 0.48,
-   "new": 0.48,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.45,
+   "diff": -0.02999999999999997,
+   "pct": -6.249999999999995,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 4G",
    "metric": "Demand p50 (ms)",
    "old": 16245.5,
-   "new": 16245.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 17278.9,
+   "diff": 1033.4000000000015,
+   "pct": 6.361146163552993,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 4G",
    "metric": "Demand Faults (GiB)",
    "old": 24.56,
-   "new": 24.56,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 24.86,
+   "diff": 0.3000000000000007,
+   "pct": 1.2214983713355079,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 4G",
    "metric": "Streaming QPS",
    "old": 7.1,
-   "new": 7.1,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 7.93,
+   "diff": 0.8300000000000001,
+   "pct": 11.690140845070424,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "Native SQ8 | 4G",
    "metric": "Streaming p50 (ms)",
    "old": 848.6,
-   "new": 848.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 835.9,
+   "diff": -12.700000000000045,
+   "pct": -1.4965826066462462,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 16G",
    "metric": "Demand QPS",
    "old": 21.36,
-   "new": 21.36,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 25.1,
+   "diff": 3.740000000000002,
+   "pct": 17.50936329588016,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 16G",
    "metric": "Demand p50 (ms)",
    "old": 133.8,
-   "new": 133.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 57.6,
+   "diff": -76.20000000000002,
+   "pct": -56.95067264573992,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 16G",
    "metric": "Demand Faults (GiB)",
    "old": 0.32,
-   "new": 0.32,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.33,
+   "diff": 0.010000000000000009,
+   "pct": 3.1250000000000027,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 16G",
    "metric": "Streaming QPS",
    "old": 56.88,
-   "new": 56.88,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 120.17,
+   "diff": 63.29,
+   "pct": 111.26933895921236,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 16G",
    "metric": "Streaming p50 (ms)",
    "old": 127.8,
-   "new": 127.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 58.9,
+   "diff": -68.9,
+   "pct": -53.912363067292645,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 12G",
    "metric": "Demand QPS",
    "old": 21.26,
-   "new": 21.26,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 25.56,
+   "diff": 4.299999999999997,
+   "pct": 20.22577610536217,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 12G",
    "metric": "Demand p50 (ms)",
    "old": 141.4,
-   "new": 141.4,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 56.5,
+   "diff": -84.9,
+   "pct": -60.04243281471005,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 12G",
    "metric": "Demand Faults (GiB)",
    "old": 0.32,
-   "new": 0.32,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.33,
+   "diff": 0.010000000000000009,
+   "pct": 3.1250000000000027,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 12G",
    "metric": "Streaming QPS",
    "old": 55.42,
-   "new": 55.42,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 118.98,
+   "diff": 63.56,
+   "pct": 114.68783832551426,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 12G",
    "metric": "Streaming p50 (ms)",
    "old": 130.5,
-   "new": 130.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 56.8,
+   "diff": -73.7,
+   "pct": -56.47509578544061,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 8G",
    "metric": "Demand QPS",
    "old": 21.95,
-   "new": 21.95,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 24.35,
+   "diff": 2.400000000000002,
+   "pct": 10.933940774487482,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 8G",
    "metric": "Demand p50 (ms)",
    "old": 132.5,
-   "new": 132.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 55.5,
+   "diff": -77.0,
+   "pct": -58.11320754716981,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
@@ -20270,53 +20270,53 @@
    "row": "BenoQuant TQ4 | 8G",
    "metric": "Streaming QPS",
    "old": 56.28,
-   "new": 56.28,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 120.82,
+   "diff": 64.53999999999999,
+   "pct": 114.67661691542288,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 8G",
    "metric": "Streaming p50 (ms)",
    "old": 129.8,
-   "new": 129.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 56.7,
+   "diff": -73.10000000000001,
+   "pct": -56.31741140215717,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 4G",
    "metric": "Demand QPS",
    "old": 1.65,
-   "new": 1.65,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1.51,
+   "diff": -0.1399999999999999,
+   "pct": -8.484848484848479,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 4G",
    "metric": "Demand p50 (ms)",
    "old": 4702.8,
-   "new": 4702.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 4857.3,
+   "diff": 154.5,
+   "pct": 3.285276856340903,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 4G",
    "metric": "Demand Faults (GiB)",
    "old": 7.25,
-   "new": 7.25,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 7.31,
+   "diff": 0.05999999999999961,
+   "pct": 0.8275862068965464,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -20325,22 +20325,22 @@
    "row": "BenoQuant TQ4 | 4G",
    "metric": "Streaming QPS",
    "old": 18.59,
-   "new": 18.59,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 23.54,
+   "diff": 4.949999999999999,
+   "pct": 26.62721893491124,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "11. Large-Scale Out of Core Evaluation (NeurIPS BigANN 100M, v0.19.0) > 11.2 Bounded Memory Sweep: Demand Paging vs Sequential Streaming (`16 GiB` to `4 GiB`)",
    "row": "BenoQuant TQ4 | 4G",
    "metric": "Streaming p50 (ms)",
    "old": 350.2,
-   "new": 350.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 293.8,
+   "diff": -56.39999999999998,
+   "pct": -16.105082809822953,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
@@ -20402,44 +20402,44 @@
    "row": "Native SQ8",
    "metric": "QPS",
    "old": 357.1,
-   "new": 357.1,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 324.9,
+   "diff": -32.200000000000045,
+   "pct": -9.017082049845994,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p50 (ms)",
    "old": 22.09,
-   "new": 22.09,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 23.72,
+   "diff": 1.629999999999999,
+   "pct": 7.3789044816659075,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p99 (ms)",
    "old": 36.04,
-   "new": 36.04,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 37.97,
+   "diff": 1.9299999999999997,
+   "pct": 5.355160932297447,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "Peak cgroup (MiB)",
    "old": 7989.3,
-   "new": 7989.3,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 16384.0,
+   "diff": 8394.7,
+   "pct": 105.07428685867349,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
@@ -20501,44 +20501,44 @@
    "row": "Native SQ8",
    "metric": "QPS",
    "old": 180.5,
-   "new": 180.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 168.2,
+   "diff": -12.300000000000011,
+   "pct": -6.81440443213297,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p50 (ms)",
    "old": 44.47,
-   "new": 44.47,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 46.51,
+   "diff": 2.039999999999999,
+   "pct": 4.587362266696648,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p99 (ms)",
    "old": 63.7,
-   "new": 63.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 64.34,
+   "diff": 0.6400000000000006,
+   "pct": 1.0047095761381484,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "Peak cgroup (MiB)",
    "old": 7959.0,
-   "new": 7959.0,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 16384.0,
+   "diff": 8425.0,
+   "pct": 105.85500691041587,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
@@ -20600,20 +20600,20 @@
    "row": "Native SQ8",
    "metric": "QPS",
    "old": 89.7,
-   "new": 89.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 86.9,
+   "diff": -2.799999999999997,
+   "pct": -3.1215161649944223,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p50 (ms)",
    "old": 90.42,
-   "new": 90.42,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 90.61,
+   "diff": 0.18999999999999773,
+   "pct": 0.2101305021013025,
    "direction": "lower",
    "verdict": "flat"
   },
@@ -20622,22 +20622,22 @@
    "row": "Native SQ8",
    "metric": "p99 (ms)",
    "old": 118.29,
-   "new": 118.29,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 115.4,
+   "diff": -2.8900000000000006,
+   "pct": -2.4431481951137037,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "Peak cgroup (MiB)",
    "old": 7909.4,
-   "new": 7909.4,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 16384.0,
+   "diff": 8474.6,
+   "pct": 107.14592763041446,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
@@ -20699,44 +20699,44 @@
    "row": "Native SQ8",
    "metric": "QPS",
    "old": 267.1,
-   "new": 267.1,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 213.8,
+   "diff": -53.30000000000001,
+   "pct": -19.95507300636466,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p50 (ms)",
    "old": 29.41,
-   "new": 29.41,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 36.51,
+   "diff": 7.099999999999998,
+   "pct": 24.141448486909205,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p99 (ms)",
    "old": 43.49,
-   "new": 43.49,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 53.51,
+   "diff": 10.019999999999996,
+   "pct": 23.0397792595999,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "Peak cgroup (MiB)",
    "old": 9666.5,
-   "new": 9666.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 9769.8,
+   "diff": 103.29999999999927,
+   "pct": 1.0686391144674834,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
@@ -20798,42 +20798,42 @@
    "row": "Native SQ8",
    "metric": "QPS",
    "old": 152.8,
-   "new": 152.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 125.7,
+   "diff": -27.10000000000001,
+   "pct": -17.735602094240843,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p50 (ms)",
    "old": 52.87,
-   "new": 52.87,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 62.48,
+   "diff": 9.61,
+   "pct": 18.176659731416684,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p99 (ms)",
    "old": 72.26,
-   "new": 72.26,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 87.6,
+   "diff": 15.33999999999999,
+   "pct": 21.228895654580665,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "Peak cgroup (MiB)",
    "old": 9495.9,
-   "new": 9495.9,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 9471.0,
+   "diff": -24.899999999999636,
+   "pct": -0.262218431112371,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -20897,42 +20897,42 @@
    "row": "Native SQ8",
    "metric": "QPS",
    "old": 83.5,
-   "new": 83.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 77.8,
+   "diff": -5.700000000000003,
+   "pct": -6.826347305389224,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p50 (ms)",
    "old": 97.14,
-   "new": 97.14,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 100.27,
+   "diff": 3.1299999999999955,
+   "pct": 3.222153592752723,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "p99 (ms)",
    "old": 124.27,
-   "new": 124.27,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 144.95,
+   "diff": 20.679999999999993,
+   "pct": 16.641184517582676,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "Native SQ8",
    "metric": "Peak cgroup (MiB)",
    "old": 9389.9,
-   "new": 9389.9,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 9440.9,
+   "diff": 51.0,
+   "pct": 0.543136774619538,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -20996,44 +20996,44 @@
    "row": "BenoQuant TQ8",
    "metric": "QPS",
    "old": 353.2,
-   "new": 353.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 313.5,
+   "diff": -39.69999999999999,
+   "pct": -11.240090600226498,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ8",
    "metric": "p50 (ms)",
    "old": 22.06,
-   "new": 22.06,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 24.56,
+   "diff": 2.5,
+   "pct": 11.332728921124207,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ8",
    "metric": "p99 (ms)",
    "old": 36.79,
-   "new": 36.79,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 40.19,
+   "diff": 3.3999999999999986,
+   "pct": 9.241641750475669,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ8",
    "metric": "Peak cgroup (MiB)",
    "old": 8001.1,
-   "new": 8001.1,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 8171.0,
+   "diff": 169.89999999999964,
+   "pct": 2.1234580245216237,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
@@ -21095,42 +21095,42 @@
    "row": "BenoQuant TQ8",
    "metric": "QPS",
    "old": 176.6,
-   "new": 176.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 165.9,
+   "diff": -10.699999999999989,
+   "pct": -6.058890147225362,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ8",
    "metric": "p50 (ms)",
    "old": 45.6,
-   "new": 45.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 47.31,
+   "diff": 1.7100000000000009,
+   "pct": 3.7500000000000018,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ8",
    "metric": "p99 (ms)",
    "old": 71.25,
-   "new": 71.25,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 67.54,
+   "diff": -3.7099999999999937,
+   "pct": -5.20701754385964,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ8",
    "metric": "Peak cgroup (MiB)",
    "old": 7918.0,
-   "new": 7918.0,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 7988.0,
+   "diff": 70.0,
+   "pct": 0.8840616317251832,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -21194,42 +21194,42 @@
    "row": "BenoQuant TQ8",
    "metric": "QPS",
    "old": 89.5,
-   "new": 89.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 83.9,
+   "diff": -5.599999999999994,
+   "pct": -6.256983240223457,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ8",
    "metric": "p50 (ms)",
    "old": 90.84,
-   "new": 90.84,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 94.83,
+   "diff": 3.989999999999995,
+   "pct": 4.392338177014525,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ8",
    "metric": "p99 (ms)",
    "old": 129.01,
-   "new": 129.01,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 123.56,
+   "diff": -5.449999999999989,
+   "pct": -4.2244787225796365,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ8",
    "metric": "Peak cgroup (MiB)",
    "old": 7870.6,
-   "new": 7870.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 7903.0,
+   "diff": 32.399999999999636,
+   "pct": 0.4116585774909109,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -21282,55 +21282,55 @@
    "row": "BenoQuant TQ4",
    "metric": "Recall@10",
    "old": 0.8521,
-   "new": 0.8521,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.8331,
+   "diff": -0.019000000000000017,
+   "pct": -2.2297852364745943,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "QPS",
    "old": 275.7,
-   "new": 275.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 662.7,
+   "diff": 387.00000000000006,
+   "pct": 140.36996735582156,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "p50 (ms)",
    "old": 28.32,
-   "new": 28.32,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 11.67,
+   "diff": -16.65,
+   "pct": -58.792372881355924,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "p99 (ms)",
    "old": 44.66,
-   "new": 44.66,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 18.94,
+   "diff": -25.719999999999995,
+   "pct": -57.590685176892066,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "Peak cgroup (MiB)",
    "old": 4301.4,
-   "new": 4301.4,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 4364.8,
+   "diff": 63.400000000000546,
+   "pct": 1.473938717626832,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
@@ -21392,44 +21392,44 @@
    "row": "BenoQuant TQ4",
    "metric": "QPS",
    "old": 220.6,
-   "new": 220.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 385.0,
+   "diff": 164.4,
+   "pct": 74.52402538531278,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "p50 (ms)",
    "old": 35.28,
-   "new": 35.28,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 19.68,
+   "diff": -15.600000000000001,
+   "pct": -44.21768707482994,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "p99 (ms)",
    "old": 53.21,
-   "new": 53.21,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 35.21,
+   "diff": -18.0,
+   "pct": -33.82822777673369,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "Peak cgroup (MiB)",
    "old": 6007.8,
-   "new": 6007.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6215.5,
+   "diff": 207.69999999999982,
+   "pct": 3.4571723426212557,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
@@ -21480,9 +21480,9 @@
    "row": "BenoQuant TQ4",
    "metric": "Recall@10",
    "old": 0.9689,
-   "new": 0.9689,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.9688,
+   "diff": -9.999999999998899e-05,
+   "pct": -0.010320982557538341,
    "direction": "higher",
    "verdict": "flat"
   },
@@ -21491,44 +21491,44 @@
    "row": "BenoQuant TQ4",
    "metric": "QPS",
    "old": 128.2,
-   "new": 128.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 257.2,
+   "diff": 129.0,
+   "pct": 100.62402496099845,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "p50 (ms)",
    "old": 61.1,
-   "new": 61.1,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 30.26,
+   "diff": -30.84,
+   "pct": -50.47463175122749,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "p99 (ms)",
    "old": 86.19,
-   "new": 86.19,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 42.29,
+   "diff": -43.9,
+   "pct": -50.933983060679886,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "Peak cgroup (MiB)",
    "old": 5775.2,
-   "new": 5775.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6030.1,
+   "diff": 254.90000000000055,
+   "pct": 4.413699958443007,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
@@ -21579,9 +21579,9 @@
    "row": "BenoQuant TQ4",
    "metric": "Recall@10",
    "old": 0.9884,
-   "new": 0.9884,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.9882,
+   "diff": -0.00019999999999997797,
+   "pct": -0.02023472278429563,
    "direction": "higher",
    "verdict": "flat"
   },
@@ -21590,44 +21590,44 @@
    "row": "BenoQuant TQ4",
    "metric": "QPS",
    "old": 69.1,
-   "new": 69.1,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 144.9,
+   "diff": 75.80000000000001,
+   "pct": 109.69609261939222,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "p50 (ms)",
    "old": 113.2,
-   "new": 113.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 54.43,
+   "diff": -58.77,
+   "pct": -51.91696113074206,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "p99 (ms)",
    "old": 156.53,
-   "new": 156.53,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 71.4,
+   "diff": -85.13,
+   "pct": -54.38574075257139,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "12. High-Dimensional Cohere 10M Benchmark Audit (v0.19.0)",
    "row": "BenoQuant TQ4",
    "metric": "Peak cgroup (MiB)",
    "old": 5736.5,
-   "new": 5736.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 5808.9,
+   "diff": 72.39999999999964,
+   "pct": 1.2620936110868932,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
@@ -21645,31 +21645,31 @@
    "row": "4 KB",
    "metric": "Throughput (QPS)",
    "old": 66.4,
-   "new": 66.4,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 61.9,
+   "diff": -4.500000000000007,
+   "pct": -6.77710843373495,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "4 KB",
    "metric": "p50 (ms)",
    "old": 14.75,
-   "new": 14.75,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 15.53,
+   "diff": 0.7799999999999994,
+   "pct": 5.288135593220335,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "4 KB",
    "metric": "Physical NVMe (MiB/q)",
    "old": 1.75,
-   "new": 1.75,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1.74,
+   "diff": -0.010000000000000009,
+   "pct": -0.571428571428572,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -21678,9 +21678,9 @@
    "row": "4 KB",
    "metric": "Logical rchar (MiB/q)",
    "old": 1.22,
-   "new": 1.22,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1.21,
+   "diff": -0.010000000000000009,
+   "pct": -0.8196721311475417,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -21700,33 +21700,33 @@
    "row": "8 KB",
    "metric": "Recall@10",
    "old": 0.938,
-   "new": 0.938,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.912,
+   "diff": -0.025999999999999912,
+   "pct": -2.7718550106609716,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "8 KB",
    "metric": "Throughput (QPS)",
    "old": 79.8,
-   "new": 79.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 75.7,
+   "diff": -4.099999999999994,
+   "pct": -5.1378446115288146,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "8 KB",
    "metric": "p50 (ms)",
    "old": 11.99,
-   "new": 11.99,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 12.58,
+   "diff": 0.5899999999999999,
+   "pct": 4.920767306088406,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
@@ -21744,11 +21744,11 @@
    "row": "8 KB",
    "metric": "Logical rchar (MiB/q)",
    "old": 1.01,
-   "new": 1.01,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.99,
+   "diff": -0.020000000000000018,
+   "pct": -1.980198019801982,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
@@ -21777,31 +21777,31 @@
    "row": "16 KB",
    "metric": "Throughput (QPS)",
    "old": 84.7,
-   "new": 84.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 83.7,
+   "diff": -1.0,
+   "pct": -1.1806375442739079,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "16 KB",
    "metric": "p50 (ms)",
    "old": 11.09,
-   "new": 11.09,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 11.42,
+   "diff": 0.33000000000000007,
+   "pct": 2.9756537421100093,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "16 KB",
    "metric": "Physical NVMe (MiB/q)",
    "old": 1.74,
-   "new": 1.74,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1.73,
+   "diff": -0.010000000000000009,
+   "pct": -0.5747126436781614,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -21843,22 +21843,22 @@
    "row": "32 KB",
    "metric": "Throughput (QPS)",
    "old": 82.3,
-   "new": 82.3,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 75.1,
+   "diff": -7.200000000000003,
+   "pct": -8.748481166464158,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "32 KB",
    "metric": "p50 (ms)",
    "old": 11.45,
-   "new": 11.45,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 12.45,
+   "diff": 1.0,
+   "pct": 8.733624454148472,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
@@ -21876,9 +21876,9 @@
    "row": "32 KB",
    "metric": "Logical rchar (MiB/q)",
    "old": 1.97,
-   "new": 1.97,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1.96,
+   "diff": -0.010000000000000009,
+   "pct": -0.5076142131979701,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -21898,33 +21898,33 @@
    "row": "64 KB",
    "metric": "Recall@10",
    "old": 0.938,
-   "new": 0.938,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.912,
+   "diff": -0.025999999999999912,
+   "pct": -2.7718550106609716,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "64 KB",
    "metric": "Throughput (QPS)",
    "old": 74.8,
-   "new": 74.8,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 66.1,
+   "diff": -8.700000000000003,
+   "pct": -11.631016042780754,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "64 KB",
    "metric": "p50 (ms)",
    "old": 12.54,
-   "new": 12.54,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 14.2,
+   "diff": 1.6600000000000001,
+   "pct": 13.237639553429029,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
@@ -21942,9 +21942,9 @@
    "row": "64 KB",
    "metric": "Logical rchar (MiB/q)",
    "old": 3.48,
-   "new": 3.48,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 3.46,
+   "diff": -0.020000000000000018,
+   "pct": -0.5747126436781614,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -21964,31 +21964,31 @@
    "row": "256 KB",
    "metric": "Recall@10",
    "old": 0.938,
-   "new": 0.938,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 0.912,
+   "diff": -0.025999999999999912,
+   "pct": -2.7718550106609716,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "256 KB",
    "metric": "Throughput (QPS)",
    "old": 35.6,
-   "new": 35.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 36.0,
+   "diff": 0.3999999999999986,
+   "pct": 1.1235955056179736,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.1 Parquet Page Size Sweep (Cold Cache, 50 queries \u00d7 3 repeats, `rf=4`, `n_p=8`, `ef_s=64`)",
    "row": "256 KB",
    "metric": "p50 (ms)",
    "old": 26.31,
-   "new": 26.31,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 26.13,
+   "diff": -0.17999999999999972,
+   "pct": -0.6841505131128838,
    "direction": "lower",
    "verdict": "flat"
   },
@@ -21997,9 +21997,9 @@
    "row": "256 KB",
    "metric": "Physical NVMe (MiB/q)",
    "old": 20.71,
-   "new": 20.71,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 20.65,
+   "diff": -0.060000000000002274,
+   "pct": -0.28971511347176376,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -22008,9 +22008,9 @@
    "row": "256 KB",
    "metric": "Logical rchar (MiB/q)",
    "old": 11.42,
-   "new": 11.42,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 11.37,
+   "diff": -0.05000000000000071,
+   "pct": -0.4378283712784651,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -22052,9 +22052,9 @@
    "row": "1 MB",
    "metric": "p50 (ms)",
    "old": 55.62,
-   "new": 55.62,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 56.13,
+   "diff": 0.5100000000000051,
+   "pct": 0.916936353829567,
    "direction": "lower",
    "verdict": "flat"
   },
@@ -22063,9 +22063,9 @@
    "row": "1 MB",
    "metric": "Physical NVMe (MiB/q)",
    "old": 49.55,
-   "new": 49.55,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 49.5,
+   "diff": -0.04999999999999716,
+   "pct": -0.1009081735620528,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -22074,9 +22074,9 @@
    "row": "1 MB",
    "metric": "Logical rchar (MiB/q)",
    "old": 40.22,
-   "new": 40.22,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 40.18,
+   "diff": -0.03999999999999915,
+   "pct": -0.0994530084535036,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -22107,31 +22107,31 @@
    "row": "Cold Disk (puffin) | Codes SIMD Full (prefetch=1, selective_meta=1)",
    "metric": "Throughput (QPS)",
    "old": 50.1,
-   "new": 50.1,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 51.8,
+   "diff": 1.6999999999999957,
+   "pct": 3.3932135728542825,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Cold Disk (puffin) | Codes SIMD Full (prefetch=1, selective_meta=1)",
    "metric": "p50 (ms)",
    "old": 4.57,
-   "new": 4.57,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 5.05,
+   "diff": 0.47999999999999954,
+   "pct": 10.50328227571115,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Cold Disk (puffin) | Codes SIMD Full (prefetch=1, selective_meta=1)",
    "metric": "Physical NVMe (MiB/q)",
    "old": 2.79,
-   "new": 2.79,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 2.8,
+   "diff": 0.009999999999999787,
+   "pct": 0.35842293906809275,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -22151,11 +22151,11 @@
    "row": "Cold Disk (puffin) | Codes SIMD Full (prefetch=1, selective_meta=1)",
    "metric": "Peak cgroup (MiB)",
    "old": 1469.5,
-   "new": 1469.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1638.2,
+   "diff": 168.70000000000005,
+   "pct": 11.480095270500174,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
@@ -22173,9 +22173,9 @@
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=0, selective_meta=1)",
    "metric": "Throughput (QPS)",
    "old": 57.0,
-   "new": 57.0,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 57.4,
+   "diff": 0.3999999999999986,
+   "pct": 0.7017543859649098,
    "direction": "higher",
    "verdict": "flat"
   },
@@ -22184,11 +22184,11 @@
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=0, selective_meta=1)",
    "metric": "p50 (ms)",
    "old": 4.45,
-   "new": 4.45,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 5.12,
+   "diff": 0.6699999999999999,
+   "pct": 15.056179775280897,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
@@ -22217,11 +22217,11 @@
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=0, selective_meta=1)",
    "metric": "Peak cgroup (MiB)",
    "old": 1470.6,
-   "new": 1470.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1492.1,
+   "diff": 21.5,
+   "pct": 1.4619883040935673,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
@@ -22239,31 +22239,31 @@
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=1, selective_meta=0)",
    "metric": "Throughput (QPS)",
    "old": 45.4,
-   "new": 45.4,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 46.9,
+   "diff": 1.5,
+   "pct": 3.303964757709251,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=1, selective_meta=0)",
    "metric": "p50 (ms)",
    "old": 6.42,
-   "new": 6.42,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.74,
+   "diff": 0.3200000000000003,
+   "pct": 4.984423676012466,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=1, selective_meta=0)",
    "metric": "Physical NVMe (MiB/q)",
    "old": 2.79,
-   "new": 2.79,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 2.8,
+   "diff": 0.009999999999999787,
+   "pct": 0.35842293906809275,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -22272,22 +22272,22 @@
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=1, selective_meta=0)",
    "metric": "Logical rchar (MiB/q)",
    "old": 2.75,
-   "new": 2.75,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 2.84,
+   "diff": 0.08999999999999986,
+   "pct": 3.2727272727272676,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=1, selective_meta=0)",
    "metric": "Peak cgroup (MiB)",
    "old": 1478.0,
-   "new": 1478.0,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1494.1,
+   "diff": 16.09999999999991,
+   "pct": 1.0893098782137962,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
@@ -22305,22 +22305,22 @@
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=0, selective_meta=0)",
    "metric": "Throughput (QPS)",
    "old": 51.5,
-   "new": 51.5,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 50.7,
+   "diff": -0.7999999999999972,
+   "pct": -1.5533980582524218,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=0, selective_meta=0)",
    "metric": "p50 (ms)",
    "old": 6.26,
-   "new": 6.26,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.78,
+   "diff": 0.5200000000000005,
+   "pct": 8.306709265175726,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
@@ -22349,11 +22349,11 @@
    "row": "Cold Disk (puffin) | Codes SIMD (prefetch=0, selective_meta=0)",
    "metric": "Peak cgroup (MiB)",
    "old": 1482.3,
-   "new": 1482.3,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1498.0,
+   "diff": 15.700000000000045,
+   "pct": 1.0591648114416814,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
@@ -22371,31 +22371,31 @@
    "row": "Cold Disk (puffin) | Out of core graph traversal",
    "metric": "Throughput (QPS)",
    "old": 5.6,
-   "new": 5.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.3,
+   "diff": 0.7000000000000002,
+   "pct": 12.500000000000004,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Cold Disk (puffin) | Out of core graph traversal",
    "metric": "p50 (ms)",
    "old": 13.65,
-   "new": 13.65,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 13.13,
+   "diff": -0.5199999999999996,
+   "pct": -3.809523809523806,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Cold Disk (puffin) | Out of core graph traversal",
    "metric": "Physical NVMe (MiB/q)",
    "old": 7.88,
-   "new": 7.88,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 7.89,
+   "diff": 0.009999999999999787,
+   "pct": 0.12690355329948969,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -22415,9 +22415,9 @@
    "row": "Cold Disk (puffin) | Out of core graph traversal",
    "metric": "Peak cgroup (MiB)",
    "old": 4345.7,
-   "new": 4345.7,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 4368.0,
+   "diff": 22.300000000000182,
+   "pct": 0.5131509308051679,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -22437,22 +22437,22 @@
    "row": "Warm OS Page Cache | Codes SIMD Full (prefetch=1, selective_meta=1)",
    "metric": "Throughput (QPS)",
    "old": 1101.3,
-   "new": 1101.3,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1035.0,
+   "diff": -66.29999999999995,
+   "pct": -6.0201579950966995,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Warm OS Page Cache | Codes SIMD Full (prefetch=1, selective_meta=1)",
    "metric": "p50 (ms)",
    "old": 6.9,
-   "new": 6.9,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 7.29,
+   "diff": 0.3899999999999997,
+   "pct": 5.652173913043473,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "regressed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
@@ -22481,9 +22481,9 @@
    "row": "Warm OS Page Cache | Codes SIMD Full (prefetch=1, selective_meta=1)",
    "metric": "Peak cgroup (MiB)",
    "old": 1702.4,
-   "new": 1702.4,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1699.6,
+   "diff": -2.800000000000182,
+   "pct": -0.16447368421053699,
    "direction": "unknown",
    "verdict": "flat"
   },
@@ -22503,22 +22503,22 @@
    "row": "Warm OS Page Cache | Codes SIMD (prefetch=0, selective_meta=1)",
    "metric": "Throughput (QPS)",
    "old": 1074.6,
-   "new": 1074.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1088.8,
+   "diff": 14.200000000000045,
+   "pct": 1.321421924437004,
    "direction": "higher",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
    "row": "Warm OS Page Cache | Codes SIMD (prefetch=0, selective_meta=1)",
    "metric": "p50 (ms)",
    "old": 7.14,
-   "new": 7.14,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.94,
+   "diff": -0.1999999999999993,
+   "pct": -2.8011204481792618,
    "direction": "lower",
-   "verdict": "flat"
+   "verdict": "improved"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
@@ -22547,11 +22547,11 @@
    "row": "Warm OS Page Cache | Codes SIMD (prefetch=0, selective_meta=1)",
    "metric": "Peak cgroup (MiB)",
    "old": 1700.2,
-   "new": 1700.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1722.5,
+   "diff": 22.299999999999955,
+   "pct": 1.3116103987766117,
    "direction": "unknown",
-   "verdict": "flat"
+   "verdict": "changed"
   },
   {
    "section": "13. Page-Indexed Sparse Parquet Reranking & Component Ablation (v0.19.0) > 13.2 Execution Path & Selective Metadata Ablation (`32-KB` pages, 500 queries \u00d7 5 repeats, `n_p=16`, `ef_s=64`, `rf=1`)",
@@ -22569,9 +22569,9 @@
    "row": "Warm OS Page Cache | Codes SIMD (prefetch=1, selective_meta=0)",
    "metric": "Throughput (QPS)",
    "old": 1083.2,
-   "new": 1083.2,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1078.3,
+   "diff": -4.900000000000091,
+   "pct": -0.4523633677991221,
    "direction": "higher",
    "verdict": "flat"
   },
@@ -22580,9 +22580,9 @@
    "row": "Warm OS Page Cache | Codes SIMD (prefetch=1, selective_meta=0)",
    "metric": "p50 (ms)",
    "old": 7.04,
-   "new": 7.04,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 6.97,
+   "diff": -0.07000000000000028,
+   "pct": -0.9943181818181858,
    "direction": "lower",
    "verdict": "flat"
   },
@@ -22613,9 +22613,9 @@
    "row": "Warm OS Page Cache | Codes SIMD (prefetch=1, selective_meta=0)",
    "metric": "Peak cgroup (MiB)",
    "old": 1704.6,
-   "new": 1704.6,
-   "diff": 0.0,
-   "pct": 0.0,
+   "new": 1713.4,
+   "diff": 8.800000000000182,
+   "pct": 0.5162501466619842,
    "direction": "unknown",
    "verdict": "flat"
   }

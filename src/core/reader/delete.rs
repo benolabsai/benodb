@@ -1,10 +1,29 @@
 // Copyright (c) 2026 Richard Albright and BenoDB Contributors.
 
 use anyhow::Result;
+use futures::StreamExt;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::*;
+
+/// Process-wide ceiling on concurrent position-delete file fetches across all
+/// readers and segments. Prevents concurrent multi-segment callers (such as
+/// `merge` and `primary_key`) from fanning out into hundreds or thousands of
+/// simultaneous object-store GET/HEAD requests when segments accumulate many
+/// `del-pos-*.parquet` files.
+pub(crate) const POSITION_DELETE_FETCH_CONCURRENCY: usize = 16;
+
+pub(crate) fn position_delete_fetch_gate() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| {
+        std::sync::Arc::new(tokio::sync::Semaphore::new(
+            POSITION_DELETE_FETCH_CONCURRENCY,
+        ))
+    })
+    .clone()
+}
 
 /// Result of fetching a single delete file, before it is merged into the
 /// segment-wide bitmap. Kept as an enum so the (cheap) conversion from the
@@ -171,6 +190,8 @@ impl HybridReader {
         // Separate tasks into native deletes and iceberg position deletes for concurrent fetching
         let mut futures = Vec::new();
 
+        let gate = position_delete_fetch_gate();
+
         for delete_file in unique.iter().copied() {
             if let crate::core::manifest::DeleteContent::Position = &delete_file.content {
                 crate::telemetry::metrics::MERGED_DELETES_FILES_TOTAL
@@ -184,8 +205,21 @@ impl HybridReader {
                 let store = self.data_store().clone();
                 let root_uri = self.root_uri.clone();
                 let seg_dir = self.segment_dir_prefix();
+                let gate = gate.clone();
 
                 futures.push(async move {
+                    let _permit = match gate.acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            tracing::warn!(
+                                "Position-delete fetch gate closed unexpectedly while reading {}",
+                                path_str
+                            );
+                            return FileDeletes::Map(std::sync::Arc::new(
+                                std::collections::HashMap::new(),
+                            ));
+                        }
+                    };
                     // Relativize the delete-file URI against the table root so
                     // the object store can resolve it. Works for `file://` and
                     // remote schemes (s3://, gs://, …). External-table overlays
@@ -248,9 +282,13 @@ impl HybridReader {
             }
         }
 
-        // Wait for all Position deletes concurrently
+        // Fetch Position deletes bounded by the process-wide semaphore so
+        // multi-segment callers cannot saturate object-store I/O pools.
         let t_join = std::time::Instant::now();
-        let results = futures::future::join_all(futures).await;
+        let results: Vec<FileDeletes> = futures::stream::iter(futures)
+            .buffer_unordered(POSITION_DELETE_FETCH_CONCURRENCY)
+            .collect()
+            .await;
         crate::telemetry::metrics::MERGED_DELETES_PHASE_SECONDS
             .with_label_values(&["position_join_all"])
             .observe(t_join.elapsed().as_secs_f64());
@@ -527,5 +565,142 @@ impl HybridReader {
             .with_label_values(&["equality"])
             .observe(t_eq.elapsed().as_secs_f64());
         Ok(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Default)]
+    struct ConcurrencyTrackingStore {
+        inner: InMemory,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    impl std::fmt::Display for ConcurrencyTrackingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ConcurrencyTrackingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for ConcurrencyTrackingStore {
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let res = self.inner.get_opts(location, options).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn load_merged_deletes_respects_process_wide_concurrency_cap() {
+        let store = std::sync::Arc::new(ConcurrencyTrackingStore::default());
+        let root_uri = format!("memory:///delete_gate_{}", uuid::Uuid::new_v4());
+        let num_readers = 4usize;
+        let files_per_reader = 12usize;
+        let mut readers = Vec::with_capacity(num_readers);
+
+        for r in 0..num_readers {
+            let mut delete_files = Vec::with_capacity(files_per_reader);
+            for f in 0..files_per_reader {
+                let row_id = (r * files_per_reader + f) as u32;
+                let mut bm = RoaringBitmap::new();
+                bm.insert(row_id);
+                let mut bytes = Vec::new();
+                bm.serialize_into(&mut bytes).unwrap();
+                let rel_path = format!("del_{r}_{f}.roaring");
+                store
+                    .put(&Path::from(rel_path.as_str()), bytes.into())
+                    .await
+                    .unwrap();
+                delete_files.push(crate::core::manifest::DeleteFile {
+                    file_path: rel_path,
+                    content: crate::core::manifest::DeleteContent::Position,
+                    record_count: 1,
+                    file_size_bytes: 0,
+                    partition_values: std::collections::HashMap::new(),
+                    sequence_number: None,
+                });
+            }
+            let cfg = SegmentConfig::new("", &format!("seg_{r}"))
+                .with_parquet_path(format!("seg_{r}.parquet"))
+                .with_delete_files(delete_files);
+            readers.push(HybridReader::new(cfg, store.clone(), &root_uri));
+        }
+
+        let results =
+            futures::future::join_all(readers.iter().map(|r| r.load_merged_deletes())).await;
+
+        let max_seen = store.max_in_flight.load(Ordering::SeqCst);
+        assert!(
+            max_seen <= POSITION_DELETE_FETCH_CONCURRENCY,
+            "concurrent delete fetches ({max_seen}) exceeded gate limit ({POSITION_DELETE_FETCH_CONCURRENCY})"
+        );
+        for (r, res) in results.into_iter().enumerate() {
+            let bm = res.unwrap();
+            assert_eq!(bm.len() as usize, files_per_reader);
+            for f in 0..files_per_reader {
+                assert!(bm.contains((r * files_per_reader + f) as u32));
+            }
+        }
     }
 }

@@ -7,14 +7,14 @@ place operators can find.
 
 ## Release lines
 
-- **`v0.17.x` is a stabilization release line.** Patch releases in this line
-  carry correctness, security, observability, and resource-isolation fixes only.
-- **Deferred until the stabilization workstreams pass sustained hostile
-  verification:** new SQL functions, new index families (quantizers, graph
-  variants), and broader Iceberg V3 feature surface. Existing behavior may be
-  hardened, but the feature surface must not grow.
-- A change that adds user-visible capability belongs in the next minor line, not
-  in a `0.17.x` patch.
+- **`v0.21.0 Beta` is the initial beta release line.** Patch releases in this
+  line (`v0.21.x`) carry correctness, security, observability, and
+  resource-isolation fixes (such as symlinked table-root handling tracked in
+  #200). New feature work targets `v0.22.0`+ unless explicitly approved for a
+  minor bump.
+- **Disclosed beta boundaries:** single-node / object-store coordination only
+  (no distributed HA or native TLS); see [`BETA_KNOWN_ISSUES.md`](BETA_KNOWN_ISSUES.md)
+  and [`SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md).
 
 ## Durability model (read this before deploying)
 
@@ -59,7 +59,7 @@ Run all of these from the repository root and require every one to pass:
 
 ## Tagging
 
-- Tags are annotated and follow `vMAJOR.MINOR.PATCH` (`v0.17.4`).
+- Tags are annotated and follow `vMAJOR.MINOR.PATCH` (`v0.21.0`).
 - Tag the commit that contains the version bump and the changelog entry.
 - Do not move a published tag. If a release is wrong, cut the next patch.
 

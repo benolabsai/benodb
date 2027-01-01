@@ -36,7 +36,7 @@ jobs:
     needs: [ci]
     runs-on: ubuntu-22.04
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         target: [x86_64, aarch64]
         python-version: ["3.11"] # ABI3 Universal Wheels
@@ -151,7 +151,7 @@ jobs:
     needs: [ci]
     runs-on: macos-latest
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         target: [x86_64, aarch64]
         python-version: ["3.11"] # ABI3 Universal Wheels

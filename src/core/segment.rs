@@ -130,8 +130,110 @@ pub(crate) fn ensure_prefix(prefix: &str, path: &str) -> String {
     }
 }
 
+async fn upload_local_file_to_store(
+    store: &Arc<dyn object_store::ObjectStore>,
+    local_path: &std::path::Path,
+    store_path: &object_store::path::Path,
+) -> Result<()> {
+    let file_len = tokio::fs::metadata(local_path).await?.len();
+    if file_len <= crate::core::storage::MIN_MULTIPART_PART_BYTES {
+        let bytes = tokio::fs::read(local_path).await?;
+        store.put(store_path, bytes.into()).await?;
+        return Ok(());
+    }
+
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(local_path).await?;
+    let mut upload = store.put_multipart(store_path).await?;
+    let part_bytes = crate::core::storage::multipart_part_bytes(file_len);
+    let mut part = Vec::with_capacity(part_bytes);
+    let mut buf = vec![0u8; 1024 * 1024];
+
+    let upload_res: Result<()> = async {
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            part.extend_from_slice(&buf[..n]);
+            if part.len() >= part_bytes {
+                let full = std::mem::replace(&mut part, Vec::with_capacity(part_bytes));
+                upload.put_part(full.into()).await?;
+            }
+        }
+        if !part.is_empty() {
+            upload.put_part(part.into()).await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = upload_res {
+        let _ = upload.abort().await;
+        return Err(err);
+    }
+    if let Err(err) = upload.complete().await {
+        let _ = upload.abort().await;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn is_local_uri_or_path(s: &str) -> bool {
+    !s.contains("://") || s.starts_with("file://")
+}
+
+/// Canonicalize a local path, resolving symlinks on the longest existing
+/// ancestor when the full path does not yet exist on disk.
+fn canonicalize_local_path(raw: &str) -> Option<String> {
+    let p = std::path::Path::new(raw);
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return Some(canon.to_string_lossy().trim_end_matches('/').to_string());
+    }
+    let mut missing = Vec::new();
+    let mut cur = p;
+    loop {
+        let name = cur.file_name()?;
+        missing.push(name.to_owned());
+        cur = cur.parent()?;
+        if let Ok(mut canon) = std::fs::canonicalize(cur) {
+            for part in missing.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon.to_string_lossy().trim_end_matches('/').to_string());
+        }
+    }
+}
+
+fn strip_normalized_root(path: &str, root_uri: &str) -> Option<String> {
+    let root_norm = benodb_iceberg::normalize_scheme(root_uri);
+    let root = benodb_iceberg::strip_file_scheme(&root_norm).trim_end_matches('/');
+    if root.is_empty() {
+        return Some(path.trim_start_matches('/').to_string());
+    }
+    let path_norm = benodb_iceberg::normalize_scheme(path);
+    let p = benodb_iceberg::strip_file_scheme(&path_norm);
+    if let Some(rest) = p.strip_prefix(root)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return Some(rest.trim_start_matches('/').to_string());
+    }
+    if is_local_uri_or_path(&root_norm)
+        && is_local_uri_or_path(&path_norm)
+        && let (Some(root_canon), Some(path_canon)) =
+            (canonicalize_local_path(root), canonicalize_local_path(p))
+        && !root_canon.is_empty()
+        && let Some(rest) = path_canon.strip_prefix(&root_canon)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return Some(rest.trim_start_matches('/').to_string());
+    }
+    None
+}
+
 /// Whether a file path resolves under `root_uri`, using the same scheme
-/// normalization [`relativize_against`] applies.
+/// normalization [`relativize_against`] applies (including symlink
+/// canonicalization for local paths).
 ///
 /// Relative paths are under the root by definition (they are already
 /// root-relative); this answers the absolute case.
@@ -140,16 +242,7 @@ pub(crate) fn path_is_under(path: &str, root_uri: &str) -> bool {
     if !absolute {
         return true;
     }
-    let root_norm = benodb_iceberg::normalize_scheme(root_uri);
-    let root = benodb_iceberg::strip_file_scheme(&root_norm).trim_end_matches('/');
-    if root.is_empty() {
-        return true;
-    }
-    let path_norm = benodb_iceberg::normalize_scheme(path);
-    let path = benodb_iceberg::strip_file_scheme(&path_norm);
-    path.strip_prefix(root)
-        .map(|rest| rest.is_empty() || rest.starts_with('/'))
-        .unwrap_or(false)
+    strip_normalized_root(path, root_uri).is_some()
 }
 
 pub(crate) fn relativize_against(root_uri: &str, file_path: &str) -> String {
@@ -159,16 +252,10 @@ pub(crate) fn relativize_against(root_uri: &str, file_path: &str) -> String {
     }
     // Normalize provider aliases (`s3a://`, `s3n://`) before comparing so a
     // Hadoop-written absolute path relativizes against an `s3://` store root.
-    let root_norm = benodb_iceberg::normalize_scheme(root_uri);
-    let path_norm = benodb_iceberg::normalize_scheme(file_path);
-    let root = benodb_iceberg::strip_file_scheme(&root_norm).trim_end_matches('/');
-    let p = benodb_iceberg::strip_file_scheme(&path_norm);
-    if !root.is_empty()
-        && let Some(rest) = p.strip_prefix(root)
-        && (rest.is_empty() || rest.starts_with('/'))
-    {
-        return rest.trim_start_matches('/').to_string();
+    if let Some(rel) = strip_normalized_root(file_path, root_uri) {
+        return rel;
     }
+    let path_norm = benodb_iceberg::normalize_scheme(file_path);
     if (path_norm.contains("://") || path_norm.starts_with("file:/"))
         && let Ok(url) = url::Url::parse(&path_norm)
     {
@@ -905,12 +992,12 @@ impl HybridSegmentWriter {
             // group changes how much a single candidate costs when the reader
             // cannot skip. The default matches arrow-rs, so an unset
             // environment produces byte identical output to before.
-            .set_max_row_group_row_count(Some(row_group_rows()))
+            .set_max_row_group_row_count(Some(row_group_rows(self.config.parquet_row_group_rows)))
             // 32 KB pages hold 64 rows at 128 dims x f32. Small enough that a
             // 40-candidate rerank touches ~40 pages (~1.3 MB) instead of a whole
             // row group, large enough that the page index stays ~3 MB/segment
             // rather than ~13 MB at 8 KB pages.
-            .set_data_page_size_limit(data_page_size_limit());
+            .set_data_page_size_limit(data_page_size_limit(self.config.parquet_page_bytes));
 
         // Enable Bloom Filters for Primary Keys if defined
         for pk in &self.primary_key {
@@ -1726,8 +1813,12 @@ impl HybridSegmentWriter {
             } else {
                 object_store::path::Path::from(puffin_path_str.clone())
             };
-            let puffin_bytes = std::fs::read(&staging_puffin_path)?;
-            store.put(&store_path, puffin_bytes.into()).await?;
+            upload_local_file_to_store(
+                store,
+                std::path::Path::new(&staging_puffin_path),
+                &store_path,
+            )
+            .await?;
             let _ = std::fs::remove_file(&staging_puffin_path);
         }
         {
@@ -2006,12 +2097,12 @@ impl HybridSegmentWriter {
 /// ablation, which writes one corpus at several page sizes and compares the
 /// physical bytes read per query. Values below 1 KiB are ignored so a typo
 /// cannot produce a pathological page index.
-fn data_page_size_limit() -> usize {
-    32 * 1024
+fn data_page_size_limit(override_bytes: Option<usize>) -> usize {
+    override_bytes.filter(|&b| b >= 1024).unwrap_or(32 * 1024)
 }
 
-fn row_group_rows() -> usize {
-    1_048_576
+fn row_group_rows(override_rows: Option<usize>) -> usize {
+    override_rows.filter(|&r| r > 0).unwrap_or(1_048_576)
 }
 
 #[cfg(test)]
@@ -2312,6 +2403,87 @@ mod tests {
         assert!(table_root.join("cat=b/seg_part_local.parquet").exists());
         assert!(table_root.join("cat=b/seg_part_local.puffin").exists());
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_is_under_and_relativize_resolve_symlinked_roots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_root = dir.path().join("real_db");
+        let link_root = dir.path().join("link_db");
+        let other_root = dir.path().join("other_db");
+        std::fs::create_dir_all(&real_root)?;
+        std::fs::create_dir_all(&other_root)?;
+        std::os::unix::fs::symlink(&real_root, &link_root)?;
+
+        let seg_real = real_root.join("seg_1.parquet");
+        std::fs::write(&seg_real, b"stub")?;
+        let seg_link = link_root.join("seg_1.parquet");
+        let missing_link = link_root.join("part=a").join("seg_future.parquet");
+        let other_file = other_root.join("seg_1.parquet");
+        std::fs::write(&other_file, b"stub")?;
+
+        let real_uri = format!("file://{}", real_root.display());
+        let link_uri = format!("file://{}", link_root.display());
+        let seg_real_uri = format!("file://{}", seg_real.display());
+        let seg_link_uri = format!("file://{}", seg_link.display());
+        let missing_link_uri = format!("file://{}", missing_link.display());
+        let other_uri = format!("file://{}", other_file.display());
+
+        // Symlinked entry path under canonical root
+        assert!(path_is_under(&seg_link_uri, &real_uri));
+        assert_eq!(
+            relativize_against(&real_uri, &seg_link_uri),
+            "seg_1.parquet"
+        );
+
+        // Canonical entry path under symlinked root
+        assert!(path_is_under(&seg_real_uri, &link_uri));
+        assert_eq!(
+            relativize_against(&link_uri, &seg_real_uri),
+            "seg_1.parquet"
+        );
+
+        // Not-yet-existing nested file under symlinked root
+        assert!(path_is_under(&missing_link_uri, &real_uri));
+        assert_eq!(
+            relativize_against(&real_uri, &missing_link_uri),
+            "part=a/seg_future.parquet"
+        );
+
+        // Unrelated sibling directory must remain rejected
+        assert!(!path_is_under(&other_uri, &real_uri));
+
+        // Non-local schemes remain unaffected
+        assert!(!path_is_under(
+            "s3://other-bucket/db/seg_1.parquet",
+            "s3://my-bucket/db"
+        ));
+        assert_eq!(
+            relativize_against("s3://my-bucket/db", "s3a://my-bucket/db/seg_1.parquet"),
+            "seg_1.parquet"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_local_file_to_store_streams_large_file_via_multipart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("bundle.puffin");
+        // Exceeds MIN_MULTIPART_PART_BYTES (5 MiB) so upload takes the multipart path.
+        let len = (crate::core::storage::MIN_MULTIPART_PART_BYTES as usize) + 123_456;
+        let expected: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &expected)?;
+
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let dst = object_store::path::Path::from("bundle.puffin");
+        upload_local_file_to_store(&store, &src, &dst).await?;
+
+        let got = store.get(&dst).await?.bytes().await?;
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(&got[..], &expected[..]);
         Ok(())
     }
 }

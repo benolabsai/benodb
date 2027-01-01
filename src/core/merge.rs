@@ -453,7 +453,7 @@ impl MergePlanner {
             index_configs: HashMap::new(),
             default_device: None,
             global_centroids: HashMap::new(),
-            format_version: 2,
+            format_version: 3,
             v3_row_id_base: 0,
             v3_sequence_number: 1,
             defer_indexes: false,
@@ -967,9 +967,9 @@ impl MergePlanner {
                 }
 
                 if !deleted_positions.is_empty() {
-                    // V3 tables express merge-on-read deletes as deletion
-                    // vectors: one `deletion-vector-v1` Puffin blob per data
-                    // file per snapshot. V2 tables keep Parquet position-delete
+                    // V3 tables express merge-on-read deletes as a single
+                    // coalesced `deletion-vector-v1` Puffin blob per data file
+                    // per snapshot. V2 tables keep Parquet position-delete
                     // files, which every V2 reader can decode.
                     let delete_file = if format_version >= 3 {
                         let rel = crate::core::segment::relativize_against(
@@ -981,11 +981,12 @@ impl MergePlanner {
                             .map(|pos| rel[..pos].to_string())
                             .unwrap_or_default();
                         self.runtime_block_on(
-                            crate::core::iceberg::delete::write_deletion_vector_puffin(
+                            crate::core::iceberg::delete::write_coalesced_deletion_vector_puffin(
                                 &store,
                                 base_path,
                                 &original_entry.file_path,
                                 &rel_parent,
+                                &original_entry.delete_files,
                                 &deleted_positions,
                                 &original_entry.partition_values,
                             ),
@@ -1016,6 +1017,25 @@ impl MergePlanner {
                     };
 
                     let mut updated_entry = original_entry.clone();
+                    if matches!(
+                        delete_file.content,
+                        crate::core::manifest::DeleteContent::DeletionVector { .. }
+                    ) {
+                        let target_rel = crate::core::segment::relativize_against(
+                            base_path,
+                            &original_entry.file_path,
+                        );
+                        updated_entry.delete_files.retain(|df| match &df.content {
+                            crate::core::manifest::DeleteContent::DeletionVector {
+                                referenced_data_file: Some(ref_file),
+                                ..
+                            } => {
+                                crate::core::segment::relativize_against(base_path, ref_file)
+                                    != target_rel
+                            }
+                            _ => true,
+                        });
+                    }
                     updated_entry.delete_files.push(delete_file);
 
                     commit_actions.push(MergeCommitAction::AddDelete {
