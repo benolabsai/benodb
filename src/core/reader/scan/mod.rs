@@ -1714,15 +1714,16 @@ impl HybridReader {
                 continue;
             }
             let df = tf_touched.len();
+            // IDF is constant for the term: compute it once, not per posting.
+            let idf_value = crate::core::index::bm25::idf(df, n_docs);
             for rid in tf_touched {
                 let idx = rid as usize;
                 let tf = term_tf[idx];
                 term_tf[idx] = 0;
                 let doc_len = aux.doc_len(rid);
-                let score_inc = crate::core::index::bm25::term_score(
+                let score_inc = crate::core::index::bm25::term_score_with_idf(
+                    idf_value,
                     tf as f32,
-                    df,
-                    n_docs,
                     doc_len,
                     avg_doc_len,
                     params,

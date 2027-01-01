@@ -69,8 +69,23 @@ pub fn term_score(
     avg_doc_len: f32,
     params: &Bm25Params,
 ) -> f32 {
+    term_score_with_idf(idf(df, n_docs), tf, doc_len, avg_doc_len, params)
+}
+
+/// BM25 score contribution for one term in one document, given the term's IDF.
+///
+/// IDF depends only on `df`/`n_docs`, so a scorer that walks a term's posting
+/// list computes `idf(df, n_docs)` once instead of paying a `ln()` per posting.
+/// The arithmetic is identical to [`term_score`].
+pub fn term_score_with_idf(
+    idf_value: f32,
+    tf: f32,
+    doc_len: u32,
+    avg_doc_len: f32,
+    params: &Bm25Params,
+) -> f32 {
     let norm = doc_len_norm(doc_len, avg_doc_len, params.b);
-    idf(df, n_docs) * (tf * (params.k1 + 1.0) / (tf + params.k1 * norm))
+    idf_value * (tf * (params.k1 + 1.0) / (tf + params.k1 * norm))
 }
 
 /// Segment-level BM25 document statistics (from the doc-length sidecar).
