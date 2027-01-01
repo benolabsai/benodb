@@ -1503,22 +1503,9 @@ impl HybridReader {
         // set, so they are cached per selection under a key stamped with the
         // range generation: once the index is invalidated the generation moves
         // on and no stale pruned entry can be served.
-        // Keyword scoring only needs term frequencies, so when the blob carries the
-        // compact `tf` column the `positions` column (one u32 per token occurrence)
-        // is neither fetched nor decoded here. Phrase search keeps the unprojected
-        // path (and its own cache key).
-        let project_roots: Option<Vec<usize>> = parquet_meta.as_ref().and_then(|m| {
-            let fields = m.file_metadata().schema_descr().root_schema().get_fields();
-            fields.iter().position(|f| f.name() == "tf")?;
-            let pos = fields.iter().position(|f| f.name() == "positions");
-            Some((0..fields.len()).filter(|i| Some(*i) != pos).collect())
-        });
-        let proj_tag = if project_roots.is_some() { "p" } else { "f" };
         let sel_key = match &selected_groups {
-            Some(groups) => {
-                format!("{cache_key}#g{selection_generation}:rg{groups:?}:{proj_tag}")
-            }
-            None => format!("{cache_key}#g{selection_generation}:all:{proj_tag}"),
+            Some(groups) => format!("{cache_key}#g{selection_generation}:rg{groups:?}"),
+            None => format!("{cache_key}#g{selection_generation}:all"),
         };
 
         // 4. Decode the selected row groups (or reuse the cached decode).
@@ -1548,15 +1535,7 @@ impl HybridReader {
                     let mut segments: Vec<(u64, Bytes)> = Vec::new();
                     for g in &groups {
                         let rg = meta.row_group(*g);
-                        let cols: Vec<usize> = match &project_roots {
-                            Some(r) => r
-                                .iter()
-                                .copied()
-                                .filter(|c| *c < rg.num_columns())
-                                .collect(),
-                            None => (0..rg.num_columns()).collect(),
-                        };
-                        for c in cols {
+                        for c in 0..rg.num_columns() {
                             let (start, l) = rg.columns()[c].byte_range();
                             if l > 0 {
                                 let bytes = self
@@ -1580,16 +1559,6 @@ impl HybridReader {
                         arrow_meta,
                     )
                     .with_row_groups(groups);
-                    let builder = match &project_roots {
-                        Some(r) => {
-                            let mask = parquet::arrow::ProjectionMask::roots(
-                                builder.parquet_schema(),
-                                r.clone(),
-                            );
-                            builder.with_projection(mask)
-                        }
-                        None => builder,
-                    };
                     let reader = builder.build()?;
                     let mut decoded = Vec::new();
                     for batch_result in reader {
@@ -1610,16 +1579,6 @@ impl HybridReader {
                         )?;
                     let builder = match &selected_groups {
                         Some(groups) => builder.with_row_groups(groups.clone()),
-                        None => builder,
-                    };
-                    let builder = match &project_roots {
-                        Some(r) => {
-                            let mask = parquet::arrow::ProjectionMask::roots(
-                                builder.parquet_schema(),
-                                r.clone(),
-                            );
-                            builder.with_projection(mask)
-                        }
                         None => builder,
                     };
                     let reader = builder.build()?;
@@ -1693,23 +1652,22 @@ impl HybridReader {
                     continue;
                 };
                 let i = row_idx as usize;
-                // Resolve posting columns by name: a projected decode carries
-                // (key, row_ids, block_max, tf) with no `positions`, legacy blobs
-                // carry (key, row_ids, positions), older ones only (key, row_ids).
-                let schema = batch.schema();
-                let list_col = |name: &str| {
-                    schema.index_of(name).ok().and_then(|i| {
-                        batch
-                            .column(i)
-                            .as_any()
-                            .downcast_ref::<arrow::array::ListArray>()
-                    })
+                let row_ids_list = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<arrow::array::ListArray>()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Expected ListArray in inverted index row_ids")
+                    })?;
+
+                let positions_list = if batch.num_columns() >= 3 {
+                    batch
+                        .column(2)
+                        .as_any()
+                        .downcast_ref::<arrow::array::ListArray>()
+                } else {
+                    None
                 };
-                let row_ids_list = list_col("row_ids").ok_or_else(|| {
-                    anyhow::anyhow!("Expected ListArray in inverted index row_ids")
-                })?;
-                let tf_list = list_col("tf");
-                let positions_list = list_col("positions");
 
                 let list = row_ids_list.value(i);
                 let row_ids = list
@@ -1717,28 +1675,7 @@ impl HybridReader {
                     .downcast_ref::<arrow::array::UInt32Array>()
                     .context("Invalid cast")?;
 
-                if let Some(tf_arr) = tf_list.map(|c| c.value(i)).and_then(|v| {
-                    v.as_any()
-                        .downcast_ref::<arrow::array::UInt32Array>()
-                        .cloned()
-                }) {
-                    // Compact tf column: one entry per posted document.
-                    let mut last_id = 0;
-                    for j in 0..row_ids.len() {
-                        let rid = last_id + row_ids.value(j);
-                        last_id = rid;
-                        let tf = tf_arr.value(j);
-                        let idx = rid as usize;
-                        if idx >= term_tf.len() {
-                            term_tf.resize(idx + 1, 0);
-                            scores.resize(idx + 1, 0.0);
-                        }
-                        if term_tf[idx] == 0 && tf > 0 {
-                            tf_touched.push(rid);
-                        }
-                        term_tf[idx] += tf;
-                    }
-                } else if let Some(pos_list_col) = positions_list {
+                if let Some(pos_list_col) = positions_list {
                     let docs_pos_list = pos_list_col.value(i);
                     let docs_pos = docs_pos_list
                         .as_any()
