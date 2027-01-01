@@ -1308,7 +1308,7 @@ impl HybridSegmentWriter {
             // `HybridReader::keyword_search_index`). Writing one giant row group made
             // every query decode the whole vocabulary and every posting list, which
             // is what kept BM25 uncacheable and slow on large tables.
-            const INVERTED_ROW_GROUP_TERMS: usize = 128;
+            const INVERTED_ROW_GROUP_TERMS: usize = 32;
 
             let inv_schema = std::sync::Arc::new(arrow::datatypes::Schema::new(vec![
                 arrow::datatypes::Field::new("key", arrow::datatypes::DataType::Utf8, false),
