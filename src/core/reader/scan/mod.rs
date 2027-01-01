@@ -1625,16 +1625,21 @@ impl HybridReader {
         let n_docs = aux.n_docs;
         let avg_doc_len = aux.avg_doc_len;
 
-        // 5. Scoring Map: RowID -> BM25 Score
-        let mut scores: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
+        // 5. Score into dense vectors indexed by row id. Posting traversal is the
+        // hot loop of a BM25 query — a frequent term can hit every document of the
+        // segment — so both the per-term term-frequency accumulator and the
+        // running score are `Vec`s touched through a compact row-id list instead
+        // of two SipHash maps per query.
+        let mut scores: Vec<f32> = Vec::new();
+        let mut term_tf: Vec<u32> = Vec::new();
+        let mut scored: Vec<u32> = Vec::new();
 
         for token in &query_tokens {
             let Some(slots) = aux.posting_slots(token.as_str()) else {
                 continue;
             };
             // Aggregate per-document term frequencies for this term across all batches
-            let mut current_doc_counts: std::collections::HashMap<u32, u32> =
-                std::collections::HashMap::new();
+            let mut tf_touched: Vec<u32> = Vec::new();
             for &(batch_idx, row_idx) in slots {
                 let Some(batch) = batches.get(batch_idx as usize) else {
                     continue;
@@ -1677,23 +1682,42 @@ impl HybridReader {
                         // In the 3-column position-aware index, row_ids has unique doc IDs
                         // and docs_pos.value_length(j) gives the exact term frequency in O(1)!
                         let tf = docs_pos.value_length(j) as u32;
-                        *current_doc_counts.entry(rid).or_default() += tf;
+                        let idx = rid as usize;
+                        if idx >= term_tf.len() {
+                            term_tf.resize(idx + 1, 0);
+                            scores.resize(idx + 1, 0.0);
+                        }
+                        if term_tf[idx] == 0 && tf > 0 {
+                            tf_touched.push(rid);
+                        }
+                        term_tf[idx] += tf;
                     }
                 } else {
                     // Backward compatibility: 2-column format where duplicate row_ids encode tf
                     let mut last_id = 0;
                     for j in 0..row_ids.len() {
                         let rid = last_id + row_ids.value(j);
-                        *current_doc_counts.entry(rid).or_default() += 1;
                         last_id = rid;
+                        let idx = rid as usize;
+                        if idx >= term_tf.len() {
+                            term_tf.resize(idx + 1, 0);
+                            scores.resize(idx + 1, 0.0);
+                        }
+                        if term_tf[idx] == 0 {
+                            tf_touched.push(rid);
+                        }
+                        term_tf[idx] += 1;
                     }
                 }
             }
-            if current_doc_counts.is_empty() {
+            if tf_touched.is_empty() {
                 continue;
             }
-            let df = current_doc_counts.len();
-            for (rid, tf) in current_doc_counts {
+            let df = tf_touched.len();
+            for rid in tf_touched {
+                let idx = rid as usize;
+                let tf = term_tf[idx];
+                term_tf[idx] = 0;
                 let doc_len = aux.doc_len(rid);
                 let score_inc = crate::core::index::bm25::term_score(
                     tf as f32,
@@ -1703,7 +1727,10 @@ impl HybridReader {
                     avg_doc_len,
                     params,
                 );
-                *scores.entry(rid).or_default() += score_inc;
+                if scores[idx] == 0.0 {
+                    scored.push(rid);
+                }
+                scores[idx] += score_inc;
             }
         }
 
@@ -1712,12 +1739,12 @@ impl HybridReader {
         // displaced by deleted/filtered candidates.
         let deleted = self.load_merged_deletes().await?;
         if !deleted.is_empty() {
-            scores.retain(|row_id, _| !deleted.contains(*row_id));
+            scored.retain(|rid| !deleted.contains(*rid));
         }
         if let Some(bitmap) = &allowed_bitmap {
-            scores.retain(|row_id, _| bitmap.contains(*row_id));
+            scored.retain(|rid| bitmap.contains(*rid));
         }
-        if !scores.is_empty() {
+        if !scored.is_empty() {
             let eq_deletes = self.load_equality_deletes().await?;
             let residual_filter = if filter.is_some() && !all_subfilters_exact {
                 filter
@@ -1725,7 +1752,7 @@ impl HybridReader {
                 None
             };
             if !eq_deletes.is_empty() || residual_filter.is_some() {
-                let cand_bm: RoaringBitmap = scores.keys().copied().collect();
+                let cand_bm: RoaringBitmap = scored.iter().copied().collect();
                 let surviving = self
                     .validate_row_ids_against_filter_and_eq_deletes(
                         &cand_bm,
@@ -1733,13 +1760,13 @@ impl HybridReader {
                         &eq_deletes,
                     )
                     .await?;
-                scores.retain(|row_id, _| surviving.contains(*row_id));
+                scored.retain(|rid| surviving.contains(*rid));
             }
         }
 
-        let mut results: Vec<(usize, f32)> = scores
+        let mut results: Vec<(usize, f32)> = scored
             .into_iter()
-            .map(|(rid, score)| (rid as usize, score))
+            .map(|rid| (rid as usize, scores[rid as usize]))
             .collect();
         results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
