@@ -3535,7 +3535,10 @@ impl Table {
             Some(sql) => Some(FilterExpr::parse_sql(sql, self.arrow_schema()).await?),
             None => None,
         };
-        let per_path = k.saturating_mul(2);
+        // Each arm nominates a candidate pool several times the fused limit:
+        // a document that one arm ranks modestly but the other ranks highly
+        // needs to survive into the fusion to be recovered at all.
+        let per_path = k.saturating_mul(10).max(50);
         let vector_params =
             VectorSearchParams::new(vector_column, VectorValue::Float32(query_vector), per_path);
         let keyword_params = KeywordSearchParams::new(text_column, query_text);
