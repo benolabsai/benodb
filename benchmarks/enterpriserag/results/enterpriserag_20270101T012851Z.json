@@ -1,0 +1,32 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "weaviate",
+  "results": [
+    {
+      "recall@5": 0.37259456264775415,
+      "recall@10": 0.42333924349881796,
+      "mrr@10": 0.35536727456940226,
+      "ndcg@10": 0.3484929216411798,
+      "recall@10_by_category": {
+        "basic": 0.4857142857142857,
+        "completeness": 0.29847222222222225,
+        "conflicting_info": 0.475,
+        "constrained": 0.8333333333333334,
+        "intra_document_reasoning": 0.625,
+        "miscellaneous": 0.6,
+        "project_related": 0.4125,
+        "semantic": 0.16
+      },
+      "scored_questions": 470,
+      "engine": "weaviate",
+      "mode": "weaviate",
+      "build_s": 511.4791641270276,
+      "qps": 384.2053934169434,
+      "index_bytes": 2097000448,
+      "wall_s": 513.4901571669616
+    }
+  ]
+}

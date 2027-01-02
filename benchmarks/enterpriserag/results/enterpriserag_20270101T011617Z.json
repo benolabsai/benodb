@@ -1,0 +1,32 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "pgvector",
+  "results": [
+    {
+      "recall@5": 0.3881973995271868,
+      "recall@10": 0.4392966903073286,
+      "mrr@10": 0.3627786220871328,
+      "ndcg@10": 0.35838975961274744,
+      "recall@10_by_category": {
+        "basic": 0.49142857142857144,
+        "completeness": 0.30680555555555555,
+        "conflicting_info": 0.575,
+        "constrained": 0.8333333333333334,
+        "intra_document_reasoning": 0.65,
+        "miscellaneous": 0.75,
+        "project_related": 0.4208333333333333,
+        "semantic": 0.16
+      },
+      "scored_questions": 470,
+      "engine": "pgvector",
+      "mode": "pgvector",
+      "build_s": 1185.1657112620305,
+      "qps": 167.4740536723524,
+      "index_bytes": 7047127040,
+      "wall_s": 1188.3334314471576
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "faiss_ivfsq8",
+  "results": [
+    {
+      "recall@5": 0.3610697399527187,
+      "recall@10": 0.40738179669030733,
+      "mrr@10": 0.33746791624451195,
+      "ndcg@10": 0.33327723239114054,
+      "recall@10_by_category": {
+        "basic": 0.48,
+        "completeness": 0.27972222222222226,
+        "conflicting_info": 0.425,
+        "constrained": 0.7666666666666667,
+        "intra_document_reasoning": 0.55,
+        "miscellaneous": 0.7,
+        "project_related": 0.334375,
+        "semantic": 0.168
+      },
+      "scored_questions": 470,
+      "engine": "faiss_ivfsq8",
+      "mode": "faiss_ivfsq8",
+      "build_s": 10.75956352101639,
+      "qps": 3993.7266528983746,
+      "index_bytes": 532556688,
+      "wall_s": 12.003148451214656
+    }
+  ]
+}

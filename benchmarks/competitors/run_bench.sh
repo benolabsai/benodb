@@ -29,7 +29,7 @@ esac
 # `docker_bench.sh --build-wheel` produces. Passing the glob to pip then fails with
 # ResolutionImpossible, because two candidates provide the same distribution, and
 # the whole run dies before any engine is measured. Install exactly one: the newest.
-if [ -n "$BDB_INDEX" ] || [ "$WORKLOAD" = "beir" ]; then
+if [ -n "$BDB_INDEX" ] || [ "$WORKLOAD" = "beir" ] || [ "$WORKLOAD" = "enterpriserag" ]; then
     WHEEL="$(ls -t /wheels/*.whl 2>/dev/null | head -n 1)"
     if [ -z "$WHEEL" ]; then
         echo "[bench] no wheel found in /wheels; cannot run $ENGINE" >&2
@@ -60,6 +60,21 @@ if [ -n "$BDB_INDEX" ] && [ "$WORKLOAD" = "vector" ]; then
 fi
 
 case "$WORKLOAD" in
+    enterpriserag)
+        # EnterpriseRAG-Bench (LLM-free retrieval axis): one process runs every
+        # engine under this container's envelope, like the beir workload. The
+        # dataset (corpus + precomputed bge-large embeddings + questions) is
+        # mounted read-only at /opt/bench/enterpriserag_data; reports land in
+        # /results/enterpriserag (mounted from benchmarks/enterpriserag/results).
+        # Server-backed engines named in ERAG_ENGINES are brought up by
+        # docker_bench.sh under the same envelope before this container runs.
+        mkdir -p /results/enterpriserag
+        exec python /opt/bench/run_enterpriserag.py \
+            --data-dir /opt/bench/enterpriserag_data \
+            --engines "$ERAG_ENGINES" --k "$K" --ef-search "$EF_SEARCH" \
+            --cores "$BENCH_CPUS" --ram-gb "${BENCH_MEM%g}" \
+            --out /results/enterpriserag
+        ;;
     beir)
         # BEIR lexical/hybrid: one process runs every engine (embedded Tantivy +
         # BenoDB, and the server-backed OpenSearch/Elasticsearch), so the

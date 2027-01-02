@@ -1,0 +1,14 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "milvus",
+  "results": [
+    {
+      "engine": "milvus",
+      "error": "build failed: <MilvusException: (code=2, message=Fail connecting to server on milvus:19530, illegal connection params or server unavailable)>",
+      "wall_s": 0.6447928710840642
+    }
+  ]
+}

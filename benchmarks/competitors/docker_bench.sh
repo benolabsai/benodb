@@ -79,6 +79,13 @@ SQL_DATASET=""
 BEIR_DATASET=scifact
 BEIR_ENGINES="benodb,tantivy,opensearch"
 BEIR_MODE=lexical
+# EnterpriseRAG-Bench workload (LLM-free retrieval axis). One process runs
+# every engine under a single container envelope (see the `enterpriserag`
+# dispatch below); server-backed engines named here are brought up first.
+# Full roster mirrors the §9 vector matrix: embedded engines (faiss, hnswlib,
+# lancedb, duckdb, infino, diskann) plus the server engines (pgvector, qdrant,
+# weaviate, milvus, opensearch) and BenoDB dense + hybrid.
+ERAG_ENGINES="benodb,benodb_hybrid,faiss,hnswlib,lancedb,duckdb,infino,pgvector,qdrant,weaviate,milvus,opensearch,diskann"
 DO_CPU=1
 DO_GPU=0
 BUILD_WHEEL=0
@@ -113,6 +120,7 @@ while [[ $# -gt 0 ]]; do
     --beir-dataset) BEIR_DATASET="$2"; shift 2 ;;
     --beir-engines) BEIR_ENGINES="$2"; shift 2 ;;
     --beir-mode) BEIR_MODE="$2"; shift 2 ;;
+    --erag-engines) ERAG_ENGINES="$2"; shift 2 ;;
     --gpu) DO_CPU=0; DO_GPU=1; shift ;;
     --both) DO_CPU=1; DO_GPU=1; shift ;;
     --build-wheel) BUILD_WHEEL=1; shift ;;
@@ -161,9 +169,15 @@ echo "wrote $profile"
 
 if [[ "$BUILD_WHEEL" == "1" ]]; then
   # Build a manylinux_2_28 wheel so it loads on the slim runner image (whose
-  # glibc is older than a bleeding-edge host's). Requires `maturin[zig]`.
+  # glibc is older than a bleeding-edge host's). Requires `maturin` on PATH
+  # (any venv's) and a `zig` binary — the `ziglang` pip package plus a
+  # `python -m ziglang` shim on PATH satisfies the zig side.
+  if ! command -v maturin >/dev/null 2>&1; then
+    echo "FATAL: --build-wheel needs maturin on PATH (none found via \$PY or system)" >&2
+    exit 1
+  fi
   echo "building abi3 manylinux_2_28 wheel ..."
-  ( cd "$REPO" && PATH="$(dirname "$PY"):$PATH" maturin build --release --zig --compatibility manylinux_2_28 -o dist )
+  ( cd "$REPO" && PATH="$HOME/.local/bin:$(dirname "$PY"):$PATH" maturin build --release --zig --compatibility manylinux_2_28 -o dist )
 fi
 
 # --- Server engines under the shared envelope ------------------------------- #
@@ -304,6 +318,47 @@ elif [[ "$WORKLOAD" == "beir" ]]; then
   DEVICE=cpu docker compose -f "$HERE/docker-compose.bench.yml" \
     --profile run run --rm bench \
     || echo "  (beir pass did not complete)"
+elif [[ "$WORKLOAD" == "enterpriserag" ]]; then
+  # EnterpriseRAG-Bench: one process runs every engine under a single container
+  # envelope, like beir. Server-backed engines named in ERAG_ENGINES are
+  # brought up under the same envelope first, so no participant gets more
+  # cores or RAM than the runner.
+  export ERAG_ENGINES
+  SERVERS=""
+  # Prefix match so quantized lanes (qdrant_sq, milvus_hnsw_sq, weaviate_sq)
+  # still bring up their base engine's server.
+  for svc in pgvector qdrant weaviate milvus opensearch; do
+    if [[ ",$ERAG_ENGINES," == *",$svc"* ]]; then
+      SERVERS="$SERVERS $svc"
+    fi
+  done
+  if [[ "$ENGINES_ONLY" == "0" && -n "$SERVERS" ]]; then
+    echo "starting engines:$SERVERS (cpus=$CPUS mem=$MEM)"
+    docker compose "${COMPOSE[@]}" up -d $SERVERS
+    for svc in $SERVERS; do
+      cid="$(docker compose "${COMPOSE[@]}" ps -q "$svc" || true)"
+      for _ in $(seq 1 60); do
+        state="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null || echo unknown)"
+        [[ "$state" == "healthy" || "$state" == "running" ]] && break
+        sleep 5
+      done
+      echo "  $svc: $state"
+    done
+  fi
+  docker compose "${COMPOSE[@]}" --profile run build bench
+  echo ""
+  echo "############ enterpriserag pass (service=bench, cpus=$CPUS mem=$MEM) ############"
+  # One container per engine: a crashing engine (a segfault inside a native
+  # index build cannot be caught in Python) must not abort the remaining
+  # engines, and each run reloads the mmap'd embeddings independently anyway.
+  IFS=',' read -ra ERAG_LIST <<< "$ERAG_ENGINES"
+  for engine in "${ERAG_LIST[@]}"; do
+    [[ -z "$engine" ]] && continue
+    echo "=== $engine [cpu] ==="
+    ERAG_ENGINES="$engine" DEVICE=cpu docker compose -f "$HERE/docker-compose.bench.yml" \
+      --profile run run --rm bench \
+      || echo "  (engine $engine did not complete)"
+  done
 else
   # Vector: loop over the dataset list so the engines stay up across datasets.
   for ds in ${DATASETS:-$DATASET}; do

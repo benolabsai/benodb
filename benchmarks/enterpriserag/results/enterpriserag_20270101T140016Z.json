@@ -1,0 +1,32 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "milvus_hnsw_sq",
+  "results": [
+    {
+      "recall@5": 0.39777186761229316,
+      "recall@10": 0.44497044917257683,
+      "mrr@10": 0.3764074636946977,
+      "ndcg@10": 0.3693736489284493,
+      "recall@10_by_category": {
+        "basic": 0.49714285714285716,
+        "completeness": 0.3151388888888889,
+        "conflicting_info": 0.5,
+        "constrained": 0.8333333333333334,
+        "intra_document_reasoning": 0.65,
+        "miscellaneous": 0.9,
+        "project_related": 0.4208333333333333,
+        "semantic": 0.16
+      },
+      "scored_questions": 470,
+      "engine": "milvus_hnsw_sq",
+      "mode": "HNSW",
+      "build_s": 129.23225672892295,
+      "qps": 145.79823357131303,
+      "index_bytes": 2097000448,
+      "wall_s": 134.82530444394797
+    }
+  ]
+}

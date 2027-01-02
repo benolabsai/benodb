@@ -1,0 +1,32 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "duckdb",
+  "results": [
+    {
+      "recall@5": 0.36851654846335696,
+      "recall@10": 0.4144739952718676,
+      "mrr@10": 0.3487276258020939,
+      "ndcg@10": 0.34259269736143894,
+      "recall@10_by_category": {
+        "basic": 0.4685714285714286,
+        "completeness": 0.29847222222222225,
+        "conflicting_info": 0.575,
+        "constrained": 0.8333333333333334,
+        "intra_document_reasoning": 0.625,
+        "miscellaneous": 0.55,
+        "project_related": 0.3833333333333333,
+        "semantic": 0.152
+      },
+      "scored_questions": 470,
+      "engine": "duckdb",
+      "mode": "hnsw",
+      "build_s": 149.64779744390398,
+      "qps": 231.40501690530343,
+      "index_bytes": 2147483648,
+      "wall_s": 152.19116591406055
+    }
+  ]
+}

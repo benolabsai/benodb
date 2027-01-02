@@ -50,6 +50,10 @@ x-bench-env: &bench-env
   BEIR_DATASET: "${BEIR_DATASET:-scifact}"
   BEIR_ENGINES: "${BEIR_ENGINES:-benodb,tantivy,opensearch}"
   BEIR_MODE: "${BEIR_MODE:-lexical}"
+  # EnterpriseRAG-Bench workload (WORKLOAD=enterpriserag). One process runs
+  # every engine under this container's envelope; the dataset is mounted
+  # read-only at /opt/bench/enterpriserag_data via ERAG_DATA_HOST below.
+  ERAG_ENGINES: "${ERAG_ENGINES:-benodb,benodb_hybrid,faiss,hnswlib,lancedb,duckdb,infino,pgvector,qdrant,weaviate,milvus,opensearch,diskann}"
   GRAPH_EDGES: "${GRAPH_EDGES:-}"
   GRAPH_DATASET: "${GRAPH_DATASET:-graph}"
   SQL: "${SQL:-}"
@@ -303,6 +307,12 @@ services:
       # them up alongside the host-run artifacts.
       - ../beir/data:/opt/bench/beir_data:ro
       - ../beir/results:/results/beir
+      # EnterpriseRAG-Bench: harness mounted like run_competitor.py (fixes
+      # reach the container without an image rebuild), dataset read-only, and
+      # the report output dir mounted from benchmarks/enterpriserag/results.
+      - ../enterpriserag/run_enterpriserag.py:/opt/bench/run_enterpriserag.py:ro
+      - ${ERAG_DATA_HOST:-/home/ralbright/data/datasets/enterpriserag}:/opt/bench/enterpriserag_data:ro
+      - ../enterpriserag/results:/results/enterpriserag
       - ../../dist:/wheels:ro
     # The runner logic lives in the image's CMD (`/opt/bench/run_bench.sh`);
     # an inline compose `command:` was mangled by YAML folding.

@@ -1,0 +1,32 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "qdrant",
+  "results": [
+    {
+      "recall@5": 0.3773817966903073,
+      "recall@10": 0.42387115839243494,
+      "mrr@10": 0.3554795677136103,
+      "ndcg@10": 0.3495151612102528,
+      "recall@10_by_category": {
+        "basic": 0.49142857142857144,
+        "completeness": 0.29847222222222225,
+        "conflicting_info": 0.575,
+        "constrained": 0.8333333333333334,
+        "intra_document_reasoning": 0.625,
+        "miscellaneous": 0.5,
+        "project_related": 0.39375,
+        "semantic": 0.16
+      },
+      "scored_questions": 470,
+      "engine": "qdrant",
+      "mode": "qdrant",
+      "build_s": 228.5195092218928,
+      "qps": 98.92826411498149,
+      "index_bytes": 2097000448,
+      "wall_s": 234.20139957079664
+    }
+  ]
+}

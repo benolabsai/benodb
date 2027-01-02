@@ -1,0 +1,34 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "benodb",
+  "results": [
+    {
+      "recall@5": 0.4025591016548464,
+      "recall@10": 0.4511761229314421,
+      "mrr@10": 0.37850894967916243,
+      "ndcg@10": 0.37268700111543235,
+      "recall@10_by_category": {
+        "basic": 0.5028571428571429,
+        "completeness": 0.29847222222222225,
+        "conflicting_info": 0.6,
+        "constrained": 0.8166666666666667,
+        "intra_document_reasoning": 0.625,
+        "miscellaneous": 1.0,
+        "project_related": 0.4145833333333333,
+        "semantic": 0.16
+      },
+      "scored_questions": 470,
+      "engine": "benodb",
+      "mode": "dense_hnsw_f32",
+      "build_s": 203.60092522297055,
+      "qps": 55.40010526666152,
+      "p50_ms": 16.49349194485694,
+      "p99_ms": 33.958752478938536,
+      "index_bytes": 7013539048,
+      "wall_s": 213.12398430192843
+    }
+  ]
+}

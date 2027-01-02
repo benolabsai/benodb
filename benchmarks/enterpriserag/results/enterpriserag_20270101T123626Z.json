@@ -1,0 +1,32 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "infino",
+  "results": [
+    {
+      "recall@5": 0.4048640661938534,
+      "recall@10": 0.4515307328605201,
+      "mrr@10": 0.38033181357649437,
+      "ndcg@10": 0.37486671586872866,
+      "recall@10_by_category": {
+        "basic": 0.49714285714285716,
+        "completeness": 0.30680555555555555,
+        "conflicting_info": 0.6,
+        "constrained": 0.8333333333333334,
+        "intra_document_reasoning": 0.625,
+        "miscellaneous": 1.0,
+        "project_related": 0.4270833333333333,
+        "semantic": 0.16
+      },
+      "scored_questions": 470,
+      "engine": "infino",
+      "mode": "infino",
+      "build_s": 46.95244825189002,
+      "qps": 4.275718195147444,
+      "index_bytes": 3393371633,
+      "wall_s": 164.11012024409138
+    }
+  ]
+}

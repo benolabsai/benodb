@@ -1,0 +1,32 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "lancedb_sq",
+  "results": [
+    {
+      "recall@5": 0.39245271867612297,
+      "recall@10": 0.4439066193853428,
+      "mrr@10": 0.36964707868963187,
+      "ndcg@10": 0.36412541221284445,
+      "recall@10_by_category": {
+        "basic": 0.5028571428571429,
+        "completeness": 0.3151388888888889,
+        "conflicting_info": 0.525,
+        "constrained": 0.8333333333333334,
+        "intra_document_reasoning": 0.6,
+        "miscellaneous": 0.9,
+        "project_related": 0.4208333333333333,
+        "semantic": 0.16
+      },
+      "scored_questions": 470,
+      "engine": "lancedb_sq",
+      "mode": "lancedb_sq",
+      "build_s": 90.76812801579945,
+      "qps": 249.8921957440696,
+      "index_bytes": 2795265431,
+      "wall_s": 94.30616048397496
+    }
+  ]
+}

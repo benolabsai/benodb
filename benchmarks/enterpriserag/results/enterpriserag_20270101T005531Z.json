@@ -1,0 +1,14 @@
+{
+  "benchmark": "enterpriserag-bench",
+  "protocol": "doc-level bge-large-en-v1.5, cosine, LLM-free",
+  "k": 10,
+  "ef_search": 200,
+  "engines": "duckdb",
+  "results": [
+    {
+      "engine": "duckdb",
+      "error": "unknown adapter",
+      "wall_s": 6.699981167912483e-05
+    }
+  ]
+}
