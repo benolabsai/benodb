@@ -1508,34 +1508,11 @@ impl HybridReader {
                 None => (0, None),
             };
 
-        // Decode-cache granularity is the row group, keyed with the range
-        // generation so an invalidated index can never be served from a stale
-        // entry: a query reuses every group another query already decoded. The
-        // vocabulary is term-sorted, so common terms cluster in a handful of
-        // groups that every query needs — those are decoded once per segment.
-        let mut prebatches: Vec<arrow::record_batch::RecordBatch> = Vec::new();
-        let mut decode_groups: Option<Vec<usize>> = selected_groups.clone();
-        let fully_cached = if let Some(groups) = &selected_groups {
-            let mut missing: Vec<usize> = Vec::new();
-            for &g in groups {
-                let gkey = format!("{cache_key}#g{selection_generation}:rg{g}");
-                match crate::core::cache::INVERTED_INDEX_CACHE
-                    .get_with_metrics(&gkey, "inverted_index")
-                    .await
-                {
-                    Some(cached) => match cached.first() {
-                        Some(b) => prebatches.push(b.clone()),
-                        None => missing.push(g),
-                    },
-                    None => missing.push(g),
-                }
-            }
-            decode_groups = Some(missing.clone());
-            missing.is_empty()
-        } else {
-            false
-        };
-        let sel_key = match &decode_groups {
+        // Decoded batches (and the aux index built from them) are the pruned
+        // set, so they are cached per selection under a key stamped with the
+        // range generation: once the index is invalidated the generation moves
+        // on and no stale pruned entry can be served.
+        let sel_key = match &selected_groups {
             Some(groups) => format!("{cache_key}#g{selection_generation}:rg{groups:?}"),
             None => format!("{cache_key}#g{selection_generation}:all"),
         };
@@ -1545,118 +1522,100 @@ impl HybridReader {
         // profile can tell I/O from column decoding.
         let mut fetch_us: u128 = 0;
         let mut parquet_us: u128 = 0;
-        let batches: Vec<arrow::record_batch::RecordBatch> = if fully_cached {
-            prebatches
-        } else {
-            match crate::core::cache::INVERTED_INDEX_CACHE
-                .get_with_metrics(&sel_key, "inverted_index")
-                .await
-            {
-                Some(cached) => cached.as_ref().clone(),
-                None => {
-                    // Metadata is needed for the chunk byte ranges; re-read the footer
-                    // (a couple of KB) when the metadata lookup above was skipped.
-                    let meta_owned = match (parquet_meta.as_ref(), footer_meta.as_ref(), blob_range)
-                    {
-                        (Some(m), _, _) => Some(m.clone()),
-                        (None, Some(m), _) => Some(m.clone()),
-                        (None, None, Some((off, len))) => {
-                            fetch_inv_footer(&self.store, &inv_path, off, len)
-                                .await
-                                .ok()
-                        }
-                        _ => None,
+        let batches = match crate::core::cache::INVERTED_INDEX_CACHE
+            .get_with_metrics(&sel_key, "inverted_index")
+            .await
+        {
+            Some(cached) => cached.as_ref().clone(),
+            None => {
+                // Metadata is needed for the chunk byte ranges; re-read the footer
+                // (a couple of KB) when the metadata lookup above was skipped.
+                let meta_owned = match (parquet_meta.as_ref(), footer_meta.as_ref(), blob_range) {
+                    (Some(m), _, _) => Some(m.clone()),
+                    (None, Some(m), _) => Some(m.clone()),
+                    (None, None, Some((off, len))) => {
+                        fetch_inv_footer(&self.store, &inv_path, off, len)
+                            .await
+                            .ok()
+                    }
+                    _ => None,
+                };
+                let decoded = if let (Some(meta), Some((off, _len))) =
+                    (meta_owned.as_ref(), blob_range)
+                {
+                    // Fetch only the selected row groups' column chunks.
+                    let groups: Vec<usize> = match &selected_groups {
+                        Some(g) => g.clone(),
+                        None => (0..meta.num_row_groups()).collect(),
                     };
-                    let decoded = if let (Some(meta), Some((off, _len))) =
-                        (meta_owned.as_ref(), blob_range)
-                    {
-                        // Fetch only the selected row groups' column chunks.
-                        let groups: Vec<usize> = match &decode_groups {
-                            Some(g) => g.clone(),
-                            None => (0..meta.num_row_groups()).collect(),
-                        };
-                        let mut segments: Vec<(u64, Bytes)> = Vec::new();
-                        for g in &groups {
-                            let rg = meta.row_group(*g);
-                            for c in 0..rg.num_columns() {
-                                let (start, l) = rg.columns()[c].byte_range();
-                                if l > 0 {
-                                    let t_fetch = std::time::Instant::now();
-                                    let bytes = self
-                                        .store
-                                        .get_range(&inv_path, (off + start)..(off + start + l))
-                                        .await?;
-                                    fetch_us += t_fetch.elapsed().as_micros();
-                                    segments.push((start, bytes));
-                                }
+                    let mut segments: Vec<(u64, Bytes)> = Vec::new();
+                    for g in &groups {
+                        let rg = meta.row_group(*g);
+                        for c in 0..rg.num_columns() {
+                            let (start, l) = rg.columns()[c].byte_range();
+                            if l > 0 {
+                                let t_fetch = std::time::Instant::now();
+                                let bytes = self
+                                    .store
+                                    .get_range(&inv_path, (off + start)..(off + start + l))
+                                    .await?;
+                                fetch_us += t_fetch.elapsed().as_micros();
+                                segments.push((start, bytes));
                             }
                         }
-                        let chunk_reader = RangedParquetReader {
-                            len: blob_range.map(|(_, l)| l).unwrap_or(0),
-                            segments,
-                        };
-                        let arrow_meta =
-                            parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(
-                                meta.clone(),
-                                parquet::arrow::arrow_reader::ArrowReaderOptions::new(),
-                            )?;
-                        let t_pq = std::time::Instant::now();
-                        let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
+                    }
+                    let chunk_reader = RangedParquetReader {
+                        len: blob_range.map(|(_, l)| l).unwrap_or(0),
+                        segments,
+                    };
+                    let arrow_meta = parquet::arrow::arrow_reader::ArrowReaderMetadata::try_new(
+                        meta.clone(),
+                        parquet::arrow::arrow_reader::ArrowReaderOptions::new(),
+                    )?;
+                    let t_pq = std::time::Instant::now();
+                    let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
                         chunk_reader,
                         arrow_meta,
                     )
                     .with_row_groups(groups);
-                        let reader = builder.build()?;
-                        let mut decoded = Vec::new();
-                        for batch_result in reader {
-                            decoded.push(batch_result?);
-                        }
-                        parquet_us += t_pq.elapsed().as_micros();
-                        decoded
-                    } else {
-                        let t_fetch = std::time::Instant::now();
-                        let inv_bytes = match fetched_bytes {
-                            Some(b) => b,
-                            None => {
-                                self.load_inverted_bytes(&full_inv_path_str, idx_info)
-                                    .await?
-                            }
-                        };
-                        fetch_us += t_fetch.elapsed().as_micros();
-                        let t_pq = std::time::Instant::now();
-                        let builder =
-                            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                                Bytes::from(inv_bytes),
-                            )?;
-                        let builder = match &decode_groups {
-                            Some(groups) => builder.with_row_groups(groups.clone()),
-                            None => builder,
-                        };
-                        let reader = builder.build()?;
-                        let mut decoded = Vec::new();
-                        for batch_result in reader {
-                            decoded.push(batch_result?);
-                        }
-                        parquet_us += t_pq.elapsed().as_micros();
-                        decoded
-                    };
-                    // Store each decoded row group on its own key so other queries can
-                    // reuse it; Parquet yields batches in requested-group order and a
-                    // 32-term group fits one batch.
-                    if let Some(g) = &decode_groups
-                        && g.len() == decoded.len()
-                    {
-                        for (gi, b) in g.iter().copied().zip(decoded.iter().cloned()) {
-                            let gkey = format!("{cache_key}#g{selection_generation}:rg{gi}");
-                            crate::core::cache::INVERTED_INDEX_CACHE
-                                .insert(gkey, Arc::new(vec![b]))
-                                .await;
-                        }
+                    let reader = builder.build()?;
+                    let mut decoded = Vec::new();
+                    for batch_result in reader {
+                        decoded.push(batch_result?);
                     }
-                    let mut merged = prebatches;
-                    merged.extend(decoded);
-                    merged
-                }
+                    parquet_us += t_pq.elapsed().as_micros();
+                    decoded
+                } else {
+                    let t_fetch = std::time::Instant::now();
+                    let inv_bytes = match fetched_bytes {
+                        Some(b) => b,
+                        None => {
+                            self.load_inverted_bytes(&full_inv_path_str, idx_info)
+                                .await?
+                        }
+                    };
+                    fetch_us += t_fetch.elapsed().as_micros();
+                    let t_pq = std::time::Instant::now();
+                    let builder =
+                        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                            Bytes::from(inv_bytes),
+                        )?;
+                    let builder = match &selected_groups {
+                        Some(groups) => builder.with_row_groups(groups.clone()),
+                        None => builder,
+                    };
+                    let reader = builder.build()?;
+                    let mut decoded = Vec::new();
+                    for batch_result in reader {
+                        decoded.push(batch_result?);
+                    }
+                    parquet_us += t_pq.elapsed().as_micros();
+                    decoded
+                };
+                crate::core::cache::INVERTED_INDEX_CACHE
+                    .insert(sel_key.clone(), Arc::new(decoded.clone()))
+                    .await;
+                decoded
             }
         };
 
