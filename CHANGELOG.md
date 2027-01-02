@@ -1,3 +1,36 @@
+## [0.21.1] - Unreleased
+
+### Fixed
+
+- **Write-buffer spillover now bounds the in-memory vector index alongside the pending batches (`src/core/table/write.rs`, `src/core/index/memory.rs`, `src/core/resources.rs`, `src/core/table/state.rs`)**:
+  - The spillover check previously summed only the pending Arrow batches against `BDB_CACHE_GB`, so the `InMemoryVectorIndex` fed by every insert grew unbounded until the allocator aborted (observed as an OOM abort at ~200k of 512k EnterpriseRAG-Bench documents inside a 16-GiB cgroup). The check now counts both accumulators a flush drains, taken together under the canonical `pending_writes -> memory_index` lock order.
+  - The threshold is the write buffer's own named budget: `Table::set_write_buffer_bytes()`, defaulting to the cache budget so existing deployments keep their current spillover point, and capped by `max_ingest_ram_gb` when set so the buffer flushes before the RSS back-pressure gate can stall a writer.
+  - `InMemoryVectorIndex::estimated_bytes()` reports the exact heap footprint (per-chunk `f32` payload by capacity plus `Arc`/`Vec` headers); `Table::pending_write_bytes()` exposes the live buffer size; the spillover log line now states batch bytes, index bytes, and the limit.
+  - Added the `write_buffer_spills_on_byte_threshold` unit test (a 1-byte threshold forces the spill; the buffer drains to zero and the rows are readable).
+- **Release publish no longer fails on crates.io index-propagation lag (`.github/workflows/release.yml`)**: `publish_crate` retries only the transient "failed to select a version for the requirement" resolution failure with 30-second backoff (up to 12 attempts) after a dependent crate uploads; "already exists" still continues and every other error stays fatal.
+- **CI no longer times out the `python, hudi` feature test on a cold cache (`.github/workflows/ci.yml`)**: the 25-minute step ceiling rose to 45 minutes — a GitHub Actions cache 429 forces a near-cold build of ~770 crates that the old cap killed mid-test.
+
+### Performance
+
+- **BM25 at scale: 0.20 → 5.70 QPS hybrid at 512k documents, p50 2.5 s → 165 ms, Recall@10 unchanged** (`src/core/segment.rs`, `src/core/index/bm25.rs`, `src/core/reader/scan/mod.rs`, `src/core/cache.rs`). EnterpriseRAG-Bench `benodb_hybrid` on 511,963 docs / 470 gold questions, 8 vCPU, `BDB_CACHE_GB=2`; R@10 0.642–0.649 across every step (the table is one segment, so ranking is identical — the spread is HNSW build noise).
+  - Inverted index blobs are written as **term-sorted 32-term row groups** instead of one giant row group; a query selects only the groups whose `key` min/max covers its tokens (groups without statistics are always read, so selection is exact).
+  - The reader fetches and decodes only the selected groups' column chunks (`RangedParquetReader` over prefetched byte ranges) instead of the whole blob.
+  - Per-segment BM25 document statistics (doc lengths, `n_docs`, `avgdl`) are cached once per segment instead of being re-read/derived per query, and the term dictionary is built only for the query's tokens.
+  - Scoring uses dense `Vec<f32>`/`Vec<u32>` accumulators with touched-row lists instead of two `SipHash` maps per query; `idf` is hoisted out of the posting loop.
+  - The parsed Parquet footer (`InvertedIndexFooter`) is cached alongside the row-group ranges, so a decode miss no longer re-reads and re-parses the footer (was ~15 ms per keyword call).
+  - Segments are searched concurrently (`buffer_unordered(4)`) instead of in a serial loop, with the global best-first sort and the per-segment `k = 1000` cap unchanged.
+  - Debug-level `keyword_search_index phases` timing line (`meta/fetch/parquet/decode/aux/score/filter/total`).
+  - Compatibility: the Puffin blob type (`org.apache.iceberg.lexical.bm25`), the `analyzer` KV metadata and the first three columns (`key`, `row_ids`, `positions`) are unchanged; a fourth `block_max: List<UInt32>` column (per-128-posting max term frequency, for future block-max pruning) is additive. v0.21.0 readers decode the new blobs (multiple row groups are just multiple batches; the extra column is ignored) and v0.21.1 readers decode v0.21.0 blobs (single group, no `block_max`). `IndexFile.format_version` is not bumped.
+
+### Changed
+
+- **Hybrid search nominates 10×k (floor 50) dense candidates per arm instead of 2×k (`src/core/table/read.rs`)**: `hybrid_search_batches_filtered` requested only 20 dense candidates at `k = 10` while the BM25 arm contributed its full per-segment list, so a document the dense arm ranked 21–100 but BM25 did not rank at all could never reach the fused top-10. EnterpriseRAG-Bench `benodb_hybrid` (511,963 docs, 470 gold questions, 8 vCPU, `BDB_CACHE_GB=2`): R@5 0.5282 → 0.5901, **R@10 0.6427 → 0.6812**, MRR@10 0.5213 → 0.5639, nDCG@10 0.5241 → 0.5642, at flat throughput (5.70 → 5.52 QPS, p50 165 → 173 ms) and unchanged index size; `weaviate_hybrid` is R@10 0.6834 at 6.1 QPS. Note: PR #206 replaces this function with `HybridSearchConfig { dense_k, bm25_k }` — the depth should move into that config when #206 lands.
+
+### Added
+
+- **Write-buffer API (`src/core/table/mod.rs`, `src/core/index/memory.rs`)**: `Table::set_write_buffer_bytes(u64)`, `Table::get_write_buffer_max_bytes() -> u64`, `Table::pending_write_bytes() -> u64` and `InMemoryVectorIndex::estimated_bytes() -> usize`. Additive; no existing signature or default changed.
+- **EnterpriseRAG-Bench retrieval workload (`benchmarks/enterpriserag/`)**: an LLM-free, doc-level evaluation over the 511,963-document Onyx EnterpriseRAG-Bench corpus (bge-large-en-v1.5 embeddings, cosine) scoring Recall@5/@10, MRR@10, and nDCG@10 against `expected_doc_ids` on the 470 gold questions, with per-question-category breakdown, QPS, p50/p99, build time, and index bytes. `docker_bench.sh --workload enterpriserag` runs BenoDB (dense and BM25+dense hybrid) plus every competitor adapter inside the shared 8-vCPU/16-GiB envelope, one runner container per engine so a native crash cannot abort the sweep; `--build-wheel` now fails fast when `maturin` is missing and puts `~/.local/bin` on PATH for a zig shim.
+
 ## [0.21.0] - 2026-12-31 (Developer Preview)
 
 ### Changed
