@@ -120,6 +120,15 @@ impl Bm25DocStats {
 /// per-row-group min/max statistics on `key` identify which groups can contain
 /// a query's tokens. `generation` stamps the caches derived from this entry so
 /// an invalidated index can never be served from a stale selection.
+/// Cached footer for an inverted-index blob: the row-group term ranges used for
+/// group selection plus the parsed Parquet metadata the ranged decode needs, so
+/// a decode miss never re-reads the (large, many-row-group) footer from the
+/// object store.
+pub struct InvertedIndexFooter {
+    pub ranges: InvertedRowGroupRanges,
+    pub meta: std::sync::Arc<parquet::file::metadata::ParquetMetaData>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InvertedRowGroupRanges {
     pub generation: u64,

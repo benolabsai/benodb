@@ -1340,7 +1340,7 @@ impl HybridReader {
         let cached_analyzer = crate::core::cache::ANALYZER_META_CACHE
             .get(&cache_key)
             .await;
-        let cached_ranges = crate::core::cache::INVERTED_RG_STATS_CACHE
+        let cached_footer = crate::core::cache::INVERTED_RG_STATS_CACHE
             .get(&cache_key)
             .await;
         let inv_path = Path::from(full_inv_path_str.as_str());
@@ -1394,7 +1394,7 @@ impl HybridReader {
         let mut fetched_bytes: Option<Vec<u8>> = None;
         let mut parquet_meta: Option<std::sync::Arc<parquet::file::metadata::ParquetMetaData>> =
             None;
-        if cached_analyzer.is_none() || cached_ranges.is_none() {
+        if cached_analyzer.is_none() || cached_footer.is_none() {
             if let Some((off, len)) = blob_range
                 && let Ok(meta) = fetch_inv_footer(&self.store, &inv_path, off, len).await
             {
@@ -1410,11 +1410,14 @@ impl HybridReader {
                         }
                     }
                 }
-                if cached_ranges.is_none() {
+                if cached_footer.is_none() {
                     crate::core::cache::INVERTED_RG_STATS_CACHE
                         .insert(
                             cache_key.clone(),
-                            std::sync::Arc::new(cache_ranges_from_meta(&meta)),
+                            std::sync::Arc::new(crate::core::index::bm25::InvertedIndexFooter {
+                                ranges: cache_ranges_from_meta(&meta),
+                                meta: meta.clone(),
+                            }),
                         )
                         .await;
                 }
@@ -1441,11 +1444,14 @@ impl HybridReader {
                         }
                     }
                 }
-                if cached_ranges.is_none() {
+                if cached_footer.is_none() {
                     crate::core::cache::INVERTED_RG_STATS_CACHE
                         .insert(
                             cache_key.clone(),
-                            std::sync::Arc::new(cache_ranges_from_meta(builder.metadata())),
+                            std::sync::Arc::new(crate::core::index::bm25::InvertedIndexFooter {
+                                ranges: cache_ranges_from_meta(builder.metadata()),
+                                meta: builder.metadata().clone(),
+                            }),
                         )
                         .await;
                 }
@@ -1484,17 +1490,20 @@ impl HybridReader {
 
         // Row-group selection: decode only groups whose term range covers a
         // query token. `None` means the ranges are unknown (read everything).
+        let mut footer_meta: Option<std::sync::Arc<parquet::file::metadata::ParquetMetaData>> =
+            None;
         let (selection_generation, selected_groups) =
             match crate::core::cache::INVERTED_RG_STATS_CACHE
                 .get(&cache_key)
                 .await
             {
-                Some(ranges) => {
-                    let selected = ranges.select(&query_tokens);
+                Some(footer) => {
+                    let selected = footer.ranges.select(&query_tokens);
                     if selected.is_empty() {
                         return Ok(vec![]);
                     }
-                    (ranges.generation, Some(selected))
+                    footer_meta = Some(footer.meta.clone());
+                    (footer.ranges.generation, Some(selected))
                 }
                 None => (0, None),
             };
@@ -1521,11 +1530,14 @@ impl HybridReader {
             None => {
                 // Metadata is needed for the chunk byte ranges; re-read the footer
                 // (a couple of KB) when the metadata lookup above was skipped.
-                let meta_owned = match (parquet_meta.as_ref(), blob_range) {
-                    (Some(m), _) => Some(m.clone()),
-                    (None, Some((off, len))) => fetch_inv_footer(&self.store, &inv_path, off, len)
-                        .await
-                        .ok(),
+                let meta_owned = match (parquet_meta.as_ref(), footer_meta.as_ref(), blob_range) {
+                    (Some(m), _, _) => Some(m.clone()),
+                    (None, Some(m), _) => Some(m.clone()),
+                    (None, None, Some((off, len))) => {
+                        fetch_inv_footer(&self.store, &inv_path, off, len)
+                            .await
+                            .ok()
+                    }
                     _ => None,
                 };
                 let decoded = if let (Some(meta), Some((off, _len))) =

@@ -805,7 +805,7 @@ pub static BM25_DOC_STATS_CACHE: Lazy<Cache<String, Arc<crate::core::index::bm25
 /// `INVERTED_INDEX_CACHE`. Tiny (two short strings per row group), so a BM25
 /// query can choose which row groups to decode without fetching the blob.
 pub static INVERTED_RG_STATS_CACHE: Lazy<
-    Cache<String, Arc<crate::core::index::bm25::InvertedRowGroupRanges>>,
+    Cache<String, Arc<crate::core::index::bm25::InvertedIndexFooter>>,
 > = Lazy::new(|| {
     Cache::builder()
         .max_capacity(4_096)
