@@ -875,30 +875,76 @@ impl Table {
         // writers are not blocked across downstream I/O.
         drop(_maintenance_guard);
 
-        // Check if we should flush (spillover)
-        let should_flush = {
+        // Check if we should flush (spillover). The bound is the write
+        // buffer's own named budget — `Table::set_write_buffer_bytes`,
+        // defaulting to the cache budget —
+        // and it counts BOTH accumulators that only a flush drains: the
+        // pending Arrow batches and the in-memory vector index. Counting the
+        // batches alone let a wide-row bulk load (EnterpriseRAG: 512k docs
+        // with 1024-dim vectors) blow the cgroup ceiling before the
+        // threshold tripped. `max_ingest_ram_gb` caps the threshold further
+        // when set: the RSS back-pressure gate above runs *before* buffering,
+        // so a buffer looser than the ingest cap would stall waiting for
+        // reclaim that only the flush below can free.
+        let (batch_bytes, index_bytes) = {
             let pending = self.commit_buffer.pending_writes.read();
-
-            // Calculate size in bytes (approximate)
-            let total_bytes: usize = pending
+            let idx_guard = self.indexing.memory_index.read();
+            let b: usize = pending
                 .iter()
                 .map(|p| p.batch.get_array_memory_size())
                 .sum();
-
-            let cache_gb = crate::core::resources::cache_gb_from_env() as usize;
-            let limit_bytes = cache_gb * 1024 * 1024 * 1024;
-
-            total_bytes > limit_bytes
+            let i: usize = idx_guard.as_ref().map_or(0, |idx| idx.estimated_bytes());
+            (b, i)
         };
+        let total_bytes = batch_bytes.saturating_add(index_bytes);
+        let limit_bytes = self.effective_write_buffer_limit_bytes();
+        let should_flush = total_bytes > limit_bytes;
 
         if should_flush || self.get_autocommit() {
             if should_flush {
-                tracing::info!("Write buffer exceeded limit. Flushing to disk (Spillover)...");
+                tracing::info!(
+                    "Write buffer exceeded limit (batches {} B + memory index {} B > limit {} B). Flushing to disk (Spillover)...",
+                    batch_bytes,
+                    index_bytes,
+                    limit_bytes
+                );
             }
             self.commit_async().await?;
         }
 
         Ok(())
+    }
+
+    /// The write buffer's effective spillover threshold in bytes: the named
+    /// `write_buffer_max_bytes` (`Table::set_write_buffer_bytes`), else the
+    /// cache budget, capped by `max_ingest_ram_gb` when that back-pressure
+    /// limit is set.
+    pub(crate) fn effective_write_buffer_limit_bytes(&self) -> usize {
+        let named = self.get_write_buffer_max_bytes();
+        let base = if named > 0 {
+            named as usize
+        } else {
+            (crate::core::resources::cache_gb_from_env() as f64
+                * crate::core::resources::BYTES_PER_GIB) as usize
+        };
+        match self.resource_limits.max_ingest_ram_gb {
+            Some(gb) => base.min((gb * crate::core::resources::BYTES_PER_GIB) as usize),
+            None => base,
+        }
+    }
+
+    /// Bytes currently held in the write buffer: pending Arrow batches plus
+    /// the in-memory vector index — the two accumulators a flush drains. The
+    /// spillover decision and this method must count the same things.
+    pub fn pending_write_bytes(&self) -> u64 {
+        let pending = self.commit_buffer.pending_writes.read();
+        let idx_guard = self.indexing.memory_index.read();
+        let b: usize = pending
+            .iter()
+            .map(|p| p.batch.get_array_memory_size())
+            .sum();
+        let i: usize = idx_guard.as_ref().map_or(0, |idx| idx.estimated_bytes());
+        b.saturating_add(i) as u64
     }
 
     /// Flush buffer to disk (protected by maintenance read barrier)

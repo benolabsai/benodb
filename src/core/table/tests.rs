@@ -147,6 +147,45 @@ async fn test_table_lifecycle() -> Result<()> {
 }
 
 #[tokio::test]
+async fn write_buffer_spills_on_byte_threshold() -> Result<()> {
+    // The spillover threshold is the write buffer's own named byte budget
+    // (`Table::set_write_buffer_bytes`, else the
+    // cache budget), and it counts both accumulators a flush drains: the
+    // pending batches and the in-memory vector index. A 1-byte threshold
+    // forces the spill on the first write; the buffer must drain and the
+    // rows must be readable afterwards (spillover publishes a snapshot).
+    let dir = tempdir()?;
+    let uri = format!("file://{}", dir.path().to_str().unwrap());
+
+    let table = Table::new_async(uri.clone()).await?;
+    table.set_write_buffer_bytes(1);
+
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("name", DataType::Utf8, false),
+    ]);
+    let batch = RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec!["a", "b", "c"])),
+        ],
+    )?;
+    table.write_async(vec![batch]).await?;
+
+    assert_eq!(
+        table.pending_write_bytes(),
+        0,
+        "a write above the byte threshold must spill the buffer"
+    );
+
+    let batches = table.read_async(None, None, None).await?;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_multi_column_bucketing() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().to_str().unwrap().to_string();

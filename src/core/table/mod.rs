@@ -396,6 +396,10 @@ pub struct Table {
     pub(crate) daemon_shutdown_guard: Option<Arc<DaemonShutdownGuard>>,
     pub(crate) resource_limits: ResourceLimits,
     pub(crate) autocommit: Arc<std::sync::atomic::AtomicBool>,
+    /// Write-buffer spillover threshold in bytes; `0` resolves
+    /// the cache budget on each check. Set
+    /// explicitly with `Table::set_write_buffer_bytes`.
+    pub(crate) write_buffer_max_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// Set when the handle reads an external table through a detached overlay.
     /// Every write path refuses to mutate a table BenoDB does not own.
     pub(crate) read_only: Arc<std::sync::atomic::AtomicBool>,
@@ -546,6 +550,7 @@ impl Clone for Table {
             daemon_shutdown_guard: self.daemon_shutdown_guard.clone(),
             resource_limits: self.resource_limits.clone(),
             autocommit: self.autocommit.clone(),
+            write_buffer_max_bytes: self.write_buffer_max_bytes.clone(),
             read_only: self.read_only.clone(),
             label_pattern: self.label_pattern,
             subscribers: self.subscribers.clone(),

@@ -222,6 +222,26 @@ impl InMemoryVectorIndex {
         self.dim
     }
 
+    /// Heap footprint of the buffered vectors, for the write-buffer spillover
+    /// decision. Counts each chunk's flat `f32` payload by *capacity* (the
+    /// allocation is what the decision must see, not the live length), a
+    /// fixed per-chunk `Arc`/`Vec` header allowance, and the chunk-slot
+    /// vector itself.
+    pub fn estimated_bytes(&self) -> usize {
+        // One heap allocation per chunk holds the `ArcInner` header (strong +
+        // weak counts) and the `Vec<f32>` struct; 48 bytes covers both with
+        // rounding, keeping the estimate allocation-based without reaching
+        // into `Arc` internals.
+        const CHUNK_HEADER_BYTES: usize = 48;
+        let slots = self.chunks.capacity() * std::mem::size_of::<VectorChunk>();
+        let payloads: usize = self
+            .chunks
+            .iter()
+            .map(|c| c.data.capacity() * std::mem::size_of::<f32>() + CHUNK_HEADER_BYTES)
+            .sum();
+        slots + payloads
+    }
+
     /// Infer vector dimensionality for `column_name` from a batch.
     pub fn infer_column_dim(batch: &RecordBatch, column_name: &str) -> Option<usize> {
         let col = batch.column_by_name(column_name)?;

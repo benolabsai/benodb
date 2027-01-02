@@ -339,6 +339,22 @@ impl Table {
         self.autocommit.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Set the write-buffer spillover threshold in bytes. `0` restores the
+    /// default resolution (the cache budget).
+    /// `Relaxed` ordering matches `set_autocommit`: a user-facing knob read
+    /// once per insert, not a synchronization primitive.
+    pub fn set_write_buffer_bytes(&self, max_bytes: u64) {
+        self.write_buffer_max_bytes
+            .store(max_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The configured write-buffer spillover threshold in bytes (`0` =
+    /// resolve the cache budget on each check).
+    pub fn get_write_buffer_max_bytes(&self) -> u64 {
+        self.write_buffer_max_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Check if the table currently has an active in-memory vector index.
     pub fn has_memory_index(&self) -> bool {
         let pc_guard = self.commit_buffer.pending_commit.lock();

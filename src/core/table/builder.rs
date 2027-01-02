@@ -855,6 +855,7 @@ impl TableBuilder {
                 index_build_gate: super::new_index_build_gate(&uri),
             },
             autocommit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            write_buffer_max_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             read_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             label_pattern: self.label_pattern,
             subscribers: crate::core::table::subscribe::new_subscriber_channel(),
