@@ -1,6 +1,6 @@
 # GitHub Copilot instructions for BenoDB
 
-Follow [AGENTS.md](../../AGENTS.md) for build, test, lint, versioning, and release rules. Run `./scripts/pre_release_check.sh` before any commit, tag, or push to main.
+Follow [AGENTS.md](../../AGENTS.md) for build, test, lint, versioning, `[skip ci]` rules for minor docs-only updates (Section 1.1), and release rules. Run `./scripts/pre_release_check.sh` before any commit, tag, or push to main.
 
 ## Project context
 

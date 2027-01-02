@@ -228,6 +228,10 @@ table.write_pandas(df)
 # Run maintenance/optimization (Standard name)
 table.rewrite_data_files()
 
+# On single-disk / spinning HDD object stores, lower concurrency to avoid
+# saturating I/O queues or triggering mid-stream HTTP drops:
+table.rewrite_data_files(max_concurrent_bins=1, min_delete_files=16)
+
 # Query with automatic index usage
 recent_clicks = table.to_pandas(
     filter="event_time > '2024-01-15' AND user_id < 100"

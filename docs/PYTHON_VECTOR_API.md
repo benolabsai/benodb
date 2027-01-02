@@ -804,9 +804,22 @@ table.update_spec([
     bdb.PartitionField(source_ids=[1], field_id=1001, name="month", transform="month")
 ])
 table.replace_sort_order(["timestamp", "user_id"], ascending=[False, True])
-table.rewrite_data_files(min_file_size_bytes=128 * 1024 * 1024)
+table.rewrite_data_files(
+    min_file_size_bytes=128 * 1024 * 1024,
+    max_concurrent_bins=4,   # use 1-2 on spinning HDD or single-disk object stores
+    min_delete_files=16,     # 0 disables delete-file-count compaction selection
+)
 table.rollback_to_snapshot(snapshot_id)
 ```
+
+> **Compaction concurrency tuning:** `rewrite_data_files()` / `compact()`
+> defaults to `max_concurrent_bins=4`, which suits cloud object storage
+> (S3/GCS/Azure) and NVMe-backed stores. On **spinning HDDs**, single-disk
+> self-hosted MinIO/RustFS, or bandwidth-constrained endpoints, pass
+> `max_concurrent_bins=1` or `2` to avoid saturating disk queues and triggering
+> slow reads or mid-stream HTTP drops. Compaction does not auto-detect the
+> backend storage medium; it commits incrementally per wave and retries
+> transient read/write errors, so re-running resumes from remaining segments.
 
 See [Iceberg V2/V3 API Guide](ICEBERG_V2_V3_API.md) for complete reference.
 

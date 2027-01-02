@@ -22,6 +22,16 @@ This script mirrors all required gates from `.github/workflows/ci.yml` and `.git
 
 If any check fails, **stop immediately and fix the underlying issue locally**. Never push code expecting CI to catch it.
 
+### 1.1 Skipping CI on Minor Documentation Updates
+
+For minor documentation-only updates that do not touch source code, tests, build/packaging files, or workflows, and do not need a full `Documentation Site` rebuild or link-check pass (for example, typos, prose clarifications, or small tuning notes), include `[skip ci]` in the commit message:
+
+- **Use `[skip ci]`** on direct docs-only commits to `main` (or working branches before merging) when no source files or site navigation/links changed.
+- **Do not use `[skip ci]`** when:
+  - Any code, test, script, `Cargo.toml`, `pyproject.toml`, connector POM, or `.github/workflows/` file changed.
+  - Adding/renaming docs pages, changing Sphinx/site configuration, altering release/API contracts, or editing links that require the link checker and a `Documentation Site` rebuild.
+  - Opening or updating a PR with required status checks (skipped checks remain pending and block merge).
+
 ---
 
 ## 2. Git Pre-Push Hook

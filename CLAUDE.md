@@ -4,7 +4,7 @@ BenoDB project instructions for Claude Code and other AI coding assistants.
 
 ## Canonical project guidance
 
-Read and follow [AGENTS.md](AGENTS.md) before editing, building, testing, or releasing. It defines the mandatory pre-release gate (`./scripts/pre_release_check.sh`), the git pre-push hook, Rust formatting and lint requirements, the single-source version rule (`Cargo.toml` `[workspace.package].version`), and the authorial voice rules.
+Read and follow [AGENTS.md](AGENTS.md) before editing, building, testing, or releasing. It defines the mandatory pre-release gate (`./scripts/pre_release_check.sh`), when `[skip ci]` is allowed on minor docs-only updates (Section 1.1), the git pre-push hook, Rust formatting and lint requirements, the single-source version rule (`Cargo.toml` `[workspace.package].version`), and the authorial voice rules.
 
 ## What BenoDB is
 
