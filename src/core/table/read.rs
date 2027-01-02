@@ -3207,48 +3207,67 @@ impl Table {
             all_entries
         };
 
+        // Segments are independent (own blobs, own caches), so search them
+        // concurrently and merge below exactly as before; unbounded fan-out is
+        // avoided because every in-flight segment holds a decoded selection.
+        const SEGMENT_SEARCH_CONCURRENCY: usize = 4;
+        use futures::StreamExt;
+        let column = params.column.as_str();
+        let query = params.query.as_str();
+        let analyzer = params.analyzer.as_deref();
+        let bm25_params = params.params();
         let mut all_scored = Vec::new();
-        for entry in candidates {
-            let segment_id =
-                crate::core::segment::segment_id_from_path(&entry.file_path).to_string();
-            let mut reader = self.segment_reader(&entry)?;
-            if let Some(ref s) = iceberg_schema {
-                reader = reader.with_iceberg_schema(s.clone());
-            }
-            let matches = match reader
-                .keyword_search_index(
-                    &params.column,
-                    &params.query,
-                    1000,
-                    &params.params(),
-                    params.analyzer.as_deref(),
-                    filter.as_ref(),
-                )
-                .await
-            {
-                Ok(m) => m,
-                Err(e) => {
-                    // Issue #100: a segment without the index — a newly
-                    // appended file before the background build catches up —
-                    // must still contribute matches. Fall back to a Parquet
-                    // scan of the column: a row matches when its tokenized
-                    // text contains any query token, scored uniformly so it
-                    // surfaces in the fused ranking.
-                    if !e.to_string().contains("No keyword/inverted index found") {
-                        return Err(e);
+        {
+            let mut results = futures::stream::iter(candidates)
+                .map(|entry| {
+                    let schema = iceberg_schema.clone();
+                    let filter_ref = filter.as_ref();
+                    let bm25_ref = &bm25_params;
+                    async move {
+                        let segment_id =
+                            crate::core::segment::segment_id_from_path(&entry.file_path)
+                                .to_string();
+                        let mut reader = self.segment_reader(&entry)?;
+                        if let Some(s) = schema {
+                            reader = reader.with_iceberg_schema(s);
+                        }
+                        let matches = match reader
+                            .keyword_search_index(
+                                column, query, 1000, bm25_ref, analyzer, filter_ref,
+                            )
+                            .await
+                        {
+                            Ok(m) => m,
+                            Err(e) => {
+                                // Issue #100: a segment without the index — a newly
+                                // appended file before the background build catches up —
+                                // must still contribute matches. Fall back to a Parquet
+                                // scan of the column: a row matches when its tokenized
+                                // text contains any query token, scored uniformly so it
+                                // surfaces in the fused ranking.
+                                if !e.to_string().contains("No keyword/inverted index found") {
+                                    return Err(e);
+                                }
+                                reader
+                                    .keyword_scan_fallback(column, query, filter_ref)
+                                    .await?
+                            }
+                        };
+                        Ok::<Vec<ScoredResult>, anyhow::Error>(
+                            matches
+                                .into_iter()
+                                .map(|(row_id, score)| ScoredResult {
+                                    segment_id: segment_id.clone(),
+                                    row_id: row_id as u32,
+                                    score,
+                                })
+                                .collect(),
+                        )
                     }
-                    reader
-                        .keyword_scan_fallback(&params.column, &params.query, filter.as_ref())
-                        .await?
-                }
-            };
-
-            for (row_id, score) in matches {
-                all_scored.push(ScoredResult {
-                    segment_id: segment_id.clone(),
-                    row_id: row_id as u32,
-                    score,
-                });
+                })
+                .buffer_unordered(SEGMENT_SEARCH_CONCURRENCY);
+            while let Some(batch) = results.next().await {
+                all_scored.extend(batch?);
             }
         }
         // Global best-first order: per-segment results were concatenated above,
